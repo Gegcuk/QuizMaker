@@ -2322,7 +2322,9 @@ There is no new retention period, offline mutation capability or destructive cle
 
 The internal authenticated start can explicitly capture `EDIT_UNTIL_FINALIZATION` on a
 flat precomputed form served all at once. The author-scoped choice binds the completeness rule
-and defers protected feedback until completed-result release. The existing practice preset and
+and the platform defers protected feedback until completed-result release. New policy snapshots
+record those disclosure changes as platform safety. Earlier editable snapshots keep their
+recorded provenance and hash on replay. The existing practice preset and
 all legacy HTTP behavior retain immediate-lock semantics.
 
 V139 distinguishes provisional responses selected for finalization from ordinary drafts and
@@ -2341,6 +2343,8 @@ Only ordinary editable responses become immutable accepted rows. Pending proposa
 unanswered. Voluntary require-all validates the applicable form before conversion, while expiry
 uses the captured deadline. The accepted rows, terminal evidence, receipt and result trigger
 commit together. Retained proposals and generic drafts follow their existing lifecycle.
+The automatic grader reads the committed accepted rows and follows the same immutable form,
+contract, count, and lifecycle checks.
 The supported HTTP form uses the response families of the existing draft command.
 Section, navigation-composition, cleanup and standard public admission remain separate gates.
 

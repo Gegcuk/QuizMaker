@@ -86,8 +86,7 @@ public final class CanonicalPolicyFormat {
             if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset())) {
                 throw new PolicySnapshotException(UNSUPPORTED_VERSION);
             }
-            var defaults = new TreeMap<String, ValueSource>();
-            collect(mapper.valueToTree(envelope.policy()), "", defaults);
+            var defaults = defaultProvenance(envelope.policy());
             var provenance = envelope.provenance();
             if (!defaults.keySet().equals(provenance.keySet())) throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
             if (envelope.policy().delivery().mode() == ResolvedAttemptPolicy.DeliveryMode.ONE_AT_A_TIME
@@ -126,7 +125,12 @@ public final class CanonicalPolicyFormat {
                         || field.startsWith("navigation.") || field.startsWith("attempts.") || field.startsWith("timing.")
                         || editable && (field.equals("answerChange.mode") || field.equals("submission.requireAllAnswers"))
                         || field.startsWith("questionSelection.") && !field.equals("questionSelection.algorithmVersion");
-                if (source == null || !(source.equals(defaults.get(field)) || authorOnly && source.equals(author)
+                var expected = defaults.get(field);
+                // Earlier editable snapshots used PRESET for these four platform-derived leaves.
+                // Preserve their canonical bytes, hash, and replay identity when reading them.
+                boolean historicalDisclosure = editable && field.startsWith("disclosure.rules[")
+                        && expected.source() == PLATFORM_SAFETY && new ValueSource(PRESET, 1).equals(source);
+                if (source == null || !(source.equals(expected) || historicalDisclosure || authorOnly && source.equals(author)
                         || selectable && (source.source() == AUTHOR || source.source() == PARTICIPANT))) {
                     throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
                 }
@@ -162,8 +166,7 @@ public final class CanonicalPolicyFormat {
             throw new PolicyResolutionException(CANONICALIZATION_FAILED);
         }
         try {
-            var provenance = new TreeMap<String, ValueSource>();
-            collect(mapper.valueToTree(policy), "", provenance);
+            var provenance = defaultProvenance(policy);
             if (!provenance.keySet().containsAll(overriddenSources.keySet())) {
                 throw new PolicyResolutionException(CANONICALIZATION_FAILED);
             }
@@ -178,6 +181,22 @@ public final class CanonicalPolicyFormat {
             // Do not attach the exception: serializer diagnostics can include policy values.
             throw new PolicyResolutionException(CANONICALIZATION_FAILED);
         }
+    }
+
+    private Map<String, ValueSource> defaultProvenance(ResolvedAttemptPolicy policy) {
+        var provenance = new TreeMap<String, ValueSource>();
+        collect(mapper.valueToTree(policy), "", provenance);
+        if (policy.answerChange().mode() == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION) {
+            var rules = policy.disclosure().rules();
+            for (int i = 0; i < rules.size(); i++) {
+                switch (rules.get(i).category()) {
+                    case CORRECTNESS, QUESTION_SCORE, CORRECT_ANSWER, EXPLANATION ->
+                            provenance.put("disclosure.rules[" + i + "].when", new ValueSource(PLATFORM_SAFETY, 1));
+                    default -> { }
+                }
+            }
+        }
+        return provenance;
     }
 
     private void collect(JsonNode node, String path, Map<String, ValueSource> provenance) {

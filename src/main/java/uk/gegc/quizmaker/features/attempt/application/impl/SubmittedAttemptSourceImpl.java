@@ -44,8 +44,12 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         check(state.state().terminal() && state.rowVersion()==s.stateVersion() && s.at().equals(state.submittedAt()), CORRUPT);
         var snapshot=snapshots.readCurrent(h.revisionOwnerId(),s.policySnapshotId());
         var p=snapshot.resolution().policy();
+        boolean supportedAnswers = switch (p.answerChange().mode()) {
+            case LOCK_ON_ACCEPTANCE -> true;
+            case EDIT_UNTIL_FINALIZATION -> p.content().formMode() == FormMode.PRECOMPUTED;
+        };
         check(p.grading().mode()==GradingMode.BINARY && p.grading().units()==ScoreUnits.EXACT_POINTS_WITH_INTEGER_BASIS_POINTS
-                && p.answerChange().mode()==AnswerChangeMode.LOCK_ON_ACCEPTANCE, UNSUPPORTED);
+                && supportedAnswers, UNSUPPORTED);
         check(p.content().quizRevisionId().equals(s.quizRevisionId()), CORRUPT);
         contracts.declareScope(h.revisionOwnerId(),Set.of(s.quizRevisionId()));
         var form=forms.findByIds(h.revisionOwnerId(),List.of(s.formId()));

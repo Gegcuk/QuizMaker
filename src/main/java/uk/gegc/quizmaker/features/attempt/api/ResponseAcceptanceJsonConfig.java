@@ -57,6 +57,10 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
             // Sanitize at the parser boundary, before HandlerMethod can log argument-resolution failures.
             converters.add(0, new MappingJackson2HttpMessageConverter(strict) {
                 @Override protected ObjectReader customizeReader(ObjectReader reader, JavaType type) {
+                    if (type.hasRawClass(SaveDraftRequest.class)) {
+                        return reader.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                                DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
+                    }
                     return type.hasRawClass(AcceptResponseRequest.class) || type.hasRawClass(BranchAdvanceRequest.class)
                             ? reader.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS) : reader;
                 }

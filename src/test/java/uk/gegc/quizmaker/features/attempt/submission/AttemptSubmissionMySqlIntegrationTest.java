@@ -1438,6 +1438,14 @@ class AttemptSubmissionMySqlIntegrationTest {
         String read = base + "/editable-responses";
         String first = base + "/drafts/" + f.items().get(0).id();
         String second = base + "/drafts/" + f.items().get(1).id();
+        var valid = editableBody(f.version(), 0, "SAVE_EDITABLE", true);
+        var beforeMalformed = targetSnapshot();
+        for (String malformed : List.of(valid.deepCopy().put("intent", 0).toString(),
+                valid.deepCopy().put("intent", "0").toString(), valid + " {}", valid + " {\"unfinished\":")) {
+            var problem = http(mvc, putDraft(first, "mark", malformed), 400);
+            assertThat(problem.path("code").asText()).isEqualTo("INVALID_DRAFT_REQUEST");
+        }
+        assertThat(targetSnapshot()).isEqualTo(beforeMalformed);
         var proposal = editableBody(f.version(), 0, "MARK_PENDING_CONFIRMATION", true);
         var marked = http(mvc, putDraft(first, "mark", proposal), 200);
         assertThat(marked.path("stateVersion").asLong()).isEqualTo(2);
@@ -1481,6 +1489,7 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(count("attempt_accepted_response")).isEqualTo(2);
         assertThat(count("attempt_finalization_intent")).isEqualTo(1);
         http(mvc, get(read), 409);
+        assertEditableGrade(UUID.fromString(submitted.path("submissionId").asText()), 1, 2, 2);
     }
 
     @Test void editableExpiryFinalizesOnlyExplicitResponsesAtTheSavedDeadline() {
@@ -1511,11 +1520,28 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(targetSnapshot()).isEqualTo(before);
         var deadline = effective(f.attempt());
         expiryClock().now = deadline.plusSeconds(300);
-        assertThat(expiry().expire(f.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        var expired = expiry().expire(f.attempt());
+        assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
         assertThat(restartedExpiry().expire(f.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
         assertExpiry(f.attempt(), deadline, 8, 2);
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_answer_draft WHERE response_intent='PENDING_CONFIRMATION'", Integer.class)).isOne();
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_answer_draft WHERE response_intent='DRAFT'", Integer.class)).isOne();
+        assertEditableGrade(expired.acknowledgement().resultId(), 8, 10, 8);
+    }
+
+    private void assertEditableGrade(UUID submission, int earned, int possible, int accepted) {
+        var grading = context.getBean(uk.gegc.quizmaker.features.result.application.AutomaticResultService.class);
+        assertThat(grading.pending(10)).containsExactly(submission);
+        var grade = grading.finalizeSubmission(submission);
+        assertThat(grade.score().earned()).isEqualTo(earned);
+        assertThat(grade.score().possible()).isEqualTo(possible);
+        assertThat(grade.items()).filteredOn(item -> item.responseId() != null).hasSize(accepted);
+        assertThat(grade.items()).filteredOn(item -> item.responseId() == null)
+                .hasSize(possible - accepted).allSatisfy(item -> assertThat(item.earned()).isZero());
+        assertThat(grading.pending(10)).isEmpty();
+        assertThat(grading.finalizeSubmission(submission)).isEqualTo(grade);
+        assertThat(count("attempt_automatic_result")).isOne();
+        assertThat(count("attempt_result_created")).isOne();
     }
 
     @Test void editableEmptyMarkAndDeletionRetainTheVersionNeededForResume() {
@@ -1603,7 +1629,9 @@ class AttemptSubmissionMySqlIntegrationTest {
                     } else {
                         assertThatThrownBy(() -> editableCommand(f, 0, version, 1, "edit",
                                 DraftCommandService.Intent.SAVE_EDITABLE, false))
-                                .isInstanceOf(uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCommandException.class);
+                                .isInstanceOfSatisfying(
+                                        uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCommandException.class,
+                                        failure -> assertThat(failure.reason().name()).isEqualTo("INACTIVE"));
                     }
                 } finally {
                     SecurityContextHolder.clearContext();
@@ -1700,8 +1728,12 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private RequestBuilder putDraft(String path, String key, JsonNode body) {
+        return putDraft(path, key, body.toString());
+    }
+
+    private RequestBuilder putDraft(String path, String key, String body) {
         return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
-                .header("Idempotency-Key", key).contentType("application/json").content(body.toString());
+                .header("Idempotency-Key", key).contentType("application/json").content(body);
     }
 
     @Test void optionalMetricFailureDoesNotChangeCommittedSubmission() {

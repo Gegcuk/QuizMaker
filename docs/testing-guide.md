@@ -14,8 +14,11 @@ The editable scenarios use the canonical start and private draft commands. They 
 proposal, explicit confirmation, stale confirmation after an edit, foreign-subject denial, no
 feedback before acceptance, and durable replay. Real MySQL errors after three and eight accepted
 inserts must leave all provisional work intact and the attempt open. Controlled independent
-transactions exercise edit-first and close-first. Deadline processing uses the saved effective time
-and leaves pending proposals and ordinary draft rows untouched. Three attempts with two versus
+transactions exercise edit-first and close-first with exact failure reasons. Numeric intent and
+trailing JSON fail before any draft, receipt, or attempt state change. The real automatic grader
+persists one result after voluntary submission and one after an expired attempt, using committed
+accepted responses and preserving unanswered items. Deadline processing uses the saved effective
+time and leaves pending proposals and ordinary draft rows untouched. Three attempts with two versus
 twelve items measure the bounded reads for recovery and finalization. Run the full four-worker
 clean verification after those checks pass.
 

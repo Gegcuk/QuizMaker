@@ -75,6 +75,24 @@ class AttemptPolicyResolverTest {
         assertThat(enabled.policy().disclosure().rules()).noneMatch(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE);
         var format = new uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat();
         assertThat(format.verify(enabled)).isEqualTo(enabled);
+        var deferred = Set.of(DisclosureCategory.CORRECTNESS, DisclosureCategory.QUESTION_SCORE,
+                DisclosureCategory.CORRECT_ANSWER, DisclosureCategory.EXPLANATION);
+        var historicalSources = new HashMap<>(enabled.provenance());
+        var rules = enabled.policy().disclosure().rules();
+        for (int i = 0; i < rules.size(); i++) {
+            String field = "disclosure.rules[" + i + "].when";
+            var rule = rules.get(i);
+            if (deferred.contains(rule.category())) {
+                assertThat(rule.when()).isEqualTo(ReleaseMoment.AFTER_COMPLETION);
+                assertThat(enabled.provenance().get(field)).isEqualTo(new PolicyResolution.ValueSource(PLATFORM_SAFETY, 1));
+                historicalSources.put(field, new PolicyResolution.ValueSource(PRESET, 1));
+            } else {
+                assertThat(enabled.provenance().get(field)).isEqualTo(new PolicyResolution.ValueSource(PRESET, 1));
+            }
+        }
+        var historical = format.encode(enabled.preset(), enabled.policy(), historicalSources);
+        assertThat(historical.hash()).isNotEqualTo(enabled.hash());
+        assertThat(format.verify(historical)).isEqualTo(historical);
 
         var participant = new SourceOverrides(OverrideSource.PARTICIPANT, 1, granted, List.of(choice));
         rejected(() -> resolver.resolve(request(participant)), FORBIDDEN_OVERRIDE);
