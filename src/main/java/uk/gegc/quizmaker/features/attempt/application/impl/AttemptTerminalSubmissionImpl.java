@@ -24,18 +24,19 @@ public class AttemptTerminalSubmissionImpl implements AttemptTerminalSubmission 
         this.lifecycle = lifecycle; this.finalizer = finalizer; this.trace = trace; this.submissions = submissions;
     }
     @Override public CommandReceipt.Acknowledgement finish(AttemptReadFactsService.Facts facts, long expectedVersion,
-                                                         UUID commandId, CompletionFacts completion) {
-        return complete(facts, expectedVersion, commandId, completion, null);
+                                                         UUID commandId, SubmissionResponseFinalizer.Prepared responses) {
+        return complete(facts, expectedVersion, commandId, responses, null);
     }
     @Override public CommandReceipt.Acknowledgement expire(AttemptReadFactsService.Facts facts, long expectedVersion,
-            UUID commandId, CompletionFacts completion, java.time.Instant deadline) {
+            UUID commandId, SubmissionResponseFinalizer.Prepared responses, java.time.Instant deadline) {
         require(facts != null && facts.timing() != null && deadline != null
                 && deadline.equals(facts.timing().effectiveDeadline()), CORRUPT);
-        return complete(facts, expectedVersion, commandId, completion, deadline);
+        return complete(facts, expectedVersion, commandId, responses, deadline);
     }
     private CommandReceipt.Acknowledgement complete(AttemptReadFactsService.Facts facts, long expectedVersion,
-            UUID commandId, CompletionFacts completion, java.time.Instant deadline) {
-        require(facts != null && completion != null && commandId != null, INVALID_INPUT);
+            UUID commandId, SubmissionResponseFinalizer.Prepared responses, java.time.Instant deadline) {
+        require(facts != null && responses != null && responses.completion() != null && commandId != null, INVALID_INPUT);
+        var completion = responses.completion();
         boolean expiry = deadline != null;
         var current = lifecycle.lock(facts.access().attemptId());
         require(current.rowVersion() == expectedVersion && current.equals(facts.access().lifecycle()), STALE);
@@ -50,7 +51,7 @@ public class AttemptTerminalSubmissionImpl implements AttemptTerminalSubmission 
         var advance = (AttemptLifecycle.Advance) decision;
         // Conversion must complete in this transaction BEFORE the terminal tuple. No proposal
         // is part of finalizeItems; a conversion exception rolls back every authoritative write.
-        finalizer.finalizeResponses(facts, advance.plan());
+        finalizer.finalizeResponses(responses, advance.plan(), deadline);
         var next = expiry ? lifecycle.expire(current.attemptId(), current.rowVersion(), advance.state(), deadline)
                 : lifecycle.save(current.attemptId(), current.rowVersion(), advance.state());
         var scope = new ExecutionTrace.Scope(current.attemptId(), facts.access().policySnapshotId(), facts.form().id());

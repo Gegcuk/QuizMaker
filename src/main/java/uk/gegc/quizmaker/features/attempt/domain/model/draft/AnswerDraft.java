@@ -10,10 +10,16 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftE
 
 /** A deleted value retains its version, preventing stale save/delete from succeeding after recreation. */
 public record AnswerDraft(Reference reference, long version, Status status, String normalizedResponse,
-                          Instant createdAt, Instant updatedAt) {
+                          Instant createdAt, Instant updatedAt, Intent intent) {
     private static final Instant MIN_TIME = Instant.parse("1000-01-01T00:00:00Z");
     private static final Instant MAX_TIME = Instant.parse("9999-12-31T23:59:59.999999Z");
     public enum Status { PRESENT, DELETED }
+    public enum Intent { DRAFT, EDITABLE, PENDING_CONFIRMATION }
+
+    public AnswerDraft(Reference reference, long version, Status status, String normalizedResponse,
+                       Instant createdAt, Instant updatedAt) {
+        this(reference, version, status, normalizedResponse, createdAt, updatedAt, Intent.DRAFT);
+    }
 
     public record Reference(UUID attemptId, UUID formId, UUID formItemId, UUID questionRevisionId,
                             ContractVersion responseContract) {
@@ -25,8 +31,9 @@ public record AnswerDraft(Reference reference, long version, Status status, Stri
     }
 
     public AnswerDraft {
-        require(reference != null && version > 0 && status != null, INVALID_INPUT);
-        require(status == Status.DELETED ? normalizedResponse == null : normalizedResponse != null, INVALID_INPUT);
+        require(reference != null && version > 0 && status != null && intent != null, INVALID_INPUT);
+        if (status == Status.DELETED) require(normalizedResponse == null && intent == Intent.DRAFT, INVALID_INPUT);
+        else require(normalizedResponse != null || intent == Intent.PENDING_CONFIRMATION, INVALID_INPUT);
         createdAt = time(createdAt);
         updatedAt = time(updatedAt);
         require(!updatedAt.isBefore(createdAt), INVALID_INPUT);

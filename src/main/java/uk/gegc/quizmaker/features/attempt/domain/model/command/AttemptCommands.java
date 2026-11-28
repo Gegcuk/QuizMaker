@@ -132,7 +132,10 @@ public final class AttemptCommands {
             case START -> lifecycle(context, Event.START, AttemptLifecycle.Context.fresh());
             case VIEW_ATTEMPT -> context.state().execution() == Execution.CREATED
                     ? lifecycleDenied(LifecycleException.Reason.NOT_STARTED) : decision(Reason.ALLOWED);
-            case NAVIGATE_TO_ITEM, SUBMIT_ANSWER -> itemEligibility(type, context);
+            case NAVIGATE_TO_ITEM -> itemEligibility(type, context);
+            case SUBMIT_ANSWER -> context.policy().answerChange().mode()
+                    == ResolvedAttemptPolicy.AnswerChangeMode.LOCK_ON_ACCEPTANCE
+                    ? itemEligibility(type, context) : decision(Reason.UNSUPPORTED_RESPONSE_STATE);
             case SAVE_DRAFT, DELETE_DRAFT -> !context.policy().submission().draftsEnabled()
                     ? decision(Reason.DRAFTS_DISABLED) : itemEligibility(type, context);
             case SUBMIT_ATTEMPT -> completionEligibility(context);
@@ -189,7 +192,9 @@ public final class AttemptCommands {
             case IMPLICIT_FLAT -> facts.items().stream()
                     .allMatch(item -> item.scope() == CompletionFacts.Scope.APPLICABLE);
         };
-        if (facts.finalization() != CompletionFacts.FinalizationMode.LOCK_ON_ACCEPTANCE
+        var finalization = context.policy().answerChange().mode() == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION
+                ? CompletionFacts.FinalizationMode.EDIT_UNTIL_ATTEMPT_SUBMISSION : CompletionFacts.FinalizationMode.LOCK_ON_ACCEPTANCE;
+        if (facts.finalization() != finalization
                 || facts.requireAllAnswers() != context.policy().submission().requireAllAnswers()
                 || !scopesMatchPolicy) {
             return decision(Reason.POLICY_FACTS_MISMATCH);

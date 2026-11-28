@@ -2,6 +2,23 @@
 
 This guide explains which test style to use, what behavior to prove, and how to keep tests trustworthy. It applies to human contributors and AI agents.
 
+## Editable responses and finalization (#834)
+
+With JDK 17 and disposable offline MySQL, start with:
+
+```sh
+./mvnw -o test -Dtest=AttemptSubmissionMySqlIntegrationTest,DraftCommandMySqlIntegrationTest,DraftCommandOpenApiTest,DraftCommandActivationTest,ResolvedAttemptPolicyTest,AttemptPolicyResolverTest
+```
+
+The editable scenarios use the canonical start and private draft commands. They check recovery of a
+proposal, explicit confirmation, stale confirmation after an edit, foreign-subject denial, no
+feedback before acceptance, and durable replay. Real MySQL errors after three and eight accepted
+inserts must leave all provisional work intact and the attempt open. Controlled independent
+transactions exercise edit-first and close-first. Deadline processing uses the saved effective time
+and leaves pending proposals and ordinary draft rows untouched. Three attempts with two versus
+twelve items measure the bounded reads for recovery and finalization. Run the full four-worker
+clean verification after those checks pass.
+
 ## Interrupted provider usage reconciliation (#451)
 
 With JDK 17, a disposable MySQL server and the offline provider environment, run:

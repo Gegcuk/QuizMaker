@@ -53,14 +53,18 @@ public record ResolvedAttemptPolicy(
                 .anyMatch(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE);
         require(answerChange.mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE || !feedbackAfterAcceptance,
                 INVALID_COMBINATION);
-        require(answerChange.mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE, UNSUPPORTED_CAPABILITY);
+        boolean editable = answerChange.mode() == AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
+        if (editable) require(content.formMode() == FormMode.PRECOMPUTED
+                && delivery.mode() == DeliveryMode.ALL_AT_ONCE && navigation.mode() == NavigationMode.FREE
+                && submission.draftsEnabled(), UNSUPPORTED_CAPABILITY);
         require(!submission.autosaveEnabled() || submission.draftsEnabled(), INVALID_COMBINATION);
         // #542 supports explicit private drafts; automatic client scheduling remains deferred.
         require(!submission.autosaveEnabled(), UNSUPPORTED_CAPABILITY);
         require(submission.completionConfirmationRequired(), UNSUPPORTED_COMBINATION);
         for (DisclosureRule rule : disclosure.rules()) {
             ReleaseMoment expected = switch (rule.category()) {
-                case CORRECTNESS, QUESTION_SCORE, CORRECT_ANSWER, EXPLANATION -> ReleaseMoment.AFTER_ACCEPTANCE;
+                case CORRECTNESS, QUESTION_SCORE, CORRECT_ANSWER, EXPLANATION ->
+                        editable ? ReleaseMoment.AFTER_COMPLETION : ReleaseMoment.AFTER_ACCEPTANCE;
                 case TOTAL_SCORE -> ReleaseMoment.AFTER_COMPLETION;
                 case RUBRIC, GRADER_COMMENTS, COHORT_STATISTICS -> ReleaseMoment.NEVER;
             };

@@ -31,7 +31,14 @@ public interface AttemptStartService {
      * captures them for this user/publication context. Later different limits conflict, not reset.
      */
     record Command(int version, UUID quizId, ContentPolicy content, long publicationVersion, Key key,
-                   PresetReference preset, LaunchContext context, String legacyMode, AnswerOrder answerOrder, boolean draftsEnabled, NavigationPolicy navigation, DeliveryMode delivery, QuestionSelection.Configuration selection, AttemptLimitPolicy attemptLimit, TimingPolicy timing) {
+                   PresetReference preset, LaunchContext context, String legacyMode, AnswerOrder answerOrder, boolean draftsEnabled, NavigationPolicy navigation, DeliveryMode delivery, QuestionSelection.Configuration selection, AttemptLimitPolicy attemptLimit, TimingPolicy timing, EditableConfiguration editable) {
+        public Command(int version, UUID quizId, ContentPolicy content, long publicationVersion, Key key,
+                       PresetReference preset, LaunchContext context, String legacyMode, AnswerOrder answerOrder,
+                       boolean draftsEnabled, NavigationPolicy navigation, DeliveryMode delivery,
+                       QuestionSelection.Configuration selection, AttemptLimitPolicy attemptLimit, TimingPolicy timing) {
+            this(version, quizId, content, publicationVersion, key, preset, context, legacyMode, answerOrder,
+                    draftsEnabled, navigation, delivery, selection, attemptLimit, timing, null);
+        }
         public Command(int version, UUID quizId, ContentPolicy content, long publicationVersion, Key key,
                        PresetReference preset, LaunchContext context, String legacyMode, AnswerOrder answerOrder, boolean draftsEnabled,
                        NavigationPolicy navigation, DeliveryMode delivery, QuestionSelection.Configuration selection, AttemptLimitPolicy attemptLimit) {
@@ -64,6 +71,9 @@ public interface AttemptStartService {
         }
         @Override public String toString() { return "AttemptStartCommand[redacted]"; }
     }
+
+    /** Trusted server selection for the flat editable path. No public start accepts it. */
+    record EditableConfiguration(boolean requireAllAnswers) { }
 
     /** References only. No answer material, role, capability or mutable draft is returned. */
     record Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed) { }

@@ -167,6 +167,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         // lockAccess already proved current owner/full-editor authority. No participant grant is accepted.
         var authorChoices = new ArrayList<Choice>();
         if (command.draftsEnabled()) authorChoices.add(new DraftsChoice(true));
+        if (command.editable() != null) authorChoices.add(new EditableResponsesChoice(command.editable().requireAllAnswers()));
         boolean configuredNavigation = !command.navigation().equals(new NavigationPolicy(NavigationMode.FREE));
         if (configuredNavigation) authorChoices.add(new NavigationChoice(command.navigation()));
         boolean configuredDelivery = command.delivery() != DeliveryMode.ALL_AT_ONCE;
@@ -183,7 +184,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         configuredDelivery ? Set.of(command.delivery()) : Set.of(),
                         configuredSelection ? Set.of(SelectionPolicy.from(command.selection())) : Set.of(),
                         configuredLimit ? Set.of(command.attemptLimit()) : Set.of(),
-                        configuredTiming ? Set.of(command.timing()) : Set.of()), authorChoices));
+                        configuredTiming ? Set.of(command.timing()) : Set.of(),
+                        command.editable() == null ? Set.of() : Set.of(command.editable().requireAllAnswers())), authorChoices));
         var allowanceScope = new RetakeEligibility.Scope(
                 subject.userId(), RetakeEligibility.ContextKind.PUBLICATION,
                 revision.id(), command.publicationVersion());
@@ -203,6 +205,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 && (!configuredSelection || !selected.itemIds().isEmpty()), SELECTION_REJECTED);
         if (config.strategy().random()) require(selected.evidence().random().context().equals(context)
                 && selected.evidence().random().candidateCount() == revision.items().size(), SELECTION_REJECTED);
+        if (command.editable() != null) {
+            var chosen = new HashSet<>(selected.itemIds());
+            require(!chosen.isEmpty() && revision.items().stream().noneMatch(item -> chosen.contains(item.id())
+                    && item.question().type() == uk.gegc.quizmaker.features.question.domain.model.QuestionType.HOTSPOT),
+                    UNSUPPORTED_CAPABILITY);
+        }
         var ordered = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(policy, revision, selected.itemIds()));
         var form = new FixedForm(UUID.randomUUID(), 1, revision.id(), IntStream.range(0, ordered.itemIds().size())
                 .mapToObj(n -> new FixedForm.Item(UUID.randomUUID(), ordered.itemIds().get(n), n)).toList());
@@ -260,7 +268,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         // timed, sequential, editable-response, or shared assessment allowance integration.
         require(command.delivery() == DeliveryMode.ALL_AT_ONCE
                 && command.navigation().equals(new NavigationPolicy(NavigationMode.FREE))
-                && !command.draftsEnabled() && command.timing().mode() == TimingMode.NONE
+                && command.editable() == null && !command.draftsEnabled() && command.timing().mode() == TimingMode.NONE
                 && command.attemptLimit().equals(new AttemptLimitPolicy(AttemptLimitMode.UNLIMITED)), UNSUPPORTED_CAPABILITY);
         require(configuration.retention() != ActivityContract.ResponseRetention.COMPLETION_ONLY_NO_RESPONSE_RETENTION
                 || configuration.startFacts().privacyNoticePresented(), UNSUPPORTED_CAPABILITY);
@@ -273,6 +281,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 && c.preset() != null && c.context() != null && c.legacyMode() != null && c.legacyMode().length() <= 32
                 && c.answerOrder() != null && c.navigation() != null && c.delivery() != null && c.selection() != null && c.attemptLimit() != null && c.timing() != null, INVALID_INPUT);
         require(c.content().formMode() == FormMode.PRECOMPUTED, UNSUPPORTED_CAPABILITY);
+        require(c.editable() == null || c.draftsEnabled() && c.delivery() == DeliveryMode.ALL_AT_ONCE
+                && c.navigation().mode() == NavigationMode.FREE, UNSUPPORTED_CAPABILITY);
     }
 
     private static CommandReceipt.Fingerprint fingerprint(Command c, UngradedConfiguration ungraded) {
@@ -286,6 +296,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         if (c.delivery() != DeliveryMode.ALL_AT_ONCE) json.put("delivery", c.delivery().name());
         // Preserve exact fingerprints for starts created before #542 with drafts disabled.
         if (c.draftsEnabled()) json.put("draftsEnabled", true);
+        if (c.editable() != null) json.putObject("editable").put("requireAllAnswers", c.editable().requireAllAnswers());
         if (!c.navigation().equals(new NavigationPolicy(NavigationMode.FREE))) {
             var nav = json.putObject("navigation").put("mode", c.navigation().mode().name());
             var rules = c.navigation().rules();

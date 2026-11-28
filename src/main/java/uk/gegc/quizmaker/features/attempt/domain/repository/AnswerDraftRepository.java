@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.domain.repository;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft;
@@ -12,6 +14,9 @@ public interface AnswerDraftRepository {
     boolean lockSubject(UUID trustedUserId, UUID attemptId);
     Scope scope(Reference reference);
     Optional<AnswerDraft> read(Reference reference);
+    /** Current explicit responses only, while the caller holds the attempt lock. */
+    List<AnswerDraft> explicitResponses(UUID attemptId);
+    Map<UUID, Long> draftVersions(UUID attemptId);
     boolean accepted(Reference reference);
     void insert(AnswerDraft draft);
     boolean compareAndSet(long expectedVersion, AnswerDraft draft);

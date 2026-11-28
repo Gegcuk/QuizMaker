@@ -113,13 +113,20 @@ public final class CanonicalPolicyFormat {
                     .filter(e -> e.getKey().startsWith("navigation."))
                     .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
                 throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+            boolean editable = envelope.policy().answerChange().mode() == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
+            var author = new ValueSource(AUTHOR, 1);
+            if (editable && (!author.equals(provenance.get("answerChange.mode"))
+                    || !author.equals(provenance.get("submission.requireAllAnswers"))))
+                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
             for (var entry : provenance.entrySet()) {
                 var source = entry.getValue();
                 boolean selectable = entry.getKey().equals("answerOrdering.mode") || entry.getKey().equals("hints.mode");
-                boolean draft = (entry.getKey().equals("delivery.mode") || entry.getKey().equals("submission.draftsEnabled") || entry.getKey().startsWith("navigation.") || entry.getKey().startsWith("attempts.") || entry.getKey().startsWith("timing.") || entry.getKey().startsWith("questionSelection.")
-                        && !entry.getKey().equals("questionSelection.algorithmVersion"))
-                        && source != null && source.source() == AUTHOR;
-                if (source == null || !(source.equals(defaults.get(entry.getKey())) || draft && source.version() == 1
+                String field = entry.getKey();
+                boolean authorOnly = field.equals("delivery.mode") || field.equals("submission.draftsEnabled")
+                        || field.startsWith("navigation.") || field.startsWith("attempts.") || field.startsWith("timing.")
+                        || editable && (field.equals("answerChange.mode") || field.equals("submission.requireAllAnswers"))
+                        || field.startsWith("questionSelection.") && !field.equals("questionSelection.algorithmVersion");
+                if (source == null || !(source.equals(defaults.get(field)) || authorOnly && source.equals(author)
                         || selectable && (source.source() == AUTHOR || source.source() == PARTICIPANT))) {
                     throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
                 }

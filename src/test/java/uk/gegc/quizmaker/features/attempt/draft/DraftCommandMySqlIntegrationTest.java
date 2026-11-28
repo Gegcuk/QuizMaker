@@ -274,7 +274,7 @@ class DraftCommandMySqlIntegrationTest {
         return new DraftCommandServiceImpl(context.getBean(AuthenticatedSubjectResolver.class), access,
                 context.getBean(AttemptReadFactsService.class), lifecycle, new JdbcAnswerDraftRepository(jdbc), recreated(),
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(jdbc), manager, context.getBean(Clock.class), metrics),
-                new JdbcDraftCommandResultRepository(jdbc), context.getBean(ExecutionTraceService.class), manager, metrics, context.getBean(Clock.class));
+                new JdbcDraftCommandResultRepository(jdbc), context.getBean(ExecutionTraceService.class), manager, metrics, context.getBean(Clock.class), false, false, false);
     }
     private static void commandRejected(java.util.concurrent.Callable<?> action, DraftCommandException.Reason reason) {
         assertThatThrownBy(action::call).isInstanceOfSatisfying(DraftCommandException.class, e -> {

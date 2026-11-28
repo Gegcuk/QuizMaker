@@ -64,6 +64,31 @@ class AttemptPolicyResolverTest {
     }
 
     @Test
+    void editableResponsesRequireAuthorAuthorityAndDelayProtectedFeedback() {
+        var granted = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(),
+                Set.of(), Set.of(), Set.of(), Set.of(true));
+        var choice = new EditableResponsesChoice(true);
+        var author = new SourceOverrides(OverrideSource.AUTHOR, 1, granted, List.of(new DraftsChoice(true), choice));
+        var enabled = resolver.resolve(request(author));
+        assertThat(enabled.policy().answerChange().mode()).isEqualTo(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
+        assertThat(enabled.policy().submission().requireAllAnswers()).isTrue();
+        assertThat(enabled.policy().disclosure().rules()).noneMatch(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE);
+        var format = new uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat();
+        assertThat(format.verify(enabled)).isEqualTo(enabled);
+
+        var participant = new SourceOverrides(OverrideSource.PARTICIPANT, 1, granted, List.of(choice));
+        rejected(() -> resolver.resolve(request(participant)), FORBIDDEN_OVERRIDE);
+        var wrongCompleteness = new SourceOverrides(OverrideSource.AUTHOR, 1, granted,
+                List.of(new DraftsChoice(true), new EditableResponsesChoice(false)));
+        rejected(() -> resolver.resolve(request(wrongCompleteness)), FORBIDDEN_OVERRIDE);
+        var provenance = new HashMap<>(enabled.provenance());
+        provenance.remove("answerChange.mode");
+        var forged = format.encode(enabled.preset(), enabled.policy(), provenance);
+        assertThatThrownBy(() -> format.verify(forged))
+                .isInstanceOf(uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException.class);
+    }
+
+    @Test
     void defaultsRetainTheExactPresetAndAccountForEveryPolicyLeaf() throws Exception {
         var result = resolver.resolve(request());
         assertThat(result.policy()).isEqualTo(BuiltInPracticePreset.V1.bindContent(content(42)));

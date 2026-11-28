@@ -12,7 +12,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCommandExcepti
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
 import uk.gegc.quizmaker.shared.api.problem.*;
 
-@RestControllerAdvice(assignableTypes = DraftCommandController.class)
+@RestControllerAdvice(assignableTypes = {DraftCommandController.class, EditableResponseController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class DraftCommandErrorHandler {
     @ExceptionHandler(DraftCommandException.class)

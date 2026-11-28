@@ -37,10 +37,10 @@ public record PolicyResolutionRequest(
     }
 
     public enum OverrideSource { AUTHOR, PARTICIPANT }
-    public enum Setting { ANSWER_ORDER, HINTS, DRAFTS, NAVIGATION, DELIVERY, SELECTION, ATTEMPT_LIMIT, TIMING }
+    public enum Setting { ANSWER_ORDER, HINTS, DRAFTS, NAVIGATION, DELIVERY, SELECTION, ATTEMPT_LIMIT, TIMING, EDITABLE_RESPONSES }
 
     /** Only explicit supported choices are representable, never arbitrary policy paths. */
-    public sealed interface Choice permits AnswerOrderChoice, HintChoice, DraftsChoice, NavigationChoice, DeliveryChoice, SelectionChoice, AttemptLimitChoice, TimingChoice {
+    public sealed interface Choice permits AnswerOrderChoice, HintChoice, DraftsChoice, NavigationChoice, DeliveryChoice, SelectionChoice, AttemptLimitChoice, TimingChoice, EditableResponsesChoice {
         Setting setting();
     }
 
@@ -87,8 +87,17 @@ public record PolicyResolutionRequest(
         @Override public Setting setting() { return Setting.TIMING; }
     }
 
+    public record EditableResponsesChoice(boolean requireAllAnswers) implements Choice {
+        @Override public Setting setting() { return Setting.EDITABLE_RESPONSES; }
+    }
+
     /** Exact allowed values, not an implicit permission to enable every supported value. */
-    public record AllowedChoices(Set<AnswerOrder> answerOrders, Set<HintMode> hintModes, Set<Boolean> drafts, Set<NavigationPolicy> navigation, Set<DeliveryMode> delivery, Set<SelectionPolicy> selection, Set<AttemptLimitPolicy> attemptLimits, Set<TimingPolicy> timing) {
+    public record AllowedChoices(Set<AnswerOrder> answerOrders, Set<HintMode> hintModes, Set<Boolean> drafts, Set<NavigationPolicy> navigation, Set<DeliveryMode> delivery, Set<SelectionPolicy> selection, Set<AttemptLimitPolicy> attemptLimits, Set<TimingPolicy> timing, Set<Boolean> editableCompleteness) {
+        public AllowedChoices(Set<AnswerOrder> answerOrders, Set<HintMode> hintModes, Set<Boolean> drafts,
+                              Set<NavigationPolicy> navigation, Set<DeliveryMode> delivery, Set<SelectionPolicy> selection,
+                              Set<AttemptLimitPolicy> attemptLimits, Set<TimingPolicy> timing) {
+            this(answerOrders, hintModes, drafts, navigation, delivery, selection, attemptLimits, timing, Set.of());
+        }
         public AllowedChoices(Set<AnswerOrder> answerOrders, Set<HintMode> hintModes, Set<Boolean> drafts, Set<NavigationPolicy> navigation, Set<DeliveryMode> delivery, Set<SelectionPolicy> selection, Set<AttemptLimitPolicy> attemptLimits) {
             this(answerOrders, hintModes, drafts, navigation, delivery, selection, attemptLimits, Set.of());
         }
@@ -108,9 +117,9 @@ public record PolicyResolutionRequest(
             this(answerOrders, hintModes, Set.of(), Set.of());
         }
         public AllowedChoices {
-            require(answerOrders != null && hintModes != null && drafts != null && navigation != null && delivery != null && selection != null && attemptLimits != null && timing != null, INVALID_INPUT);
+            require(answerOrders != null && hintModes != null && drafts != null && navigation != null && delivery != null && selection != null && attemptLimits != null && timing != null && editableCompleteness != null, INVALID_INPUT);
             require(answerOrders.stream().allMatch(v -> v != null) && hintModes.stream().allMatch(v -> v != null)
-                    && drafts.stream().allMatch(v -> v != null) && navigation.stream().allMatch(v -> v != null) && delivery.stream().allMatch(v -> v != null) && selection.stream().allMatch(v -> v != null) && attemptLimits.stream().allMatch(v -> v != null) && timing.stream().allMatch(v -> v != null), INVALID_INPUT);
+                    && drafts.stream().allMatch(v -> v != null) && navigation.stream().allMatch(v -> v != null) && delivery.stream().allMatch(v -> v != null) && selection.stream().allMatch(v -> v != null) && attemptLimits.stream().allMatch(v -> v != null) && timing.stream().allMatch(v -> v != null) && editableCompleteness.stream().allMatch(v -> v != null), INVALID_INPUT);
             answerOrders = Set.copyOf(answerOrders);
             hintModes = Set.copyOf(hintModes);
             drafts = Set.copyOf(drafts);
@@ -119,6 +128,7 @@ public record PolicyResolutionRequest(
             selection = Set.copyOf(selection);
             attemptLimits = Set.copyOf(attemptLimits);
             timing = Set.copyOf(timing);
+            editableCompleteness = Set.copyOf(editableCompleteness);
         }
     }
 

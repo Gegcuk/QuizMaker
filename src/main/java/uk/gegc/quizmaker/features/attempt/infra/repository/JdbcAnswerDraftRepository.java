@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.*;
 import org.springframework.jdbc.core.namedparam.*;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.*;
@@ -13,6 +14,8 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.AnswerDraftRepositor
 import uk.gegc.quizmaker.features.question.domain.model.*;
 import uk.gegc.quizmaker.features.question.domain.model.contract.*;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException.require;
@@ -75,15 +78,48 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository {
                 SELECT * FROM attempt_answer_draft
                 WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_item_id=UUID_TO_BIN(:item) FOR SHARE
                 """, parameters(ref), (r, n) -> {
-            require(r.getInt("schema_version") == 1 && (r.getInt("deleted") == 0 || r.getInt("deleted") == 1), CORRUPT);
-            var saved = new Reference(uuid(r, "attempt_id"), uuid(r, "form_id"), uuid(r, "form_item_id"),
-                    uuid(r, "question_revision_id"), new ContractVersion(r.getString("response_contract_id"),
-                    r.getInt("response_contract_version")));
-            require(ref.equals(saved), CORRUPT);
+            var draft = draft(r);
+            require(ref.equals(draft.reference()), CORRUPT);
+            return draft;
+        }).stream().findFirst();
+    }
+
+    @Override public List<AnswerDraft> explicitResponses(UUID attemptId) {
+        transaction();
+        try {
+            return jdbc.query("""
+                    SELECT * FROM attempt_answer_draft
+                    WHERE attempt_id=UUID_TO_BIN(:attempt) AND CAST(response_intent AS BINARY) <> 'DRAFT'
+                    """, Map.of("attempt", attemptId.toString()), (r, n) -> draft(r));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    @Override public Map<UUID, Long> draftVersions(UUID attemptId) {
+        transaction();
+        return jdbc.query("""
+                SELECT form_item_id, row_version FROM attempt_answer_draft WHERE attempt_id=UUID_TO_BIN(:attempt)
+                """, Map.of("attempt", attemptId.toString()), rows -> {
+            var versions = new HashMap<UUID, Long>();
+            while (rows.next()) versions.put(uuid(rows, "form_item_id"), rows.getLong("row_version"));
+            return versions;
+        });
+    }
+
+    private static AnswerDraft draft(ResultSet r) throws SQLException {
+        require(r.getInt("schema_version") == 1 && (r.getInt("deleted") == 0 || r.getInt("deleted") == 1), CORRUPT);
+        var saved = new Reference(uuid(r, "attempt_id"), uuid(r, "form_id"), uuid(r, "form_item_id"),
+                uuid(r, "question_revision_id"), new ContractVersion(r.getString("response_contract_id"),
+                r.getInt("response_contract_version")));
+        try {
             return new AnswerDraft(saved, r.getLong("row_version"), r.getBoolean("deleted")
                     ? AnswerDraft.Status.DELETED : AnswerDraft.Status.PRESENT, r.getString("normalized_response"),
-                    r.getTimestamp("created_at").toInstant(), r.getTimestamp("updated_at").toInstant());
-        }).stream().findFirst();
+                    r.getTimestamp("created_at").toInstant(), r.getTimestamp("updated_at").toInstant(),
+                    AnswerDraft.Intent.valueOf(r.getString("response_intent")));
+        } catch (IllegalArgumentException | AnswerDraftException invalid) {
+            throw new AnswerDraftException(CORRUPT);
+        }
     }
 
     @Override public boolean accepted(Reference ref) {
@@ -98,16 +134,17 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository {
         transaction();
         jdbc.update("""
                 INSERT INTO attempt_answer_draft (attempt_id,form_item_id,schema_version,form_id,question_revision_id,
-                    response_contract_id,response_contract_version,row_version,deleted,normalized_response,created_at,updated_at)
+                    response_contract_id,response_contract_version,row_version,deleted,normalized_response,created_at,updated_at,response_intent)
                 VALUES (UUID_TO_BIN(:attempt),UUID_TO_BIN(:item),1,UUID_TO_BIN(:form),UUID_TO_BIN(:question),
-                    :contract,:contractVersion,:version,:deleted,:value,:created,:updated)
+                    :contract,:contractVersion,:version,:deleted,:value,:created,:updated,:intent)
                 """, parameters(draft));
     }
 
     @Override public boolean compareAndSet(long expected, AnswerDraft draft) {
         transaction();
         return jdbc.update("""
-                UPDATE attempt_answer_draft SET row_version=:version,deleted=:deleted,normalized_response=:value,updated_at=:updated
+                UPDATE attempt_answer_draft SET row_version=:version,deleted=:deleted,normalized_response=:value,updated_at=:updated,
+                    response_intent=:intent
                 WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_item_id=UUID_TO_BIN(:item) AND row_version=:expected
                 """, parameters(draft).addValue("expected", expected)) == 1;
     }
@@ -119,8 +156,8 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository {
     }
     private static MapSqlParameterSource parameters(AnswerDraft d) {
         return parameters(d.reference()).addValue("version", d.version()).addValue("deleted", d.status() == AnswerDraft.Status.DELETED)
-                .addValue("value", d.normalizedResponse()).addValue("created", Timestamp.from(d.createdAt()))
-                .addValue("updated", Timestamp.from(d.updatedAt()));
+                .addValue("value", PrivateSqlText.of(d.normalizedResponse())).addValue("created", Timestamp.from(d.createdAt()))
+                .addValue("updated", Timestamp.from(d.updatedAt())).addValue("intent", d.intent().name());
     }
     private static QuestionRevision question(ResultSet r, List<QuestionRevision.Option> options) throws SQLException {
         return new QuestionRevision(uuid(r, "id"), uuid(r, "question_id"), r.getInt("schema_version"),

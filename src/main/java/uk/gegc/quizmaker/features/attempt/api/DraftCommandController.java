@@ -37,10 +37,10 @@ public class DraftCommandController {
     private final ObjectMapper json;
     public DraftCommandController(DraftCommandService drafts, ObjectMapper json) { this.drafts = drafts; this.json = json; }
 
-    private static final String CONTRACT = "Online untimed flat ALL_AT_ONCE practice only. Requires ATTEMPT_CREATE, the bound participant, "
+    private static final String CONTRACT = "Online flat ALL_AT_ONCE practice only. Editable-response intent also requires the default-off capability and the saved editable policy. Requires ATTEMPT_CREATE, the bound participant, "
             + "current quiz ownership/full-content editing authority and drafts enabled in the saved policy. "
             + "Server resolves all identity, form and response bindings. Expected state version comes from the attempt view; "
-            + "expected draft version 0 means never saved. Draft commands preserve lifecycle, accepted answers, scores and feedback. "
+            + "expected draft version 0 means never saved. Ordinary drafts preserve lifecycle. Explicit editable mutations advance the optimistic state version without accepting or grading a response. "
             + "The exact case-sensitive Idempotency-Key is 1–200 printable ASCII characters without whitespace, scoped to the user. "
             + "Identical replay rechecks current access and returns the ORIGINAL versions/status, even after newer changes or completion. "
             + "Changed input conflicts. After unknown outcome retry the same request/key; no automatic retries. "
@@ -49,17 +49,29 @@ public class DraftCommandController {
     @PutMapping(consumes = "application/json", produces = "application/json")
     @Operation(operationId = "saveAttemptDraft", summary = "Save a private versioned draft", description = CONTRACT
             + " Five baseline response families, OPEN and MATCHING use stable saved option UUIDs, never display indexes. Arrays <=100; gap text <=10000 characters; "
-            + "normalized response <=65536 UTF-8 bytes. Saving increments the draft version; accepted items cannot be edited.")
+            + "normalized response <=65536 UTF-8 bytes. Saving increments the draft version; accepted items cannot be edited. Only CONFIRM_PROPOSAL turns a marked proposal into an editable answer.")
     public ResponseEntity<DraftCommandAcknowledgement> save(@PathVariable UUID attemptId, @PathVariable UUID formItemId,
             @Parameter(required = true, description = "Opaque command identity; reuse only for the identical request") @RequestHeader("Idempotency-Key") String key,
             @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true, content = @Content(
-                    schema = @Schema(implementation = SaveDraftRequest.class), examples = @ExampleObject(value = """
-                    {"expectedStateVersion":1,"expectedDraftVersion":0,"response":{"type":"TRUE_FALSE","answer":true}}
-                    """))) @Valid @RequestBody SaveDraftRequest request, org.springframework.validation.BindingResult validation) {
-        if (validation.hasErrors()) throw new ResponseAcceptanceJsonConfig.InvalidRequest();
+                    schema = @Schema(implementation = SaveDraftRequest.class), examples = {
+                        @ExampleObject(name = "Ordinary draft", value = """
+                                {"expectedStateVersion":1,"expectedDraftVersion":0,"response":{"type":"TRUE_FALSE","answer":true}}
+                                """),
+                        @ExampleObject(name = "Pending proposal", value = """
+                                {"expectedStateVersion":1,"expectedDraftVersion":0,"intent":"MARK_PENDING_CONFIRMATION",
+                                 "response":{"type":"TRUE_FALSE","answer":true}}
+                                """),
+                        @ExampleObject(name = "Confirm saved proposal", value = """
+                                {"expectedStateVersion":2,"expectedDraftVersion":1,"intent":"CONFIRM_PROPOSAL"}
+                                """)})) @Valid @RequestBody SaveDraftRequest request, org.springframework.validation.BindingResult validation) {
+        var value = request.response();
+        var intent = request.intent();
+        if (validation.hasErrors() || value == null && (intent == null || intent == DraftCommandService.Intent.SAVE_EDITABLE)
+                || value != null && intent == DraftCommandService.Intent.CONFIRM_PROPOSAL)
+            throw new ResponseAcceptanceJsonConfig.InvalidRequest();
         return response(drafts.execute(new DraftCommandService.Command(Type.SAVE_DRAFT, attemptId, formItemId,
                 request.expectedStateVersion(), request.expectedDraftVersion(), CommandReceipt.Key.from(key),
-                request.response().type(), json.valueToTree(request.response()))));
+                value == null ? null : value.type(), value == null ? null : json.valueToTree(value), intent)));
     }
 
     @DeleteMapping(produces = "application/json")
