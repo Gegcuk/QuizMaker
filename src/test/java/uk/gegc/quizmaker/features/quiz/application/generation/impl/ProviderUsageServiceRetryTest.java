@@ -129,6 +129,25 @@ class ProviderUsageServiceRetryTest {
     }
 
     @Test
+    @DisplayName("A terminal report without a durable start is a write failure")
+    void reportWithoutStartDoesNotCountAsConflict() {
+        UUID jobId = UUID.randomUUID();
+        UUID providerAttemptId = UUID.randomUUID();
+        when(jobRepository.findByIdForUpdate(jobId)).thenReturn(Optional.of(new QuizGenerationJob()));
+        when(usageRepository.findByJobIdAndProviderAttemptId(jobId, providerAttemptId)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> service.recordReported(jobId, providerAttemptId, 37L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("has no durable start");
+
+        verify(transactionManager).rollback(transactionStatus);
+        verify(transactionManager, never()).commit(any());
+        verify(usageRepository, never()).saveAndFlush(any());
+        assertThat(counter("failure")).isEqualTo(1.0);
+        assertThat(counter("conflict")).isZero();
+    }
+
+    @Test
     @DisplayName("Unavailable metrics cannot hide a committed provider start or cause another write")
     void metricsFailureDoesNotChangeCommittedStart() {
         var failingRegistry = new SimpleMeterRegistry() {

@@ -52,6 +52,9 @@ public class QuizGenerationProviderUsage {
     @Column(name = "recorded_at", nullable = false, updatable = false)
     private LocalDateTime recordedAt;
 
+    @Column(name = "precise_started_at", updatable = false)
+    private LocalDateTime preciseStartedAt;
+
     @Column(name = "execution_fence", updatable = false)
     private Long executionFence;
 
@@ -83,6 +86,7 @@ public class QuizGenerationProviderUsage {
         this.providerAttemptId = Objects.requireNonNull(providerAttemptId, "providerAttemptId must not be null");
         this.recordState = Objects.requireNonNull(recordState, "recordState must not be null");
         this.recordedAt = Objects.requireNonNull(recordedAt, "recordedAt must not be null");
+        this.preciseStartedAt = recordedAt;
         this.executionFence = executionFence;
         validateTokens(recordState, providerLlmTokens);
         this.providerLlmTokens = providerLlmTokens;

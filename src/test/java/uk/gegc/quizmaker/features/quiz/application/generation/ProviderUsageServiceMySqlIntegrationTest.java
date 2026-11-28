@@ -29,6 +29,7 @@ import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
@@ -59,7 +60,7 @@ class ProviderUsageServiceMySqlIntegrationTest {
     static class Configuration {
         @Bean
         Clock clock() {
-            return Clock.fixed(Instant.parse("2026-08-10T12:00:00Z"), ZoneOffset.UTC);
+            return Clock.fixed(Instant.parse("2026-08-10T12:00:00.800Z"), ZoneOffset.UTC);
         }
 
         @Bean
@@ -155,6 +156,10 @@ class ProviderUsageServiceMySqlIntegrationTest {
     @Test
     @DisplayName("Concurrent token reports commit evidence on the exact conflicted attempt")
     void concurrentTokenReportsLeaveOneInvestigableConflict() throws Exception {
+        var conflictMeter = meterRegistry.get("quiz.generation.provider.usage").tag("outcome", "conflict").counter();
+        var failureMeter = meterRegistry.get("quiz.generation.provider.usage").tag("outcome", "failure").counter();
+        double conflictsBefore = conflictMeter.count();
+        double failuresBefore = failureMeter.count();
         UUID generationJobId = persistJob().getId();
         UUID conflictedAttempt = UUID.randomUUID();
         UUID independentAttempt = UUID.randomUUID();
@@ -188,6 +193,7 @@ class ProviderUsageServiceMySqlIntegrationTest {
         }
 
         var accepted = usageRepository.findByJobIdAndProviderAttemptId(generationJobId, conflictedAttempt).orElseThrow();
+        assertThat(accepted.getPreciseStartedAt()).isEqualTo(LocalDateTime.parse("2026-08-10T12:00:00.800"));
         long acceptedTokens = accepted.getProviderLlmTokens();
         assertThat(acceptedTokens).isIn(37L, 99L);
         assertThat(accepted.getRecordState()).isEqualTo(ProviderUsageRecordState.REPORTED);
@@ -201,6 +207,10 @@ class ProviderUsageServiceMySqlIntegrationTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> providerUsageService.recordFailed(generationJobId, conflictedAttempt))
                 .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> providerUsageService.recordReported(generationJobId, UUID.randomUUID(), 99L))
+                .hasMessageContaining("has no durable start");
+        assertThat(conflictMeter.count()).isEqualTo(conflictsBefore + 3);
+        assertThat(failureMeter.count()).isEqualTo(failuresBefore + 1);
 
         var conflicts = jdbc.queryForList("""
                 SELECT BIN_TO_UUID(job_id) AS job_id, BIN_TO_UUID(provider_attempt_id) AS provider_attempt_id,

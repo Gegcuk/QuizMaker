@@ -219,7 +219,7 @@ provider usage. Customer settlement follows the job's saved tariff.
 
 ```sql
 SELECT BIN_TO_UUID(job_id) AS job_id, BIN_TO_UUID(provider_attempt_id) AS provider_attempt_id,
-       recorded_at, unknown_at
+       COALESCE(precise_started_at, recorded_at) AS started_at, unknown_at
 FROM quiz_generation_provider_usage
 WHERE record_state = 'STARTED' AND unknown_at IS NOT NULL
 ORDER BY unknown_at, id
@@ -243,7 +243,8 @@ LIMIT 50;
 When `quiz.generation.provider.usage{outcome="conflict"}` rises, look up the first
 conflicting terminal report per attempt. The accepted amount remains in
 `provider_llm_tokens`. The report can appear in this query even when the job's
-provider usage reads `COMPLETE`. To investigate a known job, add
+provider usage reads `COMPLETE`. A terminal report with a missing start counts
+toward `outcome="failure"`. To investigate a known job, add
 `AND job_id = UUID_TO_BIN(@job_id)` after setting `@job_id` to its UUID.
 
 ```sql
@@ -256,13 +257,19 @@ ORDER BY first_conflict_at DESC, id DESC
 LIMIT 50;
 ```
 
-`V137__reconcile_interrupted_provider_attempts.sql` adds metadata and an index.
-It preserves the persisted state vocabulary during rollout. A pending row with
+`V137__reconcile_interrupted_provider_attempts.sql` and V138 add nullable
+columns with `ALGORITHM=INSTANT`. V138 builds both indexes with
+`ALGORITHM=INPLACE, LOCK=NONE` and installs the existing lifecycle and conflict
+rules as row guards. If MySQL cannot honor the requested mode, the migration
+fails. MySQL can still wait for exclusive metadata access when it changes
+the table definition. [MySQL online DDL limitations](https://dev.mysql.com/doc/refman/8.0/en/innodb-online-ddl-limitations.html)
+
+The migrations preserve the persisted state vocabulary during rollout. A pending row with
 `unknown_at` is logically `UNKNOWN`, and the previous writer can still submit a
 terminal report for it. The marker remains as audit evidence after a terminal
-report. V138 retains the first contradictory fact and aligns start timestamps
-with the microsecond precision of terminal timestamps. Start times recorded before
-V138 retain their original second precision. If a historical interval appears
+report. Use `precise_started_at` for new intervals and fall back to `recorded_at`
+for historical starts. The original column retains its second precision for
+older writers and the indexed backlog scan. If a historical interval appears
 negative, treat its duration as unknown.
 
 ### Offline evidence

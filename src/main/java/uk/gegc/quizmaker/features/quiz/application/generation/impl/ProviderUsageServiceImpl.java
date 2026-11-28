@@ -95,8 +95,9 @@ public class ProviderUsageServiceImpl implements ProviderUsageService {
         Objects.requireNonNull(providerAttemptId, "providerAttemptId must not be null");
 
         for (int attempt = 1; attempt <= MAX_TRANSIENT_ATTEMPTS; attempt++) {
+            WriteResult written;
             try {
-                WriteResult written = Objects.requireNonNull(
+                written = Objects.requireNonNull(
                         requiresNew().execute(status -> recordOnce(
                                 jobId,
                                 providerAttemptId,
@@ -105,20 +106,6 @@ public class ProviderUsageServiceImpl implements ProviderUsageService {
                         )),
                         "Provider usage transaction returned no result"
                 );
-                // Reject only after the conflict evidence has committed.
-                if (written == WriteResult.CONFLICT) {
-                    throw new IllegalStateException("Provider attempt already has a different terminal fact");
-                }
-                var result = written == WriteResult.DUPLICATE
-                        ? ProviderUsageRecordResult.DUPLICATE : ProviderUsageRecordResult.RECORDED;
-                count(result == ProviderUsageRecordResult.DUPLICATE
-                        ? "duplicate" : recordState.name().toLowerCase(Locale.ROOT), 1);
-                if (written == WriteResult.RECONCILED) count("reconciled", 1);
-                if (result == ProviderUsageRecordResult.RECORDED
-                        && recordState == ProviderUsageRecordState.REPORTED) {
-                    countTokens(providerLlmTokens);
-                }
-                return result;
             } catch (TransientDataAccessException | CannotCreateTransactionException exception) {
                 if (attempt == MAX_TRANSIENT_ATTEMPTS) {
                     count("failure", 1);
@@ -127,10 +114,25 @@ public class ProviderUsageServiceImpl implements ProviderUsageService {
                 count("retry", 1);
                 log.warn("Retrying provider usage persistence for job {} after transient database failure ({}/{})",
                         jobId, attempt, MAX_TRANSIENT_ATTEMPTS);
+                continue;
             } catch (RuntimeException exception) {
-                count(exception instanceof IllegalStateException ? "conflict" : "failure", 1);
+                count("failure", 1);
                 throw exception;
             }
+
+            // Classify the confirmed conflict only after the audit transaction commits.
+            if (written == WriteResult.CONFLICT) {
+                count("conflict", 1);
+                throw new IllegalStateException("Provider attempt already has a different terminal fact");
+            }
+            if (written == WriteResult.DUPLICATE) {
+                count("duplicate", 1);
+                return ProviderUsageRecordResult.DUPLICATE;
+            }
+            count(recordState.name().toLowerCase(Locale.ROOT), 1);
+            if (written == WriteResult.RECONCILED) count("reconciled", 1);
+            if (recordState == ProviderUsageRecordState.REPORTED) countTokens(providerLlmTokens);
+            return ProviderUsageRecordResult.RECORDED;
         }
         throw new IllegalStateException("Provider usage retry loop completed unexpectedly");
     }

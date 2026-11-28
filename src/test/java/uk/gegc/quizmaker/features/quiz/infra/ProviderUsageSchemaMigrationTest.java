@@ -7,12 +7,14 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.jdbc.JdbcTest;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
@@ -37,6 +39,8 @@ class ProviderUsageSchemaMigrationTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+    @Value("${spring.datasource.url}")
+    private String jdbcUrl;
 
     @BeforeEach
     void setUpPreV69Schema() {
@@ -168,19 +172,6 @@ class ProviderUsageSchemaMigrationTest {
                 SELECT COUNT(*) FROM quiz_generation_provider_usage
                 WHERE execution_fence IS NOT NULL OR unknown_at IS NOT NULL OR terminal_at IS NOT NULL
                 """, Long.class)).isZero();
-        assertThat(jdbcTemplate.queryForObject("""
-                SELECT COUNT(*) FROM information_schema.statistics
-                WHERE table_schema = DATABASE() AND table_name = 'quiz_generation_provider_usage'
-                    AND index_name = 'idx_qgpu_state_unknown_id'
-                """, Long.class)).isEqualTo(3);
-        assertThat(jdbcTemplate.queryForMap("""
-                EXPLAIN SELECT id FROM quiz_generation_provider_usage
-                FORCE INDEX (idx_qgpu_state_unknown_id)
-                WHERE record_state = 'STARTED' AND unknown_at IS NULL
-                    AND id > UUID_TO_BIN('00000000-0000-0000-0000-000000000000')
-                ORDER BY id LIMIT 50
-                """)).containsEntry("key", "idx_qgpu_state_unknown_id").containsEntry("type", "range");
-
         assertThat(jdbcTemplate.update("""
                 UPDATE quiz_generation_provider_usage SET unknown_at = CURRENT_TIMESTAMP(6)
                 WHERE record_state = 'STARTED'
@@ -224,21 +215,44 @@ class ProviderUsageSchemaMigrationTest {
                 SELECT recorded_at FROM quiz_generation_provider_usage WHERE provider_attempt_id = UUID_TO_BIN(?)
                 """, java.time.LocalDateTime.class, legacyAttempt.toString());
 
+        // Install row guards with the same test administrator used by the full Flyway schema.
+        var flywayDataSource = new DriverManagerDataSource(jdbcUrl,
+                System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root"),
+                System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root"));
         Flyway.configure()
-                .dataSource(jdbcTemplate.getDataSource())
+                .dataSource(flywayDataSource)
                 .table(MIGRATION_HISTORY_TABLE)
                 .locations("classpath:db/migration")
                 .target("138")
                 .load()
                 .migrate();
         assertThat(jdbcTemplate.queryForObject("""
-                SELECT recorded_at FROM quiz_generation_provider_usage WHERE provider_attempt_id = UUID_TO_BIN(?)
+                SELECT COALESCE(precise_started_at, recorded_at)
+                FROM quiz_generation_provider_usage WHERE provider_attempt_id = UUID_TO_BIN(?)
                 """, java.time.LocalDateTime.class, legacyAttempt.toString())).isEqualTo(legacyStart);
+        // Give the optimizer a selective STARTED range instead of a one-row table.
+        jdbcTemplate.update("""
+                INSERT INTO quiz_generation_provider_usage
+                    (id, job_id, provider_attempt_id, record_state, provider_llm_tokens, recorded_at)
+                WITH RECURSIVE fixture(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM fixture WHERE n < 200)
+                SELECT UNHEX(LPAD(HEX(n), 32, '0')), UUID_TO_BIN(?), UUID_TO_BIN(UUID()),
+                       'REPORTED', 1, '2026-08-02 12:01:00'
+                FROM fixture
+                """, jobId);
+        assertThat(jdbcTemplate.queryForMap("""
+                EXPLAIN SELECT id FROM quiz_generation_provider_usage
+                FORCE INDEX (idx_qgpu_state_unknown_id)
+                WHERE record_state = 'STARTED' AND unknown_at IS NULL
+                    AND id > UUID_TO_BIN('00000000-0000-0000-0000-000000000000')
+                ORDER BY id LIMIT 50
+                """)).containsEntry("key", "idx_qgpu_state_unknown_id").containsEntry("type", "range");
 
         UUID newAttempt = UUID.randomUUID();
         jdbcTemplate.update("""
-                INSERT INTO quiz_generation_provider_usage (id, job_id, provider_attempt_id, record_state, recorded_at)
-                VALUES (UUID_TO_BIN(UUID()), UUID_TO_BIN(?), UUID_TO_BIN(?), 'STARTED', '2026-08-02 12:01:00.800')
+                INSERT INTO quiz_generation_provider_usage
+                    (id, job_id, provider_attempt_id, record_state, recorded_at, precise_started_at)
+                VALUES (UUID_TO_BIN(UUID()), UUID_TO_BIN(?), UUID_TO_BIN(?), 'STARTED',
+                        '2026-08-02 12:01:00.800', '2026-08-02 12:01:00.800')
                 """, jobId, newAttempt.toString());
         assertThat(jdbcTemplate.update("""
                 UPDATE quiz_generation_provider_usage
@@ -246,9 +260,18 @@ class ProviderUsageSchemaMigrationTest {
                 WHERE provider_attempt_id = UUID_TO_BIN(?)
                 """, newAttempt.toString())).isEqualTo(1);
         assertThat(jdbcTemplate.queryForObject("""
-                SELECT TIMESTAMPDIFF(MICROSECOND, recorded_at, terminal_at)
+                SELECT TIMESTAMPDIFF(MICROSECOND, COALESCE(precise_started_at, recorded_at), terminal_at)
                 FROM quiz_generation_provider_usage WHERE provider_attempt_id = UUID_TO_BIN(?)
                 """, Long.class, newAttempt.toString())).isEqualTo(150_000L);
+        assertThat(jdbcTemplate.queryForObject("""
+                SELECT DATETIME_PRECISION FROM information_schema.columns
+                WHERE table_schema = DATABASE() AND table_name = 'quiz_generation_provider_usage'
+                    AND column_name = 'recorded_at'
+                """, Integer.class)).isZero();
+        assertThatThrownBy(() -> jdbcTemplate.update("""
+                UPDATE quiz_generation_provider_usage SET terminal_at = '2026-08-02 12:01:01'
+                WHERE provider_attempt_id = UUID_TO_BIN(?)
+                """, legacyAttempt.toString())).hasStackTraceContaining("Invalid provider attempt lifecycle");
         assertThatThrownBy(() -> jdbcTemplate.update("""
                 UPDATE quiz_generation_provider_usage
                 SET first_conflict_at = '2026-08-02 12:01:01', conflicting_record_state = 'REPORTED',
@@ -271,6 +294,14 @@ class ProviderUsageSchemaMigrationTest {
                 ORDER BY recorded_at, id
                 LIMIT 50
                 """, String.class)).containsExactly(legacyAttempt.toString());
+        assertThat(jdbcTemplate.update("""
+                UPDATE quiz_generation_provider_usage SET record_state = 'REPORTED', provider_llm_tokens = 17
+                WHERE provider_attempt_id = UUID_TO_BIN(?)
+                """, legacyAttempt.toString())).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject("""
+                SELECT provider_llm_tokens FROM quiz_generation_provider_usage
+                WHERE provider_attempt_id = UUID_TO_BIN(?) AND precise_started_at IS NULL AND terminal_at IS NULL
+                """, Long.class, legacyAttempt.toString())).isEqualTo(17L);
     }
 
     private void createPreV75UsageTable() {
