@@ -190,6 +190,90 @@ counts expired recovery candidates. `quiz.generation.admission.deferred` counts
 local saturation. Existing provider-attempt records and executor instrumentation
 remain the source for provider usage, errors and active worker pressure.
 
+### Interrupted provider attempts (#451)
+
+Every managed provider start records the worker's execution fence inside the
+existing job lock. Reconciliation checks one page of up to 50 attempts on
+the existing `quiz.jobs.execution.scan-seconds` cadence. It records an unknown
+outcome after a verified takeover, lease expiry, or completed execution.
+Rows without a fence require a terminal job and no active lease. A locked job
+is skipped until a subsequent sweep. Recorded terminal reports can resolve an
+unknown outcome once, including reports from the original worker after a takeover.
+Unresolved attempts keep the job's provider usage `INCOMPLETE` (or
+`LEGACY_REVIEW` where already assigned). Customer settlement uses the saved tariff.
+
+- `quiz.generation.provider.usage{outcome="unknown"}` counts newly classified
+  attempts. `outcome="reconciled"` counts unknown attempts that receive a terminal
+  fact. Normal dispatch, failure and report outcomes keep their existing counters.
+- `quiz.generation.provider.usage.unknown.backlog` reports unresolved unknown
+  attempts. A value of 50 means at least 50. The oldest age under
+  `quiz.generation.provider.usage.oldest{state="unknown"}` starts at classification.
+  `state="unresolved"` measures age since the oldest unresolved dispatch started.
+- The warning `Provider usage reconciliation could not complete` identifies a
+  failed scan. The next scheduled run retries the same page.
+
+Investigate when the unknown backlog is above zero. Use the job and attempt IDs
+from the read-only queries below to match available accounting evidence.
+Preserve unconfirmed outcomes for review. A confirmed provider report establishes
+provider usage. Customer settlement follows the job's saved tariff.
+
+```sql
+SELECT BIN_TO_UUID(job_id) AS job_id, BIN_TO_UUID(provider_attempt_id) AS provider_attempt_id,
+       COALESCE(precise_started_at, recorded_at) AS started_at, unknown_at
+FROM quiz_generation_provider_usage
+WHERE record_state = 'STARTED' AND unknown_at IS NOT NULL
+ORDER BY unknown_at, id
+LIMIT 50;
+```
+
+If the unresolved age is high and the unknown backlog is empty, look for older
+legacy starts. Set `@inspect_before` to the cutoff you are investigating in the
+database session's time zone. These rows still require evidence that execution ended.
+
+```sql
+SELECT BIN_TO_UUID(job_id) AS job_id, BIN_TO_UUID(provider_attempt_id) AS provider_attempt_id,
+       recorded_at
+FROM quiz_generation_provider_usage
+WHERE record_state = 'STARTED' AND unknown_at IS NULL AND execution_fence IS NULL
+  AND recorded_at < @inspect_before
+ORDER BY recorded_at, id
+LIMIT 50;
+```
+
+When `quiz.generation.provider.usage{outcome="conflict"}` rises, look up the first
+conflicting terminal report per attempt. The accepted amount remains in
+`provider_llm_tokens`. The report can appear in this query even when the job's
+provider usage reads `COMPLETE`. A terminal report with a missing start counts
+toward `outcome="failure"`. To investigate a known job, add
+`AND job_id = UUID_TO_BIN(@job_id)` after setting `@job_id` to its UUID.
+
+```sql
+SELECT BIN_TO_UUID(job_id) AS job_id, BIN_TO_UUID(provider_attempt_id) AS provider_attempt_id,
+       record_state, provider_llm_tokens, conflicting_record_state, conflicting_provider_llm_tokens,
+       first_conflict_at
+FROM quiz_generation_provider_usage
+WHERE first_conflict_at IS NOT NULL
+ORDER BY first_conflict_at DESC, id DESC
+LIMIT 50;
+```
+
+`V137__reconcile_interrupted_provider_attempts.sql` and V138 add nullable
+columns with `ALGORITHM=INSTANT`. V138 builds both indexes with
+`ALGORITHM=INPLACE, LOCK=NONE` and installs the existing lifecycle and conflict
+rules as row guards. If MySQL cannot honor the requested mode, the migration
+fails. MySQL can still wait for exclusive metadata access when it changes
+the table definition. [MySQL online DDL limitations](https://dev.mysql.com/doc/refman/8.0/en/innodb-online-ddl-limitations.html)
+
+The migrations preserve the persisted state vocabulary during rollout. A pending row with
+`unknown_at` is logically `UNKNOWN`, and the previous writer can still submit a
+terminal report for it. The marker remains as audit evidence after a terminal
+report. Use `precise_started_at` for new intervals and fall back to `recorded_at`
+for historical starts. The original column retains its second precision for
+older writers and the indexed backlog scan. If a historical interval appears
+negative, treat its duration as unknown.
+
+### Offline evidence
+
 Offline tests exercise 1/5/25 jobs through the real dispatcher, execution context,
 orchestration and provider scheduler with a fake AI port. Latches require an initial
 wave of `min(jobs, 4) × 2` calls, assert peaks of at most four jobs/eight calls and
