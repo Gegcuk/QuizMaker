@@ -74,7 +74,10 @@ import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft;
+import uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCleanup.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCommandException;
+import uk.gegc.quizmaker.features.attempt.domain.repository.DraftCleanupRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
@@ -310,7 +313,7 @@ class AttemptSubmissionMySqlIntegrationTest {
     @Autowired SimpleMeterRegistry metrics;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_answer_draft", "attempt_draft_command_result", "attempt_ungraded_participation", "attempt_ungraded_activity",
+    static final List<String> TARGET_TABLES = List.of("attempt_answer_draft_cleanup", "attempt_answer_draft", "attempt_draft_command_result", "attempt_ungraded_participation", "attempt_ungraded_activity",
             "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result",
             "attempt_response_batch_result", "attempt_navigation_result", "attempt_navigation", "attempt_expiry_receipt", "attempt_expiry_work", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
@@ -1541,6 +1544,281 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_answer_draft WHERE response_intent='PENDING_CONFIRMATION'", Integer.class)).isOne();
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_answer_draft WHERE response_intent='DRAFT'", Integer.class)).isOne();
         assertEditableGrade(expired.acknowledgement().resultId(), 8, 10, 8);
+    }
+
+    @Test void draftCleanupRequiresResolvedExpiryAndPreservesRetainedEvidence() {
+        var f = editableFixture(false, new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(30), null), 5);
+        var firstEdit = new DraftCommandService.Command(AttemptCommands.Type.SAVE_DRAFT, f.attempt(),
+                f.items().get(0).id(), f.version(), 0, CommandReceipt.Key.from("draft-cleanup-replay"),
+                QuestionType.TRUE_FALSE, json.createObjectNode().put("answer", true), DraftCommandService.Intent.SAVE_EDITABLE);
+        var commandService = context.getBean(DraftCommandService.class);
+        var first = commandService.execute(firstEdit);
+        var second = editableCommand(f, 1, first.stateVersion(), 0, "draft-cleanup-held-ordinary",
+                DraftCommandService.Intent.SAVE_EDITABLE, true);
+        editableCommand(f, 2, second.stateVersion(), 0, "draft-cleanup-proposal",
+                DraftCommandService.Intent.MARK_PENDING_CONFIRMATION, true);
+        context.getBean(AnswerDraftStore.class).save(ownerId, draftReference(f, 3), 0, "{\"answer\":true}");
+        context.getBean(AnswerDraftStore.class).save(ownerId, draftReference(f, 4), 0, "{\"answer\":false}");
+        var resolved = new AtomicBoolean();
+        var eligibility = draftCleanup((draft, state) -> {
+            UUID item = draft.reference().formItemId();
+            if (item.equals(f.items().get(1).id()) || item.equals(f.items().get(2).id())
+                    || item.equals(f.items().get(3).id())) return Optional.empty();
+            var eligibleAt = item.equals(f.items().get(4).id()) ? effective(f.attempt()).plusSeconds(1) : Instant.EPOCH;
+            int version = resolved.get() ? 1 : 2;
+            return Optional.of(new Eligibility(version, draft, state.rowVersion(), Trigger.RESOLVED_SUBMISSION, eligibleAt));
+        });
+
+        var unresolved = eligibility.runBatch(UUID.randomUUID(), f.attempt(), 10);
+        assertThat(unresolved.removed()).isZero();
+        var deadline = effective(f.attempt());
+        expiryClock().now = deadline;
+        resolved.set(true);
+        var beforeFinalizer = eligibility.runBatch(UUID.randomUUID(), f.attempt(), 10);
+        assertThat(beforeFinalizer.removed()).isZero();
+        assertThat(count("attempt_answer_draft")).isEqualTo(5);
+
+        var expired = expiry().expire(f.attempt());
+        var grade = assertEditableGrade(expired.acknowledgement().resultId(), 2, 5, 2);
+        var beforeCleanup = new LinkedHashMap<>(targetSnapshot());
+        var sweep = UUID.randomUUID();
+        var cleaned = eligibility.runBatch(sweep, f.attempt(), 10);
+        assertThat(cleaned.complete()).isTrue();
+        assertThat(cleaned.examined()).isEqualTo(5);
+        assertThat(cleaned.removed()).isOne();
+        assertThat(cleaned.deferred()).isEqualTo(4);
+        assertThat(presentDrafts()).containsExactlyInAnyOrderElementsOf(
+                f.items().subList(1, 5).stream().map(ParticipantForm.Item::id).toList());
+        assertRetainedEvidence(beforeCleanup);
+        assertThat(commandService.execute(firstEdit).replayed()).isTrue();
+        assertThat(commandService.execute(firstEdit).draftVersion()).isEqualTo(first.draftVersion());
+        assertThat(expiry().expire(f.attempt()).acknowledgement()).isEqualTo(expired.acknowledgement());
+        assertThat(context.getBean(AutomaticResultService.class).finalizeSubmission(grade.submissionId())).isEqualTo(grade);
+
+        expiryClock().now = deadline.plusSeconds(1);
+        assertThat(eligibility.runBatch(sweep, f.attempt(), 10)).isEqualTo(cleaned);
+        assertThat(eligibility.runBatch(UUID.randomUUID(), f.attempt(), 10).removed()).isOne();
+        assertThat(presentDrafts()).containsExactlyInAnyOrderElementsOf(
+                f.items().subList(1, 4).stream().map(ParticipantForm.Item::id).toList());
+        assertRetainedEvidence(beforeCleanup);
+    }
+
+    @Test void draftCleanupResumesAfterRollbackOfReachedDeleteAndCheckpoint() {
+        var f = answerEditableSelection(editableFixture(false, new TimingPolicy(TimingMode.NONE), 3));
+        var command = submit(f, "draft-cleanup-crash");
+        var closed = submissions.submit(command);
+        var beforeCleanup = new LinkedHashMap<>(targetSnapshot());
+        var sweep = UUID.randomUUID();
+        var checkpoints = new AtomicInteger();
+        var deletes = new AtomicInteger();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("DELETE FROM attempt_answer_draft\n"))
+                deletes.incrementAndGet();
+            if (statement.stripLeading().startsWith("UPDATE attempt_answer_draft_cleanup")
+                    && checkpoints.incrementAndGet() == 2) {
+                throw new SQLException("private-cleanup-fault", "08006");
+            }
+        };
+        try {
+            assertThatThrownBy(() -> draftCleanupFor(Trigger.RESOLVED_SUBMISSION).runBatch(sweep, f.attempt(), 3))
+                    .isInstanceOfSatisfying(DraftCleanupService.Failure.class, failure -> {
+                        assertThat(failure.reason()).isEqualTo(DraftCleanupService.Failure.Reason.UNAVAILABLE);
+                        assertThat(failure.getCause()).isNull();
+                    });
+        } finally {
+            observer().reset();
+        }
+        assertThat(checkpoints).hasValue(2);
+        assertThat(deletes).hasValue(2);
+        assertThat(count("attempt_answer_draft")).isEqualTo(2);
+        assertThat(sql.queryForObject("SELECT removed_count FROM attempt_answer_draft_cleanup", Long.class)).isOne();
+        assertThat(sql.queryForObject("SELECT examined_count FROM attempt_answer_draft_cleanup", Long.class)).isOne();
+        var restarted = draftCleanupFor(Trigger.RESOLVED_SUBMISSION);
+        var second = restarted.runBatch(sweep, f.attempt(), 1);
+        assertThat(second.complete()).isFalse();
+        assertThat(second.removed()).isEqualTo(2);
+        var finished = restarted.runBatch(sweep, f.attempt(), 1);
+        assertThat(finished.removed()).isEqualTo(3);
+        assertThat(finished.examined()).isEqualTo(3);
+        assertThat(finished.complete()).isTrue();
+        assertThat(restarted.runBatch(sweep, f.attempt(), 1)).isEqualTo(finished);
+        assertThat(count("attempt_answer_draft")).isZero();
+        assertThat(submissions.submit(command).submissionId()).isEqualTo(closed.submissionId());
+        assertRetainedEvidence(beforeCleanup);
+    }
+
+    @Test void draftCleanupCannotDeleteNewerDraftFromStaleScan() throws Exception {
+        var f = fixture(false, 2, 0);
+        var drafts = context.getBean(AnswerDraftStore.class);
+        var ref = draftReference(f, 0);
+        var first = drafts.save(ownerId, ref, 0, "{\"answer\":true}");
+        drafts.save(ownerId, draftReference(f, 1), 0, "{\"answer\":true}");
+        var older = draftCleanupFor(Trigger.ACCEPTED_RESPONSE);
+        var sweep = UUID.randomUUID();
+        var scanFinished = new CountDownLatch(1);
+        var editCommitted = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var workerThread = new AtomicReference<Thread>();
+            var locks = new AtomicInteger();
+            observer().beforeSql = (statement, connection) -> {
+                if (Thread.currentThread() == workerThread.get() && statement.contains("FROM attempt_lifecycle_state")
+                        && statement.contains("FOR UPDATE") && locks.incrementAndGet() == 2) {
+                    scanFinished.countDown();
+                    await(editCommitted);
+                }
+            };
+            var inProgress = worker.submit(() -> {
+                workerThread.set(Thread.currentThread());
+                return older.runBatch(sweep, f.attempt(), 2);
+            });
+            await(scanFinished);
+            var updated = drafts.save(ownerId, ref, first.version(), "{\"answer\":false}");
+            assertThat(updated.version()).isEqualTo(2);
+            responses.accept(answer(f.attempt(), f.items().get(0), f.version(), "draft-cleanup-accepted"));
+            editCommitted.countDown();
+
+            var skipped = inProgress.get(20, TimeUnit.SECONDS);
+            assertThat(skipped.examined()).isEqualTo(2);
+            assertThat(skipped.removed()).isZero();
+            assertThat(presentDrafts()).containsExactlyInAnyOrder(ref.formItemId(), f.items().get(1).id());
+            assertThat(drafts.read(ownerId, ref)).get().extracting(AnswerDraft::version).isEqualTo(2L);
+        } finally {
+            editCommitted.countDown();
+            worker.shutdownNow();
+            assertThat(worker.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+        var later = older.runBatch(UUID.randomUUID(), f.attempt(), 2);
+        assertThat(later.removed()).isOne();
+        assertThat(later.deferred()).isOne();
+        assertThat(presentDrafts()).containsExactly(f.items().get(1).id());
+        assertThat(count("attempt_accepted_response")).isOne();
+    }
+
+    @Test void draftCleanupChecksAuthorityAndTransactionBeforeWork() {
+        var f = editableFixture(false, new TimingPolicy(TimingMode.NONE), 1);
+        var sweep = UUID.randomUUID();
+        var authority = (DraftCleanupAuthority) (draft, state) -> Optional.empty();
+        for (List<DraftCleanupAuthority> sources : List.of(List.<DraftCleanupAuthority>of(), List.of(authority, authority))) {
+            assertThatThrownBy(() -> draftCleanup(sources).runBatch(sweep, f.attempt(), 1))
+                    .isInstanceOfSatisfying(DraftCleanupService.Failure.class, failure ->
+                            assertThat(failure.reason()).isEqualTo(DraftCleanupService.Failure.Reason.AUTHORITY_UNAVAILABLE));
+        }
+        tx.executeWithoutResult(status -> {
+            observer().selects.clear();
+            assertThatThrownBy(() -> draftCleanup(authority).runBatch(sweep, f.attempt(), 1))
+                    .isInstanceOfSatisfying(DraftCleanupService.Failure.class, failure ->
+                            assertThat(failure.reason()).isEqualTo(DraftCleanupService.Failure.Reason.CALLER_TRANSACTION));
+            assertThat(observer().selects).isEmpty();
+        });
+        assertThat(count("attempt_answer_draft_cleanup")).isZero();
+        assertThat(draftCleanup(authority).runBatch(sweep, f.attempt(), 1).complete()).isTrue();
+        quizId = newQuiz();
+        var another = editableFixture(false, new TimingPolicy(TimingMode.NONE), 1);
+        assertThatThrownBy(() -> draftCleanup(authority).runBatch(sweep, another.attempt(), 1))
+                .isInstanceOfSatisfying(DraftCleanupService.Failure.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(DraftCleanupService.Failure.Reason.CONFLICT));
+    }
+
+    @Test void draftCleanupReconcilesLostAcknowledgementAfterCommit() {
+        var f = answerEditableSelection(editableFixture(false, new TimingPolicy(TimingMode.NONE), 1));
+        submissions.submit(submit(f, "lost-cleanup-acknowledgement"));
+        var sweep = UUID.randomUUID();
+        var reachedCheckpoint = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("UPDATE attempt_answer_draft_cleanup")) {
+                reachedCheckpoint.set(true);
+                observer().failAfterCommit.set(true);
+            }
+        };
+        try {
+            assertThatThrownBy(() -> draftCleanupFor(Trigger.RESOLVED_SUBMISSION).runBatch(sweep, f.attempt(), 1))
+                    .isInstanceOfSatisfying(DraftCleanupService.Failure.class, failure ->
+                            assertThat(failure.reason()).isEqualTo(DraftCleanupService.Failure.Reason.UNAVAILABLE));
+        } finally {
+            observer().reset();
+        }
+        assertThat(reachedCheckpoint).isTrue();
+        assertThat(count("attempt_answer_draft")).isZero();
+        var replay = draftCleanup((draft, state) -> { throw new AssertionError("Completed sweep must not re-evaluate"); })
+                .runBatch(sweep, f.attempt(), 1);
+        assertThat(replay.complete()).isTrue();
+        assertThat(replay.examined()).isOne();
+        assertThat(replay.removed()).isOne();
+        assertThat(count("attempt_accepted_response")).isOne();
+    }
+
+    @Test void draftCleanupReadsBoundedMetadataAcrossAttempts(TestReporter reporter) {
+        var reads = new ArrayList<Integer>();
+        var drafts = context.getBean(AnswerDraftStore.class);
+        for (int size : List.of(2, 7)) {
+            var attempts = new ArrayList<Fixture>();
+            for (int parent = 0; parent < 3; parent++) {
+                quizId = newQuiz();
+                var f = fixture(false, size, 0);
+                for (int item = 0; item < size; item++)
+                    drafts.save(ownerId, draftReference(f, item), 0, "{\"answer\":true}");
+                attempts.add(f);
+            }
+            observer().selects.clear();
+            var cleanup = draftCleanupFor(Trigger.ACCEPTED_RESPONSE);
+            for (var attempt : attempts) {
+                var progress = cleanup.runBatch(UUID.randomUUID(), attempt.attempt(), 1);
+                assertThat(progress.examined()).isOne();
+                assertThat(progress.deferred()).isOne();
+                assertThat(progress.complete()).isFalse();
+            }
+            var selects = List.copyOf(observer().selects);
+            assertThat(selects.stream().filter(query -> query.contains("FROM attempt_answer_draft WHERE")))
+                    .hasSize(3).allSatisfy(query ->
+                            assertThat(query).contains("ORDER BY form_item_id LIMIT ?").doesNotContain("normalized_response"));
+            assertThat(selects.stream().filter(query -> query.contains("FROM attempt_accepted_response")))
+                    .hasSize(3).allSatisfy(query -> assertThat(query).doesNotContain("normalized_response"));
+            reads.add(selects.size());
+        }
+        assertThat(reads.get(1)).isEqualTo(reads.get(0));
+        reporter.publishEntry("draft-cleanup-three-attempts-2-vs-7-drafts-one-candidate", reads.toString());
+    }
+
+    private AnswerDraft.Reference draftReference(Fixture fixture, int itemIndex) {
+        var item = fixture.items().get(itemIndex);
+        return sql.queryForObject("""
+                SELECT BIN_TO_UUID(i.form_id), BIN_TO_UUID(i.question_revision_id),
+                       i.response_contract_id, i.response_contract_version
+                FROM attempt_form_item_option_order i JOIN attempt_trace_stream t ON t.form_id=i.form_id
+                WHERE t.attempt_id=UUID_TO_BIN(?) AND i.item_id=UUID_TO_BIN(?)
+                """, (row, index) -> new AnswerDraft.Reference(fixture.attempt(), UUID.fromString(row.getString(1)),
+                item.id(), UUID.fromString(row.getString(2)),
+                new uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion(row.getString(3), row.getInt(4))),
+                fixture.attempt().toString(), item.id().toString());
+    }
+
+    private List<UUID> presentDrafts() {
+        return sql.query("SELECT BIN_TO_UUID(form_item_id) FROM attempt_answer_draft",
+                (row, index) -> UUID.fromString(row.getString(1)));
+    }
+
+    private void assertRetainedEvidence(Map<String, List<String>> before) {
+        var after = new LinkedHashMap<>(targetSnapshot());
+        for (String table : List.of("attempt_answer_draft", "attempt_answer_draft_cleanup")) {
+            before.remove(table);
+            after.remove(table);
+        }
+        assertThat(after).isEqualTo(before);
+    }
+
+    private DraftCleanupService draftCleanupFor(Trigger trigger) {
+        return draftCleanup((draft, attempt) -> Optional.of(new Eligibility(1, draft, attempt.rowVersion(), trigger, Instant.EPOCH)));
+    }
+
+    private DraftCleanupService draftCleanup(DraftCleanupAuthority authority) {
+        return draftCleanup(List.of(authority));
+    }
+
+    private DraftCleanupService draftCleanup(List<DraftCleanupAuthority> authorities) {
+        return new DraftCleanupServiceImpl(context.getBean(DraftCleanupRepository.class), lifecycle, authorities,
+                context.getBean(Clock.class), metrics, manager);
     }
 
     private AutomaticResult assertEditableGrade(UUID submission, int earned, int possible, int accepted) {

@@ -2428,6 +2428,34 @@ Missing or inconsistent evidence leaves the submission available for reconciliat
 The supported HTTP form uses the response families of the existing draft command.
 Section, navigation-composition, cleanup and standard public admission remain separate gates.
 
+### Private draft cleanup (#628)
+
+An internal caller can process up to 100 candidates from one attempt in a call to
+`DraftCleanupService`. A sweep ID is bound to its attempt. V142 stores one checkpoint per
+sweep, with the last inspected form-item ID and cumulative examined and removed counts.
+Completion means that the bounded scan reached the end of its candidates. Deferred items
+remain available for a later sweep with a new ID.
+
+The service requires one transaction-local authority to confirm provenance, applicable
+retention and the absence of a hold for the exact draft and lifecycle versions. The authority
+must protect those facts through commit. An ordinary draft on an already accepted item
+requires the exact immutable response. A resolved-submission decision requires matching
+committed terminal and finalization records. An editable value also requires its exact
+accepted response before removal. Pending proposals remain subject to their own retention
+decision. Missing, unknown or premature evidence keeps the draft.
+
+The worker uses the existing lifecycle lock and a writable READ_COMMITTED transaction for
+each candidate. Deletion also checks the scanned row version, intent and timestamp. The
+cursor and counter move in the same transaction as the delete, so an interruption can be
+reconciled using the same sweep ID. The indexed scan and eligibility checks use metadata
+only. Accepted responses, scores, command acknowledgements and traces retain their existing
+authorities.
+
+Automatic execution remains gated on a real transaction-local retention and hold
+authority and its integrated proof. The current application registers the internal service
+without an authority or a scheduled caller. Cancellation, abandonment and uncertain legacy
+outcomes remain deferred without applicable authoritative evidence.
+
 ## Assignments and Legacy Share Links
 
 ### Assignment

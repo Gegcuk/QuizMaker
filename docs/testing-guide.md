@@ -81,6 +81,28 @@ a partial result. The same submission grades once after the valid evidence is re
 at each of two selection sizes record bounded grading reads. An exact replay of the losing edit or
 submission receives the same denial and leaves the committed state and receipt count intact.
 
+## Private draft cleanup (#628)
+
+With JDK 17 and the disposable offline MySQL environment, start with:
+
+```sh
+./mvnw -o test '-Dtest=AttemptSubmissionMySqlIntegrationTest#draftCleanup*'
+```
+
+The focused tests use real draft writes, immutable responses, and voluntary and timed
+finalization. A transaction-local authority fixture supplies record-specific retention
+and hold decisions. The tests verify that eligible copies are removed while active,
+unresolved and protected rows survive, and that immutable evidence and exact command
+replays remain intact. The restart fixture reaches the actual delete and checkpoint
+update before a fault, then verifies durable progress through fresh reads. A controlled
+interleaving commits a newer draft after the scan and proves that a stale candidate
+cannot delete it. A lost acknowledgement after commit is recovered using the same sweep
+ID. The metadata-read check measures three attempts with two versus seven drafts at a
+one-candidate batch size and verifies the ordered SQL limit and absence of response payloads.
+
+Finish with the existing four-worker clean-verify gate. This internal service does
+not create a new public HTTP scenario.
+
 ## Interrupted provider usage reconciliation (#451)
 
 With JDK 17, a disposable MySQL server and the offline provider environment, run:
