@@ -5641,7 +5641,8 @@ Accessibility also requires:
 participant, scope, assignment version and quiz revision. The caller supplies the proposed
 start using the server clock and supplies only currently authorized grant facts. The resolver
 validates the binding and the grant's effective window. Conflicting versions of one grant
-fail closed. If no grant applies, the resolved timing policy is returned unchanged.
+fail closed. Without an applicable grant the base duration is preserved. For timed policies,
+the earlier absolute deadline and the same timing validation still apply.
 
 For a timed policy with a nominal duration, the resolver applies the largest active percentage
 and rounds the product up to a whole second. All grants with that percentage remain in the
@@ -5652,10 +5653,10 @@ is closed. Rounding cannot extend an absolute deadline. Unrepresentable deadline
 
 The versioned SHA-256 evidence binds the base policy hash, scope, applied grant references and
 effective timing settings. Preview time is transient, so a new preview of the same policy
-and grants can show a different remaining time with the same evidence hash. Existing policy
-snapshots retain their own canonical format. #563 owns grant authority and revocation, #565
-owns capture and replay at the actual start, and #641/#712 own participant representation
-and end-to-end conformance.
+and grants can show a different remaining time with the same evidence hash. A golden SHA-256
+vector pins the v1 evidence format. Existing policy snapshots retain their own canonical format.
+#563 owns grant authority and revocation. #565 owns capture and replay at the actual start.
+#641 and #712 own participant representation and end-to-end conformance.
 
 ---
 

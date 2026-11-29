@@ -50,7 +50,7 @@ public final class AccommodationOverlayResolverImpl implements AccommodationOver
     public Result resolve(Request request) {
         try {
             var result = resolveTiming(request);
-            count(result.applied().isPresent() ? "applied" : "unchanged");
+            count(result.applied().isPresent() ? "applied" : "no_overlay");
             return result;
         } catch (AccommodationOverlayException failure) {
             count(failure.reason().name().toLowerCase(Locale.ROOT));
@@ -75,21 +75,28 @@ public final class AccommodationOverlayResolverImpl implements AccommodationOver
         var base = request.basePolicy().policy();
         require(scope.quizRevisionId().equals(base.content().quizRevisionId()), SCOPE_MISMATCH);
         var applicable = applicableGrants(request);
-        var close = earlier(base.timing().overallDeadline(), request.assignmentClosesAt());
+        var baseTiming = base.timing();
+        var close = earlier(baseTiming.overallDeadline(), request.assignmentClosesAt());
         require(close == null || start.isBefore(close), CLOSED_WINDOW);
-        if (applicable.isEmpty()) return new Result(base.timing(), Optional.empty());
 
-        var code = applicable.stream().map(Grant::code).max(Comparator.comparingInt(Code::percentage)).orElseThrow();
-        var sources = applicable.stream().filter(grant -> grant.code() == code)
-                .map(grant -> new GrantReference(grant.grantId(), grant.grantVersion())).toList();
-        require(base.timing().mode() == TimingMode.TOTAL_ATTEMPT && base.timing().duration() != null,
-                UNSUPPORTED_TIMING);
-        var timing = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, adjustedDuration(base.timing().duration(), code), close);
+        var code = applicable.stream().map(Grant::code).max(Comparator.comparingInt(Code::percentage)).orElse(null);
+        if (baseTiming.mode() == TimingMode.NONE) {
+            require(code == null, UNSUPPORTED_TIMING);
+            return new Result(baseTiming, Optional.empty());
+        }
+        var baseDuration = baseTiming.duration();
+        require(code == null || baseDuration != null, UNSUPPORTED_TIMING);
+        var duration = code == null ? baseDuration : adjustedDuration(baseDuration, code);
+        var timing = new TimingPolicy(baseTiming.mode(), duration, close);
         try {
             var deadlines = AttemptTiming.calculateDeadlines(timing, start);
+            if (code == null) return new Result(timing, Optional.empty());
+
+            var sources = applicable.stream().filter(grant -> grant.code() == code)
+                    .map(grant -> new GrantReference(grant.grantId(), grant.grantVersion())).toList();
             var available = Duration.between(start, deadlines.effectiveDeadline());
             var applied = new Applied(VERSION, code, sources, hash(request, timing, code, sources),
-                    deadlines.effectiveDeadline(), available, available.compareTo(timing.duration()) < 0);
+                    deadlines.effectiveDeadline(), available, available.compareTo(duration) < 0);
             return new Result(timing, Optional.of(applied));
         } catch (AttemptTimingException failure) {
             throw new AccommodationOverlayException(INVALID_TIMING);

@@ -98,6 +98,49 @@ class AccommodationOverlayResolverTest {
     }
 
     @Test
+    void inactiveGrantsStillLeaveTimedAttemptsBoundByTheEarlierAbsoluteDeadline() {
+        var close = START.plus(Duration.ofMinutes(25));
+        var earlierClose = close.minusSeconds(60);
+        var expired = new Grant(1, id(10), 1, SCOPE, EXTRA_TIME_50, START.minusSeconds(1), START);
+
+        for (var grants : List.of(List.<Grant>of(), List.of(expired))) {
+            for (var base : List.of(basePolicy(BASE_DURATION, null), basePolicy(null, close.plusSeconds(60)))) {
+                var result = resolver.resolve(new Request(1, SCOPE, base, START, close, grants));
+                assertThat(result.applied()).isEmpty();
+                assertThat(result.timing().duration()).isEqualTo(base.policy().timing().duration());
+                assertThat(result.timing().overallDeadline()).isEqualTo(close);
+                assertThat(AttemptTiming.capture(id(20), id(21), result.timing(), START).effectiveDeadline())
+                        .isEqualTo(close);
+            }
+
+            var base = basePolicy(BASE_DURATION, earlierClose);
+            var result = resolver.resolve(new Request(1, SCOPE, base, START, close, grants));
+            assertThat(result.timing().overallDeadline()).isEqualTo(earlierClose);
+        }
+    }
+
+    @Test
+    void validatesUnrepresentableTimedStartsEvenWithoutAnApplicableGrant() {
+        var expired = new Grant(1, id(10), 1, SCOPE, EXTRA_TIME_50, START.minusSeconds(1), START);
+        var close = START.plus(Duration.ofMinutes(25));
+        for (var grants : List.of(List.<Grant>of(), List.of(expired))) {
+            var oversized = basePolicy(Duration.ofSeconds(Long.MAX_VALUE), null);
+            rejects(new Request(1, SCOPE, oversized, START, close, grants), INVALID_TIMING);
+            var nearLimit = Instant.parse("9999-12-31T23:59:59Z");
+            rejects(new Request(1, SCOPE, basePolicy(BASE_DURATION, null), nearLimit, null, grants), INVALID_TIMING);
+        }
+    }
+
+    @Test
+    void versionOneEvidenceMatchesThePublishedGoldenHash() {
+        var close = START.plus(Duration.ofMinutes(25));
+        var result = resolver.resolve(request(basePolicy(BASE_DURATION, null), close, grant(11, EXTRA_TIME_50)));
+
+        assertThat(result.applied().orElseThrow().hash())
+                .isEqualTo("1fef1065484c17eb49014006f03c80ee1f8cd176adc5f674e59f6bd97b610151");
+    }
+
+    @Test
     void rejectsClosedWindowsAndPreservesTheExactSubsecondCap() {
         var base = basePolicy(BASE_DURATION, null);
         var half = grant(10, EXTRA_TIME_50);
@@ -143,7 +186,7 @@ class AccommodationOverlayResolverTest {
 
         for (var policy : List.of(base, untimed, deadlineOnly)) {
             var unchanged = resolver.resolve(request(policy, null, expired, future));
-            assertThat(unchanged.timing()).isSameAs(policy.policy().timing());
+            assertThat(unchanged.timing()).isEqualTo(policy.policy().timing());
             assertThat(unchanged.applied()).isEmpty();
             assertThat(resolver.resolve(request(policy, null))).isEqualTo(unchanged);
         }
