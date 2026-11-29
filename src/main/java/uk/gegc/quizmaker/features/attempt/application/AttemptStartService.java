@@ -89,6 +89,9 @@ public interface AttemptStartService {
      */
     Result start(Command command);
 
+    /** Internal practice start after the caller has presented the matching language preview. */
+    Result startTranslated(Command command, PracticeTranslationService.Selection selection);
+
     /**
      * Internal composition point for a trusted activity-start owner. The owner supplies saved
      * participation requirements by source occurrence and proves notice delivery before invocation.

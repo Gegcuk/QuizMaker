@@ -1,7 +1,9 @@
 package uk.gegc.quizmaker.features.attempt.application;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptView.PracticeLanguage;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm;
 
@@ -15,7 +17,13 @@ public interface AttemptDeliveryService {
 
     record View(UUID attemptId, long stateVersion, ParticipantForm form, List<AttemptCommands.Type> allowedActions,
                 uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor navigation,
-                java.util.Map<ParticipantViewMediaReader.Reference, ParticipantViewMediaReader.Image> images) {
+                java.util.Map<ParticipantViewMediaReader.Reference, ParticipantViewMediaReader.Image> images,
+                PracticeLanguage language, Set<UUID> originalItems) {
+        public View(UUID attemptId, long stateVersion, ParticipantForm form, List<AttemptCommands.Type> allowedActions,
+                    uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor navigation,
+                    java.util.Map<ParticipantViewMediaReader.Reference, ParticipantViewMediaReader.Image> images) {
+            this(attemptId, stateVersion, form, allowedActions, navigation, images, null, Set.of());
+        }
         public View(UUID attemptId, long stateVersion, ParticipantForm form, List<AttemptCommands.Type> allowedActions,
                     uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor navigation) {
             this(attemptId, stateVersion, form, allowedActions, navigation, java.util.Map.of());
@@ -23,7 +31,11 @@ public interface AttemptDeliveryService {
         public View(UUID attemptId, long stateVersion, ParticipantForm form, List<AttemptCommands.Type> allowedActions) {
             this(attemptId, stateVersion, form, allowedActions, null);
         }
-        public View { allowedActions = List.copyOf(allowedActions); images = java.util.Map.copyOf(images); }
+        public View {
+            allowedActions = List.copyOf(allowedActions);
+            images = java.util.Map.copyOf(images);
+            originalItems = Set.copyOf(originalItems);
+        }
         @Override public String toString() { return "AttemptDeliveryView"; }
     }
 }

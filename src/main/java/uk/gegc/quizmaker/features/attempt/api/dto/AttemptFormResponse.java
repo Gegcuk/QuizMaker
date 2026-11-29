@@ -3,14 +3,17 @@ package uk.gegc.quizmaker.features.attempt.api.dto;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.media.DiscriminatorMapping;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.util.List;
 import java.util.UUID;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.Set;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantViewMediaReader;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm;
 import uk.gegc.quizmaker.features.attempt.application.AttemptDeliveryService;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
@@ -26,20 +29,25 @@ public record AttemptFormResponse(
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Advisory server decisions from proven facts. ONE_AT_A_TIME includes permitted read/navigation decisions from locked facts; every command reauthorizes.")
         List<AttemptCommands.Type> allowedActions,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        @Schema(description = "Current item and optimistic position version for ONE_AT_A_TIME; absent for ALL_AT_ONCE.") NavigationPosition navigation) {
+        @Schema(description = "Current item and optimistic position version for ONE_AT_A_TIME; absent for ALL_AT_ONCE.") NavigationPosition navigation,
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @Schema(description = "Captured language selection for translated practice. Absent for original-only attempts.")
+        ParticipantAttemptView.PracticeLanguage language) {
     public AttemptFormResponse(UUID attemptId, long stateVersion, UUID formId, int schemaVersion, List<Item> items, List<AttemptCommands.Type> allowedActions) {
-        this(attemptId, stateVersion, formId, schemaVersion, items, allowedActions, null);
+        this(attemptId, stateVersion, formId, schemaVersion, items, allowedActions, null, null);
     }
     public AttemptFormResponse { items = List.copyOf(items); allowedActions = List.copyOf(allowedActions); }
     public static AttemptFormResponse from(AttemptDeliveryService.View view) {
         return new AttemptFormResponse(view.attemptId(), view.stateVersion(), view.form().id(), view.form().schemaVersion(),
-                items(view.form(), view.images()), view.allowedActions(), NavigationPosition.from(view.navigation()));
+                items(view.form(), view.images(), view.originalItems()), view.allowedActions(),
+                NavigationPosition.from(view.navigation()), view.language());
     }
-    public static List<Item> items(uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm form) {
-        return items(form, Map.of());
+    public static List<Item> items(ParticipantForm form) {
+        return items(form, Map.of(), Set.of());
     }
-    public static List<Item> items(uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm form,
-                                  Map<ParticipantViewMediaReader.Reference, ParticipantViewMediaReader.Image> images) {
+    public static List<Item> items(ParticipantForm form,
+                                  Map<ParticipantViewMediaReader.Reference, ParticipantViewMediaReader.Image> images,
+                                  Set<UUID> originalItems) {
         Map<UUID, Map<UUID, AuthorizedImage>> inline = new HashMap<>();
         images.forEach((ref, image) -> {
             if (ref.optionId() != null && inline.computeIfAbsent(ref.formItemId(), id -> new HashMap<>())
@@ -47,7 +55,8 @@ public record AttemptFormResponse(
                 throw new AttemptDeliveryException(AttemptDeliveryException.Reason.CORRUPT);
         });
         return form.items().stream().map(item -> new Item(item.id(), item.position(), item.type(),
-                item.questionText(), content(item.content(), inline.getOrDefault(item.id(), Map.of())))).toList();
+                item.questionText(), content(item.content(), inline.getOrDefault(item.id(), Map.of())),
+                originalItems.contains(item.id()) ? true : null)).toList();
     }
 
     @Schema(name = "AttemptFormItem", description = "Stable form-item ID; position is zero-based. No source IDs or protected grading fields.")
@@ -57,7 +66,10 @@ public record AttemptFormResponse(
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = {"MCQ_SINGLE", "MCQ_MULTI", "TRUE_FALSE", "FILL_GAP", "ORDERING", "OPEN", "MATCHING", "COMPLIANCE"}) QuestionType type,
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED) String questionText,
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED,
-                    oneOf = {Choices.class, TrueFalse.class, FillGap.class, Ordering.class, Open.class, Matching.class, Compliance.class}) Content content) {
+                    oneOf = {Choices.class, TrueFalse.class, FillGap.class, Ordering.class, Open.class, Matching.class, Compliance.class}) Content content,
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            @Schema(description = "True only when this question uses its original language in the captured mixed-language attempt.")
+            Boolean originalLanguageFallback) {
         @Override public String toString() { return "AttemptFormItem[type=" + type + "]"; }
     }
 

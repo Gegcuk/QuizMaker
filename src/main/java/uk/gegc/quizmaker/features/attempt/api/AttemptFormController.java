@@ -29,6 +29,7 @@ public class AttemptFormController {
             description = "Requires authentication, ATTEMPT_READ, the bound participant, and current quiz ownership or full question editing authority. " +
                     "Active flat ALL_AT_ONCE returns the complete permitted form; ONE_AT_A_TIME returns only its current permitted item and navigation version. Returns immutable content for the five baseline families, OPEN and MATCHING with publication-resolved inline images, " +
                     "stable item/option IDs and order; author edits do not replace saved content. No answer keys, correctness, explanations or private provenance. " +
+                    "Translated practice uses the same captured language as the attempt view. A mixed-language form marks each question shown in its original language. " +
                     "Include flags confer no authority. Wrong, missing, legacy and unauthorized attempts share 404. " +
                     "Read-only and repeatable without an idempotency key; no partial form on failure. No filters, sorting or pagination. " +
                     "Responses must not be cached. Disabled by default pending separate activation; existing routes are unchanged.")
@@ -47,6 +48,15 @@ public class AttemptFormController {
                      "questionText":"Water freezes at 0 degrees Celsius at standard pressure.","content":{"kind":"TRUE_FALSE"}}],
                      "allowedActions":["VIEW_ATTEMPT"],
                      "navigation":{"currentFormItemId":"30000000-0000-0000-0000-000000000002","version":2}}
+                    """), @ExampleObject(name = "translatedPractice", value = """
+                    {"attemptId":"10000000-0000-0000-0000-000000000001","stateVersion":1,
+                     "formId":"20000000-0000-0000-0000-000000000001","schemaVersion":1,
+                     "items":[{"id":"30000000-0000-0000-0000-000000000001","position":0,"type":"TRUE_FALSE",
+                     "questionText":"El agua es líquida a temperatura ambiente.","content":{"kind":"TRUE_FALSE"}},
+                     {"id":"30000000-0000-0000-0000-000000000002","position":1,"type":"TRUE_FALSE",
+                     "questionText":"Ice floats in water.","content":{"kind":"TRUE_FALSE"},"originalLanguageFallback":true}],
+                     "allowedActions":["VIEW_ATTEMPT"],"language":{"selected":"es","languageVersion":1,
+                     "switchingAllowed":true,"options":[{"language":"es","mixed":true}]}}
                     """)}))
     @ApiResponse(responseCode = "400", description = "Invalid attempt UUID", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))

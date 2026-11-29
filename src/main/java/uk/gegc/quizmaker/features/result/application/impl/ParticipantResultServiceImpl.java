@@ -86,6 +86,8 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
         if (failure instanceof uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException subject)
             return new uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException(subject.reason());
         var safe = ResultReleaseFailures.safe(failure);
+        // The language command needs the bounded conflict reason. Read adapters choose their own response.
+        if (safe.reason() == RETRYABLE) return safe;
         return new AttemptDeliveryException(switch (safe.reason()) {
             case INVALID_INPUT, CORRUPT -> AttemptDeliveryException.Reason.CORRUPT;
             case UNSUPPORTED -> AttemptDeliveryException.Reason.UNSUPPORTED;

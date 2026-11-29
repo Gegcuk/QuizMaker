@@ -34,7 +34,7 @@ public class ParticipantAttemptViewController {
         this.views = views;
     }
 
-    @Operation(operationId = "readParticipantAttempt", summary = "Read a policy-driven attempt", description = "Read the bound participant attempt from its saved revision and form. When branching is enabled, branchProgress contains only the committed delivered path. Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access; caller flags grant no disclosure. TIMED views report the saved deadline and server time without asserting terminal processing. Online only; read-only, no idempotency key, pagination, filtering or sorting. Cache-Control: no-store. Disabled by default pending separate activation.")
+    @Operation(operationId = "readParticipantAttempt", summary = "Read a policy-driven attempt", description = "Read the bound participant attempt from its saved revision and form. When branching is enabled, branchProgress contains only the committed delivered path. An authorized translated practice view can include its captured language choices and mark questions displayed in their original language. Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access; caller flags grant no disclosure. TIMED views report the saved deadline and server time without asserting terminal processing. Online only; read-only, no idempotency key, pagination, filtering or sorting. Cache-Control: no-store. Disabled by default pending separate activation.")
     @ApiResponse(responseCode = "200", description = "Attempt details returned",
             content = @Content(
                     mediaType = "application/json",
@@ -67,6 +67,19 @@ public class ParticipantAttemptViewController {
                              "allowedActions":["VIEW_ATTEMPT","SUBMIT_ANSWER"],"branchProgress":{"formVersion":1,
                              "deliveredFormItemIds":["50000000-0000-0000-0000-000000000001"],
                              "currentFormItemId":"50000000-0000-0000-0000-000000000001","terminalReady":false,"canAdvance":false}}
+                            """),
+                        @ExampleObject(name = "translatedPractice", value = """
+                            {"representation":"POLICY_DRIVEN","schemaVersion":1,"attemptId":"10000000-0000-0000-0000-000000000001",
+                             "quizId":"20000000-0000-0000-0000-000000000001","quizRevisionId":"30000000-0000-0000-0000-000000000001",
+                             "formId":"40000000-0000-0000-0000-000000000001","stateVersion":1,"policyVersion":1,
+                             "execution":"IN_PROGRESS","answerCollection":"NOT_STARTED","startedAt":"2026-11-06T12:00:00Z",
+                             "timing":"UNTIMED","contentVisibility":"VISIBLE","language":{"selected":"es","languageVersion":1,
+                             "switchingAllowed":true,"options":[{"language":"es","mixed":true},{"language":"fr","mixed":false}]},
+                             "items":[{"id":"50000000-0000-0000-0000-000000000001","position":0,"type":"TRUE_FALSE",
+                             "questionText":"El agua es líquida a temperatura ambiente.","content":{"kind":"TRUE_FALSE"}},
+                             {"id":"50000000-0000-0000-0000-000000000002","position":1,"type":"TRUE_FALSE",
+                             "questionText":"Ice floats in water.","content":{"kind":"TRUE_FALSE"},"originalLanguageFallback":true}],
+                             "allowedActions":["VIEW_ATTEMPT"]}
                             """),
                         @ExampleObject(name = "releasedPractice", value = ParticipantReviewExamples.REVIEW)
                     }

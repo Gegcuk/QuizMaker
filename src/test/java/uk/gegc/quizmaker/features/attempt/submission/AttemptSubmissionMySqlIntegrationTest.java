@@ -224,7 +224,8 @@ class AttemptSubmissionMySqlIntegrationTest {
         @Override public Clock withZone(ZoneId zone) { return Clock.fixed(now,zone); }
         @Override public Instant instant() { return now; }
     }
-    @Import({uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, uk.gegc.quizmaker.shared.config.TransactionConfig.class, AttemptExpiryServiceImpl.class, AttemptExpiryFactsServiceImpl.class, JdbcAttemptExpiryRepository.class,
+    @Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
+        uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, uk.gegc.quizmaker.shared.config.TransactionConfig.class, AttemptExpiryServiceImpl.class, AttemptExpiryFactsServiceImpl.class, JdbcAttemptExpiryRepository.class,
             SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class,
             uk.gegc.quizmaker.features.result.application.impl.AutomaticResultServiceImpl.class,
             uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository.class,

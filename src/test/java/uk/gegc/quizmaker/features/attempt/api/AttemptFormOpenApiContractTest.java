@@ -77,6 +77,8 @@ class AttemptFormOpenApiContractTest {
         assertThat(flags).isEqualTo(plain);
         assertThat(json.readValue(plain, AttemptFormResponse.class)).isEqualTo(AttemptFormResponse.from(view));
         assertThat(plain).doesNotContain("correct", "explanation", "ownerId", "scoring", "sourceKey", "binding");
+        assertThat(json.readTree(plain).has("language")).isFalse();
+        assertThat(json.readTree(plain).path("items").findValues("originalLanguageFallback")).isEmpty();
         assertThat(json.readTree(plain).path("items").findValuesAsText("kind"))
                 .containsExactly("CHOICES", "CHOICES", "TRUE_FALSE", "FILL_GAP", "ORDERING");
     }
@@ -126,6 +128,13 @@ class AttemptFormOpenApiContractTest {
             assertThat(schemas.path("AttemptFormContent").has("oneOf")).isFalse();
             assertThat(schemas.path("AttemptFormContent").at("/discriminator/mapping").size()).isEqualTo(7);
             assertThat(schemas.path("AttemptFormResponse").path("required").toString()).contains("formId", "stateVersion", "items", "allowedActions");
+            assertThat(schemas.path("AttemptFormResponse").at("/properties/language/$ref").asText())
+                    .isEqualTo("#/components/schemas/PracticeAttemptLanguage");
+            var translated = operation.at("/responses/200/content/application~1json/examples/translatedPractice/value");
+            assertThat(matchesFormSchema(spec, schemas.path("AttemptFormResponse"), translated, 0)).isTrue();
+            var localized = json.treeToValue(translated, AttemptFormResponse.class);
+            assertThat(localized.language().selected()).isEqualTo("es");
+            assertThat(localized.items().get(1).originalLanguageFallback()).isTrue();
             var example = operation.at("/responses/200/content").elements().next().path("example");
             if (example.isMissingNode()) example = operation.at("/responses/200/content").elements().next().path("examples").elements().next().path("value");
             var parsed = json.treeToValue(example, AttemptFormResponse.class);
@@ -200,6 +209,7 @@ class AttemptFormOpenApiContractTest {
             case "array" -> value.isArray();
             case "string" -> value.isTextual();
             case "integer" -> value.isIntegralNumber();
+            case "boolean" -> value.isBoolean();
             default -> throw new AssertionError("Add validation for the new response schema type");
         }) return false;
         if (schema.has("enum")) {

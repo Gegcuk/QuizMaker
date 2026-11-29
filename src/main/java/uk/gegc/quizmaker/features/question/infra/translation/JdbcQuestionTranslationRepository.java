@@ -1,18 +1,22 @@
 package uk.gegc.quizmaker.features.question.infra.translation;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.question.application.PublishedTranslationReader;
 import uk.gegc.quizmaker.features.question.domain.model.translation.TranslationException;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionTranslationRepository;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
@@ -21,7 +25,8 @@ import static uk.gegc.quizmaker.features.question.domain.model.translation.Quest
 import static uk.gegc.quizmaker.features.question.domain.model.translation.TranslationException.Reason.*;
 
 @Repository
-public class JdbcQuestionTranslationRepository implements QuestionTranslationRepository {
+public class JdbcQuestionTranslationRepository implements QuestionTranslationRepository, PublishedTranslationReader {
+    private static final TypeReference<List<Key>> MISSING_FIELDS = new TypeReference<>() { };
     private static final String READ = """
             SELECT BIN_TO_UUID(id) AS id, language, version, schema_version, complete, material, created_at
             FROM question_translation_versions WHERE question_revision_id=UUID_TO_BIN(:revision)
@@ -77,6 +82,52 @@ public class JdbcQuestionTranslationRepository implements QuestionTranslationRep
                 """, Map.of("revision", revision.toString()), (row, n) -> new Language(
                 row.getString("language"), UUID.fromString(row.getString("id")), row.getInt("version"),
                 row.getBoolean("complete") ? Status.COMPLETE : Status.INCOMPLETE));
+    }
+
+    @Override
+    public List<Head> latest(Set<UUID> revisions, Set<String> languages) {
+        if (revisions.isEmpty() || languages.isEmpty()) return List.of();
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(v.question_revision_id) AS revision, BIN_TO_UUID(v.id) AS id,
+                       v.language, v.complete, v.schema_version,
+                       CASE WHEN NOT v.complete THEN JSON_EXTRACT(v.material, '$.missingFields') END AS missing_fields
+                FROM (
+                    SELECT question_revision_id, language, MAX(version) AS version
+                    FROM question_translation_versions
+                    WHERE question_revision_id IN (:revisions) AND language IN (:languages)
+                    GROUP BY question_revision_id, language
+                ) h
+                JOIN question_translation_versions v USING (question_revision_id, language, version)
+                """, Map.of("revisions", binary(revisions), "languages", languages), this::head);
+    }
+
+    private Head head(ResultSet row, int index) throws SQLException {
+        if (row.getInt("schema_version") != SCHEMA_VERSION) throw new TranslationException(CORRUPT);
+        var complete = row.getBoolean("complete");
+        try {
+            List<Key> missing = complete ? List.of() : json.readValue(row.getString("missing_fields"), MISSING_FIELDS);
+            if (missing.isEmpty() != complete) throw new TranslationException(CORRUPT);
+            return new Head(UUID.fromString(row.getString("revision")), row.getString("language"),
+                    UUID.fromString(row.getString("id")), complete ? Status.COMPLETE : Status.INCOMPLETE, missing);
+        } catch (JsonProcessingException | IllegalArgumentException | NullPointerException invalid) {
+            throw new TranslationException(CORRUPT);
+        }
+    }
+
+    @Override
+    public List<Captured> captured(Set<UUID> versionIds) {
+        if (versionIds.isEmpty()) return List.of();
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(question_revision_id) AS revision, BIN_TO_UUID(id) AS id, language,
+                       version, schema_version, complete, material, created_at
+                FROM question_translation_versions WHERE id IN (:versions)
+                """, Map.of("versions", binary(versionIds)), (row, n) ->
+                new Captured(UUID.fromString(row.getString("revision")), version(row, n)));
+    }
+
+    private static List<byte[]> binary(Set<UUID> ids) {
+        return ids.stream().map(id -> ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
+                .putLong(id.getLeastSignificantBits()).array()).toList();
     }
 
     @Override

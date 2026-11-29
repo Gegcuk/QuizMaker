@@ -76,7 +76,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@Import({uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAcceptedResponseRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
+@Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
+        uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAcceptedResponseRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
         JdbcQuestionSourceScopeRepository.class, PublicationContent.class, RetainedImageServiceImpl.class,
         AppPermissionEvaluator.class, QuestionHandlerFactory.class,
         McqSingleHandler.class, McqMultiHandler.class, TrueFalseHandler.class, FillGapHandler.class, OrderingHandler.class,
@@ -460,7 +461,8 @@ class AttemptDeliveryMySqlIntegrationTest {
     }
 
     private AttemptDeliveryService recreated() {
-        return new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class), manager, metrics, context.getBean(Clock.class));
+        return new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class), manager, metrics, context.getBean(Clock.class),
+                context.getBean(PracticeLanguageProjection.class));
     }
     @Test void authorityRemainsLockedThroughActualContentProjection() throws Exception {
         var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "delivery"));
@@ -506,7 +508,8 @@ class AttemptDeliveryMySqlIntegrationTest {
         var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "delivery"));
         var broken = org.mockito.Mockito.mock(io.micrometer.core.instrument.MeterRegistry.class);
         org.mockito.Mockito.when(broken.config()).thenThrow(new IllegalStateException("synthetic metrics outage"));
-        var checked = new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class), manager, broken, context.getBean(Clock.class));
+        var checked = new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class), manager, broken, context.getBean(Clock.class),
+                context.getBean(PracticeLanguageProjection.class));
         assertThat(checked.read(started.attemptId())).isEqualTo(delivery.read(started.attemptId()));
         revoke(ownerId, "ATTEMPT_READ");
         assertThatThrownBy(() -> checked.read(started.attemptId())).isInstanceOfSatisfying(

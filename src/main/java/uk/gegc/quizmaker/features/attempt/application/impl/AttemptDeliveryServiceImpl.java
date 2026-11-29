@@ -22,15 +22,19 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
     private final MeterRegistry metrics;
     private final java.time.Clock clock;
     private final ParticipantViewMediaReader media;
+    private final PracticeLanguageProjection languages;
 
-    public AttemptDeliveryServiceImpl(AttemptReadFactsService facts, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock) {
-        this(facts, manager, metrics, clock, null);
+    public AttemptDeliveryServiceImpl(AttemptReadFactsService facts, PlatformTransactionManager manager, MeterRegistry metrics,
+                                     java.time.Clock clock, PracticeLanguageProjection languages) {
+        this(facts, manager, metrics, clock, null, languages);
     }
     @org.springframework.beans.factory.annotation.Autowired
     public AttemptDeliveryServiceImpl(AttemptReadFactsService facts, PlatformTransactionManager manager, MeterRegistry metrics,
-                                     java.time.Clock clock, @org.springframework.lang.Nullable ParticipantViewMediaReader media) {
+                                     java.time.Clock clock, @org.springframework.lang.Nullable ParticipantViewMediaReader media,
+                                     PracticeLanguageProjection languages) {
         this.facts = facts; this.metrics = metrics; this.clock = clock;
         this.media = media == null ? new InitialParticipantViewMediaReader() : media;
+        this.languages = languages;
         this.transaction = AttemptTransactions.readCommitted(manager);
         this.transaction.setReadOnly(true);
     }
@@ -69,6 +73,7 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
         var visible = participant.items().stream().map(uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm.Item::id)
                 .collect(java.util.stream.Collectors.toSet());
         var images = ParticipantFormMedia.read(media, attemptId, saved.form(), saved.revision(), participant, visible, false);
+        var localized = languages.apply(saved, participant, null);
         // Sample execution age only; this never establishes a per-question timer or write authority.
         if (saved.oneAtATime()) try {
             io.micrometer.core.instrument.DistributionSummary.builder("quizmaker.attempt.delivery.active.age")
@@ -77,8 +82,8 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
         } catch (RuntimeException ignored) { /* optional telemetry never changes disclosure */ }
         var context = new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, saved.policy(), state,
                 granted.stateVersion(), null, null);
-        return new View(attemptId, granted.stateVersion(), participant, saved.oneAtATime()
+        return new View(attemptId, granted.stateVersion(), localized.form(), saved.oneAtATime()
                 ? CurrentItemDelivery.actions(saved) : AttemptCommands.allowedActions(context).actions(),
-                saved.oneAtATime() ? saved.navigation().cursor() : null, images);
+                saved.oneAtATime() ? saved.navigation().cursor() : null, images, localized.language(), localized.originalItems());
     }
 }

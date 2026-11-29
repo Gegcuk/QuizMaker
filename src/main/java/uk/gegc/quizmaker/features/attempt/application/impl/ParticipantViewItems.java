@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptFormResponse;
@@ -25,19 +26,27 @@ final class ParticipantViewItems {
         return ParticipantFormProjector.projectForView(saved.form(), saved.revision(), saved.order(), saved.contracts(), allMediaIds);
     }
 
+    static ParticipantForm visible(AttemptReadFactsService.Facts saved, ParticipantForm projected) {
+        return new ParticipantForm(projected.id(), projected.schemaVersion(), projected.items().stream()
+                .filter(item -> saved.access().lifecycle().state().terminal() || saved.visible(item.id())).toList());
+    }
+
     static List<ParticipantAttemptView.Item> visible(UUID attemptId, AttemptReadFactsService.Facts saved,
             ParticipantForm projected, ParticipantViewMediaReader media) {
-        var visible = projected.items().stream().filter(item -> saved.access().lifecycle().state().terminal() || saved.visible(item.id()))
-                .map(ParticipantForm.Item::id).collect(Collectors.toSet());
+        return response(attemptId, saved, projected, media, visible(saved, projected), Set.of());
+    }
+
+    static List<ParticipantAttemptView.Item> response(UUID attemptId, AttemptReadFactsService.Facts saved,
+            ParticipantForm projected, ParticipantViewMediaReader media, ParticipantForm permitted, Set<UUID> originalItems) {
+        var visible = permitted.items().stream().map(ParticipantForm.Item::id).collect(Collectors.toSet());
         var images = ParticipantFormMedia.read(media, attemptId, saved.form(), saved.revision(), projected, visible, saved.access().lifecycle().state().terminal());
         var attachments = images.entrySet().stream().filter(e -> e.getKey().optionId() == null)
                 .collect(Collectors.toMap(e -> e.getKey().formItemId(), Map.Entry::getValue));
-        var permitted = new ParticipantForm(projected.id(), projected.schemaVersion(),
-                projected.items().stream().filter(item -> visible.contains(item.id())).toList());
-        return AttemptFormResponse.items(permitted, images).stream().map(item -> {
+        return AttemptFormResponse.items(permitted, images, originalItems).stream().map(item -> {
             var image = attachments.get(item.id());
             return new ParticipantAttemptView.Item(item.id(), item.position(), item.type(), item.questionText(), item.content(),
-                    image == null ? null : new ParticipantAttemptView.Image(image.availability(), image.url()));
+                    image == null ? null : new ParticipantAttemptView.Image(image.availability(), image.url()),
+                    item.originalLanguageFallback());
         }).toList();
     }
 }

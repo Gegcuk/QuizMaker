@@ -7,6 +7,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.AttemptLanguageSwitchPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
@@ -22,6 +23,14 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValid
 import static uk.gegc.quizmaker.features.attempt.policy.PolicyFixtures.*;
 
 class ResolvedAttemptPolicyTest {
+    @Test
+    void authorOverrideAndModeDefaultsResolveLanguageSwitchPermission() {
+        assertThat(AttemptLanguageSwitchPolicy.PRACTICE.resolve(null)).isTrue();
+        assertThat(AttemptLanguageSwitchPolicy.PRACTICE.resolve(false)).isFalse();
+        assertThat(AttemptLanguageSwitchPolicy.FORMAL_EXAM.resolve(null)).isFalse();
+        assertThat(AttemptLanguageSwitchPolicy.FORMAL_EXAM.resolve(true)).isTrue();
+    }
+
     @Test
     @DisplayName("policy v1: when approved practice is represented then all dimensions have explicit semantics")
     void approvedPracticeVectorHasExplicitIndependentDimensions() {

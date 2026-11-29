@@ -86,7 +86,8 @@ import static org.assertj.core.api.Assertions.*;
 @TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true", "quizmaker.attempts.participant-view-enabled=true", "spring.jpa.properties.hibernate.generate_statistics=true"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@Import({uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, NavigationServiceImpl.class, ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class,
+@Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
+        uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, NavigationServiceImpl.class, ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class,
         InitialParticipantViewDisclosureReader.class, InitialParticipantViewMediaReader.class,
         uk.gegc.quizmaker.features.result.application.impl.ParticipantResultServiceImpl.class,
         uk.gegc.quizmaker.features.result.application.impl.ResultDisclosureServiceImpl.class,
@@ -942,7 +943,8 @@ class NavigationMySqlIntegrationTest {
                 e -> assertThat(e.reason()).isEqualTo(uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.CONFLICT));
         assertThat(snapshot()).isEqualTo(before); current(f, 1, 2);
         var aged = new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class), manager, metrics,
-                Clock.offset(context.getBean(Clock.class), Duration.ofSeconds(60)));
+                Clock.offset(context.getBean(Clock.class), Duration.ofSeconds(60)),
+                context.getBean(PracticeLanguageProjection.class));
         assertThat(aged.read(f.start().attemptId()).navigation().version()).isEqualTo(2);
         assertThat(metrics.get("quizmaker.attempt.delivery.active.age").summary().max()).isGreaterThanOrEqualTo(60);
     }

@@ -1,5 +1,30 @@
 # QuizMaker Testing Guide
 
+## Captured practice language (#95)
+
+With JDK 17 and disposable offline MySQL, start with:
+
+```sh
+./mvnw -o test -Dtest=ParticipantAttemptViewMySqlIntegrationTest,AttemptDeliveryMySqlIntegrationTest,ParticipantAttemptViewOpenApiContractTest,AttemptFormOpenApiContractTest,ResolvedAttemptPolicyTest
+```
+
+The translated scenarios use real author saves, publication, start, switch and participant
+read. They cover incomplete latest translations, warnings, stable captured versions, exact
+replay, denied switches, outer rollback after real writes, and concurrent switches through
+the lifecycle lock. Both v2 GET routes prove the same captured content before and after
+switching, with and without mixed-language fallback. Injected MySQL deadlocks at the lifecycle
+lock and nested permissions read leave the selection intact and produce the same retryable
+outcome. The result release suite also distinguishes a deadlock from storage unavailability
+at the released review's submission lookup, then proves rollback and exact replay.
+The focused policy test proves the formal default and the explicit override.
+The read fixture uses three parent attempts per form size and counts the SQL statements
+through both serialized responses. Full and grouped OpenAPI describe the optional language metadata
+and mixed-language marker on the existing v2 reads.
+The public start and switch are still gated, so the local Postman collection has no new
+scenario for these commands.
+
+Finish with the existing four-worker clean-verify gate.
+
 ## Immutable author translations (#94)
 
 On JDK 17 with the disposable MySQL 8.4 test environment and offline provider fakes, start with:
