@@ -49,7 +49,7 @@ public class AnswerDraftStoreImpl implements AnswerDraftStore {
             var scope = repository.scope(ref);
             var contract = contracts.resolve(scope.binding()).response();
             var saved = repository.read(ref);
-            saved.filter(d -> d.status() == AnswerDraft.Status.PRESENT).ifPresent(d -> {
+            saved.filter(d -> d.normalizedResponse() != null).ifPresent(d -> {
                 try { validate(scope, contract, d.normalizedResponse()); }
                 catch (AnswerDraftException failure) {
                     throw new AnswerDraftException(failure.reason() == UNSUPPORTED ? UNSUPPORTED : CORRUPT);
@@ -64,14 +64,20 @@ public class AnswerDraftStoreImpl implements AnswerDraftStore {
     }
 
     @Override public AnswerDraft save(UUID user, Reference ref, long expected, String value) {
-        return mutate(user, ref, expected, value, false);
+        return mutate(user, ref, expected, value, AnswerDraft.Intent.DRAFT, false);
+    }
+
+    @Override public AnswerDraft saveExplicit(UUID user, Reference ref, long expected, String value,
+                                              AnswerDraft.Intent intent) {
+        require(intent != null && intent != AnswerDraft.Intent.DRAFT, INVALID_INPUT);
+        return mutate(user, ref, expected, value, intent, false);
     }
 
     @Override public AnswerDraft delete(UUID user, Reference ref, long expected) {
-        return mutate(user, ref, expected, null, true);
+        return mutate(user, ref, expected, null, AnswerDraft.Intent.DRAFT, true);
     }
 
-    private AnswerDraft mutate(UUID user, Reference ref, long expected, String value, boolean delete) {
+    private AnswerDraft mutate(UUID user, Reference ref, long expected, String value, AnswerDraft.Intent intent, boolean delete) {
         return execute(delete ? "delete" : expected == 0 ? "create" : "update", () -> {
             input(user, ref);
             require(expected >= 0 && expected < Long.MAX_VALUE, INVALID_INPUT);
@@ -86,12 +92,13 @@ public class AnswerDraftStoreImpl implements AnswerDraftStore {
             // unrelated first inserts. The unique key checks an expected-zero insert directly.
             var old = expected == 0 ? Optional.<AnswerDraft>empty() : repository.read(ref);
             require(old.map(AnswerDraft::version).orElse(0L) == expected, CONFLICT);
-            String normalized = delete ? null : validate(scope, contract, value);
+            String normalized = delete || value == null && intent == AnswerDraft.Intent.PENDING_CONFIRMATION
+                    ? null : validate(scope, contract, value);
             var now = AnswerDraft.time(clock.instant());
             require(!now.isBefore(state.startedAt()), INVALID_INPUT);
             if (old.isPresent()) require(!now.isBefore(old.get().updatedAt()), INVALID_INPUT);
             var next = new AnswerDraft(ref, expected + 1, delete ? AnswerDraft.Status.DELETED : AnswerDraft.Status.PRESENT,
-                    normalized, old.map(AnswerDraft::createdAt).orElse(now), now);
+                    normalized, old.map(AnswerDraft::createdAt).orElse(now), now, intent);
             if (old.isEmpty()) repository.insert(next);
             else require(repository.compareAndSet(expected, next), CONFLICT);
             return next;

@@ -16,5 +16,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft.Referen
 public interface AnswerDraftStore {
     Optional<AnswerDraft> read(UUID trustedUserId, Reference reference);
     AnswerDraft save(UUID trustedUserId, Reference reference, long expectedVersion, String normalizedResponse);
+    AnswerDraft saveExplicit(UUID trustedUserId, Reference reference, long expectedVersion,
+                             String normalizedResponse, AnswerDraft.Intent intent);
     AnswerDraft delete(UUID trustedUserId, Reference reference, long expectedVersion);
 }

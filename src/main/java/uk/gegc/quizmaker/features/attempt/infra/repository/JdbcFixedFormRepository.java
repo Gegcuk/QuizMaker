@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -114,20 +115,35 @@ public class JdbcFixedFormRepository implements FixedFormRepository {
         if (formId == null) throw new FixedFormException(INVALID_FORM);
         var forms = findByIdsForShare(ownerId, List.of(formId));
         if (forms.isEmpty()) throw new FixedFormException(FORM_UNAVAILABLE);
-        var values = jdbc.query("SELECT evidence_json FROM attempt_form_selection WHERE form_id=:id FOR SHARE",
-                new MapSqlParameterSource("id", bytes(formId)), (row, index) -> SelectionEvidenceJson.decode(row.getString(1)));
-        if (!values.isEmpty() && !values.get(0).quizRevisionId().equals(forms.get(0).quizRevisionId()))
-            throw new FixedFormException(INVALID_STORED_FORM);
-        if (!values.isEmpty()) {
-            var evidence = values.get(0);
-            var ids = forms.get(0).items().stream().map(FixedForm.Item::sourceItemId).toList();
-            if (evidence.revisionSchemaVersion() != forms.get(0).schemaVersion()
-                    || evidence.random() != null && evidence.random().selectedCount() != ids.size()
-                    || evidence.configuration().strategy() == QuestionSelection.Strategy.MANUAL_SET
-                    && !new java.util.HashSet<>(evidence.configuration().manualItemIds()).equals(new java.util.HashSet<>(ids)))
-                throw new FixedFormException(INVALID_STORED_FORM);
+        return selection(forms.get(0), true);
+    }
+
+    @Override
+    public Optional<QuestionSelection.Evidence> readSelection(FixedForm verifiedForm) {
+        if (verifiedForm == null) throw new FixedFormException(INVALID_FORM);
+        return selection(verifiedForm, false);
+    }
+
+    private Optional<QuestionSelection.Evidence> selection(FixedForm form, boolean current) {
+        var query = "SELECT evidence_json FROM attempt_form_selection WHERE form_id=:id" + (current ? " FOR SHARE" : "");
+        try {
+            return jdbc.query(query, new MapSqlParameterSource("id", bytes(form.id())),
+                    (row, index) -> SelectionEvidenceJson.decode(row.getString(1))).stream().findFirst().map(evidence -> {
+                if (!evidence.quizRevisionId().equals(form.quizRevisionId())
+                        || evidence.revisionSchemaVersion() != form.schemaVersion())
+                    throw new FixedFormException(INVALID_STORED_FORM);
+                if (evidence.random() != null && evidence.random().selectedCount() != form.items().size())
+                    throw new FixedFormException(INVALID_STORED_FORM);
+                if (evidence.configuration().strategy() == QuestionSelection.Strategy.MANUAL_SET) {
+                    var ids = form.items().stream().map(FixedForm.Item::sourceItemId).toList();
+                    if (!new HashSet<>(evidence.configuration().manualItemIds()).equals(new HashSet<>(ids)))
+                        throw new FixedFormException(INVALID_STORED_FORM);
+                }
+                return evidence;
+            });
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
         }
-        return values.stream().findFirst();
     }
 
     @Override

@@ -99,7 +99,8 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
         var saved = facts.read(command.attemptId(), branch ? AttemptReadFactsService.Purpose.BRANCH_SUBMIT : AttemptReadFactsService.Purpose.SUBMIT_ATTEMPT, receivedAt);
         if (branch) ParticipantFormProjector.projectBranch(saved.form(), saved.revision(), saved.order(), saved.contracts());
         else ParticipantFormProjector.project(saved.form(), saved.revision(), saved.order(), saved.contracts());
-        var completion = finalizer.prepare(saved, command.completionConfirmed());
+        var prepared = finalizer.prepare(saved, command.completionConfirmed());
+        var completion = prepared.completion();
         var current = saved.access().lifecycle();
         var decision = AttemptCommands.evaluate(new AttemptCommands.Command(1, AttemptCommands.Type.SUBMIT_ATTEMPT),
                 new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, saved.policy(), current.state(), current.rowVersion(), null, completion),
@@ -107,7 +108,7 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
         require(decision.outcome() != AttemptCommands.Outcome.STALE, STALE);
         if (decision.lifecycleReason() != null) throw AttemptTerminalSubmissionImpl.denial(decision.lifecycleReason(), completion);
         require(decision.outcome() == AttemptCommands.Outcome.ALLOWED, UNSUPPORTED);
-        return terminal.finish(saved, command.expectedStateVersion(), id, completion);
+        return terminal.finish(saved, command.expectedStateVersion(), id, prepared);
     }
     private static AttemptSubmissionException translate(RuntimeException failure) {
         AttemptTransactionException.preserve(failure);

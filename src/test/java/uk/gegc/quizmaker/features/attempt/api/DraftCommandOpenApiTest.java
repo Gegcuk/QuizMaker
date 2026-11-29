@@ -42,8 +42,9 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@WebMvcTest(controllers = {DraftCommandController.class, ApiDiscoveryController.class})
-@TestPropertySource(properties = "quizmaker.attempts.draft-commands-enabled=true")
+@WebMvcTest(controllers = {DraftCommandController.class, EditableResponseController.class, ApiDiscoveryController.class})
+@TestPropertySource(properties = {"quizmaker.attempts.draft-commands-enabled=true",
+        "quizmaker.attempts.editable-responses-enabled=true"})
 @Import({SecurityConfig.class, DraftCommandErrorHandler.class, ResponseAcceptanceJsonConfig.class, OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
         DraftCommandOpenApiTest.DocConfig.class})
@@ -65,11 +66,17 @@ class DraftCommandOpenApiTest {
     @MockitoBean OAuth2LoginAuthorizationRequestResolver oauthResolver;
     @MockitoBean OAuth2AuthorizationRequestContextRepository oauthRequests;
     static final String PATH = "/api/v2/attempts/{attemptId}/drafts/{formItemId}";
+    static final String EDITABLE = "/api/v2/attempts/{attemptId}/editable-responses";
     static final UUID ATTEMPT = UUID.fromString("00000000-0000-0000-0000-000000000001");
     static final UUID ITEM = UUID.fromString("00000000-0000-0000-0000-000000000002");
     static final String BODY = """
             {"expectedStateVersion":1,"expectedDraftVersion":0,"response":{"type":"TRUE_FALSE","answer":true}}
             """;
+
+    @Test void editableReadRequiresAuthentication() throws Exception {
+        mvc.perform(get(EDITABLE, ATTEMPT)).andExpect(status().isUnauthorized());
+        verifyNoInteractions(drafts);
+    }
 
     @Test @WithMockUser void saveReturnsContentFreeAcknowledgementAndPassesBothVersions() throws Exception {
         when(drafts.execute(any())).thenReturn(new uk.gegc.quizmaker.features.attempt.application.DraftCommandService.Result(
@@ -240,6 +247,18 @@ class DraftCommandOpenApiTest {
                 assertThat(example.path("status").asText()).isEqualTo(method.equals("put") ? "PRESENT" : "DELETED");
                 assertThat(op.path("parameters").findValuesAsText("name")).contains("attemptId", "formItemId", "Idempotency-Key");
             }
+            var editable = spec.path("paths").path(EDITABLE).path("get");
+            assertThat(editable.path("operationId").asText()).isEqualTo("readEditableResponses");
+            assertThat(editable.path("security").get(0).has("bearerAuth")).isTrue();
+            var editableSuccess = editable.at("/responses/200/content/application~1json");
+            assertThat(editableSuccess.at("/schema/$ref").asText()).isEqualTo("#/components/schemas/EditableResponseView");
+            for (String code : List.of("400", "401", "404", "409", "500", "503"))
+                assertThat(editable.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
+            var editableExample = editableSuccess.path("example");
+            if (editableExample.isMissingNode()) editableExample = editableSuccess.path("examples").elements().next().path("value");
+            assertThat(matchesFormSchema(spec, schemas.path("EditableResponseView"), editableExample, 0)).isTrue();
+            assertThat(schemas.at("/EditableResponseItem/properties/response/oneOf")).hasSize(8);
+            assertThat(schemas.at("/SaveDraftRequest/properties/intent/enum").isArray()).isTrue();
             var put = spec.path("paths").path(PATH).path("put");
             assertThat(put.at("/requestBody/content/application~1json/schema/$ref").asText()).isEqualTo("#/components/schemas/SaveDraftRequest");
             assertThat(schemas.at("/SaveDraftRequest/properties/response/oneOf")).hasSize(8);

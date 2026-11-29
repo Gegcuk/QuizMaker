@@ -2318,6 +2318,40 @@ Apply V84 before using this boundary. Preserve additive tables and retained bind
 rollback; use a forward fix after writes rather than dropping history or editing an applied migration.
 There is no new retention period, offline mutation capability or destructive cleanup.
 
+### Flat editable-response finalization (#834)
+
+The internal authenticated start can explicitly capture `EDIT_UNTIL_FINALIZATION` on a
+flat precomputed form served all at once. The author-scoped choice binds the completeness rule
+and the platform defers protected feedback until completed-result release. New policy snapshots
+record those disclosure changes as platform safety. Earlier editable snapshots keep their
+recorded provenance and hash on replay. The existing practice preset and
+all legacy HTTP behavior retain immediate-lock semantics.
+
+V139 distinguishes provisional responses selected for finalization from ordinary drafts and
+pending-confirmation proposals. Existing rows default to ordinary draft. The private draft PUT
+accepts `SAVE_EDITABLE`, `MARK_PENDING_CONFIRMATION`, and `CONFIRM_PROPOSAL` on the new
+policy. The confirmation command uses the stored proposal at its expected item version.
+The participant can restore their values and versions through
+`GET /api/v2/attempts/{attemptId}/editable-responses`. This read holds the same attempt root
+shared while loading the version and values. A fresh explicit mutation advances the root
+version as well as the item version, so voluntary submission rejects a confirmation that did
+not cover a newer edit. Existing draft command receipts remain replayable with their original
+acknowledgements. The new HTTP capability is off by default.
+
+Voluntary submission and authoritative overall expiry use the same terminal transaction.
+Only ordinary editable responses become immutable accepted rows. Pending proposals stay
+unanswered. Voluntary require-all validates the applicable form before conversion, while expiry
+uses the captured deadline. The accepted rows, terminal evidence, receipt and result trigger
+commit together. Retained proposals and generic drafts follow their existing lifecycle.
+The automatic grader reads the committed accepted rows and follows the same immutable form,
+contract, count, and lifecycle checks.
+For a selected fixed form, it verifies the persisted selection against the captured policy,
+published revision, and existing form fingerprint. It scores the delivered items in their saved
+order and uses their count as the denominator. Random selection is preserved as recorded at start.
+Missing or inconsistent evidence leaves the submission available for reconciliation.
+The supported HTTP form uses the response families of the existing draft command.
+Section, navigation-composition, cleanup and standard public admission remain separate gates.
+
 ## Assignments and Legacy Share Links
 
 ### Assignment

@@ -19,6 +19,12 @@ public final class StableResponseNormalizer {
     private StableResponseNormalizer() { }
 
     public static void validateAcceptedBinding(QuestionRevision q,ResolvedQuestionContracts contracts,JsonNode response) {
+        restore(q, contracts, response);
+    }
+
+    /** Maps frozen response vocabulary back to the stable IDs accepted by participant commands. */
+    public static ObjectNode restore(QuestionRevision q, ResolvedQuestionContracts contracts, JsonNode response) {
+        require(response instanceof ObjectNode, CORRUPT);
         // Reverse only the frozen source-key adapter, then use the SAME canonicalization and
         // membership validation as #543. This preserves accepted empty/partial/duplicate-order
         // semantics while rejecting stored values the actual accepting writer cannot produce.
@@ -51,7 +57,9 @@ public final class StableResponseNormalizer {
             default -> throw new ResponseAcceptanceException(UNSUPPORTED);
         }
         try {
-            require(StableResponseNormalizer.bind(q,contracts,StableResponseNormalizer.canonical(q.type(),stable)).equals(response),CORRUPT);
+            var canonical = canonical(q.type(), stable);
+            require(bind(q, contracts, canonical).equals(response), CORRUPT);
+            return canonical;
         } catch(ResponseAcceptanceException invalid) {
             throw new ResponseAcceptanceException(CORRUPT);
         }

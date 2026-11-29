@@ -16,6 +16,8 @@ public interface FixedFormRepository {
     void createSelectionOrReplay(UUID ownerId, FixedForm form, QuestionSelection.Result selection);
     /** Absence identifies pre-extension forms; never infer a strategy or seed for them. */
     Optional<QuestionSelection.Evidence> findSelection(UUID ownerId, UUID formId);
+    /** Reads immutable selection evidence for a form already verified in the same RC transaction. */
+    Optional<QuestionSelection.Evidence> readSelection(FixedForm verifiedForm);
     List<FixedForm> findByIds(UUID ownerId, Collection<UUID> formIds);
 
     /** Current shared reads of both roots and items in the caller transaction. */

@@ -64,6 +64,49 @@ class AttemptPolicyResolverTest {
     }
 
     @Test
+    void editableResponsesRequireAuthorAuthorityAndDelayProtectedFeedback() {
+        var granted = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(),
+                Set.of(), Set.of(), Set.of(), Set.of(true));
+        var choice = new EditableResponsesChoice(true);
+        var author = new SourceOverrides(OverrideSource.AUTHOR, 1, granted, List.of(new DraftsChoice(true), choice));
+        var enabled = resolver.resolve(request(author));
+        assertThat(enabled.policy().answerChange().mode()).isEqualTo(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
+        assertThat(enabled.policy().submission().requireAllAnswers()).isTrue();
+        assertThat(enabled.policy().disclosure().rules()).noneMatch(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE);
+        var format = new uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat();
+        assertThat(format.verify(enabled)).isEqualTo(enabled);
+        var deferred = Set.of(DisclosureCategory.CORRECTNESS, DisclosureCategory.QUESTION_SCORE,
+                DisclosureCategory.CORRECT_ANSWER, DisclosureCategory.EXPLANATION);
+        var historicalSources = new HashMap<>(enabled.provenance());
+        var rules = enabled.policy().disclosure().rules();
+        for (int i = 0; i < rules.size(); i++) {
+            String field = "disclosure.rules[" + i + "].when";
+            var rule = rules.get(i);
+            if (deferred.contains(rule.category())) {
+                assertThat(rule.when()).isEqualTo(ReleaseMoment.AFTER_COMPLETION);
+                assertThat(enabled.provenance().get(field)).isEqualTo(new PolicyResolution.ValueSource(PLATFORM_SAFETY, 1));
+                historicalSources.put(field, new PolicyResolution.ValueSource(PRESET, 1));
+            } else {
+                assertThat(enabled.provenance().get(field)).isEqualTo(new PolicyResolution.ValueSource(PRESET, 1));
+            }
+        }
+        var historical = format.encode(enabled.preset(), enabled.policy(), historicalSources);
+        assertThat(historical.hash()).isNotEqualTo(enabled.hash());
+        assertThat(format.verify(historical)).isEqualTo(historical);
+
+        var participant = new SourceOverrides(OverrideSource.PARTICIPANT, 1, granted, List.of(choice));
+        rejected(() -> resolver.resolve(request(participant)), FORBIDDEN_OVERRIDE);
+        var wrongCompleteness = new SourceOverrides(OverrideSource.AUTHOR, 1, granted,
+                List.of(new DraftsChoice(true), new EditableResponsesChoice(false)));
+        rejected(() -> resolver.resolve(request(wrongCompleteness)), FORBIDDEN_OVERRIDE);
+        var provenance = new HashMap<>(enabled.provenance());
+        provenance.remove("answerChange.mode");
+        var forged = format.encode(enabled.preset(), enabled.policy(), provenance);
+        assertThatThrownBy(() -> format.verify(forged))
+                .isInstanceOf(uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException.class);
+    }
+
+    @Test
     void defaultsRetainTheExactPresetAndAccountForEveryPolicyLeaf() throws Exception {
         var result = resolver.resolve(request());
         assertThat(result.policy()).isEqualTo(BuiltInPracticePreset.V1.bindContent(content(42)));

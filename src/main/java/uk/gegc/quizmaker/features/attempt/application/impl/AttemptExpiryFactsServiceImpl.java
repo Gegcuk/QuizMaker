@@ -43,7 +43,7 @@ public class AttemptExpiryFactsServiceImpl implements AttemptExpiryFactsService 
             check(policy.schemaVersion()==1 && (branch || policy.content().formMode()==FormMode.PRECOMPUTED)
                     && policy.content().sections()==SectionMode.IMPLICIT_FLAT && policy.content().cases()==CaseMode.NOT_CONFIGURED
                     && policy.timing().mode()==TimingMode.TOTAL_ATTEMPT && policy.pause().mode()==PauseMode.DISABLED
-                    && policy.answerChange().mode()==AnswerChangeMode.LOCK_ON_ACCEPTANCE, Failure.Reason.UNSUPPORTED);
+                    && (!branch || policy.answerChange().mode()==AnswerChangeMode.LOCK_ON_ACCEPTANCE), Failure.Reason.UNSUPPORTED);
             check(policy.content().quizRevisionId().equals(captured.quizRevisionId()),Failure.Reason.CORRUPT);
             if (branch) branches.head(captured.attemptId(), captured.formId(), captured.quizRevisionId(), captured.policySnapshotId());
             // Same immutable question-before-timing lock order as start and participant readers.

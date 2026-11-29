@@ -69,6 +69,7 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
         var answerOrder = base.answerOrdering();
         var hints = base.hints();
         var submission = base.submission();
+        Boolean editableRequireAll = null;
         var navigation = base.navigation();
         var delivery = base.delivery();
         var selection = base.questionSelection();
@@ -129,6 +130,12 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
                     if (timing.overallDeadline() != null) {
                         provenance.put("timing.overallDeadlineSeconds", origin); provenance.put("timing.overallDeadlineNanos", origin);
                     }
+                } else if (choice instanceof EditableResponsesChoice editable) {
+                    check(sourceType == OverrideSource.AUTHOR
+                            && source.allowed().editableCompleteness().contains(editable.requireAllAnswers()), FORBIDDEN_OVERRIDE);
+                    editableRequireAll = editable.requireAllAnswers();
+                    provenance.put("answerChange.mode", origin);
+                    provenance.put("submission.requireAllAnswers", origin);
                 } else if (choice instanceof DraftsChoice draft) {
                     check(sourceType == OverrideSource.AUTHOR && source.allowed().drafts().contains(draft.enabled()), FORBIDDEN_OVERRIDE);
                     submission = new SubmissionPolicy(draft.enabled(), false, submission.requireAllAnswers(),
@@ -138,10 +145,20 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
                 }
             }
         }
+        var answerChange = base.answerChange();
+        var disclosure = base.disclosure();
+        if (editableRequireAll != null) {
+            answerChange = new AnswerChangePolicy(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
+            submission = new SubmissionPolicy(submission.draftsEnabled(), false, editableRequireAll,
+                    submission.completionConfirmationRequired(), submission.mode(), submission.retries(),
+                    submission.finalSubmitPayload(), submission.unanswered());
+            disclosure = new DisclosurePolicy(disclosure.rules().stream().map(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE
+                    ? new DisclosureRule(rule.category(), ReleaseMoment.AFTER_COMPLETION) : rule).toList());
+        }
         // Re-enter the existing aggregate validator after composition; no parallel rule set.
         var effective = new ResolvedAttemptPolicy(base.schemaVersion(), base.content(), selection,
                 base.questionOrdering(), answerOrder, delivery, navigation, submission,
-                base.answerChange(), base.disclosure(), hints, timing, base.pause(), attempts,
+                answerChange, disclosure, hints, timing, base.pause(), attempts,
                 base.access(), base.grading(), base.review(), base.results(), base.accessibility(), base.integrity());
         return format.encode(request.preset(), effective, provenance);
     }

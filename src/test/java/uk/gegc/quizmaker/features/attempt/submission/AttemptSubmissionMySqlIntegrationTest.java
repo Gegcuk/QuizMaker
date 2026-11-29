@@ -41,6 +41,7 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.*;
@@ -73,10 +74,13 @@ import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
+import uk.gegc.quizmaker.features.attempt.infra.selection.SelectionEvidenceJson;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.media.application.SavedImageStorage;
@@ -102,6 +106,9 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Com
 import uk.gegc.quizmaker.features.quiz.domain.repository.*;
 import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
 import uk.gegc.quizmaker.features.quiz.infra.repository.*;
+import uk.gegc.quizmaker.features.result.application.AutomaticResultService;
+import uk.gegc.quizmaker.features.result.domain.model.AutomaticResult;
+import uk.gegc.quizmaker.features.result.domain.model.AutomaticResultException;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
@@ -122,7 +129,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @ActiveProfiles("test-mysql")
 @TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true",
         "quizmaker.attempts.ungraded-participant-enabled=true", "quizmaker.attempts.submission-enabled=true",
-        "quizmaker.attempts.response-acceptance-enabled=true", "quizmaker.attempts.participant-view-enabled=true"})
+        "quizmaker.attempts.response-acceptance-enabled=true", "quizmaker.attempts.participant-view-enabled=true",
+        "quizmaker.attempts.editable-responses-enabled=true", "quizmaker.attempts.draft-commands-enabled=true"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Import(AttemptSubmissionMySqlIntegrationTest.Config.class)
@@ -201,6 +209,12 @@ class AttemptSubmissionMySqlIntegrationTest {
         schemaCreated = true;
         p.add("spring.datasource.url", () -> base + SCHEMA + options);
         p.add("spring.datasource.username", () -> user); p.add("spring.datasource.password", () -> password);
+        p.add("quizmaker.attempt.selection.seed-key-version", () -> "7");
+        p.add("quizmaker.attempt.selection.seed-key-base64", () -> {
+            byte[] fixtureKey = new byte[32];
+            Arrays.fill(fixtureKey, (byte) 19);
+            return Base64.getEncoder().encodeToString(fixtureKey);
+        });
     }
     @AfterAll static void dropDatabase() { if (schemaCreated) admin.execute("DROP DATABASE " + SCHEMA); }
 
@@ -225,7 +239,9 @@ class AttemptSubmissionMySqlIntegrationTest {
             JdbcFixedFormRepository.class, JdbcFormOptionOrderRepository.class,
             ResponseAcceptanceServiceImpl.class, JdbcAcceptedResponseRepository.class,
             ResponseBatchAcceptanceServiceImpl.class, JdbcResponseBatchResultRepository.class,
-            AttemptSubmissionServiceImpl.class, AttemptTerminalSubmissionImpl.class, AcceptedSubmissionResponseFinalizer.class, JdbcAttemptSubmissionRepository.class,
+            AttemptSubmissionServiceImpl.class, AttemptTerminalSubmissionImpl.class, AcceptedSubmissionResponseFinalizer.class,
+            JdbcAnswerDraftRepository.class, JdbcDraftCommandResultRepository.class, AnswerDraftStoreImpl.class,
+            DraftCommandServiceImpl.class, JdbcAttemptSubmissionRepository.class,
             AttemptReadFactsServiceImpl.class, AttemptDeliveryServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class, JdbcUngradedActivityRepository.class,
             UngradedActivityServiceImpl.class, UngradedParticipantServiceImpl.class, ParticipantAttemptViewServiceImpl.class,
             InitialParticipantViewMediaReader.class, JdbcAttemptViewRouteRepository.class, OpenQuestionContractConfig.class,
@@ -293,7 +309,7 @@ class AttemptSubmissionMySqlIntegrationTest {
     @Autowired SimpleMeterRegistry metrics;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_ungraded_participation", "attempt_ungraded_activity",
+    static final List<String> TARGET_TABLES = List.of("attempt_answer_draft", "attempt_draft_command_result", "attempt_ungraded_participation", "attempt_ungraded_activity",
             "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result",
             "attempt_response_batch_result", "attempt_navigation_result", "attempt_navigation", "attempt_expiry_receipt", "attempt_expiry_work", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
@@ -1416,6 +1432,443 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(submissions.submit(submit(f, "submit")).replayed()).isFalse();
     }
 
+    @Test void editableHttpRequiresExplicitConfirmationAndRejectsStaleSubmission() throws Exception {
+        var f = editableFixture(true, new TimingPolicy(TimingMode.NONE), 2);
+        var commands = context.getBean(DraftCommandService.class);
+        var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>();
+        converters.add(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter());
+        new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig().extendMessageConverters(converters);
+        new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionJsonConfig().extendMessageConverters(converters);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new uk.gegc.quizmaker.features.attempt.api.DraftCommandController(commands, json),
+                new uk.gegc.quizmaker.features.attempt.api.EditableResponseController(commands, json),
+                new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionController(submissions,
+                        java.util.Optional.empty(), validator, java.util.Optional.empty()))
+                .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.DraftCommandErrorHandler(),
+                        new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionErrorHandler())
+                .setMessageConverters(converters.toArray(org.springframework.http.converter.HttpMessageConverter[]::new)).build();
+        String base = "/api/v2/attempts/" + f.attempt();
+        String read = base + "/editable-responses";
+        String first = base + "/drafts/" + f.items().get(0).id();
+        String second = base + "/drafts/" + f.items().get(1).id();
+        var valid = editableBody(f.version(), 0, "SAVE_EDITABLE", true);
+        var beforeMalformed = targetSnapshot();
+        for (String malformed : List.of(valid.deepCopy().put("intent", 0).toString(),
+                valid.deepCopy().put("intent", "0").toString(), valid + " {}", valid + " {\"unfinished\":")) {
+            var problem = http(mvc, putDraft(first, "mark", malformed), 400);
+            assertThat(problem.path("code").asText()).isEqualTo("INVALID_DRAFT_REQUEST");
+        }
+        assertThat(targetSnapshot()).isEqualTo(beforeMalformed);
+        var proposal = editableBody(f.version(), 0, "MARK_PENDING_CONFIRMATION", true);
+        var marked = http(mvc, putDraft(first, "mark", proposal), 200);
+        assertThat(marked.path("stateVersion").asLong()).isEqualTo(2);
+        assertThat(http(mvc, putDraft(first, "mark", proposal), 200).path("replayed").asBoolean()).isTrue();
+
+        var restored = http(mvc, get(read), 200);
+        assertThat(restored.path("canEdit").asBoolean()).isTrue();
+        assertThat(restored.path("canSubmit").asBoolean(true)).isFalse();
+        assertThat(restored.at("/items/0/status").asText()).isEqualTo("PENDING_CONFIRMATION");
+        assertThat(restored.at("/items/0/response/answer").asBoolean()).isTrue();
+        assertThat(restored.at("/items/1/status").asText()).isEqualTo("EMPTY");
+        assertThat(restored.toString()).doesNotContain("correct", "explanation", "score");
+        assertThat(count("attempt_accepted_response")).isZero();
+        assertThat(count("attempt_finalization_intent")).isZero();
+        rejected(answer(f.attempt(), f.items().get(0), 2, "cannot-accept-before-close"), "CONFLICT");
+        assertThat(count("attempt_accepted_response")).isZero();
+
+        String other = "acceptance-" + UUID.randomUUID();
+        grant(user(other, true), "ATTEMPT_CREATE", "ATTEMPT_READ");
+        authenticate(other);
+        http(mvc, get(read), 404);
+        http(mvc, putDraft(first, "foreign", proposal), 404);
+        SecurityContextHolder.clearContext();
+        http(mvc, get(read), 401);
+        authenticate(username);
+
+        http(mvc, putDraft(first, "implicit", editableBody(2, 1, "SAVE_EDITABLE", false)), 409);
+        var finish = json.createObjectNode().put("expectedStateVersion", 2).put("completionConfirmed", true);
+        var incomplete = http(mvc, postCommand(base + "/submit", "finish", finish), 422);
+        assertThat(incomplete.path("missingFormItemIds")).hasSize(2);
+        assertThat(count("attempt_accepted_response")).isZero();
+
+        http(mvc, putDraft(first, "confirm", editableBody(2, 1, "CONFIRM_PROPOSAL", null)), 200);
+        http(mvc, putDraft(second, "ordinary", editableBody(3, 0, "SAVE_EDITABLE", false)), 200);
+        http(mvc, postCommand(base + "/submit", "stale", finish), 409);
+        assertThat(http(mvc, get(read), 200).path("canSubmit").asBoolean()).isTrue();
+        finish.put("expectedStateVersion", 4);
+        var submitted = http(mvc, postCommand(base + "/submit", "finish", finish), 200);
+        assertThat(http(mvc, postCommand(base + "/submit", "finish", finish), 200).path("submissionId"))
+                .isEqualTo(submitted.path("submissionId"));
+        assertThat(count("attempt_accepted_response")).isEqualTo(2);
+        assertThat(count("attempt_finalization_intent")).isEqualTo(1);
+        http(mvc, get(read), 409);
+        assertEditableGrade(UUID.fromString(submitted.path("submissionId").asText()), 1, 2, 2);
+    }
+
+    @Test void editableExpiryFinalizesOnlyExplicitResponsesAtTheSavedDeadline() {
+        var f = editableFixture(true, new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(30), null), 10);
+        long version = seedEditable(f, 8);
+        assertThat(version).isEqualTo(10);
+        var commands = context.getBean(DraftCommandService.class);
+        var last = f.items().get(9);
+        var ref = tx.execute(s -> {
+            var saved = facts.read(f.attempt(), AttemptReadFactsService.Purpose.EDITABLE_READ);
+            var occurrence = saved.form().items().get(9);
+            var question = saved.revision().items().stream().filter(i -> i.id().equals(occurrence.sourceItemId()))
+                    .findFirst().orElseThrow().question();
+            return new uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft.Reference(f.attempt(),
+                    saved.form().id(), last.id(), question.id(), saved.contracts().get(question.id()).response().version());
+        });
+        // An old writer can leave a valid ordinary draft with no explicit finalization intent.
+        context.getBean(AnswerDraftStore.class).save(ownerId, ref, 0, "{\"answer\":true}");
+        assertThat(commands.readEditable(f.attempt()).items().get(9).intent()).isNull();
+        assertThat(count("attempt_accepted_response")).isZero();
+        var before = targetSnapshot();
+        var voluntary = new AttemptSubmissionService.Command(f.attempt(), version, true,
+                CommandReceipt.Key.from("incomplete-before-expiry"));
+        assertThatThrownBy(() -> submissions.submit(voluntary)).isInstanceOfSatisfying(AttemptSubmissionException.class, failure -> {
+            assertThat(failure.reason()).isEqualTo(AttemptSubmissionException.Reason.INCOMPLETE);
+            assertThat(failure.missing()).containsExactly(f.items().get(8).id(), f.items().get(9).id());
+        });
+        assertThat(targetSnapshot()).isEqualTo(before);
+        var deadline = effective(f.attempt());
+        expiryClock().now = deadline.plusSeconds(300);
+        var expired = expiry().expire(f.attempt());
+        assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        assertThat(restartedExpiry().expire(f.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
+        assertExpiry(f.attempt(), deadline, 8, 2);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_answer_draft WHERE response_intent='PENDING_CONFIRMATION'", Integer.class)).isOne();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_answer_draft WHERE response_intent='DRAFT'", Integer.class)).isOne();
+        assertEditableGrade(expired.acknowledgement().resultId(), 8, 10, 8);
+    }
+
+    private AutomaticResult assertEditableGrade(UUID submission, int earned, int possible, int accepted) {
+        var grading = context.getBean(AutomaticResultService.class);
+        assertThat(grading.pending(10)).containsExactly(submission);
+        var grade = grading.finalizeSubmission(submission);
+        assertThat(grade.score().earned()).isEqualTo(earned);
+        assertThat(grade.score().possible()).isEqualTo(possible);
+        assertThat(grade.items()).filteredOn(item -> item.responseId() != null).hasSize(accepted);
+        assertThat(grade.items()).filteredOn(item -> item.responseId() == null)
+                .hasSize(possible - accepted).allSatisfy(item -> assertThat(item.earned()).isZero());
+        assertThat(grading.pending(10)).isEmpty();
+        assertThat(grading.finalizeSubmission(submission)).isEqualTo(grade);
+        assertThat(count("attempt_automatic_result")).isOne();
+        assertThat(count("attempt_result_created")).isOne();
+        return grade;
+    }
+
+    @ParameterizedTest @EnumSource(value = QuestionSelection.Strategy.class, names = {"MANUAL_SET", "RANDOM_COUNT", "RANDOM_PERCENTAGE"})
+    void editableSelectedFormGradesOnlyDeliveredItems(QuestionSelection.Strategy strategy) {
+        boolean timed = strategy == QuestionSelection.Strategy.RANDOM_PERCENTAGE;
+        var timing = timed ? new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(30), null)
+                : new TimingPolicy(TimingMode.NONE);
+        var f = editableFixture(true, timing, 3, bank -> switch (strategy) {
+            case MANUAL_SET -> QuestionSelection.Configuration.manualSet(List.of(bank.get(2), bank.get(0)));
+            case RANDOM_COUNT -> QuestionSelection.Configuration.randomCount(2);
+            case RANDOM_PERCENTAGE -> QuestionSelection.Configuration.randomPercentage(5_000);
+            case ALL -> throw new AssertionError("Expected a selection");
+        });
+        assertThat(f.items()).hasSize(2);
+        var ready = answerEditableSelection(f);
+        UUID submissionId;
+        if (timed) {
+            var deadline = effective(f.attempt());
+            expiryClock().now = deadline;
+            var expired = expiry().expire(f.attempt());
+            assertExpiry(f.attempt(), deadline, 2, 0);
+            assertThat(restartedExpiry().expire(f.attempt()).acknowledgement()).isEqualTo(expired.acknowledgement());
+            submissionId = expired.acknowledgement().resultId();
+        } else {
+            var command = submit(ready, "selected-close");
+            submissionId = submissions.submit(command).submissionId();
+            assertThat(recreated().submit(command).submissionId()).isEqualTo(submissionId);
+        }
+        var result = assertEditableGrade(submissionId, 2, 2, 2);
+        assertThat(result.items()).extracting(AutomaticResult.Item::formItemId)
+                .containsExactlyElementsOf(f.items().stream().map(ParticipantForm.Item::id).toList());
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"missing-selection", "different-selection", "wrong-candidate-count", "invalid-fingerprint"})
+    void editableSelectedGradingRejectsDamagedEvidenceAndCanRetry(String fault) {
+        var f = editableFixture(true, new TimingPolicy(TimingMode.NONE), 3,
+                bank -> QuestionSelection.Configuration.randomCount(2));
+        var submissionId = submissions.submit(submit(answerEditableSelection(f), "selected-close")).submissionId();
+        var form = sql.queryForObject("SELECT BIN_TO_UUID(form_id) FROM attempt_submission", String.class);
+        var original = sql.queryForObject("SELECT evidence_json FROM attempt_form_selection WHERE form_id=UUID_TO_BIN(?)",
+                String.class, form);
+        var originalFingerprint = sql.queryForObject(
+                "SELECT HEX(form_fingerprint) FROM attempt_form_option_order WHERE form_id=UUID_TO_BIN(?)", String.class, form);
+        switch (fault) {
+            case "missing-selection" ->
+                    assertThat(sql.update("DELETE FROM attempt_form_selection WHERE form_id=UUID_TO_BIN(?)", form)).isOne();
+            case "different-selection", "wrong-candidate-count" -> {
+                var saved = SelectionEvidenceJson.decode(original);
+                var random = saved.random();
+                boolean wrongCount = fault.equals("wrong-candidate-count");
+                var changed = new QuestionSelection.Evidence(saved.version(), saved.inputVersion(), saved.quizRevisionId(),
+                        saved.revisionSchemaVersion(),
+                        wrongCount ? saved.configuration() : QuestionSelection.Configuration.randomPercentage(5_000),
+                        new QuestionSelection.RandomEvidence(random.version(), random.context(), random.keyVersion(),
+                                random.seedFingerprint(), wrongCount ? 4 : random.candidateCount(), random.selectedCount()));
+                assertThat(sql.update("UPDATE attempt_form_selection SET evidence_json=? WHERE form_id=UUID_TO_BIN(?)",
+                        SelectionEvidenceJson.encode(changed), form)).isOne();
+            }
+            case "invalid-fingerprint" -> assertThat(sql.update("""
+                    UPDATE attempt_form_option_order SET form_fingerprint=UNHEX(REPEAT('00', 32)) WHERE form_id=UUID_TO_BIN(?)
+                    """, form)).isOne();
+            default -> throw new AssertionError(fault);
+        }
+        var grading = context.getBean(AutomaticResultService.class);
+        for (int retry = 0; retry < 2; retry++)
+            assertThatThrownBy(() -> grading.finalizeSubmission(submissionId)).isInstanceOfSatisfying(
+                    AutomaticResultException.class, failure -> assertThat(failure.reason()).isEqualTo(AutomaticResultException.Reason.CORRUPT));
+        assertThat(grading.pending(10)).containsExactly(submissionId);
+        assertThat(count("attempt_automatic_result")).isZero();
+        assertThat(count("attempt_result_created")).isZero();
+        sql.update("""
+                INSERT INTO attempt_form_selection (form_id, evidence_json) VALUES (UUID_TO_BIN(?), ?)
+                ON DUPLICATE KEY UPDATE evidence_json=?
+                """, form, original, original);
+        sql.update("UPDATE attempt_form_option_order SET form_fingerprint=UNHEX(?) WHERE form_id=UUID_TO_BIN(?)",
+                originalFingerprint, form);
+        assertEditableGrade(submissionId, 2, 2, 2);
+    }
+
+    @Test void editableSelectedGradingHasBoundedReadsAcrossMultipleForms(TestReporter reporter) {
+        var counts = new ArrayList<Integer>();
+        var grading = context.getBean(AutomaticResultService.class);
+        for (int size : List.of(2, 7)) {
+            var submissionsToGrade = new ArrayList<UUID>();
+            for (int parent = 0; parent < 3; parent++) {
+                quizId = newQuiz();
+                var f = editableFixture(true, new TimingPolicy(TimingMode.NONE), size + 1,
+                        bank -> QuestionSelection.Configuration.randomCount(size));
+                submissionsToGrade.add(submissions.submit(submit(answerEditableSelection(f), "count-" + size + "-" + parent)).submissionId());
+            }
+            observer().selects.clear();
+            for (UUID submission : submissionsToGrade)
+                assertThat(grading.finalizeSubmission(submission).score().possible()).isEqualTo(size);
+            var queries = List.copyOf(observer().selects);
+            assertThat(queries.stream().filter(q -> q.contains("FROM attempt_form_selection")))
+                    .hasSize(3).allSatisfy(q -> assertThat(q).doesNotContain("FOR SHARE", "FOR UPDATE"));
+            counts.add(queries.size());
+        }
+        assertThat(counts.get(1)).isEqualTo(counts.get(0));
+        reporter.publishEntry("editable-selected-grading-three-forms-2-vs-7", counts.toString());
+    }
+
+    private Fixture answerEditableSelection(Fixture f) {
+        long version = f.version();
+        for (int index = 0; index < f.items().size(); index++) {
+            version = editableCommand(f, index, version, 0, f.attempt() + "-selected-answer-" + index,
+                    DraftCommandService.Intent.SAVE_EDITABLE, true).stateVersion();
+        }
+        return new Fixture(f.attempt(), f.items(), version);
+    }
+
+    @Test void editableEmptyMarkAndDeletionRetainTheVersionNeededForResume() {
+        var f = editableFixture(false, new TimingPolicy(TimingMode.NONE), 1);
+        var commands = context.getBean(DraftCommandService.class);
+        var item = f.items().get(0).id();
+        var mark = commands.execute(new DraftCommandService.Command(AttemptCommands.Type.SAVE_DRAFT, f.attempt(), item, 1, 0,
+                CommandReceipt.Key.from("empty-mark"), null, null, DraftCommandService.Intent.MARK_PENDING_CONFIRMATION));
+        var restored = commands.readEditable(f.attempt()).items().get(0);
+        assertThat(restored.intent().name()).isEqualTo("PENDING_CONFIRMATION");
+        assertThat(restored.response()).isNull();
+        assertThat(restored.draftVersion()).isOne();
+        assertThatThrownBy(() -> commands.execute(new DraftCommandService.Command(
+                AttemptCommands.Type.SAVE_DRAFT, f.attempt(), item, mark.stateVersion(), mark.draftVersion(),
+                CommandReceipt.Key.from("empty-confirm"), null, null, DraftCommandService.Intent.CONFIRM_PROPOSAL)))
+                .isInstanceOfSatisfying(uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCommandException.class,
+                        failure -> assertThat(failure.reason().name()).isEqualTo("CONFLICT"));
+
+        var deleted = commands.execute(new DraftCommandService.Command(AttemptCommands.Type.DELETE_DRAFT, f.attempt(), item,
+                mark.stateVersion(), mark.draftVersion(), CommandReceipt.Key.from("clear"), null, null));
+        var empty = commands.readEditable(f.attempt()).items().get(0);
+        assertThat(empty.intent()).isNull();
+        assertThat(empty.draftVersion()).isEqualTo(2);
+        assertThat(editableCommand(f, 0, deleted.stateVersion(), empty.draftVersion(), "new-answer",
+                DraftCommandService.Intent.SAVE_EDITABLE, true).draftVersion()).isEqualTo(3);
+        assertThat(count("attempt_accepted_response")).isZero();
+    }
+
+    @ParameterizedTest @ValueSource(ints = {3, 8})
+    void editableFinalizationRollsBackAfterRealInserts(int checkpoint) {
+        var f = editableFixture(false, new TimingPolicy(TimingMode.NONE), 10);
+        long version = seedEditable(f, 8);
+        var c = new AttemptSubmissionService.Command(f.attempt(), version, true, CommandReceipt.Key.from("close-with-fault"));
+        var before = targetSnapshot();
+        var inserted = new AtomicInteger();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_accepted_response") && inserted.incrementAndGet() == checkpoint)
+                throw new SQLException("synthetic editable finalization failure", "08006");
+        };
+        try { reject(submissions, c, "UNAVAILABLE"); }
+        finally { observer().reset(); }
+        assertThat(inserted).hasValue(checkpoint);
+        assertThat(targetSnapshot()).isEqualTo(before);
+        assertThat(context.getBean(DraftCommandService.class).readEditable(f.attempt()).items()).hasSize(10);
+        var done = recreated().submit(c);
+        assertThat(recreated().submit(c).submissionId()).isEqualTo(done.submissionId());
+        assertThat(count("attempt_accepted_response")).isEqualTo(8);
+        assertThat(count("attempt_finalization_intent")).isEqualTo(1);
+        assertThat(sql.queryForObject("SELECT unanswered_count FROM attempt_submission", Integer.class)).isEqualTo(2);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void editableCloseAndEditSerializeAcrossIndependentTransactions(boolean editFirst) throws Exception {
+        var f = editableFixture(false, new TimingPolicy(TimingMode.NONE), 1);
+        long version = editableCommand(f, 0, 1, 0, "seed", DraftCommandService.Intent.SAVE_EDITABLE, true).stateVersion();
+        var close = new AttemptSubmissionService.Command(f.attempt(), version, true, CommandReceipt.Key.from("close"));
+        var draftCommands = context.getBean(DraftCommandService.class);
+        var edit = new DraftCommandService.Command(AttemptCommands.Type.SAVE_DRAFT, f.attempt(), f.items().get(0).id(), version,
+                1, CommandReceipt.Key.from("edit"), QuestionType.TRUE_FALSE, json.createObjectNode().put("answer", false),
+                DraftCommandService.Intent.SAVE_EDITABLE);
+        Runnable rejectLoser = editFirst ? () -> reject(submissions, close, "STALE")
+                : () -> assertThatThrownBy(() -> draftCommands.execute(edit)).isInstanceOfSatisfying(
+                        DraftCommandException.class, failure -> assertThat(failure.reason()).isEqualTo(DraftCommandException.Reason.INACTIVE));
+        long receiptsBeforeRace = count("attempt_command_receipt");
+        var holderWrote = new CountDownLatch(1);
+        var peerReached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> {
+                authenticate(username);
+                try {
+                    return tx.execute(s -> {
+                        var result = editFirst ? draftCommands.execute(edit) : submissions.submit(close);
+                        holderWrote.countDown();
+                        await(release);
+                        return result;
+                    });
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            });
+            await(holderWrote);
+            observer().beforeSql = (statement, connection) -> {
+                if (statement.contains("FROM attempt_lifecycle_state") && statement.contains("FOR UPDATE")) peerReached.countDown();
+            };
+            var second = pool.submit(() -> {
+                authenticate(username);
+                try {
+                    rejectLoser.run();
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            });
+            await(peerReached);
+            assertThat(second.isDone()).isFalse();
+            release.countDown();
+            var winner = first.get(20, TimeUnit.SECONDS);
+            second.get(20, TimeUnit.SECONDS);
+            assertThat(count("attempt_command_receipt")).isEqualTo(receiptsBeforeRace + 1);
+            var committedWinner = targetSnapshot();
+            rejectLoser.run();
+            assertThat(targetSnapshot()).isEqualTo(committedWinner);
+            var committedClose = close;
+            if (editFirst) {
+                var edited = (DraftCommandService.Result) winner;
+                assertThat(draftCommands.execute(edit).replayed()).isTrue();
+                committedClose = new AttemptSubmissionService.Command(f.attempt(), edited.stateVersion(), true, CommandReceipt.Key.from("fresh-close"));
+            }
+            var accepted = submissions.submit(committedClose);
+            assertThat(submissions.submit(committedClose).submissionId()).isEqualTo(accepted.submissionId());
+            assertThat(count("attempt_accepted_response")).isOne();
+            assertThat(count("attempt_finalization_intent")).isOne();
+            assertThat(sql.queryForObject("SELECT JSON_UNQUOTE(JSON_EXTRACT(normalized_response,'$.answer')) FROM attempt_accepted_response",
+                    String.class)).isEqualTo(Boolean.toString(!editFirst));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            observer().reset();
+        }
+    }
+
+    @Test void editableReadAndCloseHaveBoundedSelectsAcrossMultipleForms(TestReporter reporter) {
+        var readCounts = new ArrayList<Integer>();
+        var closeCounts = new ArrayList<Integer>();
+        var commands = context.getBean(DraftCommandService.class);
+        for (int size : List.of(2, 12)) {
+            var fixtures = new ArrayList<Fixture>();
+            var versions = new ArrayList<Long>();
+            for (int parent = 0; parent < 3; parent++) {
+                quizId = newQuiz();
+                var f = editableFixture(false, new TimingPolicy(TimingMode.NONE), size);
+                fixtures.add(f);
+                versions.add(seedEditable(f, size - 1));
+            }
+            observer().selects.clear();
+            fixtures.forEach(f -> assertThat(commands.readEditable(f.attempt()).items()).hasSize(size));
+            readCounts.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(q -> q.contains("FROM attempt_answer_draft"))).hasSize(6);
+            observer().selects.clear();
+            for (int parent = 0; parent < fixtures.size(); parent++) {
+                var f = fixtures.get(parent);
+                submissions.submit(new AttemptSubmissionService.Command(f.attempt(), versions.get(parent),
+                        true, CommandReceipt.Key.from("bounded-" + size + "-" + parent)));
+            }
+            closeCounts.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(q -> q.contains("FROM attempt_answer_draft"))).hasSize(3);
+        }
+        assertThat(readCounts.get(1)).isEqualTo(readCounts.get(0));
+        assertThat(closeCounts.get(1)).isEqualTo(closeCounts.get(0));
+        reporter.publishEntry("editable-read-and-close-three-forms-2-vs-12", readCounts + "/" + closeCounts);
+    }
+
+    private Fixture editableFixture(boolean requireAll, TimingPolicy timing, int size) {
+        return editableFixture(requireAll, timing, size, bank -> QuestionSelection.Configuration.all());
+    }
+
+    private Fixture editableFixture(boolean requireAll, TimingPolicy timing, int size,
+                                    Function<List<UUID>, QuestionSelection.Configuration> selection) {
+        var revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        binding.bind(quizId, revision);
+        var bank = context.getBean(QuizRevisionRepository.class).findById(ownerId, revision).orElseThrow().items().stream()
+                .map(item -> item.id()).toList();
+        var start = starts.start(new AttemptStartService.Command(1, quizId,
+                new ContentPolicy(revision, 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED),
+                1, CommandReceipt.Key.from("start-" + UUID.randomUUID()), BuiltInPracticePreset.REFERENCE,
+                LegacyPracticeRequest.LaunchContext.ORDINARY, "ALL_AT_ONCE", AnswerOrder.AUTHORED, true,
+                new NavigationPolicy(NavigationMode.FREE), DeliveryMode.ALL_AT_ONCE,
+                selection.apply(bank),
+                new AttemptLimitPolicy(AttemptLimitMode.UNLIMITED), timing, new AttemptStartService.EditableConfiguration(requireAll)));
+        return new Fixture(start.attemptId(), delivery.read(start.attemptId()).form().items(), start.stateVersion());
+    }
+
+    private long seedEditable(Fixture f, int ordinary) {
+        long version = f.version();
+        for (int index = 0; index < ordinary; index++)
+            version = editableCommand(f, index, version, 0, "ordinary-" + UUID.randomUUID(),
+                    DraftCommandService.Intent.SAVE_EDITABLE, true).stateVersion();
+        return editableCommand(f, ordinary, version, 0, "pending-" + UUID.randomUUID(),
+                DraftCommandService.Intent.MARK_PENDING_CONFIRMATION, true).stateVersion();
+    }
+
+    private DraftCommandService.Result editableCommand(Fixture f, int item, long version, long draftVersion, String key,
+                                                       DraftCommandService.Intent intent, boolean answer) {
+        return context.getBean(DraftCommandService.class).execute(new DraftCommandService.Command(
+                AttemptCommands.Type.SAVE_DRAFT, f.attempt(), f.items().get(item).id(), version, draftVersion,
+                CommandReceipt.Key.from(key), QuestionType.TRUE_FALSE, json.createObjectNode().put("answer", answer), intent));
+    }
+
+    private ObjectNode editableBody(long version, long draftVersion, String intent, Boolean answer) {
+        var body = json.createObjectNode().put("expectedStateVersion", version).put("expectedDraftVersion", draftVersion).put("intent", intent);
+        if (answer != null) body.putObject("response").put("type", "TRUE_FALSE").put("answer", answer);
+        return body;
+    }
+
+    private RequestBuilder putDraft(String path, String key, JsonNode body) {
+        return putDraft(path, key, body.toString());
+    }
+
+    private RequestBuilder putDraft(String path, String key, String body) {
+        return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
+                .header("Idempotency-Key", key).contentType("application/json").content(body);
+    }
+
     @Test void optionalMetricFailureDoesNotChangeCommittedSubmission() {
         var f = fixture(false, 10, 8);
         // Isolate the fault from timers recorded by earlier successful tests.
@@ -1542,10 +1995,10 @@ class AttemptSubmissionMySqlIntegrationTest {
         var called = new AtomicBoolean(); var receipts = context.getBean(CommandReceiptService.class);
         var failure = new AtomicReference<AttemptSubmissionException.Reason>();
         var fake = new SubmissionResponseFinalizer() {
-            public CompletionFacts prepare(AttemptReadFactsService.Facts saved, boolean confirmed) {
+            public Prepared prepare(AttemptReadFactsService.Facts saved, boolean confirmed) {
                 throw new AssertionError("The version-bound prepared contract is supplied below");
             }
-            public void finalizeResponses(AttemptReadFactsService.Facts saved, CompletionFacts.Plan plan) {
+            public void finalizeResponses(Prepared prepared, CompletionFacts.Plan plan, Instant deadline) {
                 called.set(true);
                 assertThat(plan.finalizeItems()).hasSize(editable ? 8 : 0);
                 assertThat(plan.unansweredItems()).containsExactly(f.items().get(8).id(), f.items().get(9).id());
@@ -1569,10 +2022,10 @@ class AttemptSubmissionMySqlIntegrationTest {
                         : CompletionFacts.ResponseState.EMPTY,
                         closed && n >= 8 ? CompletionFacts.Scope.PERMANENTLY_CLOSED
                         : CompletionFacts.Scope.APPLICABLE)).toList();
-                try { return writer.finish(saved, f.version(), id, new CompletionFacts(1,
+                try { return writer.finish(saved, f.version(), id, new SubmissionResponseFinalizer.Prepared(new CompletionFacts(1,
                         editable ? CompletionFacts.FinalizationMode.EDIT_UNTIL_ATTEMPT_SUBMISSION
                         : CompletionFacts.FinalizationMode.LOCK_ON_ACCEPTANCE,
-                        saved.policy().submission().requireAllAnswers(), true, items)); }
+                        saved.policy().submission().requireAllAnswers(), true, items), Map.of())); }
                 catch (AttemptSubmissionException ex) { failure.set(ex.reason()); throw ex; }
             });
             assertThat(called).isTrue(); return result;
@@ -1829,10 +2282,10 @@ class AttemptSubmissionMySqlIntegrationTest {
     @Test void expiryPreparationFailureLeavesRealStatePendingAndCannotPretendConversionCompleted() {
         var f=timedFixture(false,2,1); expiryClock().now=effective(f.attempt()); var before=targetSnapshot(); var reached=new AtomicBoolean();
         var unavailable=new SubmissionResponseFinalizer() {
-            public CompletionFacts prepare(AttemptReadFactsService.Facts saved,boolean confirmed) {
+            public Prepared prepare(AttemptReadFactsService.Facts saved,boolean confirmed) {
                 reached.set(true); throw new AttemptExpiryService.Failure(AttemptExpiryService.Failure.Reason.UNSUPPORTED);
             }
-            public void finalizeResponses(AttemptReadFactsService.Facts saved,CompletionFacts.Plan plan) { throw new AssertionError("No conversion was resolved"); }
+            public void finalizeResponses(Prepared prepared, CompletionFacts.Plan plan, Instant deadline) { throw new AssertionError("No conversion was resolved"); }
         };
         var worker=expiry(context.getBean(AttemptExpiryFactsService.class),unavailable,terminal);
         assertThatThrownBy(()->worker.expire(f.attempt())).isInstanceOf(AttemptExpiryService.Failure.class).hasMessage("UNSUPPORTED");

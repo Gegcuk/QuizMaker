@@ -7,8 +7,16 @@ import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
+import uk.gegc.quizmaker.features.attempt.domain.model.ordering.AuthoredQuestionOrder;
+import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
+import uk.gegc.quizmaker.features.attempt.domain.model.ordering.QuestionOrderingException;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import static uk.gegc.quizmaker.features.attempt.application.SubmittedAttemptSource.Failure.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
@@ -22,15 +30,16 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
     private final PlatformTransactionManager transactions;
     private final PolicySnapshotService snapshots;
     private final FixedFormRepository forms;
+    private final FormOptionOrderRepository orders;
     private final QuizRevisionRepository revisions;
     private final QuestionRevisionContractService contracts;
     public SubmittedAttemptSourceImpl(SubmittedAttemptRepository repository, AttemptLifecycleService lifecycle,
-            PolicySnapshotService snapshots, FixedFormRepository forms, QuizRevisionRepository revisions,
+            PolicySnapshotService snapshots, FixedFormRepository forms, FormOptionOrderRepository orders, QuizRevisionRepository revisions,
             QuestionRevisionContractService contracts, BranchingRepository branches, PlatformTransactionManager transactions) {
         this.branches = branches;
         this.transactions=transactions;
         this.repository=repository; this.lifecycle=lifecycle; this.snapshots=snapshots;
-        this.forms=forms; this.revisions=revisions; this.contracts=contracts;
+        this.forms=forms; this.orders=orders; this.revisions=revisions; this.contracts=contracts;
     }
     @Override public Facts lock(UUID submissionId) {
         AttemptTransactions.requireCompatible(transactions, true);
@@ -44,8 +53,12 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         check(state.state().terminal() && state.rowVersion()==s.stateVersion() && s.at().equals(state.submittedAt()), CORRUPT);
         var snapshot=snapshots.readCurrent(h.revisionOwnerId(),s.policySnapshotId());
         var p=snapshot.resolution().policy();
+        boolean supportedAnswers = switch (p.answerChange().mode()) {
+            case LOCK_ON_ACCEPTANCE -> true;
+            case EDIT_UNTIL_FINALIZATION -> p.content().formMode() == FormMode.PRECOMPUTED;
+        };
         check(p.grading().mode()==GradingMode.BINARY && p.grading().units()==ScoreUnits.EXACT_POINTS_WITH_INTEGER_BASIS_POINTS
-                && p.answerChange().mode()==AnswerChangeMode.LOCK_ON_ACCEPTANCE, UNSUPPORTED);
+                && supportedAnswers, UNSUPPORTED);
         check(p.content().quizRevisionId().equals(s.quizRevisionId()), CORRUPT);
         contracts.declareScope(h.revisionOwnerId(),Set.of(s.quizRevisionId()));
         var form=forms.findByIds(h.revisionOwnerId(),List.of(s.formId()));
@@ -56,9 +69,11 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
             var path = branches.head(s.attemptId(), s.formId(), s.quizRevisionId(), s.policySnapshotId());
             check(revision.scenarioGraph() != null && path.formVersion() == fixed.items().size()
                     && (path.terminalReady() || s.cause() == AttemptSubmissionRepository.Cause.EXPIRY), CORRUPT);
-        } else {
+        } else if (p.questionSelection().mode() == SelectionMode.ALL) {
             check(fixed.items().stream().map(i->i.sourceItemId()).collect(Collectors.toSet())
                     .equals(revision.items().stream().map(i->i.id()).collect(Collectors.toSet())),CORRUPT);
+        } else {
+            verifySelectedForm(h.revisionOwnerId(), p, fixed, revision);
         }
         var resolved=contracts.resolve(h.revisionOwnerId(),revision.id());
         var responses=repository.responses(s.attemptId());
@@ -78,6 +93,37 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         }
         return new Facts(s,snapshot,fixed,revision,resolved,responses);
     }
+
+    private void verifySelectedForm(UUID owner, ResolvedAttemptPolicy policy, FixedForm form, QuizRevision revision) {
+        try {
+            var selection = forms.readSelection(form).orElseThrow(() -> new Failure(CORRUPT));
+            var configuration = policy.questionSelection().configuration();
+            int candidateCount = revision.items().size();
+            check(selection.configuration().equals(configuration)
+                    && selection.revisionSchemaVersion() == revision.schemaVersion()
+                    && form.items().size() == configuration.selectionSize(candidateCount)
+                    && (selection.random() == null || selection.random().candidateCount() == candidateCount), CORRUPT);
+            var selected = form.items().stream().map(FixedForm.Item::sourceItemId).toList();
+            var authored = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(policy, revision, selected));
+            check(authored.itemIds().equals(selected), CORRUPT);
+
+            // The existing fingerprint binds exact items and positions. Random evidence alone
+            // proves the strategy and size; it cannot identify a same-size substituted set.
+            var savedOrders = orders.findByIds(owner, List.of(form.id()));
+            check(savedOrders.size() == 1, CORRUPT);
+            var order = savedOrders.get(0);
+            var sources = form.items().stream().collect(Collectors.toMap(FixedForm.Item::id, FixedForm.Item::sourceItemId));
+            check(order.policy().equals(policy.answerOrdering()) && order.items().size() == sources.size()
+                    && order.items().stream().allMatch(item -> item.sourceItemId().equals(sources.get(item.formItemId()))), CORRUPT);
+        } catch (FixedFormException failure) {
+            throw new Failure(failure.reason() == FixedFormException.Reason.PERSISTENCE_UNAVAILABLE ? UNAVAILABLE : CORRUPT);
+        } catch (OptionOrderException failure) {
+            throw new Failure(failure.reason() == OptionOrderException.Reason.PERSISTENCE_UNAVAILABLE ? UNAVAILABLE : CORRUPT);
+        } catch (QuestionSelectionException | QuestionOrderingException invalid) {
+            throw new Failure(CORRUPT);
+        }
+    }
+
     private static void check(boolean value, Failure.Reason reason) { if(!value) throw new Failure(reason); }
 
     @Override public List<AcceptedResponseRepository.Value> responses(UUID attemptId) {

@@ -2,6 +2,33 @@
 
 This guide explains which test style to use, what behavior to prove, and how to keep tests trustworthy. It applies to human contributors and AI agents.
 
+## Editable responses and finalization (#834)
+
+With JDK 17 and disposable offline MySQL, start with:
+
+```sh
+./mvnw -o test -Dtest=AttemptSubmissionMySqlIntegrationTest,DraftCommandMySqlIntegrationTest,DraftCommandOpenApiTest,DraftCommandActivationTest,ResolvedAttemptPolicyTest,AttemptPolicyResolverTest
+```
+
+The editable scenarios use the canonical start and private draft commands. They check recovery of a
+proposal, explicit confirmation, stale confirmation after an edit, foreign-subject denial, no
+feedback before acceptance, and durable replay. Real MySQL errors after three and eight accepted
+inserts must leave all provisional work intact and the attempt open. Controlled independent
+transactions exercise edit-first and close-first with exact failure reasons. Numeric intent and
+trailing JSON fail before any draft, receipt, or attempt state change. The real automatic grader
+persists one result after voluntary submission and one after an expired attempt, using committed
+accepted responses and preserving unanswered items. Deadline processing uses the saved effective
+time and leaves pending proposals and ordinary draft rows untouched. Three attempts with two versus
+twelve items measure the bounded reads for recovery and finalization. Run the full four-worker
+clean verification after those checks pass.
+
+The selection regression grades two delivered questions from a three-question revision for
+`MANUAL_SET`, `RANDOM_COUNT`, and timed `RANDOM_PERCENTAGE` using the persisted form. Missing or
+inconsistent selection evidence and an invalid form fingerprint leave the submission queued without
+a partial result. The same submission grades once after the valid evidence is restored. Three forms
+at each of two selection sizes record bounded grading reads. An exact replay of the losing edit or
+submission receives the same denial and leaves the committed state and receipt count intact.
+
 ## Interrupted provider usage reconciliation (#451)
 
 With JDK 17, a disposable MySQL server and the offline provider environment, run:

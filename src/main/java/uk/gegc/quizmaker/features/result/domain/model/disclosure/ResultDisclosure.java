@@ -67,7 +67,8 @@ public final class ResultDisclosure {
             var categories = EnumSet.noneOf(Category.class);
             if (saved.disclosure().releaseOf(DisclosureCategory.TOTAL_SCORE) == ReleaseMoment.AFTER_COMPLETION)
                 categories.add(Category.TOTAL_SCORE);
-            if (saved.disclosure().releaseOf(DisclosureCategory.QUESTION_SCORE) == ReleaseMoment.AFTER_ACCEPTANCE)
+            var questionScore = saved.disclosure().releaseOf(DisclosureCategory.QUESTION_SCORE);
+            if (questionScore == ReleaseMoment.AFTER_ACCEPTANCE || questionScore == ReleaseMoment.AFTER_COMPLETION)
                 categories.add(Category.QUESTION_SCORE);
             if (saved.review().content().contains(ReviewCategory.CORRECTNESS)
                     && saved.disclosure().releaseOf(DisclosureCategory.CORRECTNESS) != ReleaseMoment.NEVER)

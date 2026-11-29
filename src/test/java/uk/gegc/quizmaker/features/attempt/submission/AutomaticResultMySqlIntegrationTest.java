@@ -114,7 +114,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         FixedFormMaterializerImpl.class, FormOptionOrderServiceImpl.class,
         JdbcFixedFormRepository.class, JdbcFormOptionOrderRepository.class,
         ResponseAcceptanceServiceImpl.class, JdbcAcceptedResponseRepository.class,
-        AttemptSubmissionServiceImpl.class, AttemptTerminalSubmissionImpl.class, AcceptedSubmissionResponseFinalizer.class, JdbcAttemptSubmissionRepository.class,
+        AttemptSubmissionServiceImpl.class, AttemptTerminalSubmissionImpl.class, AcceptedSubmissionResponseFinalizer.class,
+        uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAnswerDraftRepository.class, JdbcAttemptSubmissionRepository.class,
         AttemptReadFactsServiceImpl.class, AttemptDeliveryServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcUngradedActivityRepository.class, AttemptStartServiceImpl.class, uk.gegc.quizmaker.features.attempt.application.impl.AttemptTimingServiceImpl.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptTimingRepository.class, AttemptAllowanceServiceImpl.class, JdbcAttemptAllowanceRepository.class, RetakeEligibilityServiceImpl.class, PublicationAttemptEntryReader.class, QuizPracticeSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         AuthenticatedSubjectResolverImpl.class, AuthenticatedUserLookupImpl.class,
         AttemptPresetServiceImpl.class, AttemptPolicyResolverImpl.class, PolicySnapshotServiceImpl.class,
@@ -515,6 +516,7 @@ class AutomaticResultMySqlIntegrationTest {
                 uk.gegc.quizmaker.features.question.domain.repository.QuestionContractBindingRepository.class),catalogue,manager);
         var sourceReader=new SubmittedAttemptSourceImpl(context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.SubmittedAttemptRepository.class),
                 lifecycle,context.getBean(PolicySnapshotService.class),context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository.class),
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.FormOptionOrderRepository.class),
                 context.getBean(QuizRevisionRepository.class),contracts,context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.BranchingRepository.class),manager);
         var unavailable=new AutomaticResultServiceImpl(sourceReader,context.getBean(AutomaticResultRepository.class),
                 context.getBean(ExecutionTraceService.class),context.getBean(Clock.class),metrics,manager);

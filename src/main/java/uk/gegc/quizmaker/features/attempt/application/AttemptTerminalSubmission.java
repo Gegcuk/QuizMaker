@@ -1,7 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.application;
 
 import java.util.UUID;
-import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.CompletionFacts;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 
 /**
@@ -13,9 +12,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
  */
 public interface AttemptTerminalSubmission {
     CommandReceipt.Acknowledgement finish(AttemptReadFactsService.Facts facts, long expectedVersion,
-                                         UUID commandId, CompletionFacts completion);
+                                         UUID commandId, SubmissionResponseFinalizer.Prepared responses);
 
     /** Caller owns the system receipt and proves the saved overall deadline under the root lock. */
     CommandReceipt.Acknowledgement expire(AttemptReadFactsService.Facts facts, long expectedVersion,
-            UUID commandId, CompletionFacts completion, java.time.Instant deadline);
+            UUID commandId, SubmissionResponseFinalizer.Prepared responses, java.time.Instant deadline);
 }

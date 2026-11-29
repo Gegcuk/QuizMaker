@@ -39,7 +39,7 @@ public class AttemptSubmissionController {
     }
     @PostMapping(value = "/{attemptId}/submit", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "submitAttempt", summary = "Submit an attempt once",
-            description = "Online authenticated flat untimed immediate-lock practice. When branching is enabled, the path must first reach terminal readiness " +
+            description = "Online authenticated flat practice. With a saved editable policy, the state version must match the current saved responses; eligible editable responses are finalized and pending proposals remain unanswered. When branching is enabled, the path must first reach terminal readiness " +
                     "and require-all applies to the delivered form. Requires ATTEMPT_CREATE, the bound participant and current quiz ownership/full question editing authority. " +
                     "No caller user, policy, scope, deadline or answer payload is accepted. Use the current optimistic state version and explicitly confirm completion, including unanswered items. " +
                     "The saved require-all setting is authoritative: when enabled, missing answers deny without writes; otherwise omissions remain unanswered. " +
