@@ -8,6 +8,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
+import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.*;
@@ -25,6 +26,8 @@ final class AttemptReadFailures {
                 default -> CORRUPT;
             });
         if (failure instanceof AttemptDeliveryException delivery) return new AttemptDeliveryException(delivery.reason());
+        if (failure instanceof ResultReleaseException result && result.reason() == ResultReleaseException.Reason.RETRYABLE)
+            return new AttemptDeliveryException(UNAVAILABLE);
         if (failure instanceof AttemptAccessException denied) return new AttemptDeliveryException(switch (denied.reason()) {
             case UNAUTHENTICATED -> UNAUTHENTICATED;
             case DENIED -> NOT_FOUND;

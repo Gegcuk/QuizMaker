@@ -26,7 +26,8 @@ The internal switch command rechecks participant access, command permission and 
 under the existing attempt lifecycle lock. It appends the language selection and its
 command UUID together. The command's expected language version is independent of the
 execution version. An exact retry returns its original acknowledgement. The lifecycle
-lock and nested current-access checks both preserve the retryable deadlock outcome.
+lock and nested current-access checks preserve the retryable deadlock outcome, including
+when the command checks access to a published review.
 The canonical attempt and flat-form reads use the same captured language and original-language
 item markers. They apply the captured text only to visible items. The attempt review
 translates explanations only after authorized release. Form and option IDs, order, grading,

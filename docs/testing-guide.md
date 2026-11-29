@@ -14,7 +14,9 @@ replay, denied switches, outer rollback after real writes, and concurrent switch
 the lifecycle lock. Both v2 GET routes prove the same captured content before and after
 switching, with and without mixed-language fallback. Injected MySQL deadlocks at the lifecycle
 lock and nested permissions read leave the selection intact and produce the same retryable
-outcome. The focused policy test proves the formal default and the explicit override.
+outcome. The result release suite also distinguishes a deadlock from storage unavailability
+at the released review's submission lookup, then proves rollback and exact replay.
+The focused policy test proves the formal default and the explicit override.
 The read fixture uses three parent attempts per form size and counts the SQL statements
 through both serialized responses. Full and grouped OpenAPI describe the optional language metadata
 and mixed-language marker on the existing v2 reads.

@@ -20,6 +20,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartExcepti
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.PracticeLanguageRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
+import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.require;
@@ -127,6 +128,8 @@ public class PracticeTranslationServiceImpl implements PracticeTranslationServic
     }
 
     private static AttemptStartException safe(RuntimeException failure) {
+        if (failure instanceof ResultReleaseException result && result.reason() == ResultReleaseException.Reason.RETRYABLE)
+            return new AttemptStartException(RETRYABLE);
         if (failure instanceof AttemptAccessException accessFailure)
             return new AttemptStartException(switch (accessFailure.reason()) {
                 case DENIED -> ACCESS_DENIED;

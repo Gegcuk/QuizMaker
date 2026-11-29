@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.CompletionFacts;
 import uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException;
+import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
@@ -303,7 +304,10 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
 
 
-    @Test void translatedReviewUsesReleasedCapturedExplanationWithoutAffectingGrading() {
+    @ParameterizedTest
+    @CsvSource({"1213,40001,RETRYABLE", "2006,08006,PERSISTENCE_UNAVAILABLE"})
+    void translatedReviewUsesReleasedCapturedExplanationAndPreservesSwitchFailures(
+            int mysqlCode, String sqlState, AttemptStartException.Reason expectedFailure) {
         grant(ownerId, "QUESTION_UPDATE");
         var question = draft(QuestionType.TRUE_FALSE);
         var revision = publish(0, List.of(question));
@@ -312,15 +316,18 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 SELECT BIN_TO_UUID(question_revision_id) FROM quiz_revision_items WHERE quiz_revision_id=UUID_TO_BIN(?)
                 """, (row, index) -> UUID.fromString(row.getString(1)), revision.toString());
         var manifest = authorTranslations.manifest(question, questionRevision);
-        var fields = manifest.stream().map(field -> new QuestionTranslation.Field(field.key(),
-                field.key().kind() == QuestionTranslation.Kind.EXPLANATION ? "Captured explanation" : "Translated question")).toList();
-        authorTranslations.save(question, questionRevision, "es", new QuestionTranslation.Save(UUID.randomUUID(), 0, fields));
-        var settings = new PracticeTranslationService.Settings(Set.of("es"), false);
+        for (var language : Map.of("es", "Spanish", "fr", "French").entrySet()) {
+            var fields = manifest.stream().map(field -> new QuestionTranslation.Field(field.key(), language.getValue()
+                    + (field.key().kind() == QuestionTranslation.Kind.EXPLANATION ? " explanation" : " question"))).toList();
+            authorTranslations.save(question, questionRevision, language.getKey(),
+                    new QuestionTranslation.Save(UUID.randomUUID(), 0, fields));
+        }
+        var settings = new PracticeTranslationService.Settings(Set.of("es", "fr"), false);
         var command = command(revision, AnswerOrder.AUTHORED, "translation-release");
         var started = starts.startTranslated(command, new PracticeTranslationService.Selection(settings, "es",
                 practiceTranslations.preview(command, settings).fingerprint()));
         var active = view(started.attemptId());
-        assertThat(active.items().get(0).questionText()).isEqualTo("Translated question");
+        assertThat(active.items().get(0).questionText()).isEqualTo("Spanish question");
         assertThat(active.result()).isNull();
 
         var item = delivery.read(started.attemptId()).form().items().get(0);
@@ -336,8 +343,47 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         releases.release(submitted.submissionId());
         var review = views.review(started.attemptId(), true, true, true);
         assertThat(review.result().totalScore().earned()).isEqualTo(1);
-        assertThat(review.result().items().get(0).explanation()).isEqualTo("Captured explanation");
+        assertThat(review.result().items().get(0).explanation()).isEqualTo("Spanish explanation");
         assertThat(views.review(started.attemptId(), true, false, true).result().items().get(0).explanation()).isNull();
+        assertThat(review.language().selected()).isEqualTo("es");
+        assertThat(review.language().languageVersion()).isEqualTo(1);
+
+        var commandId = UUID.randomUUID();
+        var change = new PracticeTranslationService.Switch(started.attemptId(), commandId, 1, "fr");
+        var reached = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            // This submission lookup is reached through the released-review check.
+            if (statement.contains("FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?) FOR SHARE")
+                    && reached.compareAndSet(false, true))
+                throw new SQLException("private review failure details", sqlState, mysqlCode);
+        };
+        try {
+            assertThatThrownBy(() -> practiceTranslations.switchLanguage(change))
+                    .isInstanceOfSatisfying(AttemptStartException.class, failure -> {
+                        assertThat(failure.reason()).isEqualTo(expectedFailure);
+                        assertThat(failure).hasNoCause().hasMessageNotContaining("private review failure details");
+                        assertThat(failure.getSuppressed()).isEmpty();
+                    });
+            assertThat(reached).isTrue();
+        } finally { observer().reset(); }
+
+        assertThat(views.review(started.attemptId(), true, true, true)).isEqualTo(review);
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_practice_language_selection WHERE attempt_id=UUID_TO_BIN(?)
+                """, Integer.class, started.attemptId().toString())).isEqualTo(1);
+        assertThat(practiceTranslations.switchLanguage(change))
+                .isEqualTo(new PracticeTranslationService.Switched("fr", 2, false, false));
+        assertThat(practiceTranslations.switchLanguage(change))
+                .isEqualTo(new PracticeTranslationService.Switched("fr", 2, false, true));
+        var french = views.review(started.attemptId(), true, true, true);
+        assertThat(french.language().selected()).isEqualTo("fr");
+        assertThat(french.language().languageVersion()).isEqualTo(2);
+        assertThat(french.items().get(0).questionText()).isEqualTo("French question");
+        assertThat(french.result().items().get(0).explanation()).isEqualTo("French explanation");
+        assertThat(french.result().totalScore()).isEqualTo(review.result().totalScore());
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_practice_language_selection WHERE attempt_id=UUID_TO_BIN(?)
+                """, Integer.class, started.attemptId().toString())).isEqualTo(2);
     }
 
     record Fixture(UUID attempt,UUID submission,List<ParticipantForm.Item> items) { }
