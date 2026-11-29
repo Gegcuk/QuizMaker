@@ -584,6 +584,30 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
 
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean containsPublishedQuestion(UUID questionId, UUID questionRevisionId) {
+        try {
+            return !jdbc.query("""
+                    SELECT 1 FROM question_revisions q
+                    WHERE q.id=:revision AND q.question_id=:question
+                      AND EXISTS (SELECT 1 FROM quiz_revision_items i
+                                  JOIN quiz_publications p ON p.revision_id=i.quiz_revision_id
+                                  WHERE i.question_revision_id=q.id)
+                    """, Map.of("question", bytes(questionId), "revision", bytes(questionRevisionId)),
+                    (row, index) -> true).isEmpty();
+        } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<QuestionRevision> findPublishedQuestion(UUID questionId, UUID questionRevisionId) {
+        try {
+            if (!containsPublishedQuestion(questionId, questionRevisionId)) return Optional.empty();
+            return Optional.ofNullable(readQuestions(List.of(questionRevisionId)).get(questionRevisionId));
+        } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
+
     private Map<UUID, QuestionRevision> readQuestions(List<UUID> ids) {
         Map<UUID, QuestionRevision> result = new HashMap<>();
         for (int start = 0; start < ids.size(); start += SQL_BATCH) {

@@ -1,5 +1,32 @@
 # QuizMaker Testing Guide
 
+## Immutable author translations (#94)
+
+On JDK 17 with the disposable MySQL 8.4 test environment and offline provider fakes, start with:
+
+```bash
+./mvnw test -Dtest=TranslationManifestTest,QuizPublicationHttpMySqlIntegrationTest
+```
+
+The manifest tests cover all supported question types, stable option IDs, gap markers, and
+missing versus invalid material. The publication materializer produces real retained media
+references and stable item IDs for image-only choices with absent and empty captions across
+all five supported choice families. The FILL_GAP HTTP regression publishes two numbered gaps
+with a bank, permits a partial translation and reordered numeric markers, and rejects a complete
+bank with a missing answer or an answer moved to a distractor's UUID. A rejected write creates
+no version or receipt. Correcting it with the same command succeeds independently under
+`tr-TR` and `en`. A retained ambiguous bank still allows partial drafts. The grouped and full specs check
+the translation-specific problem schema on 400 alongside other expected errors.
+The HTTP tests publish ordinary source questions and exercise
+the real JWT, owner permission and JDBC paths. Check incomplete and complete versions,
+historical reads, exact retry after an edit, denied foreign ownership and revoked permission,
+malformed payloads, and named schemas in grouped/full OpenAPI and API discovery. The transaction
+fixture checks visibility after an actual INSERT, injects rollback and lost acknowledgement,
+and starts two valid contenders at the write boundary with one successful durable winner.
+
+Finish with the existing four-worker clean-verify gate. Use the dedicated local Postman stack
+after verification. The JVM tests use no external translation, AI or storage provider.
+
 This guide explains which test style to use, what behavior to prove, and how to keep tests trustworthy. It applies to human contributors and AI agents.
 
 ## Editable responses and finalization (#834)

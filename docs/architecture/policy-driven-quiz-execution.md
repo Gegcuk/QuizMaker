@@ -1,5 +1,40 @@
 # Policy-Driven Quiz Execution Architecture
 
+## Author-managed question translations (#94)
+
+The author API in the `questions` OpenAPI group stores translation versions against one
+question revision from an immutable quiz publication. The active recorded question-source
+owner needs current `QUESTION_UPDATE` for the manifest, language list, exact-version reads,
+new versions and exact retries. Quiz ownership, question reuse and moderation do not confer
+translation authority. Missing evidence and inaccessible resources share the same `404`.
+
+The versioned manifest identifies authored text, present hints and explanations, option and
+region text by immutable ID, and type-specific text such as an OPEN model answer or FILL_GAP
+template and gap answers. A translation can reorder gap markers in its text while preserving
+their identities and multiplicities. The original content, identities, answer keys, grading
+rules and media references remain authoritative. Only the author contract can read manifest
+material. An image-only item retains its immutable ID and media reference and contributes
+no textual field to the manifest. A submitted field must have a valid manifest key and
+bounded text. FILL_GAP markers match by numeric ID and multiplicity. A complete translation
+with a bank preserves each gap answer's original option UUID. The translated answer and that
+option's translated label match after trimming and `Locale.ROOT` case normalization, which
+also applies to bank validation. An ambiguous source answer-to-option match prevents
+completion. Omission produces a valid saved `INCOMPLETE` version with the missing keys.
+`COMPLETE` describes the manifest for one question revision, not the eligibility of a whole
+quiz or attempt.
+
+V140 adds an independent translation stream per source revision and an insert-only version
+record per write. A write owns a READ COMMITTED transaction. A stream lock serializes advances
+without upgrading source locks. The saved version also records command identity. A retry of
+the same language, expected version and ordered fields returns the original acknowledgement
+even after a later version. Stale versions and changed command reuse return a conflict.
+No existing data is rewritten or backfilled. Retain V140 on application rollback; correct
+persisted data through a forward fix. Existing v1 and v2 attempt behavior stays unchanged.
+
+#95 owns participant authorization, language selection and binding exact translation versions
+to attempts. Formal and section translation require their named integration fixtures. Author
+completeness alone does not prove scoring or content equivalence across languages.
+
 ## Initial durable result events (#837)
 
 `ImmediateResultReleaseService` now writes one `RESULT_OPENED` notification reference in its

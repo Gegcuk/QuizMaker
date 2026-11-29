@@ -74,6 +74,7 @@ computer's localhost.
 | `22 Publication ownership` | Independent child scenarios for quiz ownership and question-source authority during publication |
 | `23 Custom Learning` | Issue #840: custom progression, mixed FSRS sessions, replay, timezone confirmation and practice |
 | `24 Nested Learning` | Issue #841: independently runnable private-set structure, shared cycle views, deduplication, paging and ownership |
+| `25 Question translations` | Issue #94: incomplete and complete author versions, exact replay and ownership |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -470,6 +471,121 @@ parent-run continuation after a reported failure.
 
 Production Java/JPA paths are unchanged. These are functional checks of real
 HTTP publication, ownership and replay with prepared sources.
+
+## Repeatable question translations: 25 Question translations
+
+Run the folder in the desktop Runner with the existing local, unshared
+`accessFixtureData` Value for both prepared authors. Use one iteration with no
+data file. Keep response persistence, logs, cookies and variable persistence off.
+Keep **Stop run if an error occurs** off so guarded cleanup can finish.
+
+The scenario reads live discovery and the questions, quizzes and auth specifications.
+It links the prepared Java MCQ_SINGLE question to a disposable private draft and
+publishes it through the ordinary author API. It reads the manifest, saves an
+incomplete Spanish version, then fills in the missing text and saves a complete
+version. A foreign author receives 404 on the exact read and replay. The exact
+read and retry by the owner preserve the initial acknowledgement. A stale
+version and a foreign field are rejected without changing the current version.
+The scenario checks the live, named success and RFC 7807 schemas, including
+nullable field keys and the problem instance URI reference.
+
+The cleanup checks the run UUID, owner, unique title and private visibility
+before deleting the disposable draft. It confirms absence from the owned search,
+compares the original source question and logs out both authors. Immutable
+publication and translation versions remain retained.
+
+On 29 November 2026 at 15:02:35 and 15:03:22 UTC, each of two independent runs
+completed **30 requests and 67 assertions**. Both had **66 passed, one failed,
+zero skipped and zero script errors**. The sole failure was D-001. OpenAPI
+documents 200 for quiz creation and the setup returned 201. The contract
+assertion remains visible. D-004 records the translation contract fixes verified
+by the passing schema checks. Read-only local counts confirmed two deleted
+disposable drafts, two distinct source revisions with four translation versions
+retained, and four logged-out sessions with zero active sessions from these runs.
+
+Verified local image
+`sha256:cd304795854da203d58d238094c961381398de0f0f54d33f390daf27b221fbe0`,
+revision label `06b65f6d494ce4529d7e0e8b4bf768cc8f18a728-dirty`.
+The host and container JAR SHA-256 is
+`131138fe4145f28b52a423bbe1b286c03cc5c8f8a93f1231826d1b5b72b6dd06`.
+The rebuilt class fingerprint matches the full four-worker gate's
+`82fb823d672d6c38e23ca87eada39692ad59cf1e11d36161fdae52be3d963e21`.
+The verified source fingerprint is
+`2d0654f87e1c74190437912c02f738afb23ccbbf9c927bd7242a449baef68ab1`.
+The separate host/container local configuration SHA-256 is
+`b409fe610071371bbbf87aadcb62e9c04cb776e3d7595c4f55d95c72af9da1a7`.
+The backend gate passed 11,150 tests, including exclusive suites and merged
+coverage thresholds, with zero failures, errors or skips. See the
+[discrepancy register #938](https://github.com/Gegcuk/QuizMaker/issues/938).
+
+### Review correction recheck — 29 November 2026
+
+The same folder checks the named `400` schema and response for an uppercase
+language code. It also creates a disposable FILL_GAP question with a bank,
+publishes it alongside the prepared question, and translates its template from
+`{01}` to `{1}`. Saving with one bank field missing returns `INCOMPLETE`.
+After all fields are supplied, a bank containing Lyon in place of the correct
+answer Paris returns `422`. Correcting the bank with the same command saves
+version two as `COMPLETE`. The image-only cases use retained image fixtures at
+the publication and manifest boundary in the backend suite.
+
+Both independent desktop runs at 15:52:03 and 15:52:20 UTC completed
+**40 requests and 93 assertions: 92 passed, one failed, zero skipped and zero
+script errors**. D-001 remains the sole failure. The `400` schema and response
+checks for D-004 passed. The runs deleted both disposable drafts and both
+disposable gap questions, preserved the prepared source and logged out all
+four sessions. Read-only checks confirmed four retained publications and
+eight retained translation versions.
+
+Verified local image
+`sha256:490a5aa4021b2402da772b3cc59156d47033a9d61deaba19d52d92e9156175dc`,
+revision label `5eaf432469b3314df5a0df1547c84edf1ae296ea-dirty`.
+The host and container JAR SHA-256 is
+`30a8cc8a8993349a1a2216ba6402af60220dabdc59f7d7c4859bb61d795c25c5`.
+The source and rebuilt class fingerprints match the full four-worker gate:
+`516b76e4ba9bb4663c9bd1ba7b7af1c596a106bc42aafc46a89c2686242510d7`
+and `caa42ef96e7a5035982090a4fabe79767f9aee4f9a0cabc209f9f9105718cf85`.
+The separately verified local configuration checksum is unchanged from the
+original run above. The full gate passed 11,156 tests, including exclusive
+suites and merged coverage thresholds, with zero failures, errors or skips.
+
+Local evidence:
+`/private/tmp/quizmaker-94-reviewfix-postman-20261129/run-evidence.json` and
+`/private/tmp/quizmaker-94-reviewfix-verify-20261129/verify/result.json`.
+
+### Original option identity recheck — 29 November 2026
+
+`Q94 31 Reject an answer moved to a distractor option` submits a complete
+FILL_GAP bank with the same labels as the source and the Paris/Rome labels
+swapped across their immutable option IDs. The API returns `422`. The same
+command ID then saves version two with the translated answer `PARÍS` and its
+original option labeled ` París `. The HTTP/MySQL regression also covers
+independent saves under the `tr-TR` and `en` JVM locales.
+
+The two independent desktop runs at 17:02:41 and 17:02:56 UTC each completed
+**41 requests and 96 assertions: 95 passed, one failed, zero skipped and zero
+script errors**. D-001 was the sole failure. D-004's named problem schema checks
+passed. Both runs deleted their disposable quiz and gap question, preserved the
+prepared source and logged out both authors. Read-only counts confirmed four
+retained publications, eight retained translation versions and zero active
+run sessions.
+
+Verified local image
+`sha256:76590e535c4b99c321ff18055ef5c74cfbf409cad6565960e9d79a7eb6eb9faa`,
+revision label `4fbe34775f53f731c149ebcba01099a73eb3bdd2-dirty`.
+The host and container JAR SHA-256 is
+`3567bb3def34cb1ae53b8bd24d5e36f4a2ba7982c313494f3f7bdfed3f63a022`.
+The source fingerprint `08f674e04eb4cb8394e9ef95b9fed4842f3f2bc1029e7588799319df2254406a`
+and class fingerprint `af77abbebb5bd97e752e4779240e52dee6d83d34e8c43f7477920e0c313e2c4b`
+match the full backend gate. The host and container local configuration checksum
+matches the original run above. All 138 focused tests passed. The initial full
+run hit a five-second timeout in a concurrent contract-read test. A rerun on the
+same code passed all 11,158 tests with four workers, exclusive suites and merged
+coverage thresholds, with zero failures, errors or skips.
+
+Local evidence:
+`/private/tmp/quizmaker-94-binding-postman-20261129/run-evidence.json` and
+`/private/tmp/quizmaker-94-binding-verify-retry-20261129/verify/result.json`.
 
 ## Prepared users and questions for future scenarios
 

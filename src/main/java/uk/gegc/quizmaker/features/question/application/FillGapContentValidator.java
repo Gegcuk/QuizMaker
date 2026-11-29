@@ -135,7 +135,23 @@ public class FillGapContentValidator {
         return ValidationResult.success();
     }
 
-    public static ValidationResult validate(JsonNode contentNode, ValidationMode mode){
+    public static ValidationResult validate(JsonNode contentNode, ValidationMode mode) {
+        return validate(contentNode, mode, Locale.getDefault());
+    }
+
+    public static ValidationResult validateTranslation(JsonNode contentNode) {
+        return validate(contentNode, ValidationMode.LENIENT, Locale.ROOT);
+    }
+
+    public static String normalizeTranslationAnswer(String value) {
+        return normalizeAnswer(value, Locale.ROOT);
+    }
+
+    private static String normalizeAnswer(String value, Locale locale) {
+        return value.trim().toLowerCase(locale);
+    }
+
+    private static ValidationResult validate(JsonNode contentNode, ValidationMode mode, Locale locale) {
         ValidationResult baseResult = validate(contentNode);
         if(!baseResult.valid()){
             return baseResult;
@@ -168,13 +184,13 @@ public class FillGapContentValidator {
         for(JsonNode gap : gaps){
             String answer = gap.get("answer").asText().trim();
             gapAnswers.add(answer);
-            gapAnswersNormalized.add(answer.toLowerCase());
+            gapAnswersNormalized.add(normalizeAnswer(answer, locale));
         }
 
         if(gapAnswersNormalized.size() < gapAnswers.size()){
             return ValidationResult.error(
                     "When options are provided, gap answers must be unique (case-insensitive). " +
-                            "Found duplicates: " + findDuplicates(gapAnswers)
+                    "Found duplicates: " + findDuplicates(gapAnswers, locale)
             );
         }
 
@@ -193,7 +209,7 @@ public class FillGapContentValidator {
                 return ValidationResult.error("Options cannot be blank");
             }
 
-            String normalized = option.toLowerCase();
+            String normalized = normalizeAnswer(option, locale);
             if (!optionsNormalized.add(normalized)) {
                 return ValidationResult.error(
                         "Options must be unique (case-insensitive). Duplicate: " + option);
@@ -203,7 +219,7 @@ public class FillGapContentValidator {
         }
 
         for(String gapAnswer : gapAnswers){
-            if (!optionsNormalized.contains(gapAnswer.toLowerCase())) {
+            if (!optionsNormalized.contains(normalizeAnswer(gapAnswer, locale))) {
                 return ValidationResult.error(
                         "Options must include all correct answers for drag-and-drop pool. " +
                                 "Missing: '" + gapAnswer + "'. " +
@@ -247,11 +263,11 @@ public class FillGapContentValidator {
 
     }
 
-    private static String findDuplicates(List<String> answers) {
+    private static String findDuplicates(List<String> answers, Locale locale) {
         Map<String, List<String>> normalized = new HashMap<>();
 
         for (String answer : answers) {
-            String key = answer.toLowerCase();
+            String key = normalizeAnswer(answer, locale);
             normalized.computeIfAbsent(key, k -> new ArrayList<>()).add(answer);
         }
 
