@@ -1,5 +1,24 @@
 # QuizMaker Testing Guide
 
+## Captured practice language (#95)
+
+With JDK 17 and disposable offline MySQL, start with:
+
+```sh
+./mvnw -o test -Dtest=ParticipantAttemptViewMySqlIntegrationTest,ParticipantAttemptViewOpenApiContractTest,AttemptStartMySqlIntegrationTest,TranslationManifestTest
+```
+
+The translated scenarios use real author saves, publication, start, switch and participant
+read. They cover incomplete latest translations, warnings, stable captured versions, exact
+replay, denied switches, outer rollback after real writes, and concurrent switches through
+the lifecycle lock. The read fixture uses three parent attempts per form size and counts
+the SQL statements through the serialized participant response. Full and grouped OpenAPI
+describe the optional language metadata and mixed-language marker on the existing v2 view.
+The public start and switch are still gated, so the local Postman collection has no new
+scenario for these commands.
+
+Finish with the existing four-worker clean-verify gate.
+
 ## Immutable author translations (#94)
 
 On JDK 17 with the disposable MySQL 8.4 test environment and offline provider fakes, start with:

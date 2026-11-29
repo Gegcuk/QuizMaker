@@ -128,6 +128,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.assertj.core.api.Assertions.*;
+import uk.gegc.quizmaker.features.attempt.application.PracticeTranslationService;
+import uk.gegc.quizmaker.features.attempt.application.impl.PracticeTranslationServiceImpl;
+import uk.gegc.quizmaker.features.question.application.QuestionTranslationService;
+import uk.gegc.quizmaker.features.question.application.impl.QuestionTranslationServiceImpl;
+import uk.gegc.quizmaker.features.question.domain.model.translation.QuestionTranslation;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException.Reason.*;
 
@@ -140,7 +145,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         "spring.datasource.hikari.transaction-isolation=${result.test.isolation:TRANSACTION_REPEATABLE_READ}"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@Import({uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
+@Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
+        uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
         JdbcQuestionSourceScopeRepository.class, PublicationContent.class, RetainedImageServiceImpl.class,
         AppPermissionEvaluator.class, QuestionHandlerFactory.class,
         McqSingleHandler.class, McqMultiHandler.class, TrueFalseHandler.class, FillGapHandler.class, OrderingHandler.class,
@@ -172,6 +178,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         ImmediateResultReleaseServiceImpl.class, ResultDisclosureServiceImpl.class, ParticipantResultServiceImpl.class,
         ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class,
         InitialParticipantViewDisclosureReader.class, InitialParticipantViewMediaReader.class,
+        PracticeTranslationServiceImpl.class, QuestionTranslationServiceImpl.class,
         ImmediateResultReleaseMySqlIntegrationTest.Config.class})
 class ImmediateResultReleaseMySqlIntegrationTest {
     static final String SCHEMA = "immediate_release_" + UUID.randomUUID().toString().replace("-", "");
@@ -248,11 +255,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     @Autowired DataSource source;
     @Autowired PlatformTransactionManager manager;
     @Autowired AttemptStartService starts;
+    @Autowired PracticeTranslationService practiceTranslations;
+    @Autowired QuestionTranslationService authorTranslations;
     @Autowired AttemptLifecycleService lifecycle;
     @Autowired SimpleMeterRegistry metrics;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+    static final List<String> TARGET_TABLES = List.of("attempt_practice_language_selection",
+            "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture",
+            "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     SubmissionDataSource observer() { return (SubmissionDataSource) source; }
@@ -279,7 +290,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         observer().reset(); SecurityContextHolder.clearContext();
         tx.executeWithoutResult(s -> {
             TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
-            for (String table : List.of("question_revision_contract_bindings", "quiz_publication_receipts", "quiz_publication_heads",
+            for (String table : List.of("question_translation_versions", "question_translation_streams",
+                    "question_revision_contract_bindings", "quiz_publication_receipts", "quiz_publication_heads",
                     "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
                     "quiz_revisions", "saved_image_bindings", "saved_image_versions", "media_assets", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
                     "categories", "user_roles", "users")) sql.update("DELETE FROM " + table);
@@ -290,6 +302,43 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
 
 
+
+    @Test void translatedReviewUsesReleasedCapturedExplanationWithoutAffectingGrading() {
+        grant(ownerId, "QUESTION_UPDATE");
+        var question = draft(QuestionType.TRUE_FALSE);
+        var revision = publish(0, List.of(question));
+        binding.bind(quizId, revision);
+        var questionRevision = sql.queryForObject("""
+                SELECT BIN_TO_UUID(question_revision_id) FROM quiz_revision_items WHERE quiz_revision_id=UUID_TO_BIN(?)
+                """, (row, index) -> UUID.fromString(row.getString(1)), revision.toString());
+        var manifest = authorTranslations.manifest(question, questionRevision);
+        var fields = manifest.stream().map(field -> new QuestionTranslation.Field(field.key(),
+                field.key().kind() == QuestionTranslation.Kind.EXPLANATION ? "Captured explanation" : "Translated question")).toList();
+        authorTranslations.save(question, questionRevision, "es", new QuestionTranslation.Save(UUID.randomUUID(), 0, fields));
+        var settings = new PracticeTranslationService.Settings(Set.of("es"), false);
+        var command = command(revision, AnswerOrder.AUTHORED, "translation-release");
+        var started = starts.startTranslated(command, new PracticeTranslationService.Selection(settings, "es",
+                practiceTranslations.preview(command, settings).fingerprint()));
+        var active = view(started.attemptId());
+        assertThat(active.items().get(0).questionText()).isEqualTo("Translated question");
+        assertThat(active.result()).isNull();
+
+        var item = delivery.read(started.attemptId()).form().items().get(0);
+        var accepted = responses.accept(new ResponseAcceptanceService.Command(started.attemptId(), item.id(), 1,
+                CommandReceipt.Key.from("translation-release-answer"), item.type(), input(item, true)));
+        var submitted = submissions.submit(new AttemptSubmissionService.Command(started.attemptId(), accepted.stateVersion(), true,
+                CommandReceipt.Key.from("translation-release-submit")));
+        assertThat(results.finalizeSubmission(submitted.submissionId()).score().earned()).isEqualTo(1);
+        var beforeRelease = view(started.attemptId());
+        assertThat(beforeRelease.items()).isNull();
+        assertThat(beforeRelease.language()).isNull();
+
+        releases.release(submitted.submissionId());
+        var review = views.review(started.attemptId(), true, true, true);
+        assertThat(review.result().totalScore().earned()).isEqualTo(1);
+        assertThat(review.result().items().get(0).explanation()).isEqualTo("Captured explanation");
+        assertThat(views.review(started.attemptId(), true, false, true).result().items().get(0).explanation()).isNull();
+    }
 
     record Fixture(UUID attempt,UUID submission,List<ParticipantForm.Item> items) { }
     private Fixture fixture(List<QuestionType> families,int answered,int correct) {

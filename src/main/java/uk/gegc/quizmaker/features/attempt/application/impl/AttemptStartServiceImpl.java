@@ -50,6 +50,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final TransactionTemplate read;
     private final AttemptAllowanceService allowance;
     private final UngradedActivityRepository activities;
+    private final PracticeLanguageCapture practiceLanguages;
     private final AttemptTimingService timing;
     private final AuthenticatedSubjectResolver identity;
     private final QuizPracticeSourceService sources;
@@ -73,25 +74,33 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                    AttemptSubjectService subjects, AttemptLifecycleService lifecycle,
                                    ExecutionTraceService trace, CommandReceiptService receipts, MeterRegistry metrics,
                                    uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository navigation, AttemptAllowanceService allowance, AttemptTimingService timing,
-                                   UngradedActivityRepository activities, PlatformTransactionManager manager) {
+                                   UngradedActivityRepository activities, PlatformTransactionManager manager,
+                                   PracticeLanguageCapture practiceLanguages) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.allowance = allowance; this.timing = timing; this.activities = activities;
+        this.practiceLanguages = practiceLanguages;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
         this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
     }
 
     @Override public Result start(Command command) {
-        return start(command, null);
+        return start(command, null, null);
+    }
+
+    @Override public Result startTranslated(Command command, PracticeTranslationService.Selection language) {
+        AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
+        require(language != null, INVALID_INPUT);
+        return start(command, null, language);
     }
 
     @Override public Result startUngraded(Command command, UngradedConfiguration configuration) {
         AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
         require(configuration != null, INVALID_INPUT);
-        return start(command, configuration);
+        return start(command, configuration, null);
     }
 
-    private Result start(Command command, UngradedConfiguration ungraded) {
+    private Result start(Command command, UngradedConfiguration ungraded, PracticeTranslationService.Selection language) {
         AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
         Timer.Sample timer = null;
         try { timer = Timer.start(metrics); } catch (RuntimeException ignored) { /* best effort */ }
@@ -99,12 +108,18 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         try {
             validate(command);
             if (ungraded != null) validateUngraded(command, ungraded);
+            if (language != null) {
+                PracticeLanguageCapture.validateScope(command, language.settings());
+                require(PracticeLanguageCapture.validCode(language.language()) && language.previewFingerprint() != null
+                        && language.previewFingerprint().matches("[0-9a-f]{64}"), INVALID_INPUT);
+            }
             var subject = read.execute(status -> {
                 try { return identity.resolve(UUID.randomUUID()); }
                 catch (RuntimeException failure) { throw translate(failure); }
             });
             var request = new CommandReceipt.Request(1, subject.userId(), command.quizId(), AttemptCommands.Type.START,
-                    command.content().quizRevisionId(), command.publicationVersion(), command.key(), fingerprint(command, ungraded));
+                    command.content().quizRevisionId(), command.publicationVersion(), command.key(),
+                    fingerprint(command, ungraded, language));
             // Invocation-local state: never retained across a retry, thread or process restart.
             class Invocation {
                 QuizPracticeSourceService.Access access;
@@ -119,7 +134,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             try {
                 result = receipts.execute(request,
                         () -> call.checked(() -> call.access = sources.lockAccess(subject.userId(), command.quizId())),
-                        id -> call.checked(() -> create(command, subject, call.access, id, ungraded)));
+                        id -> call.checked(() -> create(command, subject, call.access, id, ungraded, language)));
             } catch (ReceiptException failure) {
                 // Only the receipt's confirmed callback denial restores the bounded business reason.
                 // Commit uncertainty/deadlock/connection failure must retain the receipt semantics.
@@ -145,7 +160,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
 
     private CommandReceipt.Acknowledgement create(Command command, AttemptSubject subject,
                                                   QuizPracticeSourceService.Access access, UUID commandId,
-                                                  UngradedConfiguration ungraded) {
+                                                  UngradedConfiguration ungraded,
+                                                  PracticeTranslationService.Selection language) {
         require(command.content().quizRevisionId().equals(access.currentRevisionId())
                 && command.publicationVersion() == access.publicationVersion(), STALE_PUBLICATION);
         require(BuiltInPracticePreset.REFERENCE.equals(command.preset()), UNSUPPORTED_PRESET);
@@ -160,6 +176,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var revision = sources.readRevision(access, command.content().quizRevisionId());
         require(revision.schemaVersion() == command.content().revisionSchemaVersion(), UNSUPPORTED_VERSION);
         contracts.resolve(access.ownerId(), revision.id());
+        var languages = language == null ? null : practiceLanguages.verify(revision, access.publicationVersion(), language);
         var overrides = new ArrayList<SourceOverrides>(command.answerOrder() == AnswerOrder.AUTHORED ? List.<SourceOverrides>of()
                 : List.of(new SourceOverrides(OverrideSource.PARTICIPANT, 1,
                 new AllowedChoices(Set.of(AnswerOrder.AUTHORED, AnswerOrder.SHUFFLED_PER_ATTEMPT), Set.of()),
@@ -216,6 +233,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 .mapToObj(n -> new FixedForm.Item(UUID.randomUUID(), ordered.itemIds().get(n), n)).toList());
         forms.materializeSelected(access.ownerId(), new FixedFormMaterializer.Command(form, selected, ordered, policy.answerOrdering()));
         subjects.bindOrReplay(subject.userId(), subject);
+        if (languages != null) practiceLanguages.save(subject.attemptId(), languages, language);
         var initial = ungraded == null ? lifecycle.initialize(subject.attemptId())
                 : lifecycle.initializeUngraded(subject.attemptId());
         var decision = AttemptCommands.evaluate(new AttemptCommands.Command(1, AttemptCommands.Type.START),
@@ -274,7 +292,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 || configuration.startFacts().privacyNoticePresented(), UNSUPPORTED_CAPABILITY);
     }
 
-    private static void validate(Command c) {
+    static void validate(Command c) {
         require(c != null, INVALID_INPUT);
         require(c.version() == 1, UNSUPPORTED_VERSION);
         require(c.quizId() != null && c.content() != null && c.publicationVersion() > 0 && c.key() != null
@@ -285,7 +303,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 && c.navigation().mode() == NavigationMode.FREE, UNSUPPORTED_CAPABILITY);
     }
 
-    private static CommandReceipt.Fingerprint fingerprint(Command c, UngradedConfiguration ungraded) {
+    private static CommandReceipt.Fingerprint fingerprint(Command c, UngradedConfiguration ungraded,
+            PracticeTranslationService.Selection language) {
         var json = JsonNodeFactory.instance.objectNode();
         json.put("version", c.version()).put("quiz", c.quizId().toString())
                 .put("revision", c.content().quizRevisionId().toString()).put("publicationVersion", c.publicationVersion())
@@ -326,10 +345,18 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             var required = activity.putArray("requiredSourceItems");
             ungraded.requiredSourceItems().stream().map(UUID::toString).sorted().forEach(required::add);
         }
+        if (language != null) {
+            var settings = language.settings();
+            var translation = json.putObject("translation").put("language", language.language())
+                    .put("preview", language.previewFingerprint()).put("allowMixed", settings.allowMixed())
+                    .put("allowSwitch", settings.allowSwitch());
+            var languages = translation.putArray("languages");
+            settings.languages().stream().sorted().forEach(languages::add);
+        }
         return CanonicalCommandInput.fingerprint(1, json);
     }
 
-    private static AttemptStartException translate(RuntimeException failure) {
+    static AttemptStartException translate(RuntimeException failure) {
         AttemptTransactionException.preserve(failure);
         if (failure instanceof AttemptStartException start) return new AttemptStartException(start.reason(), start.nextEligibleAt());
         if (failure instanceof ActivityContractException) return new AttemptStartException(UNSUPPORTED_CAPABILITY);

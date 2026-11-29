@@ -34,7 +34,8 @@ public record ParticipantAttemptView(
         uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView result,
         @Schema(description = "Saved sequential position; absent for FREE. Does not imply an answer or a change to finality.") NavigationPosition navigation,
         @Schema(description = "Absent for UNTIMED; saved overall timing for TIMED. Additive web/iOS field; no client clock authority.") ParticipantAttemptTiming timingDetails,
-        @Schema(description = "Present only for a supported branching attempt. Contains committed delivered form items only.") BranchProgress branchProgress
+        @Schema(description = "Present only for a supported branching attempt. Contains committed delivered form items only.") BranchProgress branchProgress,
+        @Schema(description = "Captured language selection for an authorized translated practice view. Absent for original-only attempts or when content is withheld.") PracticeLanguage language
 ) {
     public enum Representation { POLICY_DRIVEN }
     public enum Timing { UNTIMED, TIMED }
@@ -47,7 +48,7 @@ public record ParticipantAttemptView(
             ContentVisibility contentVisibility, List<Item> items, List<AttemptCommands.Type> allowedActions,
             uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView result, NavigationPosition navigation) {
         this(representation, schemaVersion, attemptId, quizId, quizRevisionId, formId, stateVersion, policyVersion, execution,
-                answerCollection, startedAt, submittedAt, timing, contentVisibility, items, allowedActions, result, navigation, null, null);
+                answerCollection, startedAt, submittedAt, timing, contentVisibility, items, allowedActions, result, navigation, null, null, null);
     }
     public ParticipantAttemptView(Representation representation, int schemaVersion, UUID attemptId, UUID quizId,
             UUID quizRevisionId, UUID formId, long stateVersion, int policyVersion, AttemptLifecycle.Execution execution,
@@ -75,6 +76,20 @@ public record ParticipantAttemptView(
         public BranchProgress { deliveredFormItemIds = List.copyOf(deliveredFormItemIds); }
     }
 
+    @Schema(name = "PracticeAttemptLanguage", description = "Language selection captured for this practice attempt. Language versions are independent of lifecycle versions.")
+    public record PracticeLanguage(
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, pattern = "[a-z]{2}", example = "es") String selected,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "1") long languageVersion,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Whether the current caller has permission to switch among captured languages.") boolean switchingAllowed,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) List<PracticeLanguageOption> options) {
+        public PracticeLanguage { options = List.copyOf(options); }
+    }
+
+    @Schema(name = "PracticeAttemptLanguageOption")
+    public record PracticeLanguageOption(
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, pattern = "[a-z]{2}", example = "es") String language,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Some questions use their original language under the captured author policy.") boolean mixed) { }
+
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @Schema(name = "ParticipantAttemptItem", description = "Original saved form-item identity and zero-based position. No source question/option keys.")
     public record Item(@Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID id,
@@ -84,7 +99,11 @@ public record ParticipantAttemptView(
                        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, oneOf = {AttemptFormResponse.Choices.class,
                                AttemptFormResponse.TrueFalse.class, AttemptFormResponse.FillGap.class, AttemptFormResponse.Ordering.class, AttemptFormResponse.Open.class, AttemptFormResponse.Matching.class, AttemptFormResponse.Compliance.class})
                        AttemptFormResponse.Content content,
-                       @Schema(description = "Absent for a text-only question.") Image image) {
+                       @Schema(description = "Absent for a text-only question.") Image image,
+                       @Schema(description = "True only for a question shown in its original language in a captured mixed-language attempt.") Boolean originalLanguageFallback) {
+        public Item(UUID id, int position, QuestionType type, String questionText, AttemptFormResponse.Content content, Image image) {
+            this(id, position, type, questionText, content, image, null);
+        }
         @Override public String toString() { return "ParticipantAttemptItem[type=" + type + "]"; }
     }
     @JsonInclude(JsonInclude.Include.NON_NULL)

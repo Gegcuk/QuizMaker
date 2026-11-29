@@ -1,5 +1,41 @@
 # Policy-Driven Quiz Execution Architecture
 
+## Captured practice language (#95)
+
+The trusted caller supplies the author's allowed ISO 639-1 languages and mixed-language
+and switching rules for an authenticated, flat, untimed `ALL` practice start. Preview
+uses the current immutable publication and the latest saved author version for each
+question and language. A newer incomplete version makes that question unavailable in
+the requested language for new attempts. The internal completeness result identifies
+the exact missing version and manifest keys. The participant warning uses counts only.
+Switching defaults on for practice. Text-graded `OPEN` and `FILL_GAP` questions stay
+entirely in the original language when mixed practice is permitted. A mixed choice
+contains both translated and original questions. An original-only form has its existing
+start path. HOTSPOT still requires the participant delivery capability for that family.
+
+The caller presents the mixed-language warning before forwarding the preview fingerprint
+to `startTranslated`. The fingerprint covers version metadata and settings. A fresh start
+rechecks them before writing and rejects a changed preview. V141 captures the permitted
+languages and each exact revision/version pair with the form and the existing start
+receipt in one READ COMMITTED transaction. An explicit original-language binding is
+distinct from missing evidence. Exact start replay returns the committed result under
+current access. Legacy and original-only attempts have no language capture.
+
+The internal switch command rechecks participant access, command permission and disclosure
+under the existing attempt lifecycle lock. It appends the language selection and its
+command UUID together. The command's expected language version is independent of the
+execution version. An exact retry returns its original acknowledgement. The canonical
+participant view applies the captured text only to already visible items and released
+explanations. Form and option IDs, order, grading, and current media and release rules
+still come from the original attempt. Reads load the exact captured material for the
+visible items in one batch. Missing or inconsistent evidence fails closed.
+
+Public practice start/routing remains owned by #609. The formal #668 and section #711
+integrations must prove their respective real allowance, delivery and locking contracts
+before exposing translated variants. Text-graded translation requires a separate
+answer evaluation contract. The V141 schema is additive and supports a forward fix
+after translated attempts exist.
+
 ## Author-managed question translations (#94)
 
 The author API in the `questions` OpenAPI group stores translation versions against one

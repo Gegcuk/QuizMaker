@@ -14,7 +14,6 @@ import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
-import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
 
 import static uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader.ContentVisibility.*;
@@ -33,16 +32,19 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
     private final java.time.Clock clock;
     private final boolean responsesEnabled;
     private final boolean submissionEnabled;
+    private final PracticeLanguageProjection languages;
 
     public ParticipantAttemptViewServiceImpl(AuthenticatedSubjectResolver identity, AttemptViewRouteRepository routes,
             AttemptReadFactsService facts, ParticipantViewDisclosureReader disclosure,
             ParticipantViewMediaReader media, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock,
             @Value("${quizmaker.attempts.response-acceptance-enabled:false}") boolean responsesEnabled,
-            @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled) {
+            @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
+            PracticeLanguageProjection languages) {
         this.identity = identity; this.routes = routes; this.facts = facts;
         this.disclosure = disclosure; this.media = media; this.metrics = metrics; this.clock = clock;
         this.responsesEnabled = responsesEnabled;
         this.submissionEnabled = submissionEnabled;
+        this.languages = languages;
         transaction = AttemptTransactions.readCommitted(manager); transaction.setReadOnly(true);
     }
 
@@ -109,11 +111,13 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             branch = new ParticipantAttemptView.BranchProgress(progress.formVersion(), delivered, current,
                     progress.terminalReady(), canWrite && progress.canAdvance());
         }
+        var localized = languages.apply(saved, items, disclosed.result());
         return new ParticipantAttemptView(ParticipantAttemptView.Representation.POLICY_DRIVEN, 1, attemptId,
                 granted.quizId(), granted.quizRevisionId(), granted.formId(), granted.stateVersion(), saved.policy().schemaVersion(),
                 lifecycle.state().execution(), lifecycle.state().answers(), lifecycle.startedAt(), lifecycle.submittedAt(),
                 saved.timing() == null ? ParticipantAttemptView.Timing.UNTIMED : ParticipantAttemptView.Timing.TIMED,
-                visibility, items, actions, disclosed.result(), NavigationPosition.from(saved.navigation().cursor()), timingDetails, branch);
+                visibility, localized.items(), actions, localized.result(), NavigationPosition.from(saved.navigation().cursor()),
+                timingDetails, branch, localized.language());
     }
 
     @Override public ParticipantAttemptView review(UUID attemptId, boolean includeUserAnswers,
@@ -129,6 +133,6 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         return new ParticipantAttemptView(view.representation(), view.schemaVersion(), view.attemptId(), view.quizId(), view.quizRevisionId(),
                 view.formId(), view.stateVersion(), view.policyVersion(), view.execution(), view.answerCollection(), view.startedAt(),
                 view.submittedAt(), view.timing(), view.contentVisibility(), includeQuestionContext ? view.items() : null,
-                view.allowedActions(), filtered, view.navigation(), view.timingDetails(), view.branchProgress());
+                view.allowedActions(), filtered, view.navigation(), view.timingDetails(), view.branchProgress(), view.language());
     }
 }
