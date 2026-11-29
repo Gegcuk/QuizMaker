@@ -80,14 +80,13 @@ public final class AccommodationOverlayResolverImpl implements AccommodationOver
         require(close == null || start.isBefore(close), CLOSED_WINDOW);
 
         var code = applicable.stream().map(Grant::code).max(Comparator.comparingInt(Code::percentage)).orElse(null);
-        if (baseTiming.mode() == TimingMode.NONE) {
-            require(code == null, UNSUPPORTED_TIMING);
-            return new Result(baseTiming, Optional.empty());
-        }
         var baseDuration = baseTiming.duration();
         require(code == null || baseDuration != null, UNSUPPORTED_TIMING);
+        if (baseDuration == null && close == null) {
+            return new Result(baseTiming, Optional.empty());
+        }
         var duration = code == null ? baseDuration : adjustedDuration(baseDuration, code);
-        var timing = new TimingPolicy(baseTiming.mode(), duration, close);
+        var timing = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, duration, close);
         try {
             var deadlines = AttemptTiming.calculateDeadlines(timing, start);
             if (code == null) return new Result(timing, Optional.empty());

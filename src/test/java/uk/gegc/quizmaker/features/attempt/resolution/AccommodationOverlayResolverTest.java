@@ -2,10 +2,16 @@ package uk.gegc.quizmaker.features.attempt.resolution;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import uk.gegc.quizmaker.features.attempt.application.AccommodationOverlayResolver;
 import uk.gegc.quizmaker.features.attempt.application.impl.AccommodationOverlayResolverImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPolicyResolverImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPresetServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.AttemptTimingServiceImpl;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay.*;
@@ -13,7 +19,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationO
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshot;
 import uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptTimingRepository;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -23,6 +31,9 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay.Code.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlayException.Reason.*;
 
@@ -119,6 +130,39 @@ class AccommodationOverlayResolverTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void capturesAssignmentCloseForAQuizWithoutAPersonalTimer(boolean expiredGrant) {
+        var close = START.plus(Duration.ofMinutes(25));
+        var base = basePolicy(null, null);
+        var expired = new Grant(1, id(10), 1, SCOPE, EXTRA_TIME_50, START.minusSeconds(1), START);
+        var grants = expiredGrant ? List.of(expired) : List.<Grant>of();
+        var result = resolver.resolve(new Request(1, SCOPE, base, START, close, grants));
+        var repository = mock(AttemptTimingRepository.class);
+        captureTiming(result.timing(), repository);
+
+        var inserted = ArgumentCaptor.forClass(AttemptTiming.class);
+        verify(repository).insert(inserted.capture());
+        var captured = inserted.getValue();
+        assertThat(captured.policy()).isEqualTo(new TimingPolicy(TimingMode.TOTAL_ATTEMPT, null, close));
+        assertThat(captured.durationDeadline()).isNull();
+        assertThat(captured.effectiveDeadline()).isEqualTo(close);
+        assertThat(captured.decide(close.minusNanos(1_000))).isEqualTo(AttemptTiming.Decision.OPEN);
+        assertThat(captured.decide(close)).isEqualTo(AttemptTiming.Decision.EXPIRED);
+        assertThat(result.applied()).isEmpty();
+    }
+
+    @Test
+    void keepsAnUntimedQuizWithoutAnAssignmentCloseFreeOfTimingFacts() {
+        var result = resolver.resolve(request(basePolicy(null, null), null));
+        var repository = mock(AttemptTimingRepository.class);
+        captureTiming(result.timing(), repository);
+
+        assertThat(result.timing()).isEqualTo(new TimingPolicy(TimingMode.NONE));
+        assertThat(result.applied()).isEmpty();
+        verifyNoInteractions(repository);
+    }
+
     @Test
     void validatesUnrepresentableTimedStartsEvenWithoutAnApplicableGrant() {
         var expired = new Grant(1, id(10), 1, SCOPE, EXTRA_TIME_50, START.minusSeconds(1), START);
@@ -195,7 +239,9 @@ class AccommodationOverlayResolverTest {
         assertThat(resolver.resolve(request(base, null, expired, future, active)).applied().orElseThrow().code())
                 .isEqualTo(EXTRA_TIME_25);
         rejects(request(untimed, null, active), UNSUPPORTED_TIMING);
+        rejects(request(untimed, START.plusSeconds(60), active), UNSUPPORTED_TIMING);
         rejects(request(deadlineOnly, null, active), UNSUPPORTED_TIMING);
+        rejects(request(untimed, START), CLOSED_WINDOW);
     }
 
     @Test
@@ -240,17 +286,30 @@ class AccommodationOverlayResolverTest {
     }
 
     private PolicyResolution basePolicy(Duration duration, Instant close) {
+        var timing = duration == null && close == null
+                ? new TimingPolicy(TimingMode.NONE) : new TimingPolicy(TimingMode.TOTAL_ATTEMPT, duration, close);
+        return policyWithTiming(timing);
+    }
+
+    private PolicyResolution policyWithTiming(TimingPolicy timing) {
         var content = new ContentPolicy(SCOPE.quizRevisionId(), 1, FormMode.PRECOMPUTED,
                 SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
         List<SourceOverrides> overrides = List.of();
-        if (duration != null || close != null) {
-            var timing = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, duration, close);
+        if (timing.mode() != TimingMode.NONE) {
             var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(),
                     Set.of(timing));
             overrides = List.of(new SourceOverrides(OverrideSource.AUTHOR, 1, allowed, List.of(new TimingChoice(timing))));
         }
         return baseResolver.resolve(new PolicyResolutionRequest(1, 1, "SHA-256", BuiltInPracticePreset.REFERENCE,
                 content, overrides));
+    }
+
+    private void captureTiming(TimingPolicy timing, AttemptTimingRepository repository) {
+        var started = LifecycleState.initial(id(20), START).advance(new AttemptLifecycle.State(
+                AttemptLifecycle.VERSION, AttemptLifecycle.Execution.IN_PROGRESS,
+                AttemptLifecycle.AnswerCollection.NOT_STARTED), START);
+        var snapshot = new PolicySnapshot(id(21), policyWithTiming(timing));
+        new AttemptTimingServiceImpl(repository, metrics).capture(snapshot, started);
     }
 
     private static Grant grant(int id, Code code) {

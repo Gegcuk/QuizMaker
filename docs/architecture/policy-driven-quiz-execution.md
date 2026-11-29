@@ -5641,8 +5641,10 @@ Accessibility also requires:
 participant, scope, assignment version and quiz revision. The caller supplies the proposed
 start using the server clock and supplies only currently authorized grant facts. The resolver
 validates the binding and the grant's effective window. Conflicting versions of one grant
-fail closed. Without an applicable grant the base duration is preserved. For timed policies,
-the earlier absolute deadline and the same timing validation still apply.
+fail closed. Without an applicable grant the base duration is preserved. The earlier absolute
+deadline applies even when the base policy has no personal timer. The resolver supplies a
+deadline-only timing policy in that case so the timing service can capture the assignment
+close. A policy with neither a duration nor an absolute deadline remains untimed.
 
 For a timed policy with a nominal duration, the resolver applies the largest active percentage
 and rounds the product up to a whole second. All grants with that percentage remain in the
