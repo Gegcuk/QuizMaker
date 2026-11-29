@@ -553,6 +553,40 @@ Local evidence:
 `/private/tmp/quizmaker-94-reviewfix-postman-20261129/run-evidence.json` and
 `/private/tmp/quizmaker-94-reviewfix-verify-20261129/verify/result.json`.
 
+### Original option identity recheck — 29 November 2026
+
+`Q94 31 Reject an answer moved to a distractor option` submits a complete
+FILL_GAP bank with the same labels as the source and the Paris/Rome labels
+swapped across their immutable option IDs. The API returns `422`. The same
+command ID then saves version two with the translated answer `PARÍS` and its
+original option labeled ` París `. The HTTP/MySQL regression also covers
+independent saves under the `tr-TR` and `en` JVM locales.
+
+The two independent desktop runs at 17:02:41 and 17:02:56 UTC each completed
+**41 requests and 96 assertions: 95 passed, one failed, zero skipped and zero
+script errors**. D-001 was the sole failure. D-004's named problem schema checks
+passed. Both runs deleted their disposable quiz and gap question, preserved the
+prepared source and logged out both authors. Read-only counts confirmed four
+retained publications, eight retained translation versions and zero active
+run sessions.
+
+Verified local image
+`sha256:76590e535c4b99c321ff18055ef5c74cfbf409cad6565960e9d79a7eb6eb9faa`,
+revision label `4fbe34775f53f731c149ebcba01099a73eb3bdd2-dirty`.
+The host and container JAR SHA-256 is
+`3567bb3def34cb1ae53b8bd24d5e36f4a2ba7982c313494f3f7bdfed3f63a022`.
+The source fingerprint `08f674e04eb4cb8394e9ef95b9fed4842f3f2bc1029e7588799319df2254406a`
+and class fingerprint `af77abbebb5bd97e752e4779240e52dee6d83d34e8c43f7477920e0c313e2c4b`
+match the full backend gate. The host and container local configuration checksum
+matches the original run above. All 138 focused tests passed. The initial full
+run hit a five-second timeout in a concurrent contract-read test. A rerun on the
+same code passed all 11,158 tests with four workers, exclusive suites and merged
+coverage thresholds, with zero failures, errors or skips.
+
+Local evidence:
+`/private/tmp/quizmaker-94-binding-postman-20261129/run-evidence.json` and
+`/private/tmp/quizmaker-94-binding-verify-retry-20261129/verify/result.json`.
+
 ## Prepared users and questions for future scenarios
 
 With the local environment running:

@@ -11,10 +11,11 @@ On JDK 17 with the disposable MySQL 8.4 test environment and offline provider fa
 The manifest tests cover all supported question types, stable option IDs, gap markers, and
 missing versus invalid material. The publication materializer produces real retained media
 references and stable item IDs for image-only choices with absent and empty captions across
-all five supported choice families. The FILL_GAP HTTP regression publishes a numbered gap
-with a bank, permits a partial translation and a leading-zero spelling change, and rejects
-a complete bank that omits its correct answer. The failed write creates no version or
-receipt, and correcting it with the same command succeeds. The grouped and full specs check
+all five supported choice families. The FILL_GAP HTTP regression publishes two numbered gaps
+with a bank, permits a partial translation and reordered numeric markers, and rejects a complete
+bank with a missing answer or an answer moved to a distractor's UUID. A rejected write creates
+no version or receipt. Correcting it with the same command succeeds independently under
+`tr-TR` and `en`. A retained ambiguous bank still allows partial drafts. The grouped and full specs check
 the translation-specific problem schema on 400 alongside other expected errors.
 The HTTP tests publish ordinary source questions and exercise
 the real JWT, owner permission and JDBC paths. Check incomplete and complete versions,

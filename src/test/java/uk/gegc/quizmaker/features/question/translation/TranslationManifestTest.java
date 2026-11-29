@@ -122,6 +122,26 @@ class TranslationManifestTest {
                 .isInstanceOf(TranslationException.class).hasMessage("INVALID_CONTENT");
     }
 
+    @Test
+    void sourceOptionAmbiguityBlocksCompletionAndAllowsPartialDrafts() {
+        var options = new ArrayList<QuestionRevision.Option>();
+        for (int i = 0; i < 7; i++) options.add(new QuestionRevision.Option(UUID.randomUUID(), "options/" + i, i));
+        // Legacy authoring in tr-TR can admit "I" and "i" as distinct bank labels.
+        var source = new QuestionRevision(UUID.randomUUID(), UUID.randomUUID(), 1, QuestionType.FILL_GAP, Difficulty.EASY,
+                "Complete the prompt", """
+                {"text":"Select {1}","gaps":[{"id":1,"answer":"I"}],"options":["I","i","two","three","four","five","six"]}
+                """, null, null, null, null, Instant.EPOCH, options);
+        var manifest = TranslationManifest.from(source);
+        var translated = manifest.fields().stream().map(field -> new Field(field.key(), switch (field.sourceText()) {
+            case "I" -> "uno";
+            case "i" -> "otro";
+            default -> field.sourceText();
+        })).toList();
+        assertThat(manifest.validate(translated.subList(0, translated.size() - 1)).status()).isEqualTo(Status.INCOMPLETE);
+        assertThatThrownBy(() -> manifest.validate(translated))
+                .isInstanceOf(TranslationException.class).hasMessage("INVALID_CONTENT");
+    }
+
     private static void assertKinds(QuestionType type, String content, List<String> keys, Kind... kinds) {
         var options = new ArrayList<QuestionRevision.Option>();
         for (String key : keys) options.add(new QuestionRevision.Option(UUID.randomUUID(), key, options.size()));

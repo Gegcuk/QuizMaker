@@ -15,11 +15,13 @@ their identities and multiplicities. The original content, identities, answer ke
 rules and media references remain authoritative. Only the author contract can read manifest
 material. An image-only item retains its immutable ID and media reference and contributes
 no textual field to the manifest. A submitted field must have a valid manifest key and
-bounded text. FILL_GAP markers match by numeric ID and multiplicity. A complete FILL_GAP
-translation also passes the same authored answer and option-bank validation as the source.
-Omission produces `INCOMPLETE` with the missing keys and is a valid saved author version.
-`COMPLETE` describes
-the manifest for one question revision, not the eligibility of a whole quiz or attempt.
+bounded text. FILL_GAP markers match by numeric ID and multiplicity. A complete translation
+with a bank preserves each gap answer's original option UUID. The translated answer and that
+option's translated label match after trimming and `Locale.ROOT` case normalization, which
+also applies to bank validation. An ambiguous source answer-to-option match prevents
+completion. Omission produces a valid saved `INCOMPLETE` version with the missing keys.
+`COMPLETE` describes the manifest for one question revision, not the eligibility of a whole
+quiz or attempt.
 
 V140 adds an independent translation stream per source revision and an insert-only version
 record per write. A write owns a READ COMMITTED transaction. A stream lock serializes advances

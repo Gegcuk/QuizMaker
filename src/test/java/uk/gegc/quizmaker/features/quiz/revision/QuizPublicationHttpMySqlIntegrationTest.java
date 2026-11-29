@@ -54,8 +54,10 @@ import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -536,14 +538,17 @@ class QuizPublicationHttpMySqlIntegrationTest {
         }
     }
 
-    @Test
-    void translationFillGapValidatesTheCompleteBankWithoutPreventingIncompleteDrafts() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"tr-TR", "en"})
+    void translationFillGapPreservesCorrectOptionIdentityAndUsesRootNormalization(String localeTag) throws Exception {
         var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
         var draft = draft(owner, 0);
-        var content = json.createObjectNode().put("text", "The capital of France is {01}.");
-        content.putArray("gaps").addObject().put("id", 1).put("answer", "Paris");
+        var content = json.createObjectNode().put("text", "The capitals of France and Peru are {01} and {2}.");
+        var gaps = content.putArray("gaps");
+        gaps.addObject().put("id", 1).put("answer", "Paris");
+        gaps.addObject().put("id", 2).put("answer", "Lima");
         var options = content.putArray("options");
-        List.of("Paris", "Rome", "Munich", "London", "Berlin", "Prague", "Athens").forEach(options::add);
+        List.of("Rome", "Paris", "Munich", "Lima", "London", "Berlin", "Prague", "Athens").forEach(options::add);
         var source = json.createObjectNode().put("type", "FILL_GAP").put("difficulty", "EASY")
                 .put("questionText", "Complete the sentence.");
         source.set("content", content);
@@ -554,33 +559,53 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var manifest = body(request(owner, get(TRANSLATIONS + "/manifest", question, revision), null), 200);
 
         var incomplete = translationCommand(0);
-        var inconsistent = translationCommand(1);
-        for (JsonNode field : manifest.path("requiredFields")) {
+        var missingAnswer = translationCommand(1);
+        var swapped = translationCommand(1);
+        var corrected = translationCommand(1).put("commandId", swapped.path("commandId").asText());
+        var sourceFields = new ArrayList<JsonNode>();
+        manifest.path("requiredFields").forEach(sourceFields::add);
+        Collections.reverse(sourceFields); // The submitted order must not affect the mapping.
+        for (JsonNode field : sourceFields) {
             var key = field.path("key");
             String original = field.path("sourceText").asText();
-            String translated = switch (key.path("kind").asText()) {
-                case "GAP_TEMPLATE" -> "La capital de Francia es {1}.";
-                case "ITEM_TEXT" -> original.equals("Paris") ? "Lyon" : original;
-                default -> original;
-            };
-            addTranslation(inconsistent, key, translated);
-            if (!original.equals("Athens")) addTranslation(incomplete, key, translated);
+            String kind = key.path("kind").asText();
+            String translated = kind.equals("GAP_TEMPLATE") ? "Las capitales de Perú y Francia son {2} y {1}." : original;
+            addTranslation(missingAnswer, key, kind.equals("ITEM_TEXT") && original.equals("Paris") ? "Lyon" : translated);
+            String swappedText = kind.equals("ITEM_TEXT") ? switch (original) {
+                case "Paris" -> "Rome";
+                case "Rome" -> "Paris";
+                default -> translated;
+            } : translated;
+            addTranslation(swapped, key, swappedText);
+            if (!original.equals("Athens")) addTranslation(incomplete, key, swappedText);
+            addTranslation(corrected, key, switch (original) {
+                case "Paris" -> "París";
+                case "Lima" -> kind.equals("GAP_ANSWER") ? "LIMA" : " lima ";
+                default -> translated;
+            });
         }
 
         var versionA = body(saveTranslation(owner, question, revision, "es", incomplete), 200);
         assertThat(versionA.path("status").asText()).isEqualTo("INCOMPLETE");
         assertThat(versionA.path("missingFields")).hasSize(1);
-        translationProblem(saveTranslation(owner, question, revision, "es", inconsistent), 422, "INVALID_CONTENT");
+        translationProblem(saveTranslation(owner, question, revision, "es", missingAnswer), 422, "INVALID_CONTENT");
+        translationProblem(saveTranslation(owner, question, revision, "es", swapped), 422, "INVALID_CONTENT");
         assertThat(translationCount(revision)).isOne();
         assertThat(body(request(owner, get(TRANSLATIONS + "/es", question, revision), null), 200)).isEqualTo(versionA);
 
-        var corrected = inconsistent.deepCopy();
-        for (JsonNode field : corrected.path("fields")) {
-            if (field.path("text").asText().equals("Lyon")) ((ObjectNode) field).put("text", "paris");
+        Locale previous = Locale.getDefault();
+        JsonNode versionB;
+        try {
+            Locale.setDefault(Locale.forLanguageTag(localeTag));
+            versionB = body(saveTranslation(owner, question, revision, "es", corrected), 200);
+        } finally {
+            Locale.setDefault(previous);
         }
-        var versionB = body(saveTranslation(owner, question, revision, "es", corrected), 200);
         assertThat(versionB.path("status").asText()).isEqualTo("COMPLETE");
         assertThat(versionB.path("version").asInt()).isEqualTo(2);
+        assertThat(body(request(owner, get(TRANSLATIONS + "/es/versions/{id}", question, revision,
+                uuid(versionB, "translationVersionId")), null), 200)).isEqualTo(versionB);
+        assertThat(body(saveTranslation(owner, question, revision, "es", corrected), 200)).isEqualTo(versionB);
         assertThat(body(saveTranslation(owner, question, revision, "es", incomplete), 200)).isEqualTo(versionA);
         assertThat(translationCount(revision)).isEqualTo(2);
     }

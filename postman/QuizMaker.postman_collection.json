@@ -20732,7 +20732,7 @@
     },
     {
       "name": "25 Question translations",
-      "description": "Issue #94 author workflow. Uses the questions OpenAPI group, including getQuestionTranslationManifest, saveQuestionTranslationVersion, getQuestionTranslationVersion, getCurrentQuestionTranslation and listQuestionTranslationLanguages. Publishes a disposable FILL_GAP question to check numeric markers, partial drafts and complete option-bank validation. Run on the dedicated local stack with one iteration and the existing unshared author fixtures.",
+      "description": "Issue #94 author workflow. Uses the questions OpenAPI group, including getQuestionTranslationManifest, saveQuestionTranslationVersion, getQuestionTranslationVersion, getCurrentQuestionTranslation and listQuestionTranslationLanguages. Publishes a disposable FILL_GAP question to check numeric markers, partial drafts and complete option-bank validation and original option identity. Run on the dedicated local stack with one iteration and the existing unshared author fixtures.",
       "event": [
         {
           "listen": "prerequest",
@@ -21104,7 +21104,10 @@
               "                pm.expect(answer.sourceText).to.equal('Paris');",
               "                pm.expect(options.map(field => field.sourceText)).to.have.members(parse('GapSource').content.options);",
               "                const paris = options.find(field => field.sourceText === 'Paris');",
+              "                const rome = options.find(field => field.sourceText === 'Rome');",
               "                const athens = options.find(field => field.sourceText === 'Athens');",
+              "                pm.expect(paris.key.itemId).to.match(uuid);",
+              "                pm.expect(rome.key.itemId).to.match(uuid).and.not.equal(paris.key.itemId);",
               "                const translate = field => ({key: field.key, text: field === template ? 'La capital de Francia es {1}.' :",
               "                    field === paris ? 'Lyon' : field.sourceText});",
               "                const bad = {commandId: guid(), expectedVersion: 1, fields: fields.map(translate)};",
@@ -21112,8 +21115,16 @@
               "                set('GapPartial', JSON.stringify({commandId: guid(), expectedVersion: 0,",
               "                    fields: fields.filter(field => field !== athens).map(translate)}));",
               "                set('GapInvalid', JSON.stringify(bad));",
-              "                set('GapComplete', JSON.stringify({...bad, fields: fields.map(field =>",
-              "                    field === paris ? {key: field.key, text: 'Paris'} : translate(field))}));",
+              "                set('GapSwapped', JSON.stringify({...bad, fields: fields.map(field => {",
+              "                    if (field === paris) return {key: field.key, text: 'Rome'};",
+              "                    if (field === rome) return {key: field.key, text: 'Paris'};",
+              "                    return translate(field);",
+              "                })}));",
+              "                set('GapComplete', JSON.stringify({...bad, fields: fields.map(field => {",
+              "                    if (field === answer) return {key: field.key, text: 'PARÍS'};",
+              "                    if (field === paris) return {key: field.key, text: ' París '};",
+              "                    return translate(field);",
+              "                })}));",
               "            });",
               "            break;",
               "        case 29:",
@@ -21126,11 +21137,11 @@
               "                pm.expect(ack.missingFields).to.deep.equal(parse('GapMissing'));",
               "            });",
               "            break;",
-              "        case 30:",
+              "        case 30: case 31:",
               "            problem(422);",
               "            break;",
-              "        case 31:",
-              "            if (status(200) && schema('AckSchema')) check('The same command can save the corrected bank and equivalent numeric marker', () => {",
+              "        case 32:",
+              "            if (status(200) && schema('AckSchema')) check('The same command can save a matching answer and original option after trimming and case normalization', () => {",
               "                const ack = pm.response.json();",
               "                pm.expect(ack.questionRevisionId).to.equal(get('GapRevision'));",
               "                pm.expect(ack.version).to.equal(2);",
@@ -21140,7 +21151,7 @@
               "                set('GapAck', JSON.stringify(ack));",
               "            });",
               "            break;",
-              "        case 32:",
+              "        case 33:",
               "            if (status(200) && schema('AckSchema')) check('The corrected gap version is current', () =>",
               "                pm.expect(pm.response.json()).to.deep.equal(parse('GapAck')));",
               "            break;",
@@ -22115,7 +22126,45 @@
           "response": []
         },
         {
-          "name": "Q94 31 Save the corrected complete gap translation",
+          "name": "Q94 31 Reject an answer moved to a distractor option",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94GapQuestion}}/revisions/{{tr94GapRevision}}/translations/es/versions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94GapSwapped}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 32 Save the corrected complete gap translation",
           "protocolProfileBehavior": {
             "followRedirects": false,
             "disableCookies": true
@@ -22153,7 +22202,7 @@
           "response": []
         },
         {
-          "name": "Q94 32 Read the corrected gap translation",
+          "name": "Q94 33 Read the corrected gap translation",
           "protocolProfileBehavior": {
             "followRedirects": false,
             "disableCookies": true

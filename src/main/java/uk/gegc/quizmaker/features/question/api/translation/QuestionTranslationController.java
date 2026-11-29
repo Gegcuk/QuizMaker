@@ -105,8 +105,9 @@ public class QuestionTranslationController {
                     Use expectedVersion 0 for the first version in a language. Send the complete set of translated fields
                     currently available. Omitted required fields produce INCOMPLETE with missingFields. COMPLETE only
                     establishes question-level authoring completeness. It does not enable participant language selection.
-                    For FILL_GAP, preserve numeric gap IDs and marker counts. A complete translation must also
-                    satisfy the same answer and option-bank rules as the original question.
+                    For FILL_GAP, preserve numeric gap IDs and marker counts. A complete translation with a bank
+                    must preserve each gap's original option ID. The translated answer must match that option's
+                    translated label after trimming and case normalization independent of the server locale.
                     On a lost response retry the same commandId, language, expectedVersion and identical field list in the
                     same order. A command ID is scoped to the source question revision. An exact replay returns the
                     original acknowledgement even after a newer translation is saved. The request limit is 512 KiB.

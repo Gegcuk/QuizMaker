@@ -15,6 +15,7 @@ import uk.gegc.quizmaker.features.question.application.FillGapContentValidator;
 import uk.gegc.quizmaker.features.question.application.HotspotSemantics;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 
+import static uk.gegc.quizmaker.features.question.application.FillGapContentValidator.normalizeTranslationAnswer;
 import static uk.gegc.quizmaker.features.question.domain.model.translation.QuestionTranslation.*;
 import static uk.gegc.quizmaker.features.question.domain.model.translation.QuestionTranslation.Kind.*;
 import static uk.gegc.quizmaker.features.question.domain.model.translation.TranslationException.Reason.*;
@@ -92,32 +93,47 @@ public final class TranslationManifest {
     public Material validate(List<Field> submitted) {
         var required = new HashMap<Key, RequiredField>();
         fields.forEach(field -> required.put(field.key(), field));
-        var seen = new HashSet<Key>();
+        var translated = new HashMap<Key, String>();
         for (var field : submitted) {
             var source = field == null ? null : required.get(field.key());
-            if (source == null || !seen.add(field.key()) || !validText(field.text(), source.maxLength()))
+            if (source == null || !validText(field.text(), source.maxLength())
+                    || translated.putIfAbsent(field.key(), field.text()) != null)
                 throw new TranslationException(INVALID_CONTENT);
             if (source.key().kind() == GAP_TEMPLATE && !sourceGapCounts.equals(gapCounts(field.text(), INVALID_CONTENT)))
                 throw new TranslationException(INVALID_CONTENT);
         }
-        var missing = fields.stream().map(RequiredField::key).filter(key -> !seen.contains(key)).toList();
-        if (missing.isEmpty() && !sourceGapCounts.isEmpty()) validateCompleteFillGap(submitted);
+        var missing = fields.stream().map(RequiredField::key).filter(key -> !translated.containsKey(key)).toList();
+        if (missing.isEmpty() && !sourceGapCounts.isEmpty()) validateCompleteFillGap(translated);
         return new Material(submitted, missing);
     }
 
-    private static void validateCompleteFillGap(List<Field> submitted) {
+    private void validateCompleteFillGap(Map<Key, String> translated) {
         ObjectNode content = JSON.createObjectNode();
         var gaps = content.putArray("gaps");
-        for (Field field : submitted) {
-            switch (field.key().kind()) {
-                case GAP_TEMPLATE -> content.put("text", field.text());
-                case GAP_ANSWER -> gaps.addObject().put("id", field.key().gapId()).put("answer", field.text());
-                case ITEM_TEXT -> content.withArray("options").add(field.text());
+        var sourceBank = new HashMap<String, List<Key>>();
+        for (RequiredField field : fields) {
+            var key = field.key();
+            var value = translated.get(key);
+            switch (key.kind()) {
+                case GAP_TEMPLATE -> content.put("text", value);
+                case GAP_ANSWER -> gaps.addObject().put("id", key.gapId()).put("answer", value);
+                case ITEM_TEXT -> {
+                    content.withArray("options").add(value);
+                    sourceBank.computeIfAbsent(normalizeTranslationAnswer(field.sourceText()), ignored -> new ArrayList<>()).add(key);
+                }
                 default -> { /* Other translated text does not participate in FILL_GAP validation. */ }
             }
         }
-        if (!FillGapContentValidator.validate(content, FillGapContentValidator.ValidationMode.LENIENT).valid())
+        if (!FillGapContentValidator.validateTranslation(content).valid())
             throw new TranslationException(INVALID_CONTENT);
+        if (sourceBank.isEmpty()) return;
+        for (RequiredField field : fields) {
+            if (field.key().kind() != GAP_ANSWER) continue;
+            var candidates = sourceBank.getOrDefault(normalizeTranslationAnswer(field.sourceText()), List.of());
+            if (candidates.size() != 1 || !normalizeTranslationAnswer(translated.get(field.key()))
+                    .equals(normalizeTranslationAnswer(translated.get(candidates.get(0)))))
+                throw new TranslationException(INVALID_CONTENT);
+        }
     }
 
     private static boolean validText(String text, int limit) {
