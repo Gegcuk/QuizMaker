@@ -19,6 +19,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.AutowireCapableBeanFactory;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.MockMvcPrint;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -26,6 +27,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
@@ -44,6 +46,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
+import uk.gegc.quizmaker.features.question.application.impl.QuestionTranslationServiceImpl;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Command;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
@@ -62,6 +65,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
@@ -79,6 +83,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
         "logging.level.uk.gegc.quizmaker.features.result.application.impl.QuizAnalyticsServiceImpl=WARN"})
 class QuizPublicationHttpMySqlIntegrationTest {
     private static final String API = "/api/v1/quizzes";
+    private static final String TRANSLATIONS = "/api/v1/questions/{questionId}/revisions/{questionRevisionId}/translations";
     private static final String PUBLICATIONS = API + "/{quizId}/publications";
     private static final String CATALOG = "publication_http_" + UUID.randomUUID().toString().replace("-", "");
     private static final String PORT = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -94,6 +99,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     @Autowired AuthSessionService auth;
     @Autowired QuizPublicationRepository publications;
     @Autowired PublicationFaults faults;
+    @Autowired AutowireCapableBeanFactory beans;
     private TransactionTemplate tx;
 
     @DynamicPropertySource
@@ -123,6 +129,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         faults.mode = null;
         faults.contenders = null;
         faults.reached = false;
+        faults.translationMode = null;
+        faults.translationContenders = null;
+        faults.translationReached = false;
         faults.gatedThreads.clear();
     }
 
@@ -320,6 +329,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var otherOrder = List.of(draft.questions().get(1), draft.questions().get(0));
         UUID replacement = UUID.randomUUID();
         faults.reached = false;
+        faults.translationMode = null;
+        faults.translationContenders = null;
+        faults.translationReached = false;
         faults.mode = FaultMode.LOSE_ACKNOWLEDGEMENT;
         problem(publish(author, draft.id(), replacement, 1, otherOrder), 503, "UNKNOWN_OUTCOME");
         assertThat(faults.reached).isTrue();
@@ -388,6 +400,206 @@ class QuizPublicationHttpMySqlIntegrationTest {
         }
     }
 
+    @Test
+    void translationCompletesAnImmutableAuthorVersionAndRechecksScopeOnEveryReadAndReplay() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var foreignModerator = persona("QUESTION_UPDATE", "QUESTION_ADMIN", "QUIZ_MODERATE");
+        var draft = draft(owner, 1, QuestionType.MCQ_SINGLE);
+        UUID question = draft.questions().get(0);
+        var publication = publishBody(owner, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        UUID revision = UUID.fromString(publication.path("questionRevisionIds").get(0).asText());
+        var sourceBefore = sql.queryForMap("SELECT question_text, content FROM question_revisions WHERE id=UUID_TO_BIN(?)",
+                revision.toString());
+        var manifest = body(request(owner, get(TRANSLATIONS + "/manifest", question, revision), null), 200);
+        var required = manifest.path("requiredFields");
+        assertThat(required).hasSizeGreaterThan(2);
+        assertThat(required.get(1).path("key").path("kind").asText()).isEqualTo("ITEM_TEXT");
+        assertThat(required.get(1).path("key").path("itemId").asText()).isNotBlank();
+
+        var first = translationCommand(0);
+        addTranslation(first, required.get(0).path("key"), "Pregunta traducida");
+        var versionA = body(saveTranslation(owner, question, revision, "es", first), 200);
+        assertThat(versionA.path("status").asText()).isEqualTo("INCOMPLETE");
+        assertThat(versionA.path("missingFields")).hasSize(required.size() - 1);
+        assertThat(versionA.path("missingFields").get(0)).isEqualTo(required.get(1).path("key"));
+        var second = translationCommand(1);
+        for (JsonNode field : required) {
+            addTranslation(second, field.path("key"), "Traducción " + second.path("fields").size());
+        }
+        var versionB = body(saveTranslation(owner, question, revision, "es", second), 200);
+        assertThat(versionB.path("status").asText()).isEqualTo("COMPLETE");
+        assertThat(versionB.path("version").asInt()).isEqualTo(2);
+        assertThat(versionB.path("missingFields")).isEmpty();
+        var idA = uuid(versionA, "translationVersionId");
+        assertThat(idA).isNotEqualTo(uuid(versionB, "translationVersionId"));
+        var history = TRANSLATIONS + "/es/versions/{version}";
+        assertThat(body(request(owner, get(history, question, revision, idA), null), 200)).isEqualTo(versionA);
+        assertThat(body(request(owner, get(TRANSLATIONS + "/es", question, revision), null), 200)).isEqualTo(versionB);
+        assertThat(body(saveTranslation(owner, question, revision, "es", first), 200)).isEqualTo(versionA);
+        translationProblem(saveTranslation(owner, question, revision, "fr", first), 409, "COMMAND_CONFLICT");
+        translationProblem(saveTranslation(owner, question, revision, "es", translationCommand(1)), 409, "STALE_VERSION");
+        var french = body(saveTranslation(owner, question, revision, "fr", translationCommand(0)), 200);
+        assertThat(french.path("version").asInt()).isOne();
+
+        var reloaded = beans.createBean(QuestionTranslationServiceImpl.class);
+        var username = sql.queryForObject("""
+                SELECT u.username FROM users u JOIN quiz_publications p ON p.published_by=u.user_id
+                WHERE p.revision_id=UUID_TO_BIN(?)
+                """, String.class, publication.path("quizRevisionId").asText());
+        SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken.authenticated(username, null, List.of()));
+        try {
+            assertThat(reloaded.read(question, revision, "es", idA).material().status().name()).isEqualTo("INCOMPLETE");
+            assertThat(reloaded.current(question, revision, "es").id()).isEqualTo(uuid(versionB, "translationVersionId"));
+        } finally {
+            SecurityContextHolder.clearContext();
+            beans.destroyBean(reloaded);
+        }
+
+        var languages = body(request(owner, get(TRANSLATIONS, question, revision), null), 200).path("languages");
+        assertThat(languages).extracting(entry -> entry.path("language").asText()).containsExactly("es", "fr");
+        assertThat(languages.get(0).path("version").asInt()).isEqualTo(2);
+        assertThat(languages.get(0).has("fields")).isFalse();
+        translationProblem(request(foreignModerator, get(history, question, revision, idA), null), 404, "UNAVAILABLE");
+        translationProblem(saveTranslation(foreignModerator, question, revision, "es", first), 404, "UNAVAILABLE");
+        translationProblem(request(owner, get(history, UUID.randomUUID(), revision, idA), null), 404, "UNAVAILABLE");
+        expect(request(null, get(history, question, revision, idA), null), 401);
+
+        sql.update("""
+                DELETE rp FROM role_permissions rp JOIN permissions p ON p.permission_id=rp.permission_id
+                JOIN user_roles ur ON ur.role_id=rp.role_id
+                JOIN quiz_publications qp ON qp.published_by=ur.user_id
+                WHERE qp.revision_id=UUID_TO_BIN(?) AND p.permission_name='QUESTION_UPDATE'
+                """, publication.path("quizRevisionId").asText());
+        translationProblem(request(owner, get(TRANSLATIONS + "/manifest", question, revision), null), 404, "UNAVAILABLE");
+        translationProblem(saveTranslation(owner, question, revision, "es", first), 404, "UNAVAILABLE");
+        assertThat(translationCount(revision)).isEqualTo(3);
+        assertThat(sql.queryForMap("SELECT question_text, content FROM question_revisions WHERE id=UUID_TO_BIN(?)",
+                revision.toString())).isEqualTo(sourceBefore);
+    }
+
+    @Test
+    void translationContractRejectsMalformedWritesAndIsDiscoveredInQuestionsGroup() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var draft = draft(owner, 1);
+        UUID question = draft.questions().get(0);
+        var publication = publishBody(owner, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        UUID revision = UUID.fromString(publication.path("questionRevisionIds").get(0).asText());
+
+        var invalidItem = translationCommand(0);
+        addTranslation(invalidItem, json.createObjectNode().put("kind", "ITEM_TEXT").put("itemId", UUID.randomUUID().toString()),
+                "Cannot attach this option");
+        translationProblem(saveTranslation(owner, question, revision, "es", invalidItem), 422, "INVALID_CONTENT");
+        translationProblem(saveTranslation(owner, question, revision, "ES", translationCommand(0)), 400, "INVALID_INPUT");
+        var malformed = translationCommand(0).toString()
+                .replace("\"expectedVersion\":0", "\"expectedVersion\":0,\"expectedVersion\":1");
+        translationProblem(request(owner, post(TRANSLATIONS + "/es/versions", question, revision)
+                .contentType("application/json").content(malformed), null), 400, "INVALID_INPUT");
+        var numericText = translationCommand(0);
+        numericText.withArray("fields").addObject().put("text", 42).putObject("key").put("kind", "QUESTION_TEXT");
+        translationProblem(saveTranslation(owner, question, revision, "es", numericText), 400, "INVALID_INPUT");
+        assertThat(translationCount(revision)).isZero();
+        assertThat(body(saveTranslation(owner, question, revision, "es", translationCommand(0)), 200)
+                .path("status").asText()).isEqualTo("INCOMPLETE");
+
+        var summary = body(request(null, get("/api/v1/api-summary"), null), 200);
+        assertThat(summary.toString()).contains("/v3/api-docs/questions");
+        for (String docsPath : List.of("/v3/api-docs/questions", "/v3/api-docs")) {
+            var spec = body(request(null, get(docsPath), null), 200);
+            var save = spec.path("paths").path(TRANSLATIONS + "/{language}/versions").path("post");
+            assertThat(save.path("operationId").asText()).isEqualTo("saveQuestionTranslationVersion");
+            assertThat(save.path("security").toString()).contains("bearerAuth");
+            assertThat(save.at("/requestBody/content/application~1json/schema/$ref").asText())
+                    .endsWith("/SaveQuestionTranslationRequest");
+            assertThat(save.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .endsWith("/QuestionTranslationResponse");
+            assertThat(save.at("/responses/409/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/QuestionTranslationProblemDetail");
+            assertThat(spec.at("/components/schemas/QuestionTranslationProblemDetail/properties/instance/format").asText())
+                    .isEqualTo("uri-reference");
+            var readSchemas = Map.of("", "TranslationLanguagesResponse", "/manifest", "TranslationManifestResponse",
+                    "/{language}", "QuestionTranslationResponse", "/{language}/versions/{translationVersionId}",
+                    "QuestionTranslationResponse");
+            readSchemas.forEach((suffix, schema) -> {
+                var operation = spec.path("paths").path(TRANSLATIONS + suffix).path("get");
+                assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                        .endsWith("/" + schema);
+                assertThat(operation.path("security").toString()).contains("bearerAuth");
+            });
+            assertThat(spec.at("/components/schemas/TranslationFieldKey/properties/itemId/type"))
+                    .extracting(JsonNode::asText).containsExactlyInAnyOrder("string", "null");
+            assertThat(spec.at("/components/schemas/TranslationFieldKey/properties/gapId/type"))
+                    .extracting(JsonNode::asText).containsExactlyInAnyOrder("integer", "null");
+        }
+    }
+
+    @Test
+    void translationReachedWriteRollsBackAndLostAcknowledgementReplaysBeforeConcurrentUpdates() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var draft = draft(owner, 1);
+        UUID question = draft.questions().get(0);
+        var publication = publishBody(owner, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        UUID revision = UUID.fromString(publication.path("questionRevisionIds").get(0).asText());
+        var first = translationCommand(0);
+
+        faults.translationMode = FaultMode.ROLLBACK;
+        translationProblem(saveTranslation(owner, question, revision, "es", first), 503, "PERSISTENCE_UNAVAILABLE");
+        assertThat(faults.translationReached).isTrue();
+        assertThat(translationCount(revision)).isZero();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_translation_streams WHERE question_revision_id=UUID_TO_BIN(?)",
+                Integer.class, revision.toString())).isZero();
+        faults.translationReached = false;
+        faults.translationMode = FaultMode.LOSE_ACKNOWLEDGEMENT;
+        translationProblem(saveTranslation(owner, question, revision, "es", first), 503, "PERSISTENCE_UNAVAILABLE");
+        assertThat(faults.translationReached).isTrue();
+        assertThat(translationCount(revision)).isOne();
+        faults.translationMode = null;
+        var saved = body(request(owner, get(TRANSLATIONS + "/es", question, revision), null), 200);
+        assertThat(body(saveTranslation(owner, question, revision, "es", first), 200)).isEqualTo(saved);
+
+        faults.translationContenders = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var a = workers.submit(() -> saveTranslation(owner, question, revision, "es", translationCommand(1)));
+            var b = workers.submit(() -> saveTranslation(owner, question, revision, "es", translationCommand(1)));
+            var outcomes = List.of(a.get(90, TimeUnit.SECONDS), b.get(90, TimeUnit.SECONDS));
+            assertThat(outcomes).extracting(result -> result.getResponse().getStatus()).containsExactlyInAnyOrder(200, 409);
+            var loser = outcomes.stream().filter(result -> result.getResponse().getStatus() == 409).findFirst().orElseThrow();
+            translationProblem(loser, 409, "STALE_VERSION");
+        } finally {
+            workers.shutdownNow();
+        }
+        assertThat(translationCount(revision)).isEqualTo(2);
+        assertThat(body(request(owner, get(TRANSLATIONS + "/es", question, revision), null), 200)
+                .path("version").asInt()).isEqualTo(2);
+    }
+
+    private ObjectNode translationCommand(int version) {
+        var command = json.createObjectNode().put("commandId", UUID.randomUUID().toString()).put("expectedVersion", version);
+        command.putArray("fields");
+        return command;
+    }
+
+    private void addTranslation(ObjectNode command, JsonNode key, String text) {
+        command.withArray("fields").addObject().put("text", text).set("key", key);
+    }
+
+    private MvcResult saveTranslation(Persona author, UUID question, UUID revision, String language, JsonNode command) throws Exception {
+        return request(author, post(TRANSLATIONS + "/{language}/versions", question, revision, language), command);
+    }
+
+    private void translationProblem(MvcResult result, int status, String code) throws Exception {
+        var failure = body(result, status);
+        assertThat(result.getResponse().getContentType()).startsWith("application/problem+json");
+        assertThat(failure.path("code").asText()).isEqualTo("QUESTION_TRANSLATION_" + code);
+        assertThat(failure.path("instance").asText()).startsWith("/api/v1/questions/");
+        assertThat(failure.toString()).doesNotContain("Exception", "checkpoint", "SQL");
+    }
+
+    private int translationCount(UUID revision) {
+        return fresh(() -> sql.queryForObject("SELECT COUNT(*) FROM question_translation_versions WHERE question_revision_id=UUID_TO_BIN(?)",
+                Integer.class, revision.toString()));
+    }
+
     private static Wire wire(JdbcTemplate admin, long connection) {
         return admin.queryForObject("""
                 SELECT SUM(e.COUNT_STAR) AS statements, SUM(e.SUM_ROWS_SENT) AS rows_sent,
@@ -402,14 +614,18 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     private Draft draft(Persona author, int size) throws Exception {
+        return draft(author, size, QuestionType.TRUE_FALSE);
+    }
+
+    private Draft draft(Persona author, int size, QuestionType type) throws Exception {
         var quiz = json.createObjectNode().put("title", "Biology " + UUID.randomUUID())
                 .put("visibility", "PRIVATE").put("estimatedTime", 5).put("timerDuration", 5);
         UUID id = uuid(body(request(author, post(API), quiz), 201), "quizId");
         List<UUID> questions = new ArrayList<>();
         for (int i = 0; i < size; i++) {
-            var question = json.createObjectNode().put("type", "TRUE_FALSE").put("difficulty", "EASY")
+            var question = json.createObjectNode().put("type", type.name()).put("difficulty", "EASY")
                     .put("questionText", ("Synthetic question " + i + " ").repeat(39));
-            question.set("content", contract(QuestionContracts.View.AUTHOR));
+            question.set("content", QuestionContracts.example(type, QuestionContracts.View.AUTHOR));
             question.putArray("quizIds").add(id.toString());
             questions.add(uuid(body(request(author, post("/api/v1/questions"), question), 201), "questionId"));
         }
@@ -573,9 +789,41 @@ class QuizPublicationHttpMySqlIntegrationTest {
         volatile FaultMode mode;
         volatile CyclicBarrier contenders;
         volatile boolean reached;
+        volatile FaultMode translationMode;
+        volatile CyclicBarrier translationContenders;
+        volatile boolean translationReached;
         final Set<Long> gatedThreads = ConcurrentHashMap.newKeySet();
 
         PublicationFaults(JdbcTemplate sql) { this.sql = sql; }
+
+        @Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionTranslationRepository.lockStream(..))")
+        Object beforeTranslationLock(ProceedingJoinPoint call) throws Throwable {
+            var barrier = translationContenders;
+            if (barrier != null) barrier.await(60, TimeUnit.SECONDS);
+            return call.proceed();
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionTranslationRepository.insert(..))")
+        Object afterTranslationInsert(ProceedingJoinPoint call) throws Throwable {
+            Object result = call.proceed();
+            if (translationMode == FaultMode.ROLLBACK) {
+                assertThat(sql.queryForObject("""
+                        SELECT COUNT(*) FROM question_translation_versions
+                        WHERE question_revision_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
+                        """, Integer.class, call.getArgs()[0].toString(), call.getArgs()[1].toString())).isOne();
+                translationReached = true;
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached translation write checkpoint");
+            }
+            if (translationMode == FaultMode.LOSE_ACKNOWLEDGEMENT) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCommit() {
+                        translationReached = true;
+                        throw new IllegalStateException("Lost translation commit acknowledgement");
+                    }
+                });
+            }
+            return result;
+        }
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository.draft(..))")
         Object beforeDraftLock(ProceedingJoinPoint call) throws Throwable {

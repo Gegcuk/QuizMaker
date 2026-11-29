@@ -20729,6 +20729,1218 @@
           ]
         }
       ]
+    },
+    {
+      "name": "25 Question translations",
+      "description": "Issue #94 author workflow. Uses the questions OpenAPI group, including getQuestionTranslationManifest, saveQuestionTranslationVersion, getQuestionTranslationVersion, getCurrentQuestionTranslation and listQuestionTranslationLanguages. Run on the dedicated local stack with one iteration and the existing unshared author fixtures.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const step = Number(pm.info.requestName.split(' ')[1]);",
+              "const get = key => pm.variables.get('tr94' + key);",
+              "const set = (key, value) => pm.variables.set('tr94' + key, value);",
+              "const clear = () => Object.keys(pm.variables.toObject()).filter(key => key.startsWith('tr94'))",
+              "    .forEach(key => pm.variables.unset(key));",
+              "const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;",
+              "if (step === 1) {",
+              "    clear();",
+              "    try {",
+              "        const data = JSON.parse(pm.environment.get('accessFixtureData'));",
+              "        const fixture = Array.isArray(data) && data.length === 1 ? data[0] : data;",
+              "        if (fixture.authorUsername !== 'qmfx_author_a' || fixture.authorBUsername !== 'qmfx_author_b' ||",
+              "            !uuid.test(fixture.authorUserId) || !uuid.test(fixture.authorBUserId) ||",
+              "            !uuid.test(fixture.targetQuizId) || fixture.authorUserId === fixture.authorBUserId ||",
+              "            typeof fixture.authorPassword !== 'string' || !fixture.authorPassword ||",
+              "            typeof fixture.authorBPassword !== 'string' || !fixture.authorBPassword)",
+              "            throw new Error('Fixture is missing or invalid.');",
+              "        set('OwnerA', fixture.authorUserId);",
+              "        set('OwnerB', fixture.authorBUserId);",
+              "        set('ForeignQuiz', fixture.targetQuizId);",
+              "        set('LoginA', JSON.stringify({username: fixture.authorUsername, password: fixture.authorPassword}));",
+              "        set('LoginB', JSON.stringify({username: fixture.authorBUsername, password: fixture.authorBPassword}));",
+              "        const title = 'Q94 translation ' + pm.variables.replaceIn('{{$guid}}');",
+              "        set('Title', title);",
+              "        set('TitleQuery', encodeURIComponent(title));",
+              "    } catch (error) {",
+              "        pm.test('The existing unshared author fixtures are available', () => {",
+              "            throw new Error('Set the local accessFixtureData Value for both prepared authors.');",
+              "        });",
+              "        clear();",
+              "        pm.execution.setNextRequest(null);",
+              "        pm.execution.skipRequest();",
+              "    }",
+              "}",
+              "const ownQuiz = get('TokenA') && get('Created') === true && uuid.test(get('Quiz')) &&",
+              "    get('Quiz') !== get('Source') && get('Quiz') !== get('ForeignQuiz');",
+              "if (step === 90) pm.variables.unset('tr94DeleteAllowed');",
+              "if (((step === 90 || step === 91 || step === 92) && !ownQuiz) ||",
+              "    (step === 91 && get('DeleteAllowed') !== true) ||",
+              "    (step === 92 && get('Deleted') !== true) ||",
+              "    (step === 93 && (!get('TokenA') || !get('SourceBefore'))) ||",
+              "    (step === 98 && !get('TokenB'))) pm.execution.skipRequest();",
+              "if (step === 99 && !get('TokenA')) {",
+              "    clear();",
+              "    pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const step = Number(pm.info.requestName.split(' ')[1]);",
+              "const get = key => pm.variables.get('tr94' + key);",
+              "const set = (key, value) => pm.variables.set('tr94' + key, value);",
+              "const parse = key => JSON.parse(get(key));",
+              "const clear = () => Object.keys(pm.variables.toObject()).filter(key => key.startsWith('tr94'))",
+              "    .forEach(key => pm.variables.unset(key));",
+              "const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;",
+              "const guid = () => pm.variables.replaceIn('{{$guid}}');",
+              "const api = '/api/v1/questions/{questionId}/revisions/{questionRevisionId}/translations';",
+              "const success = (operation, media = 'application/json') => operation.responses['200'].content[media].schema.$ref;",
+              "function check(label, verify) {",
+              "    let passed = true;",
+              "    pm.test(label, () => {",
+              "        try { verify(); }",
+              "        catch (error) { passed = false; throw new Error('The documented check failed.'); }",
+              "    });",
+              "    if (!passed && step < 90) pm.execution.setNextRequest('Q94 90 Inspect run quiz before cleanup');",
+              "    return passed;",
+              "}",
+              "function status(expected) {",
+              "    return check('HTTP ' + expected + ' matches OpenAPI', () => pm.response.to.have.status(expected));",
+              "}",
+              "function schema(key) {",
+              "    return check('Body validates against the named live schema', () =>",
+              "        pm.response.to.have.jsonSchema(parse(key), {formats: {",
+              "            int32: {type: 'number', validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647},",
+              "            int64: {type: 'number', validate: value => Number.isSafeInteger(value)}",
+              "        }}));",
+              "}",
+              "function resolved(definition, spec) {",
+              "    if (Array.isArray(definition)) return definition.map(value => resolved(value, spec));",
+              "    if (definition && typeof definition === 'object') {",
+              "        if (definition.$ref) return resolved(spec.components.schemas[definition.$ref.split('/').pop()], spec);",
+              "        return Object.fromEntries(Object.entries(definition).map(([key, val]) => [key, resolved(val, spec)]));",
+              "    }",
+              "    return definition;",
+              "}",
+              "function sourceBody(page) {",
+              "    const question = page.content.find(q => q.type === 'MCQ_SINGLE' && q.questionText === 'Which component executes Java bytecode?');",
+              "    return question && {...question, quizIds: [...question.quizIds].sort(), tagIds: [...question.tagIds].sort()};",
+              "}",
+              "function problem(expected) {",
+              "    if (!status(expected)) return;",
+              "    schema('Problem');",
+              "    check('Problem response identifies the status and a valid instance reference', () => {",
+              "        const body = pm.response.json();",
+              "        pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/);",
+              "        pm.expect(body.status).to.equal(expected);",
+              "        pm.expect(body.instance).to.match(/^\\/api\\/v1\\/questions\\//);",
+              "    });",
+              "}",
+              "try {",
+              "    switch (step) {",
+              "        case 1:",
+              "            if (status(200)) check('Required API groups are discoverable', () => {",
+              "                const discovered = pm.response.json().groups.map(group => group.specUrl);",
+              "                for (const group of ['quizzes', 'questions', 'auth'])",
+              "                    pm.expect(discovered).to.include('/v3/api-docs/' + group);",
+              "            });",
+              "            break;",
+              "        case 2:",
+              "            if (status(200)) check('All translation operations have named responses and owner authentication', () => {",
+              "                const spec = pm.response.json();",
+              "                const operations = [",
+              "                    ['', 'listQuestionTranslationLanguages', 'TranslationLanguagesResponse'],",
+              "                    ['/manifest', 'getQuestionTranslationManifest', 'TranslationManifestResponse'],",
+              "                    ['/{language}', 'getCurrentQuestionTranslation', 'QuestionTranslationResponse'],",
+              "                    ['/{language}/versions/{translationVersionId}', 'getQuestionTranslationVersion', 'QuestionTranslationResponse']",
+              "                ];",
+              "                for (const [path, id, schemaName] of operations) {",
+              "                    const operation = spec.paths[api + path].get;",
+              "                    pm.expect(operation.operationId).to.equal(id);",
+              "                    pm.expect(success(operation)).to.equal('#/components/schemas/' + schemaName);",
+              "                    pm.expect(operation.security.some(requirement => 'bearerAuth' in requirement)).to.be.true;",
+              "                }",
+              "                const save = spec.paths[api + '/{language}/versions'].post;",
+              "                pm.expect(save.operationId).to.equal('saveQuestionTranslationVersion');",
+              "                pm.expect(save.requestBody.content['application/json'].schema.$ref).to.match(/\\/SaveQuestionTranslationRequest$/);",
+              "                pm.expect(success(save)).to.match(/\\/QuestionTranslationResponse$/);",
+              "                for (const code of ['404', '409', '422']) pm.expect(save.responses[code]",
+              "                    .content['application/problem+json'].schema.$ref).to.match(/\\/QuestionTranslationProblemDetail$/);",
+              "                pm.expect(spec.components.schemas.TranslationFieldKey.properties.itemId.type).to.include('null');",
+              "                pm.expect(spec.components.schemas.TranslationFieldKey.properties.gapId.type).to.include('null');",
+              "                pm.expect(spec.components.schemas.QuestionTranslationProblemDetail.properties.instance.format).to.equal('uri-reference');",
+              "                for (const [key, model] of Object.entries({AckSchema: 'QuestionTranslationResponse',",
+              "                    ManifestSchema: 'TranslationManifestResponse', LanguagesSchema: 'TranslationLanguagesResponse',",
+              "                    Problem: 'QuestionTranslationProblemDetail'}))",
+              "                    set(key, JSON.stringify(resolved(spec.components.schemas[model], spec)));",
+              "            });",
+              "            break;",
+              "        case 3:",
+              "            if (status(200)) check('Quiz setup, publication and guarded cleanup are documented', () => {",
+              "                const paths = pm.response.json().paths;",
+              "                set('CreateStatuses', JSON.stringify(Object.keys(paths['/api/v1/quizzes'].post.responses).filter(code => /^2/.test(code))));",
+              "                pm.expect(paths['/api/v1/quizzes/{quizId}/questions/{questionId}'].post.responses).to.have.property('204');",
+              "                pm.expect(success(paths['/api/v1/quizzes/{quizId}/publications'].post)).to.match(/\\/QuizRevisionPublicationResponse$/);",
+              "                pm.expect(paths['/api/v1/quizzes/{quizId}'].delete.responses).to.have.property('204');",
+              "            });",
+              "            break;",
+              "        case 4:",
+              "            if (status(200)) check('Login and explicit logout are documented', () => {",
+              "                const paths = pm.response.json().paths;",
+              "                pm.expect(paths['/api/v1/auth/login'].post.responses).to.have.property('200');",
+              "                pm.expect(paths['/api/v1/auth/logout'].post.responses).to.have.property('204');",
+              "            });",
+              "            break;",
+              "        case 5: case 7: {",
+              "            const actor = step === 5 ? 'A' : 'B';",
+              "            pm.variables.unset('tr94Login' + actor);",
+              "            if (status(200)) {",
+              "                const token = pm.response.json().accessToken;",
+              "                if (check('Local access credential is available', () => pm.expect(typeof token === 'string' && token.length > 0).to.be.true))",
+              "                    set('Token' + actor, token);",
+              "            }",
+              "            break;",
+              "        }",
+              "        case 6: case 8: {",
+              "            const actor = step === 6 ? 'A' : 'B';",
+              "            if (status(200)) check('The active fixture identity has the expected author role', () => {",
+              "                const user = pm.response.json();",
+              "                pm.expect(user.id).to.equal(get('Owner' + actor));",
+              "                pm.expect(user.isActive).to.be.true;",
+              "                pm.expect(user.roles).to.include('ROLE_QUIZ_CREATOR');",
+              "            });",
+              "            break;",
+              "        }",
+              "        case 9:",
+              "            if (status(200)) check('The prepared quiz belongs to the source author', () => {",
+              "                const page = pm.response.json();",
+              "                pm.expect(page.content).to.have.lengthOf(1);",
+              "                const quiz = page.content[0];",
+              "                pm.expect(quiz.title).to.equal('Local fixtures v1 - Java basics');",
+              "                pm.expect(quiz.creatorId).to.equal(get('OwnerA'));",
+              "                pm.expect(quiz.visibility).to.equal('PRIVATE');",
+              "                pm.expect(quiz.id).to.match(uuid);",
+              "                set('Source', quiz.id);",
+              "            });",
+              "            break;",
+              "        case 10:",
+              "            if (status(200)) check('The expected prepared question is available', () => {",
+              "                const question = sourceBody(pm.response.json());",
+              "                pm.expect(question.id).to.match(uuid);",
+              "                pm.expect(question.quizIds).to.include(get('Source'));",
+              "                pm.expect(question.contentAvailability).to.equal('AVAILABLE');",
+              "                set('Question', question.id);",
+              "                set('SourceBefore', JSON.stringify(question));",
+              "                set('Publish', JSON.stringify({commandId: guid(), expectedPublicationVersion: 0, questionOrder: [question.id]}));",
+              "            });",
+              "            break;",
+              "        case 11:",
+              "            // D-001 remains visible; a successful setup still permits this issue's checks and cleanup.",
+              "            pm.test('Draft creation HTTP status matches live OpenAPI', () =>",
+              "                pm.expect(parse('CreateStatuses')).to.include(String(pm.response.code)));",
+              "            check('Draft setup created one new resource', () => {",
+              "                pm.expect(pm.response.code).to.be.within(200, 299);",
+              "                const ids = Object.values(pm.response.json());",
+              "                pm.expect(ids).to.have.lengthOf(1);",
+              "                pm.expect(ids[0]).to.match(uuid);",
+              "                pm.expect(ids[0]).not.to.equal(get('Source'));",
+              "                pm.expect(ids[0]).not.to.equal(get('ForeignQuiz'));",
+              "                set('Quiz', ids[0]);",
+              "                set('Created', true);",
+              "            });",
+              "            break;",
+              "        case 12:",
+              "            status(204);",
+              "            break;",
+              "        case 13:",
+              "            if (status(200)) check('Publication identifies the exact single-question revision', () => {",
+              "                const ack = pm.response.json();",
+              "                pm.expect(ack.quizId).to.equal(get('Quiz'));",
+              "                pm.expect(ack.publicationVersion).to.equal(1);",
+              "                pm.expect(ack.questionRevisionIds).to.have.lengthOf(1);",
+              "                pm.expect(ack.questionRevisionIds[0]).to.match(uuid);",
+              "                set('Revision', ack.questionRevisionIds[0]);",
+              "            });",
+              "            break;",
+              "        case 14:",
+              "            if (status(200) && schema('ManifestSchema')) check('The manifest binds authored text to immutable field keys', () => {",
+              "                const manifest = pm.response.json();",
+              "                pm.expect(manifest.questionId).to.equal(get('Question'));",
+              "                pm.expect(manifest.questionRevisionId).to.equal(get('Revision'));",
+              "                const fields = manifest.requiredFields;",
+              "                const question = fields.find(field => field.key.kind === 'QUESTION_TEXT');",
+              "                const options = fields.filter(field => field.key.kind === 'ITEM_TEXT');",
+              "                pm.expect(question.sourceText).to.equal('Which component executes Java bytecode?');",
+              "                pm.expect(options.map(option => option.sourceText).sort()).to.deep.equal(['Git', 'JVM', 'Maven', 'javac']);",
+              "                pm.expect(new Set(options.map(option => option.key.itemId)).size).to.equal(4);",
+              "                options.forEach(option => pm.expect(option.key.itemId).to.match(uuid));",
+              "                const a = {commandId: guid(), expectedVersion: 0,",
+              "                    fields: [{key: question.key, text: '¿Qué componente ejecuta el bytecode de Java?'}]};",
+              "                const all = fields.map(field => ({key: field.key, text: field.key.kind === 'QUESTION_TEXT' ?",
+              "                    a.fields[0].text : field.key.kind === 'EXPLANATION' ? 'La opción correcta es a.' : field.sourceText}));",
+              "                const b = {commandId: guid(), expectedVersion: 1, fields: all};",
+              "                set('ExpectedMissing', JSON.stringify(fields.filter(field => field !== question).map(field => field.key)));",
+              "                set('CommandA', JSON.stringify(a));",
+              "                set('CommandB', JSON.stringify(b));",
+              "                set('Stale', JSON.stringify({...b, commandId: guid()}));",
+              "                set('Invalid', JSON.stringify({commandId: guid(), expectedVersion: 2,",
+              "                    fields: [{key: {kind: 'ITEM_TEXT', itemId: guid()}, text: 'Un elemento ajeno'}]}));",
+              "            });",
+              "            break;",
+              "        case 15:",
+              "            if (status(200) && schema('AckSchema')) check('Version one retains the translation and identifies the missing fields', () => {",
+              "                const ack = pm.response.json();",
+              "                pm.expect(ack.questionRevisionId).to.equal(get('Revision'));",
+              "                pm.expect(ack.language).to.equal('es');",
+              "                pm.expect(ack.version).to.equal(1);",
+              "                pm.expect(ack.status).to.equal('INCOMPLETE');",
+              "                pm.expect(ack.translationVersionId).to.match(uuid);",
+              "                pm.expect(ack.fields).to.deep.equal(parse('CommandA').fields);",
+              "                pm.expect(ack.missingFields).to.deep.equal(parse('ExpectedMissing'));",
+              "                set('VersionA', ack.translationVersionId);",
+              "                set('AckA', JSON.stringify(ack));",
+              "            });",
+              "            break;",
+              "        case 16: case 17:",
+              "            problem(404);",
+              "            break;",
+              "        case 18:",
+              "            if (status(200) && schema('AckSchema')) check('Version two is complete and has its own identity', () => {",
+              "                const ack = pm.response.json();",
+              "                pm.expect(ack.questionRevisionId).to.equal(get('Revision'));",
+              "                pm.expect(ack.language).to.equal('es');",
+              "                pm.expect(ack.version).to.equal(2);",
+              "                pm.expect(ack.status).to.equal('COMPLETE');",
+              "                pm.expect(ack.fields).to.deep.equal(parse('CommandB').fields);",
+              "                pm.expect(ack.missingFields).to.deep.equal([]);",
+              "                pm.expect(ack.translationVersionId).to.match(uuid);",
+              "                pm.expect(ack.translationVersionId).not.to.equal(get('VersionA'));",
+              "                set('AckB', JSON.stringify(ack));",
+              "            });",
+              "            break;",
+              "        case 19: case 20:",
+              "            if (status(200) && schema('AckSchema')) check('The exact original acknowledgement is preserved', () =>",
+              "                pm.expect(pm.response.json()).to.deep.equal(parse('AckA')));",
+              "            break;",
+              "        case 21:",
+              "            problem(409);",
+              "            break;",
+              "        case 22:",
+              "            problem(422);",
+              "            break;",
+              "        case 23:",
+              "            if (status(200) && schema('AckSchema')) check('Denied writes preserve the latest complete version', () =>",
+              "                pm.expect(pm.response.json()).to.deep.equal(parse('AckB')));",
+              "            break;",
+              "        case 24:",
+              "            if (status(200) && schema('LanguagesSchema')) check('Language metadata identifies the latest saved version', () => {",
+              "                const list = pm.response.json();",
+              "                pm.expect(list.questionRevisionId).to.equal(get('Revision'));",
+              "                pm.expect(list.languages).to.deep.equal([{language: 'es', translationVersionId: parse('AckB').translationVersionId,",
+              "                    version: 2, status: 'COMPLETE'}]);",
+              "            });",
+              "            break;",
+              "        case 90:",
+              "            if (status(200)) check('Only this unique private draft owned by the source author may be deleted', () => {",
+              "                const quiz = pm.response.json();",
+              "                pm.expect(quiz.id).to.equal(get('Quiz'));",
+              "                pm.expect(quiz.creatorId).to.equal(get('OwnerA'));",
+              "                pm.expect(quiz.title).to.equal(get('Title'));",
+              "                pm.expect(quiz.visibility).to.equal('PRIVATE');",
+              "                set('DeleteAllowed', true);",
+              "            });",
+              "            break;",
+              "        case 91:",
+              "            if (status(204)) set('Deleted', true);",
+              "            break;",
+              "        case 92:",
+              "            if (status(200)) check('The deleted draft is absent from the owned search', () =>",
+              "                pm.expect(pm.response.json().content.some(quiz => quiz.id === get('Quiz'))).to.be.false);",
+              "            break;",
+              "        case 93:",
+              "            if (status(200)) check('Original prepared question content and associations are preserved', () =>",
+              "                pm.expect(sourceBody(pm.response.json())).to.deep.equal(parse('SourceBefore')));",
+              "            break;",
+              "        case 98: case 99:",
+              "            status(204);",
+              "            pm.variables.unset(step === 98 ? 'tr94TokenB' : 'tr94TokenA');",
+              "            break;",
+              "    }",
+              "} catch (error) {",
+              "    check('The response can be checked safely', () => { throw new Error('Unexpected response shape.'); });",
+              "} finally {",
+              "    if (step === 99) clear();",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Q94 01 Discover local API",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 02 Read questions OpenAPI",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/questions"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 03 Read quizzes OpenAPI",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 04 Read authentication OpenAPI",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/auth"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 05 Login source author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94LoginA}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 06 Confirm source author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 07 Login foreign author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94LoginB}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 08 Confirm foreign author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenB}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 09 Find the prepared Java quiz",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes?scope=me&search=Local%20fixtures%20v1%20-%20Java%20basics&page=0&size=2"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 10 Read the prepared source question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions?quizId={{tr94Source}}&pageNumber=0&size=10"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 11 Create disposable private draft",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"title\": \"{{tr94Title}}\", \"description\": \"Local author translation contract check\", \"visibility\": \"PRIVATE\", \"difficulty\": \"EASY\", \"estimatedTime\": 10, \"timerEnabled\": false, \"timerDuration\": 10, \"tagIds\": []}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 12 Link the prepared source question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{tr94Quiz}}/questions/{{tr94Question}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 13 Publish the source revision",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{tr94Quiz}}/publications",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94Publish}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 14 Read the translation manifest",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/manifest"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 15 Save an incomplete Spanish version",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94CommandA}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 16 Foreign author cannot read the saved version",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenB}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions/{{tr94VersionA}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 17 Foreign author cannot replay the write",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenB}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94CommandA}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 18 Save the completed Spanish version",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94CommandB}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 19 Read the original immutable version",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions/{{tr94VersionA}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 20 Retry the original command exactly",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94CommandA}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 21 Reject a stale translation write",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94Stale}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 22 Reject a field from outside this source",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es/versions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{tr94Invalid}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 23 Read the current complete version",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations/es"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 24 List the latest version by language",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{tr94Question}}/revisions/{{tr94Revision}}/translations"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 90 Inspect run quiz before cleanup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{tr94Quiz}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 91 Delete only the current run quiz",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{tr94Quiz}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 92 Confirm the run draft is gone",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes?scope=me&search={{tr94TitleQuery}}&page=0&size=2"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 93 Verify the original source is unchanged",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions?quizId={{tr94Source}}&pageNumber=0&size=10"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 98 Logout foreign author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenB}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Q94 99 Logout source author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tr94TokenA}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

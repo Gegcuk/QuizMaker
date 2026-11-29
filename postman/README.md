@@ -74,6 +74,7 @@ computer's localhost.
 | `22 Publication ownership` | Independent child scenarios for quiz ownership and question-source authority during publication |
 | `23 Custom Learning` | Issue #840: custom progression, mixed FSRS sessions, replay, timezone confirmation and practice |
 | `24 Nested Learning` | Issue #841: independently runnable private-set structure, shared cycle views, deduplication, paging and ownership |
+| `25 Question translations` | Issue #94: incomplete and complete author versions, exact replay and ownership |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -470,6 +471,52 @@ parent-run continuation after a reported failure.
 
 Production Java/JPA paths are unchanged. These are functional checks of real
 HTTP publication, ownership and replay with prepared sources.
+
+## Repeatable question translations: 25 Question translations
+
+Run the folder in the desktop Runner with the existing local, unshared
+`accessFixtureData` Value for both prepared authors. Use one iteration with no
+data file. Keep response persistence, logs, cookies and variable persistence off.
+Keep **Stop run if an error occurs** off so guarded cleanup can finish.
+
+The scenario reads live discovery and the questions, quizzes and auth specifications.
+It links the prepared Java MCQ_SINGLE question to a disposable private draft and
+publishes it through the ordinary author API. It reads the manifest, saves an
+incomplete Spanish version, then fills in the missing text and saves a complete
+version. A foreign author receives 404 on the exact read and replay. The exact
+read and retry by the owner preserve the initial acknowledgement. A stale
+version and a foreign field are rejected without changing the current version.
+The scenario checks the live, named success and RFC 7807 schemas, including
+nullable field keys and the problem instance URI reference.
+
+The cleanup checks the run UUID, owner, unique title and private visibility
+before deleting the disposable draft. It confirms absence from the owned search,
+compares the original source question and logs out both authors. Immutable
+publication and translation versions remain retained.
+
+On 29 November 2026 at 15:02:35 and 15:03:22 UTC, each of two independent runs
+completed **30 requests and 67 assertions**. Both had **66 passed, one failed,
+zero skipped and zero script errors**. The sole failure was D-001. OpenAPI
+documents 200 for quiz creation and the setup returned 201. The contract
+assertion remains visible. D-004 records the translation contract fixes verified
+by the passing schema checks. Read-only local counts confirmed two deleted
+disposable drafts, two distinct source revisions with four translation versions
+retained, and four logged-out sessions with zero active sessions from these runs.
+
+Verified local image
+`sha256:cd304795854da203d58d238094c961381398de0f0f54d33f390daf27b221fbe0`,
+revision label `06b65f6d494ce4529d7e0e8b4bf768cc8f18a728-dirty`.
+The host and container JAR SHA-256 is
+`131138fe4145f28b52a423bbe1b286c03cc5c8f8a93f1231826d1b5b72b6dd06`.
+The rebuilt class fingerprint matches the full four-worker gate's
+`82fb823d672d6c38e23ca87eada39692ad59cf1e11d36161fdae52be3d963e21`.
+The verified source fingerprint is
+`2d0654f87e1c74190437912c02f738afb23ccbbf9c927bd7242a449baef68ab1`.
+The separate host/container local configuration SHA-256 is
+`b409fe610071371bbbf87aadcb62e9c04cb776e3d7595c4f55d95c72af9da1a7`.
+The backend gate passed 11,150 tests, including exclusive suites and merged
+coverage thresholds, with zero failures, errors or skips. See the
+[discrepancy register #938](https://github.com/Gegcuk/QuizMaker/issues/938).
 
 ## Prepared users and questions for future scenarios
 

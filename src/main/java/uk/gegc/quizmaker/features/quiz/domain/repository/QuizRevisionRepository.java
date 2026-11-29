@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.quiz.domain.repository;
 
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
 import java.util.Collection;
@@ -21,6 +22,10 @@ public interface QuizRevisionRepository {
     record ScenarioPublication(QuizRevision revision, boolean replayed) { }
 
     List<QuizRevision> findByIds(UUID ownerId, Collection<UUID> revisionIds);
+
+    /** Single-question reads for callers that already established current source authority. */
+    boolean containsPublishedQuestion(UUID questionId, UUID questionRevisionId);
+    Optional<QuestionRevision> findPublishedQuestion(UUID questionId, UUID questionRevisionId);
 
     /**
      * Current read of the entire immutable aggregate, joining the caller's transaction.
