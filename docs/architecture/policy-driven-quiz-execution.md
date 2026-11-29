@@ -5635,6 +5635,31 @@ Accessibility also requires:
 
 [Q16/Q17](./decision-register.md#quiz-certificate-batch-approved) choose the maximum valid EXTRA_TIME_25/50/100 increase without addition and round computed duration up to seconds. Resolve before start and retain the grant snapshot. The earliest absolute assignment close still wins: a participant nominally entitled to 45 minutes with only 25 left may start after an explicit shorter-time warning. There is no automatic assignment extension or mutation of an active captured allowance. Bounds/overflow/compatibility evidence remains preparation.
 
+### Overall timing overlay (#564)
+
+`AccommodationOverlayResolver` accepts a resolved policy and trusted facts for the exact
+participant, scope, assignment version and quiz revision. The caller supplies the proposed
+start using the server clock and supplies only currently authorized grant facts. The resolver
+validates the binding and the grant's effective window. Conflicting versions of one grant
+fail closed. Without an applicable grant the base duration is preserved. The earlier absolute
+deadline applies even when the base policy has no personal timer. The resolver supplies a
+deadline-only timing policy in that case so the timing service can capture the assignment
+close. A policy with neither a duration nor an absolute deadline remains untimed.
+
+For a timed policy with a nominal duration, the resolver applies the largest active percentage
+and rounds the product up to a whole second. All grants with that percentage remain in the
+evidence, sorted by grant ID. The nominal duration and the earlier of the absolute deadlines
+remain separate. The preview uses the same deadline calculation as attempt timing and gives
+the exact available time and a shortened-time indicator. At the absolute deadline the window
+is closed. Rounding cannot extend an absolute deadline. Unrepresentable deadlines fail closed.
+
+The versioned SHA-256 evidence binds the base policy hash, scope, applied grant references and
+effective timing settings. Preview time is transient, so a new preview of the same policy
+and grants can show a different remaining time with the same evidence hash. A golden SHA-256
+vector pins the v1 evidence format. Existing policy snapshots retain their own canonical format.
+#563 owns grant authority and revocation. #565 owns capture and replay at the actual start.
+#641 and #712 own participant representation and end-to-end conformance.
+
 ---
 
 ## Adaptive Execution
