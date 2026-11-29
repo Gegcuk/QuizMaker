@@ -22,7 +22,7 @@ public record AttemptTiming(int version, UUID attemptId, UUID policySnapshotId, 
         require(version == VERSION, UNSUPPORTED);
         require(attemptId != null && policySnapshotId != null && policy != null
                 && policy.mode() == TimingMode.TOTAL_ATTEMPT && Duration.ZERO.equals(grace), CORRUPT);
-        require(time(startedAt) && time(effectiveDeadline), CORRUPT);
+        require(isRepresentableTime(startedAt) && isRepresentableTime(effectiveDeadline), CORRUPT);
         Instant expectedDuration = durationEnd(startedAt, policy.duration());
         require(Objects.equals(durationDeadline, expectedDuration)
                 && effectiveDeadline.equals(earlier(expectedDuration, policy.overallDeadline()))
@@ -30,12 +30,22 @@ public record AttemptTiming(int version, UUID attemptId, UUID policySnapshotId, 
     }
 
     public static AttemptTiming capture(UUID attempt, UUID snapshot, TimingPolicy policy, Instant startedAt) {
-        require(policy != null && policy.mode() == TimingMode.TOTAL_ATTEMPT && time(startedAt), INVALID);
+        var deadlines = calculateDeadlines(policy, startedAt);
+        return new AttemptTiming(VERSION, attempt, snapshot, policy, startedAt,
+                deadlines.durationDeadline(), deadlines.effectiveDeadline(), Duration.ZERO);
+    }
+
+    /** Calculate a proposed start's deadlines without creating an attempt timing fact. */
+    public static Deadlines calculateDeadlines(TimingPolicy policy, Instant startedAt) {
+        require(policy != null && policy.mode() == TimingMode.TOTAL_ATTEMPT
+                && isRepresentableTime(startedAt), INVALID);
         Instant durationEnd = durationEnd(startedAt, policy.duration());
         Instant end = earlier(durationEnd, policy.overallDeadline());
         require(end != null && end.isAfter(startedAt), CLOSED);
-        return new AttemptTiming(VERSION, attempt, snapshot, policy, startedAt, durationEnd, end, Duration.ZERO);
+        return new Deadlines(durationEnd, end);
     }
+
+    public record Deadlines(Instant durationDeadline, Instant effectiveDeadline) { }
 
     /** Server receipt time, sampled before waiting for command locks. At the deadline is expired. */
     public Decision decide(Instant serverReceivedAt) {
@@ -48,13 +58,13 @@ public record AttemptTiming(int version, UUID attemptId, UUID policySnapshotId, 
         if (duration == null) return null;
         try {
             Instant result = start.plus(duration);
-            require(time(result), INVALID); return result;
+            require(isRepresentableTime(result), INVALID); return result;
         } catch (DateTimeException | ArithmeticException failure) { throw new AttemptTimingException(INVALID); }
     }
     private static Instant earlier(Instant duration, Instant overall) {
         return duration == null ? overall : overall == null || duration.isBefore(overall) ? duration : overall;
     }
-    private static boolean time(Instant value) {
+    public static boolean isRepresentableTime(Instant value) {
         return value != null && !value.isBefore(MIN) && !value.isAfter(MAX) && value.getNano() % 1_000 == 0;
     }
     @Override public String toString() { return "AttemptTiming[version=" + version + "]"; }
