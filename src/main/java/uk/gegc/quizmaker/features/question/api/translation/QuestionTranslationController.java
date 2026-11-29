@@ -54,7 +54,8 @@ public class QuestionTranslationController {
 
     @GetMapping("/manifest")
     @Operation(operationId = "getQuestionTranslationManifest", summary = "Read the source material required for translation",
-            description = OWNER + "Each field is tied to the exact published question revision. The manifest can contain private authored answer text, hints and explanations.")
+            description = OWNER + "Each field is tied to the exact published question revision. Image-only items have no ITEM_TEXT field. "
+                    + "The manifest can contain private authored answer text, hints and explanations.")
     @ApiResponse(responseCode = "200", description = "Versioned source material required for translation",
             content = @Content(schema = @Schema(implementation = TranslationManifestResponse.class)))
     public ResponseEntity<TranslationManifestResponse> manifest(@PathVariable UUID questionId,
@@ -104,6 +105,8 @@ public class QuestionTranslationController {
                     Use expectedVersion 0 for the first version in a language. Send the complete set of translated fields
                     currently available. Omitted required fields produce INCOMPLETE with missingFields. COMPLETE only
                     establishes question-level authoring completeness. It does not enable participant language selection.
+                    For FILL_GAP, preserve numeric gap IDs and marker counts. A complete translation must also
+                    satisfy the same answer and option-bank rules as the original question.
                     On a lost response retry the same commandId, language, expectedVersion and identical field list in the
                     same order. A command ID is scoped to the source question revision. An exact replay returns the
                     original acknowledgement even after a newer translation is saved. The request limit is 512 KiB.
@@ -123,7 +126,7 @@ public class QuestionTranslationController {
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = QuestionTranslationController.QuestionTranslationProblemDetail.class)))
     @ApiResponse(responseCode = "415", description = "The command requires an application/json request",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = QuestionTranslationController.QuestionTranslationProblemDetail.class)))
-    @ApiResponse(responseCode = "422", description = "Unknown or duplicate field, invalid text or invalid gap markers",
+    @ApiResponse(responseCode = "422", description = "Unknown or duplicate field, invalid text, invalid gap markers, or inconsistent complete FILL_GAP content",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = QuestionTranslationController.QuestionTranslationProblemDetail.class)))
     public ResponseEntity<QuestionTranslationResponse> save(@PathVariable UUID questionId,
             @PathVariable UUID questionRevisionId,

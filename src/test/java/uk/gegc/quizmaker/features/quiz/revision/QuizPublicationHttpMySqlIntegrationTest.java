@@ -512,8 +512,12 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     .endsWith("/SaveQuestionTranslationRequest");
             assertThat(save.at("/responses/200/content/application~1json/schema/$ref").asText())
                     .endsWith("/QuestionTranslationResponse");
-            assertThat(save.at("/responses/409/content/application~1problem+json/schema/$ref").asText())
-                    .endsWith("/QuestionTranslationProblemDetail");
+            for (String status : List.of("400", "404", "409", "422")) {
+                assertThat(save.at("/responses/" + status + "/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/QuestionTranslationProblemDetail");
+            }
+            assertThat(spec.at("/components/schemas/QuestionTranslationProblemDetail/properties/code/type").asText())
+                    .isEqualTo("string");
             assertThat(spec.at("/components/schemas/QuestionTranslationProblemDetail/properties/instance/format").asText())
                     .isEqualTo("uri-reference");
             var readSchemas = Map.of("", "TranslationLanguagesResponse", "/manifest", "TranslationManifestResponse",
@@ -530,6 +534,55 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(spec.at("/components/schemas/TranslationFieldKey/properties/gapId/type"))
                     .extracting(JsonNode::asText).containsExactlyInAnyOrder("integer", "null");
         }
+    }
+
+    @Test
+    void translationFillGapValidatesTheCompleteBankWithoutPreventingIncompleteDrafts() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var draft = draft(owner, 0);
+        var content = json.createObjectNode().put("text", "The capital of France is {01}.");
+        content.putArray("gaps").addObject().put("id", 1).put("answer", "Paris");
+        var options = content.putArray("options");
+        List.of("Paris", "Rome", "Munich", "London", "Berlin", "Prague", "Athens").forEach(options::add);
+        var source = json.createObjectNode().put("type", "FILL_GAP").put("difficulty", "EASY")
+                .put("questionText", "Complete the sentence.");
+        source.set("content", content);
+        source.putArray("quizIds").add(draft.id().toString());
+        UUID question = uuid(body(request(owner, post("/api/v1/questions"), source), 201), "questionId");
+        var publication = publishBody(owner, draft.id(), UUID.randomUUID(), 0, List.of(question));
+        UUID revision = UUID.fromString(publication.path("questionRevisionIds").get(0).asText());
+        var manifest = body(request(owner, get(TRANSLATIONS + "/manifest", question, revision), null), 200);
+
+        var incomplete = translationCommand(0);
+        var inconsistent = translationCommand(1);
+        for (JsonNode field : manifest.path("requiredFields")) {
+            var key = field.path("key");
+            String original = field.path("sourceText").asText();
+            String translated = switch (key.path("kind").asText()) {
+                case "GAP_TEMPLATE" -> "La capital de Francia es {1}.";
+                case "ITEM_TEXT" -> original.equals("Paris") ? "Lyon" : original;
+                default -> original;
+            };
+            addTranslation(inconsistent, key, translated);
+            if (!original.equals("Athens")) addTranslation(incomplete, key, translated);
+        }
+
+        var versionA = body(saveTranslation(owner, question, revision, "es", incomplete), 200);
+        assertThat(versionA.path("status").asText()).isEqualTo("INCOMPLETE");
+        assertThat(versionA.path("missingFields")).hasSize(1);
+        translationProblem(saveTranslation(owner, question, revision, "es", inconsistent), 422, "INVALID_CONTENT");
+        assertThat(translationCount(revision)).isOne();
+        assertThat(body(request(owner, get(TRANSLATIONS + "/es", question, revision), null), 200)).isEqualTo(versionA);
+
+        var corrected = inconsistent.deepCopy();
+        for (JsonNode field : corrected.path("fields")) {
+            if (field.path("text").asText().equals("Lyon")) ((ObjectNode) field).put("text", "paris");
+        }
+        var versionB = body(saveTranslation(owner, question, revision, "es", corrected), 200);
+        assertThat(versionB.path("status").asText()).isEqualTo("COMPLETE");
+        assertThat(versionB.path("version").asInt()).isEqualTo(2);
+        assertThat(body(saveTranslation(owner, question, revision, "es", incomplete), 200)).isEqualTo(versionA);
+        assertThat(translationCount(revision)).isEqualTo(2);
     }
 
     @Test

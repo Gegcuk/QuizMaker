@@ -68,7 +68,8 @@ public final class QuestionContractsOpenApiCustomizer implements GlobalOpenApiCu
             if (!(path.startsWith("/api/v1/questions") || path.startsWith("/api/v1/attempts")
                     || path.contains("/shared/"))) return;
             item.readOperationsMap().forEach((method, operation) -> {
-                if (operation.getResponses() == null) return;
+                // Translation requests have their own RFC 7807 contract, independent of v1 family envelopes.
+                if (operation.getResponses() == null || "saveQuestionTranslationVersion".equals(operation.getOperationId())) return;
                 if (method != io.swagger.v3.oas.models.PathItem.HttpMethod.GET) {
                     operation.getResponses().addApiResponse("400", problem("Invalid question data or unsupported contract version"));
                     if (path.endsWith("/answers") || path.endsWith("/answers/batch") || path.endsWith("/complete")) {

@@ -13,8 +13,12 @@ region text by immutable ID, and type-specific text such as an OPEN model answer
 template and gap answers. A translation can reorder gap markers in its text while preserving
 their identities and multiplicities. The original content, identities, answer keys, grading
 rules and media references remain authoritative. Only the author contract can read manifest
-material. A submitted field must have a valid manifest key and bounded text. Omission produces
-`INCOMPLETE` with the missing keys and is a valid saved author version. `COMPLETE` describes
+material. An image-only item retains its immutable ID and media reference and contributes
+no textual field to the manifest. A submitted field must have a valid manifest key and
+bounded text. FILL_GAP markers match by numeric ID and multiplicity. A complete FILL_GAP
+translation also passes the same authored answer and option-bank validation as the source.
+Omission produces `INCOMPLETE` with the missing keys and is a valid saved author version.
+`COMPLETE` describes
 the manifest for one question revision, not the eligibility of a whole quiz or attempt.
 
 V140 adds an independent translation stream per source revision and an insert-only version

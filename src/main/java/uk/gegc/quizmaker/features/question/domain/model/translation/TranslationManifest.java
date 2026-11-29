@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.question.domain.model.translation;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -10,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import uk.gegc.quizmaker.features.question.application.FillGapContentValidator;
 import uk.gegc.quizmaker.features.question.application.HotspotSemantics;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 
@@ -19,12 +21,14 @@ import static uk.gegc.quizmaker.features.question.domain.model.translation.Trans
 
 public final class TranslationManifest {
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final Pattern GAP = Pattern.compile("\\{[0-9]+}");
+    private static final Pattern GAP = Pattern.compile("\\{([0-9]+)}");
     private final List<RequiredField> fields;
+    private final Map<Integer, Integer> sourceGapCounts;
 
-    private TranslationManifest(List<RequiredField> fields) {
+    private TranslationManifest(List<RequiredField> fields, Map<Integer, Integer> sourceGapCounts) {
         if (fields.size() > MAX_FIELDS) throw new TranslationException(CORRUPT);
         this.fields = List.copyOf(fields);
+        this.sourceGapCounts = Map.copyOf(sourceGapCounts);
     }
 
     public List<RequiredField> fields() { return fields; }
@@ -36,6 +40,7 @@ public final class TranslationManifest {
 
         var fields = new ArrayList<RequiredField>();
         var options = new HashMap<String, UUID>();
+        Map<Integer, Integer> sourceGapCounts = Map.of();
         source.options().forEach(option -> options.put(option.sourceKey(), option.id()));
         add(fields, QUESTION_TEXT, null, null, source.questionText(), 1000);
         optional(fields, HINT, null, source.hint(), 500);
@@ -59,7 +64,10 @@ public final class TranslationManifest {
                 }
             }
             case FILL_GAP -> {
-                add(fields, GAP_TEMPLATE, null, null, text(content.path("text")), MAX_FIELD_LENGTH);
+                var template = text(content.path("text"));
+                add(fields, GAP_TEMPLATE, null, null, template, MAX_FIELD_LENGTH);
+                sourceGapCounts = gapCounts(template, CORRUPT);
+                if (sourceGapCounts.isEmpty()) throw new TranslationException(CORRUPT);
                 for (JsonNode gap : array(content.path("gaps"))) {
                     var gapId = gap.path("id");
                     if (!gapId.isIntegralNumber() || !gapId.canConvertToInt()) throw new TranslationException(CORRUPT);
@@ -78,7 +86,7 @@ public final class TranslationManifest {
         }
         if (!options.isEmpty() || new HashSet<>(fields.stream().map(RequiredField::key).toList()).size() != fields.size())
             throw new TranslationException(CORRUPT);
-        return new TranslationManifest(fields);
+        return new TranslationManifest(fields, sourceGapCounts);
     }
 
     public Material validate(List<Field> submitted) {
@@ -89,10 +97,27 @@ public final class TranslationManifest {
             var source = field == null ? null : required.get(field.key());
             if (source == null || !seen.add(field.key()) || !validText(field.text(), source.maxLength()))
                 throw new TranslationException(INVALID_CONTENT);
-            if (source.key().kind() == GAP_TEMPLATE && !gaps(source.sourceText()).equals(gaps(field.text())))
+            if (source.key().kind() == GAP_TEMPLATE && !sourceGapCounts.equals(gapCounts(field.text(), INVALID_CONTENT)))
                 throw new TranslationException(INVALID_CONTENT);
         }
-        return new Material(submitted, fields.stream().map(RequiredField::key).filter(key -> !seen.contains(key)).toList());
+        var missing = fields.stream().map(RequiredField::key).filter(key -> !seen.contains(key)).toList();
+        if (missing.isEmpty() && !sourceGapCounts.isEmpty()) validateCompleteFillGap(submitted);
+        return new Material(submitted, missing);
+    }
+
+    private static void validateCompleteFillGap(List<Field> submitted) {
+        ObjectNode content = JSON.createObjectNode();
+        var gaps = content.putArray("gaps");
+        for (Field field : submitted) {
+            switch (field.key().kind()) {
+                case GAP_TEMPLATE -> content.put("text", field.text());
+                case GAP_ANSWER -> gaps.addObject().put("id", field.key().gapId()).put("answer", field.text());
+                case ITEM_TEXT -> content.withArray("options").add(field.text());
+                default -> { /* Other translated text does not participate in FILL_GAP validation. */ }
+            }
+        }
+        if (!FillGapContentValidator.validate(content, FillGapContentValidator.ValidationMode.LENIENT).valid())
+            throw new TranslationException(INVALID_CONTENT);
     }
 
     private static boolean validText(String text, int limit) {
@@ -101,9 +126,13 @@ public final class TranslationManifest {
                         || Character.isISOControl(cp) && cp != '\n' && cp != '\r' && cp != '\t');
     }
 
-    private static Map<String, Integer> gaps(String text) {
-        var counts = new HashMap<String, Integer>();
-        GAP.matcher(text).results().forEach(match -> counts.merge(match.group(), 1, Integer::sum));
+    private static Map<Integer, Integer> gapCounts(String text, TranslationException.Reason invalid) {
+        var counts = new HashMap<Integer, Integer>();
+        var matcher = GAP.matcher(text);
+        while (matcher.find()) {
+            try { counts.merge(Integer.parseInt(matcher.group(1)), 1, Integer::sum); }
+            catch (NumberFormatException failure) { throw new TranslationException(invalid); }
+        }
         return counts;
     }
 
@@ -126,8 +155,16 @@ public final class TranslationManifest {
 
     private static void items(List<RequiredField> fields, Map<String, UUID> options, JsonNode items, String prefix) {
         for (JsonNode item : array(items)) {
-            add(fields, ITEM_TEXT, option(options, prefix + item.path("id").asText()), null,
-                    text(item.path("text")), MAX_FIELD_LENGTH);
+            var id = option(options, prefix + item.path("id").asText());
+            var label = text(item.path("text"));
+            if (label != null && !label.isBlank()) {
+                add(fields, ITEM_TEXT, id, null, label, MAX_FIELD_LENGTH);
+                continue;
+            }
+            var asset = item.path("media").path("assetId");
+            if (!asset.isTextual()) throw new TranslationException(CORRUPT);
+            try { UUID.fromString(asset.textValue()); }
+            catch (IllegalArgumentException failure) { throw new TranslationException(CORRUPT); }
         }
     }
 

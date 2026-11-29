@@ -518,6 +518,41 @@ The backend gate passed 11,150 tests, including exclusive suites and merged
 coverage thresholds, with zero failures, errors or skips. See the
 [discrepancy register #938](https://github.com/Gegcuk/QuizMaker/issues/938).
 
+### Review correction recheck — 29 November 2026
+
+The same folder checks the named `400` schema and response for an uppercase
+language code. It also creates a disposable FILL_GAP question with a bank,
+publishes it alongside the prepared question, and translates its template from
+`{01}` to `{1}`. Saving with one bank field missing returns `INCOMPLETE`.
+After all fields are supplied, a bank containing Lyon in place of the correct
+answer Paris returns `422`. Correcting the bank with the same command saves
+version two as `COMPLETE`. The image-only cases use retained image fixtures at
+the publication and manifest boundary in the backend suite.
+
+Both independent desktop runs at 15:52:03 and 15:52:20 UTC completed
+**40 requests and 93 assertions: 92 passed, one failed, zero skipped and zero
+script errors**. D-001 remains the sole failure. The `400` schema and response
+checks for D-004 passed. The runs deleted both disposable drafts and both
+disposable gap questions, preserved the prepared source and logged out all
+four sessions. Read-only checks confirmed four retained publications and
+eight retained translation versions.
+
+Verified local image
+`sha256:490a5aa4021b2402da772b3cc59156d47033a9d61deaba19d52d92e9156175dc`,
+revision label `5eaf432469b3314df5a0df1547c84edf1ae296ea-dirty`.
+The host and container JAR SHA-256 is
+`30a8cc8a8993349a1a2216ba6402af60220dabdc59f7d7c4859bb61d795c25c5`.
+The source and rebuilt class fingerprints match the full four-worker gate:
+`516b76e4ba9bb4663c9bd1ba7b7af1c596a106bc42aafc46a89c2686242510d7`
+and `caa42ef96e7a5035982090a4fabe79767f9aee4f9a0cabc209f9f9105718cf85`.
+The separately verified local configuration checksum is unchanged from the
+original run above. The full gate passed 11,156 tests, including exclusive
+suites and merged coverage thresholds, with zero failures, errors or skips.
+
+Local evidence:
+`/private/tmp/quizmaker-94-reviewfix-postman-20261129/run-evidence.json` and
+`/private/tmp/quizmaker-94-reviewfix-verify-20261129/verify/result.json`.
+
 ## Prepared users and questions for future scenarios
 
 With the local environment running:
