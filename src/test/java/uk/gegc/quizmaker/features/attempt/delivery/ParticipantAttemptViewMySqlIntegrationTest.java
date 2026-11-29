@@ -325,6 +325,7 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         var selection = new PracticeTranslationService.Selection(settings, "es", preview.fingerprint());
         var started = starts.startTranslated(command, selection);
         var spanish = recreated().read(started.attemptId());
+        assertSameLanguageOnBothRoutes(spanish);
         assertThat(spanish.language().selected()).isEqualTo("es");
         assertThat(spanish.language().options()).extracting(ParticipantAttemptView.PracticeLanguageOption::language)
                 .containsExactly("es", "fr");
@@ -351,15 +352,7 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         assertThat(((AttemptFormResponse.Choices) current.items().get(0).content()).options())
                 .extracting(AttemptFormResponse.Option::id).containsExactlyElementsOf(options.options().stream()
                         .map(AttemptFormResponse.Option::id).toList());
-        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-                new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController(views, java.util.Optional.empty()))
-                .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewErrorHandler())
-                .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json)).build();
-        String body = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
-                        .get("/api/v2/attempts/{id}", started.attemptId()).param("includeCorrectAnswers", "true"))
-                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
-                .andReturn().getResponse().getContentAsString();
-        assertThat(json.readTree(body)).isEqualTo(json.readTree(json.writeValueAsString(current)));
+        assertSameLanguageOnBothRoutes(current);
 
         var saved = targetSnapshot();
         languageRejection(() -> practiceTranslations.switchLanguage(new PracticeTranslationService.Switch(
@@ -457,6 +450,11 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         var start = command(revision, AnswerOrder.AUTHORED, "language-race");
         var selection = new PracticeTranslationService.Selection(settings, "es", practiceTranslations.preview(start, settings).fingerprint());
         var id = starts.startTranslated(start, selection).attemptId();
+        var spanish = recreated().read(id);
+        assertThat(spanish.language().selected()).isEqualTo("es");
+        assertThat(spanish.items().get(0).questionText()).isEqualTo("es question");
+        assertThat(spanish.items().get(0).originalLanguageFallback()).isNull();
+        assertSameLanguageOnBothRoutes(spanish);
         var first = new PracticeTranslationService.Switch(id, UUID.randomUUID(), 1, "fr");
         var second = new PracticeTranslationService.Switch(id, UUID.randomUUID(), 1, "fr");
 
@@ -498,7 +496,10 @@ class ParticipantAttemptViewMySqlIntegrationTest {
             workers.shutdownNow();
             observer().reset();
         }
-        assertThat(recreated().read(id).language().selected()).isEqualTo("fr");
+        var french = recreated().read(id);
+        assertThat(french.language().selected()).isEqualTo("fr");
+        assertThat(french.items().get(0).questionText()).isEqualTo("fr question");
+        assertSameLanguageOnBothRoutes(french);
         var back = new PracticeTranslationService.Switch(id, UUID.randomUUID(), 2, "es");
         tx.executeWithoutResult(status -> {
             assertThat(practiceTranslations.switchLanguage(back).languageVersion()).isEqualTo(3);
@@ -520,10 +521,78 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         assertThat(targetSnapshot()).isEqualTo(before);
     }
 
+    @ParameterizedTest @ValueSource(strings = {"lifecycle", "permissions"})
+    void languageSwitchPreservesDeadlockClassificationThroughAuthorization(String checkpoint) {
+        grant(ownerId, "QUESTION_UPDATE");
+        var question = draft(QuestionType.TRUE_FALSE);
+        var revision = publish(0, List.of(question));
+        binding.bind(quizId, revision);
+        for (String language : List.of("es", "fr"))
+            saveTranslation(revision, question, language, 0, language, false);
+        var settings = new PracticeTranslationService.Settings(Set.of("es", "fr"), false);
+        var start = command(revision, AnswerOrder.AUTHORED, "language-deadlock");
+        var preview = practiceTranslations.preview(start, settings);
+        var id = starts.startTranslated(start, new PracticeTranslationService.Selection(settings, "es", preview.fingerprint())).attemptId();
+        var change = new PracticeTranslationService.Switch(id, UUID.randomUUID(), 1, "fr");
+        var before = targetSnapshot();
+        var reached = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            boolean matches = checkpoint.equals("lifecycle")
+                    ? statement.contains("attempt_lifecycle_state") && statement.contains("FOR UPDATE")
+                    : statement.contains("SELECT p.permission_name FROM user_roles");
+            if (matches && reached.compareAndSet(false, true))
+                throw new SQLException("Synthetic private JDBC diagnostic", "40001", 1213);
+        };
+        try {
+            languageRejection(() -> practiceTranslations.switchLanguage(change), "RETRYABLE");
+            assertThat(reached).isTrue();
+        } finally { observer().reset(); }
+
+        assertThat(targetSnapshot()).isEqualTo(before);
+        var unchanged = recreated().read(id);
+        assertThat(unchanged.language().selected()).isEqualTo("es");
+        assertThat(unchanged.language().languageVersion()).isEqualTo(1);
+        assertThat(practiceTranslations.switchLanguage(change))
+                .isEqualTo(new PracticeTranslationService.Switched("fr", 2, false, false));
+        var committed = targetSnapshot();
+        assertThat(practiceTranslations.switchLanguage(change))
+                .isEqualTo(new PracticeTranslationService.Switched("fr", 2, false, true));
+        assertThat(targetSnapshot()).isEqualTo(committed);
+        assertThat(recreated().read(id).language().selected()).isEqualTo("fr");
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_practice_language_selection", Integer.class)).isEqualTo(2);
+    }
+
+    private void assertSameLanguageOnBothRoutes(ParticipantAttemptView expected) throws Exception {
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController(views, java.util.Optional.empty()),
+                new uk.gegc.quizmaker.features.attempt.api.AttemptFormController(delivery))
+                .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewErrorHandler(),
+                        new uk.gegc.quizmaker.features.attempt.api.AttemptDeliveryErrorHandler())
+                .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json)).build();
+        var detail = attemptJson(mvc, "/api/v2/attempts/{id}", expected.attemptId());
+        var form = attemptJson(mvc, "/api/v2/attempts/{id}/form", expected.attemptId());
+        assertThat(detail).isEqualTo(json.readTree(json.writeValueAsString(expected)));
+        assertThat(form.path("formId")).isEqualTo(detail.path("formId"));
+        assertThat(form.path("language")).isEqualTo(detail.path("language"));
+        assertThat(form.path("items")).isEqualTo(detail.path("items"));
+        assertThat(form.toString()).doesNotContain("correctAnswer", "explanation", "translationVersionId");
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode attemptJson(org.springframework.test.web.servlet.MockMvc mvc,
+            String route, UUID attempt) throws Exception {
+        return json.readTree(mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .get(route, attempt).param("includeCorrectAnswers", "true"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString());
+    }
+
     @Test void translationReadsUseFixedStatementCountsAcrossSeveralAttemptsAndFormSizes() throws Exception {
         var selectTotals = new ArrayList<Integer>();
+        var formTotals = new ArrayList<Integer>();
         for (int size : List.of(2, 8)) {
             int groupSelects = 0;
+            int groupFormSelects = 0;
             for (int parent = 0; parent < 3; parent++) {
                 quizId = newQuiz();
                 var questions = IntStream.range(0, size).mapToObj(index -> draft(QuestionType.TRUE_FALSE)).toList();
@@ -545,10 +614,19 @@ class ParticipantAttemptViewMySqlIntegrationTest {
                 assertThat(observer().selects.stream().filter(statement -> statement.contains("attempt_practice_language")
                         || statement.contains("question_translation_versions"))).hasSize(3);
                 groupSelects += observer().selects.size();
+                observer().reset();
+                var form = json.readTree(json.writeValueAsString(AttemptFormResponse.from(delivery.read(id))));
+                assertThat(form.path("items")).isEqualTo(rendered.path("items"));
+                assertThat(form.path("language")).isEqualTo(rendered.path("language"));
+                assertThat(observer().selects.stream().filter(statement -> statement.contains("attempt_practice_language")
+                        || statement.contains("question_translation_versions"))).hasSize(3);
+                groupFormSelects += observer().selects.size();
             }
             selectTotals.add(groupSelects);
+            formTotals.add(groupFormSelects);
         }
         assertThat(selectTotals.get(1)).isEqualTo(selectTotals.get(0));
+        assertThat(formTotals.get(1)).isEqualTo(formTotals.get(0));
     }
 
     private QuestionTranslation.Version saveTranslation(UUID publication, UUID question, String language,
@@ -1129,7 +1207,8 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         assertThat(expired.allowedActions()).containsExactly(uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.Type.VIEW_ATTEMPT);
         assertThat(expired.execution()).isEqualTo(uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution.IN_PROGRESS);
         var expiredDelivery=new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class),manager,metrics,
-                Clock.fixed(view.timingDetails().effectiveDeadline(),ZoneOffset.UTC));
+                Clock.fixed(view.timingDetails().effectiveDeadline(),ZoneOffset.UTC),
+                context.getBean(PracticeLanguageProjection.class));
         assertThatThrownBy(() -> expiredDelivery.read(result.attemptId())).isInstanceOfSatisfying(AttemptDeliveryException.class,e -> assertThat(e.reason().name()).isEqualTo("INACTIVE"));
     }
     @Test void unknownTimingVersionNeverFallsBackToLegacyOrCurrentSettings() {

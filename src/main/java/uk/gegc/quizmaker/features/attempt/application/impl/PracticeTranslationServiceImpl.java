@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolv
 import uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader;
 import uk.gegc.quizmaker.features.attempt.application.PracticeTranslationService;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
@@ -126,6 +127,14 @@ public class PracticeTranslationServiceImpl implements PracticeTranslationServic
     }
 
     private static AttemptStartException safe(RuntimeException failure) {
+        if (failure instanceof AttemptAccessException accessFailure)
+            return new AttemptStartException(switch (accessFailure.reason()) {
+                case DENIED -> ACCESS_DENIED;
+                case UNAUTHENTICATED -> UNAUTHENTICATED;
+                case IN_PROGRESS -> IN_PROGRESS;
+                case RETRYABLE -> RETRYABLE;
+                case UNAVAILABLE -> PERSISTENCE_UNAVAILABLE;
+            });
         if (failure instanceof AttemptDeliveryException readFailure)
             return new AttemptStartException(switch (readFailure.reason()) {
                 case NOT_FOUND, INACTIVE -> ACCESS_DENIED;

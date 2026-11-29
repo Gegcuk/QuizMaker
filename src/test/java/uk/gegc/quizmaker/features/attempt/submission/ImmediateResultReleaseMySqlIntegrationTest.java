@@ -1360,7 +1360,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         inlineAvailability(ParticipantViewMediaReader.Availability.AVAILABLE);
         assertThat(view(fixture.attempt()).result().totalScore().earned()).isEqualTo(1);
         var active = matchingMediaFixture(false);
-        var absent = new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class), manager, metrics, context.getBean(Clock.class));
+        var absent = new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class), manager, metrics, context.getBean(Clock.class),
+                context.getBean(PracticeLanguageProjection.class));
         assertThatThrownBy(() -> absent.read(active.attempt())).isInstanceOfSatisfying(
                 uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.class,
                 failure -> assertThat(failure.reason().name()).isEqualTo("UNSUPPORTED"));

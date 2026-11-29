@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
@@ -133,6 +134,8 @@ public class AttemptReadFactsServiceImpl implements AttemptReadFactsService {
             // Preserve the sanitized conflict until the caller chooses its command/read error contract.
             var conflict = DatabaseConflictException.from(failure);
             if (conflict.isPresent()) throw conflict.get();
+            if (failure instanceof AttemptAccessException denied && denied.reason() == AttemptAccessException.Reason.RETRYABLE)
+                throw new AttemptAccessException(denied.reason());
             throw AttemptReadFailures.translate(failure);
         }
     }

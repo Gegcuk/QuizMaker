@@ -81,8 +81,13 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         var visibility = disclosed.visibility();
         if (visibility == null) throw new AttemptDeliveryException(CORRUPT);
         List<ParticipantAttemptView.Item> items = null;
+        ParticipantAttemptView.PracticeLanguage language = null;
+        var result = disclosed.result();
         if (visibility == VISIBLE) {
-            items = ParticipantViewItems.visible(attemptId, saved, projected, media);
+            var localized = languages.apply(saved, ParticipantViewItems.visible(saved, projected), result);
+            items = ParticipantViewItems.response(attemptId, saved, projected, media, localized.form(), localized.originalItems());
+            language = localized.language();
+            result = localized.result();
         }
         var context = new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, saved.policy(), lifecycle.state(),
                 granted.stateVersion(), null, null);
@@ -111,13 +116,11 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             branch = new ParticipantAttemptView.BranchProgress(progress.formVersion(), delivered, current,
                     progress.terminalReady(), canWrite && progress.canAdvance());
         }
-        var localized = languages.apply(saved, items, disclosed.result());
         return new ParticipantAttemptView(ParticipantAttemptView.Representation.POLICY_DRIVEN, 1, attemptId,
                 granted.quizId(), granted.quizRevisionId(), granted.formId(), granted.stateVersion(), saved.policy().schemaVersion(),
                 lifecycle.state().execution(), lifecycle.state().answers(), lifecycle.startedAt(), lifecycle.submittedAt(),
                 saved.timing() == null ? ParticipantAttemptView.Timing.UNTIMED : ParticipantAttemptView.Timing.TIMED,
-                visibility, localized.items(), actions, localized.result(), NavigationPosition.from(saved.navigation().cursor()),
-                timingDetails, branch, localized.language());
+                visibility, items, actions, result, NavigationPosition.from(saved.navigation().cursor()), timingDetails, branch, language);
     }
 
     @Override public ParticipantAttemptView review(UUID attemptId, boolean includeUserAnswers,

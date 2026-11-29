@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.application;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.AttemptLanguageSwitchPolicy;
 import uk.gegc.quizmaker.features.question.domain.model.translation.QuestionTranslation.Key;
 
 /** Internal language selection for the authenticated, flat, untimed practice boundary. */
@@ -14,7 +15,7 @@ public interface PracticeTranslationService {
         }
 
         public Settings(Set<String> languages, boolean allowMixed) {
-            this(languages, allowMixed, true);
+            this(languages, allowMixed, AttemptLanguageSwitchPolicy.PRACTICE.resolve(null));
         }
     }
 

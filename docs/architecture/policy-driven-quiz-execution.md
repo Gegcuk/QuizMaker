@@ -8,7 +8,8 @@ uses the current immutable publication and the latest saved author version for e
 question and language. A newer incomplete version makes that question unavailable in
 the requested language for new attempts. The internal completeness result identifies
 the exact missing version and manifest keys. The participant warning uses counts only.
-Switching defaults on for practice. Text-graded `OPEN` and `FILL_GAP` questions stay
+Switching defaults on for practice and off for formal examinations. The same policy
+resolves explicit author overrides for either mode. Text-graded `OPEN` and `FILL_GAP` questions stay
 entirely in the original language when mixed practice is permitted. A mixed choice
 contains both translated and original questions. An original-only form has its existing
 start path. HOTSPOT still requires the participant delivery capability for that family.
@@ -24,10 +25,13 @@ current access. Legacy and original-only attempts have no language capture.
 The internal switch command rechecks participant access, command permission and disclosure
 under the existing attempt lifecycle lock. It appends the language selection and its
 command UUID together. The command's expected language version is independent of the
-execution version. An exact retry returns its original acknowledgement. The canonical
-participant view applies the captured text only to already visible items and released
-explanations. Form and option IDs, order, grading, and current media and release rules
-still come from the original attempt. Reads load the exact captured material for the
+execution version. An exact retry returns its original acknowledgement. The lifecycle
+lock and nested current-access checks both preserve the retryable deadlock outcome.
+The canonical attempt and flat-form reads use the same captured language and original-language
+item markers. They apply the captured text only to visible items. The attempt review
+translates explanations only after authorized release. Form and option IDs, order, grading,
+and current media and release rules still come from the original attempt.
+Reads load the exact captured material for the
 visible items in one batch. Missing or inconsistent evidence fails closed.
 
 Public practice start/routing remains owned by #609. The formal #668 and section #711

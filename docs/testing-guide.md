@@ -5,15 +5,19 @@
 With JDK 17 and disposable offline MySQL, start with:
 
 ```sh
-./mvnw -o test -Dtest=ParticipantAttemptViewMySqlIntegrationTest,ParticipantAttemptViewOpenApiContractTest,AttemptStartMySqlIntegrationTest,TranslationManifestTest
+./mvnw -o test -Dtest=ParticipantAttemptViewMySqlIntegrationTest,AttemptDeliveryMySqlIntegrationTest,ParticipantAttemptViewOpenApiContractTest,AttemptFormOpenApiContractTest,ResolvedAttemptPolicyTest
 ```
 
 The translated scenarios use real author saves, publication, start, switch and participant
 read. They cover incomplete latest translations, warnings, stable captured versions, exact
 replay, denied switches, outer rollback after real writes, and concurrent switches through
-the lifecycle lock. The read fixture uses three parent attempts per form size and counts
-the SQL statements through the serialized participant response. Full and grouped OpenAPI
-describe the optional language metadata and mixed-language marker on the existing v2 view.
+the lifecycle lock. Both v2 GET routes prove the same captured content before and after
+switching, with and without mixed-language fallback. Injected MySQL deadlocks at the lifecycle
+lock and nested permissions read leave the selection intact and produce the same retryable
+outcome. The focused policy test proves the formal default and the explicit override.
+The read fixture uses three parent attempts per form size and counts the SQL statements
+through both serialized responses. Full and grouped OpenAPI describe the optional language metadata
+and mixed-language marker on the existing v2 reads.
 The public start and switch are still gated, so the local Postman collection has no new
 scenario for these commands.
 
