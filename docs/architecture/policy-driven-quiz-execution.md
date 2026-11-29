@@ -2345,6 +2345,10 @@ uses the captured deadline. The accepted rows, terminal evidence, receipt and re
 commit together. Retained proposals and generic drafts follow their existing lifecycle.
 The automatic grader reads the committed accepted rows and follows the same immutable form,
 contract, count, and lifecycle checks.
+For a selected fixed form, it verifies the persisted selection against the captured policy,
+published revision, and existing form fingerprint. It scores the delivered items in their saved
+order and uses their count as the denominator. Random selection is preserved as recorded at start.
+Missing or inconsistent evidence leaves the submission available for reconciliation.
 The supported HTTP form uses the response families of the existing draft command.
 Section, navigation-composition, cleanup and standard public admission remain separate gates.
 

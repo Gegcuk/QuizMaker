@@ -22,6 +22,13 @@ time and leaves pending proposals and ordinary draft rows untouched. Three attem
 twelve items measure the bounded reads for recovery and finalization. Run the full four-worker
 clean verification after those checks pass.
 
+The selection regression grades two delivered questions from a three-question revision for
+`MANUAL_SET`, `RANDOM_COUNT`, and timed `RANDOM_PERCENTAGE` using the persisted form. Missing or
+inconsistent selection evidence and an invalid form fingerprint leave the submission queued without
+a partial result. The same submission grades once after the valid evidence is restored. Three forms
+at each of two selection sizes record bounded grading reads. An exact replay of the losing edit or
+submission receives the same denial and leaves the committed state and receipt count intact.
+
 ## Interrupted provider usage reconciliation (#451)
 
 With JDK 17, a disposable MySQL server and the offline provider environment, run:
