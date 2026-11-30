@@ -35,7 +35,7 @@ public class AssignmentDraftErrorHandler {
             case INVALID_INPUT -> invalidInput(request);
             case UNAUTHENTICATED -> problem(HttpStatus.UNAUTHORIZED, ErrorTypes.UNAUTHORIZED,
                     "Authentication is required.", request);
-            case UNAVAILABLE -> problem(HttpStatus.NOT_FOUND, ErrorTypes.RESOURCE_NOT_FOUND,
+            case UNAVAILABLE, FORBIDDEN -> problem(HttpStatus.NOT_FOUND, ErrorTypes.RESOURCE_NOT_FOUND,
                     "The assignment draft is unavailable.", request);
             case STALE -> problem(HttpStatus.CONFLICT, ErrorTypes.OPTIMISTIC_LOCK_CONFLICT,
                     "The assignment version is stale. Read the current draft before retrying the edit.", request);
@@ -58,7 +58,7 @@ public class AssignmentDraftErrorHandler {
                 "The draft configuration is invalid or unsupported.", request);
     }
 
-    @ExceptionHandler({AssignmentDraftJsonConfig.InvalidDraftFields.class, MethodArgumentNotValidException.class})
+    @ExceptionHandler({AssignmentDraftJsonConfig.InvalidAssignmentFields.class, MethodArgumentNotValidException.class})
     ResponseEntity<ProblemDetail> invalidFields(HttpServletRequest request) {
         countInvalidConfiguration(request);
         return invalidInput(request);

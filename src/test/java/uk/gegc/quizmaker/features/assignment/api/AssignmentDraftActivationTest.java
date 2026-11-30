@@ -13,19 +13,33 @@ class AssignmentDraftActivationTest {
     @Test
     void controllerAndDiscoveryRequireTheSameExplicitOptIn() {
         var context = new ApplicationContextRunner()
-                .withUserConfiguration(AssignmentDraftController.class, OpenApiGroupConfig.class, ApiDocumentationService.class)
+                .withUserConfiguration(AssignmentDraftController.class, AssignmentPublishController.class,
+                        OpenApiGroupConfig.class, ApiDocumentationService.class)
                 .withBean(AssignmentPublicationService.class, () -> mock(AssignmentPublicationService.class));
-        context.run(app -> assertAvailability(app, false));
+        context.run(app -> assertAvailability(app, false, false));
         for (var value : new String[]{"false", "on", "true"}) {
             context.withPropertyValues(AssignmentDraftController.ENABLED_PROPERTY + "=" + value)
-                    .run(app -> assertAvailability(app, value.equals("true")));
+                    .run(app -> assertAvailability(app, value.equals("true"), false));
+            context.withPropertyValues(AssignmentPublishController.ENABLED_PROPERTY + "=" + value)
+                    .run(app -> assertAvailability(app, false, false));
+            context.withPropertyValues(AssignmentDraftController.ENABLED_PROPERTY + "=true",
+                            AssignmentPublishController.ENABLED_PROPERTY + "=" + value)
+                    .run(app -> assertAvailability(app, true, value.equals("true")));
         }
     }
 
-    private void assertAvailability(org.springframework.context.ApplicationContext app, boolean enabled) {
-        assertThat(app.containsBean("assignmentDraftController")).isEqualTo(enabled);
-        assertThat(app.containsBean("assignmentsGroup")).isEqualTo(enabled);
+    private void assertAvailability(org.springframework.context.ApplicationContext app, boolean drafts, boolean publication) {
+        assertThat(app.containsBean("assignmentDraftController")).isEqualTo(drafts);
+        assertThat(app.containsBean("assignmentPublishController")).isEqualTo(publication);
+        assertThat(app.containsBean("assignmentsGroup")).isEqualTo(drafts);
         var summary = app.getBean(ApiDocumentationService.class);
-        assertThat(summary.listGroups().stream().anyMatch(group -> group.group().equals("assignments"))).isEqualTo(enabled);
+        var groups = summary.listGroups().stream().filter(group -> group.group().equals("assignments")).toList();
+        if (drafts) {
+            assertThat(groups).singleElement().satisfies(group -> {
+                assertThat(group.description().contains("publish")).isEqualTo(publication);
+            });
+        } else {
+            assertThat(groups).isEmpty();
+        }
     }
 }

@@ -32,7 +32,7 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
 
     @Override public void create(UUID id, UUID owner, Scope scope, Instant now) {
         safe(() -> {
-            var p = ids(id).addValue("owner", owner.toString()).addValue("scope", scope.kind().name())
+            var p = ids(id).addValue("owner", PrivateSqlText.of(owner.toString())).addValue("scope", scope.kind().name())
                     .addValue("org", string(scope.organizationId())).addValue("time", Timestamp.from(now));
             int inserted = sql.update("INSERT IGNORE INTO assignments(id,created_at) VALUES(UUID_TO_BIN(:id),:time)", p);
             if (inserted == 1) sql.update("""
@@ -53,7 +53,7 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         return safe(() -> sql.query("""
                 SELECT * FROM assignment_publication_receipts WHERE assignment_id=UUID_TO_BIN(:id)
                     AND actor_id=UUID_TO_BIN(:actor) AND command_id=UUID_TO_BIN(:command)
-                """, ids(id).addValue("actor",actor.toString()).addValue("command",command.toString()), (rs,row) -> {
+                """, receiptIds(id, actor, command), (rs,row) -> {
             var operation = Operation.valueOf(rs.getString("operation"));
             return new Receipt(operation, rs.getString("request_hash"), rs.getLong("result_version"),
                     uuid(rs, operation == Operation.PUBLISH ? "publication_id" : "draft_id"));
@@ -106,7 +106,8 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         safe(() -> {
             var s=capture.snapshot(); var d=s.definition(); var a=d.audience(); var p=d.policy();
             var values=ids(s.id()).addValue("assignment",s.assignmentId().toString()).addValue("number",s.version())
-                    .addValue("schema",s.schemaVersion()).addValue("status",s.status().name()).addValue("owner",s.ownerId().toString())
+                    .addValue("schema",s.schemaVersion()).addValue("status",s.status().name())
+                    .addValue("owner", PrivateSqlText.of(s.ownerId().toString()))
                     .addValue("scope",s.scope().kind().name()).addValue("org",string(s.scope().organizationId()))
                     .addValue("revision",d.quizRevisionId().toString()).addValue("contentVersion",d.contentSchemaVersion())
                     .addValue("policyVersion",p.schemaVersion()).addValue("preset",p.preset().id()).addValue("presetVersion",p.preset().version())
@@ -147,7 +148,7 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                         result_version,draft_id,publication_id,recorded_at)
                     VALUES(UUID_TO_BIN(:id),UUID_TO_BIN(:actor),UUID_TO_BIN(:command),:operation,:hash,:version,
                         UUID_TO_BIN(:draft),UUID_TO_BIN(:publication),:time)
-                    """,ids(id).addValue("actor",actor.toString()).addValue("command",command.toString())
+                    """,receiptIds(id, actor, command)
                     .addValue("operation",receipt.operation().name()).addValue("hash",receipt.fingerprint()).addValue("version",receipt.version())
                     .addValue("draft",receipt.operation()==Operation.PUBLISH?null:receipt.snapshotId().toString())
                     .addValue("publication",receipt.operation()==Operation.PUBLISH?receipt.snapshotId().toString():null).addValue("time",timestamp(now)));
@@ -169,6 +170,10 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
     }
     private static String table(Status s) { return s==Status.DRAFT?"assignment_drafts":"assignment_versions"; }
     private static MapSqlParameterSource ids(UUID id) { return new MapSqlParameterSource("id",id.toString()); }
+    private static MapSqlParameterSource receiptIds(UUID id, UUID actor, UUID command) {
+        return ids(id).addValue("actor", PrivateSqlText.of(actor.toString()))
+                .addValue("command", PrivateSqlText.of(command.toString()));
+    }
     private static String string(UUID id) { return id==null?null:id.toString(); }
     private static Timestamp timestamp(Instant t) { return t==null?null:Timestamp.from(t); }
     private static Instant instant(ResultSet rs,String column) throws SQLException { var t=rs.getTimestamp(column);return t==null?null:t.toInstant(); }

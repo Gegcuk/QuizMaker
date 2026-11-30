@@ -24,6 +24,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.*;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.*;
@@ -91,7 +92,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         });
     }
     @Override public Result publish(Publish c) {
-        return run("publish",()-> {
+        return run("publish", PERSISTENCE_UNAVAILABLE, ()-> {
             require(c!=null && c.assignmentId()!=null && c.commandId()!=null && c.expectedVersion()>0,INVALID_INPUT);
             var actor=actor();
             var head=owned(c.assignmentId(),actor,true);
@@ -160,7 +161,9 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     }
     private void requireAuthority(UUID actor,Action action,UUID assignment,Scope scope) {
         require(authorities.size()==1,UNAVAILABLE);
-        require(authorities.get(0).allows(new AssignmentManagementAuthority.Context(actor,action,assignment,scope)),UNAVAILABLE);
+        // PUBLISH reaches this check only after verifying ownership and scope membership.
+        require(authorities.get(0).allows(new AssignmentManagementAuthority.Context(actor,action,assignment,scope)),
+                action == Action.PUBLISH ? FORBIDDEN : UNAVAILABLE);
     }
     private Map<UUID,String> verify(UUID actor,Scope scope,Definition definition) {
         require(sources.size()==1,INVALID_REFERENCE);
@@ -190,10 +193,12 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         return run(operation, UNAVAILABLE, work);
     }
     private <T> T run(String operation, Reason unexpectedFailure, Supplier<T> work) {
-        require(!TransactionSynchronizationManager.isActualTransactionActive()
+        boolean joined = TransactionSynchronizationManager.isActualTransactionActive();
+        require(!joined
                 || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
                 && Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),TransactionDefinition.ISOLATION_READ_COMMITTED),
                 UNSUPPORTED_TRANSACTION);
+        long started = System.nanoTime();
         String outcome="unavailable";
         try {
             T result=transaction.execute(status->{
@@ -202,13 +207,51 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                 catch(RuntimeException failure) { throw new AssignmentPublicationException(unexpectedFailure); }
             });
             outcome=result instanceof Result r && r.replayed()?"replayed":"success";
+            if (joined && operation.equals("publish")) {
+                recordJoinedPublication(outcome, started);
+                outcome = null;
+            }
             return result;
         } catch(AssignmentPublicationException failure) { outcome=failure.reason().name().toLowerCase(Locale.ROOT); throw failure; }
         catch(RuntimeException failure) {
             outcome=unexpectedFailure.name().toLowerCase(Locale.ROOT);
             throw new AssignmentPublicationException(unexpectedFailure);
         }
-        finally { try { metrics.counter("quizmaker.assignment.publication","operation",operation,"outcome",outcome).increment(); }
-            catch(RuntimeException ignored) { /* Telemetry cannot change the transaction outcome. */ } }
+        finally {
+            if (outcome != null) recordMetrics(operation, outcome, started);
+        }
+    }
+
+    private void recordJoinedPublication(String committedOutcome, long started) {
+        try {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCompletion(int status) {
+                        String outcome = switch (status) {
+                            case STATUS_COMMITTED -> committedOutcome;
+                            case STATUS_ROLLED_BACK -> "rolled_back";
+                            default -> "unknown";
+                        };
+                        recordMetrics("publish", outcome, started);
+                    }
+                });
+                return;
+            }
+        } catch (RuntimeException ignored) {
+            // A missed synchronization cannot change the outcome of the command.
+        }
+        recordMetrics("publish", "unknown", started);
+    }
+
+    private void recordMetrics(String operation, String outcome, long started) {
+        try {
+            metrics.counter("quizmaker.assignment.publication", "operation", operation, "outcome", outcome).increment();
+            if (operation.equals("publish")) {
+                metrics.timer("quizmaker.assignment.publication.duration", "operation", operation, "outcome", outcome)
+                        .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+            }
+        } catch (RuntimeException ignored) {
+            // Telemetry cannot change the transaction outcome.
+        }
     }
 }

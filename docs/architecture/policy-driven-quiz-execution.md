@@ -2627,6 +2627,42 @@ The existing assignment metric counts pre-service configuration failures once wi
 outcome `invalid_configuration`. Bean Validation failures return `400`. Domain configuration
 failures return `422`.
 
+### Private assignment publication HTTP (#622)
+
+`POST /api/v1/assignments/{assignmentId}/publish` requires both
+`quizmaker.assignments.drafts-enabled=true` and `quizmaker.assignments.publication-enabled=true`.
+Both are off by default. When enabled, the operation is documented in the existing `assignments`
+group, discoverable through `/api/v1/api-summary`. It requires an active authenticated owner,
+current membership for an organization scope, and `ASSIGNMENT_PUBLISH` for the stored assignment
+scope. A known in-scope owner explicitly denied publication receives `403`. Missing, foreign, and
+otherwise inaccessible assignments return the same `404` problem. Quiz ownership does not confer
+assignment authority.
+
+Send a UUID in the assignment path, one UUID in the `Idempotency-Key` header, and the positive
+`expectedVersion` returned by the draft API. Both UUIDs require the full hyphenated form. A
+successful publication returns `200` with a private, non-cacheable summary, the
+acknowledged assignment version, the immutable publication number, and an empty validation
+findings list. Republishing the same draft with a new key and current version reuses its published
+version. Exact retry with the original key and body rechecks current assignment authority and
+returns the original acknowledgement, even after a later publication. A stale fresh command or
+reuse of a key with changed inputs returns `409`. An invalid exact source reference returns `422`
+with a safe `INVALID_REFERENCE` finding. A `503` leaves the outcome uncertain from the caller's
+perspective. Retry with the original key and body. The existing writer commits the version, head,
+and receipt together.
+
+Assignment JDBC bindings redact owner, actor and command UUIDs from parameter TRACE logs.
+For publication that joins a caller transaction, the counter and timer record `success` or
+`replayed` after commit, `rolled_back` after rollback, and `unknown` when completion cannot be
+confirmed.
+
+The agreed increment covers the supported `FREE_PRACTICE/v1` reference. Full acceptance still
+requires a real formal-assignment draft bound to an explicit, supported result-release rule and a
+test that missing or invalid rules prevent both publication and head changes. No release default
+is inferred. Activating authoring requires real scoped permission and immutable roster/group
+source integrations. Before enabling cross-origin browser clients, the CORS deployment settings
+must allow `Idempotency-Key`, which the current default allowlist omits. Starting attempts from
+the published version remains #534.
+
 ### Assignment storage foundation (#531)
 
 `AssignmentContract` defines a version-1 draft/published snapshot with its own stable ID,
