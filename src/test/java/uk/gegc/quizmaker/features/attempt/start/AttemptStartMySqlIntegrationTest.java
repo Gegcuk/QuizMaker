@@ -48,6 +48,7 @@ import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentPublicat
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentStartContextServiceImpl;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Scope;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication;
@@ -105,6 +106,7 @@ import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import uk.gegc.quizmaker.shared.security.MembershipResolver;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
@@ -195,22 +197,7 @@ class AttemptStartMySqlIntegrationTest {
             };
         }
         @Bean AssignmentParticipantAuthority participantAuthority(JdbcTemplate sql) {
-            return (binding, revision) -> sql.query("""
-                    SELECT can_start, visible, member FROM assignment_start_test_access
-                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)
-                      AND revision_id=UUID_TO_BIN(?) AND owner_id=UUID_TO_BIN(?)
-                      AND participant_id=UUID_TO_BIN(?) AND organization_id <=> UUID_TO_BIN(?)
-                    FOR SHARE
-                    """, (rs, row) -> new AssignmentParticipantAuthority.Access(verified(rs.getBoolean(1)),
-                            verified(rs.getBoolean(2)), binding.scope().kind() == ScopeKind.PERSONAL
-                            ? Verification.NOT_APPLICABLE : verified(rs.getBoolean(3))),
-                    binding.assignmentId().toString(), binding.snapshotId().toString(), revision.toString(),
-                    binding.ownerId().toString(), binding.subjectId().toString(),
-                    binding.scope().organizationId() == null ? null : binding.scope().organizationId().toString())
-                    .stream().findFirst().orElse(null);
-        }
-        private static Verification verified(boolean allowed) {
-            return allowed ? Verification.VERIFIED : Verification.DENIED;
+            return new TransactionalParticipantAuthority(sql);
         }
         @Bean SavedImageStorage storage() {
             return new SavedImageStorage() {
@@ -225,6 +212,39 @@ class AttemptStartMySqlIntegrationTest {
                     return bean instanceof DataSource ds && !(bean instanceof StartDataSource) ? new StartDataSource(ds) : bean;
                 }
             };
+        }
+    }
+
+    static class TransactionalParticipantAuthority implements AssignmentParticipantAuthority {
+        private final JdbcTemplate sql;
+
+        TransactionalParticipantAuthority(JdbcTemplate sql) {
+            this.sql = sql;
+        }
+
+        @Override
+        @Transactional(propagation = Propagation.MANDATORY)
+        public Access lockAccess(Binding binding, UUID revision) {
+            try {
+                return sql.query("""
+                    SELECT can_start, visible, member FROM assignment_start_test_access
+                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)
+                      AND revision_id=UUID_TO_BIN(?) AND owner_id=UUID_TO_BIN(?)
+                      AND participant_id=UUID_TO_BIN(?) AND organization_id <=> UUID_TO_BIN(?)
+                    FOR SHARE
+                    """, (rs, row) -> new Access(verified(rs.getBoolean(1)),
+                            verified(rs.getBoolean(2)), binding.scope().kind() == ScopeKind.PERSONAL
+                            ? Verification.NOT_APPLICABLE : verified(rs.getBoolean(3))),
+                    binding.assignmentId().toString(), binding.snapshotId().toString(), revision.toString(),
+                    binding.ownerId().toString(), binding.subjectId().toString(),
+                    binding.scope().organizationId() == null ? null : binding.scope().organizationId().toString())
+                    .stream().findFirst().orElse(null);
+            } catch (DataAccessException failure) {
+                throw SafeDataAccess.sanitize(failure);
+            }
+        }
+        private static Verification verified(boolean allowed) {
+            return allowed ? Verification.VERIFIED : Verification.DENIED;
         }
     }
     @Autowired PublishedQuestionContractService binding;
@@ -556,20 +576,26 @@ class AttemptStartMySqlIntegrationTest {
         var participant = assignmentParticipant();
         var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
         var command = assignmentCommand(publication, "identity-read-after-reserve");
+        String marker = "synthetic-assignment-identity-diagnostic";
         var reserved = new AtomicBoolean();
         var reached = new AtomicBoolean();
         observer().afterSql = (statement, connection) -> {
             if (statement.contains("INSERT INTO attempt_command_receipt")) reserved.set(true);
             if (reserved.get() && statement.toLowerCase(Locale.ROOT).contains("from users ")
                     && reached.compareAndSet(false, true)) {
-                throw assignmentDatabaseFailure(driverCode, "Synthetic assignment identity read failure");
+                throw assignmentDatabaseFailure(driverCode, marker);
             }
         };
         authenticate(participant.name());
-        try {
+        try (var hibernate = new RequestLogs(org.hibernate.engine.jdbc.spi.SqlExceptionHelper.class, Level.ERROR);
+             var spring = new RequestLogs(org.springframework.transaction.interceptor.TransactionInterceptor.class, Level.TRACE)) {
             denied(() -> starts.startAssignment(command), reason);
             assertThat(reserved).isTrue();
             assertThat(reached).isTrue();
+            assertThat(hibernate.events.list).isEmpty();
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("AuthenticatedUserLookupImpl.findActiveUserId", "after exception:"));
+            spring.assertNoDiagnostics(marker);
         } finally {
             observer().reset();
         }
@@ -588,19 +614,6 @@ class AttemptStartMySqlIntegrationTest {
         var command = assignmentCommand(publication, "scoped-authority-failure");
         var marker = "synthetic-assignment-authority-diagnostic";
         var attempted = new AtomicBoolean();
-        var logger = (Logger) LoggerFactory.getLogger(org.springframework.transaction.interceptor.TransactionInterceptor.class);
-        var previous = logger.getLevel();
-        var requestThread = Thread.currentThread();
-        var events = new ListAppender<ILoggingEvent>() {
-            @Override protected void append(ILoggingEvent event) {
-                if (Thread.currentThread() == requestThread) {
-                    event.prepareForDeferredProcessing();
-                    super.append(event);
-                }
-            }
-        };
-        events.setContext(logger.getLoggerContext());
-        events.start();
         observer().afterSql = (statement, connection) -> {
             if (statement.contains("FROM assignment_start_test_access") && attempted.compareAndSet(false, true)) {
                 var failure = assignmentDatabaseFailure(driverCode, marker);
@@ -611,26 +624,57 @@ class AttemptStartMySqlIntegrationTest {
             }
         };
         authenticate(participant.name());
-        logger.addAppender(events);
-        logger.setLevel(Level.TRACE);
-        try {
+        try (var spring = new RequestLogs(org.springframework.transaction.interceptor.TransactionInterceptor.class, Level.TRACE)) {
             denied(() -> starts.startAssignment(command), reason);
             assertThat(attempted).isTrue();
-            assertThat(events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("TransactionalParticipantAuthority.lockAccess", "after exception:"));
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
                     .contains("AssignmentStartContextServiceImpl.lockAuthorizedPublication", "after exception:"));
-            assertThat(events.list).allSatisfy(event -> {
-                assertThat(event.getFormattedMessage()).doesNotContain(marker);
-                if (event.getThrowableProxy() != null)
-                    assertThat(ThrowableProxyUtil.asString(event.getThrowableProxy())).doesNotContain(marker);
-            });
+            spring.assertNoDiagnostics(marker, "assignment_start_test_access");
         } finally {
             observer().reset();
+        }
+        assertNoTargetRows();
+        assertAssignmentBinding(restarted().startAssignment(command), publication, participant.id());
+    }
+
+    private static final class RequestLogs implements AutoCloseable {
+        private final Logger logger;
+        private final Level previous;
+        private final ListAppender<ILoggingEvent> events;
+
+        private RequestLogs(Class<?> source, Level level) {
+            logger = (Logger) LoggerFactory.getLogger(source);
+            previous = logger.getLevel();
+            var thread = Thread.currentThread();
+            events = new ListAppender<>() {
+                @Override protected void append(ILoggingEvent event) {
+                    if (Thread.currentThread() == thread) {
+                        event.prepareForDeferredProcessing();
+                        super.append(event);
+                    }
+                }
+            };
+            events.setContext(logger.getLoggerContext());
+            events.start();
+            logger.addAppender(events);
+            logger.setLevel(level);
+        }
+
+        private void assertNoDiagnostics(String... diagnostics) {
+            assertThat(events.list).allSatisfy(event -> {
+                assertThat(event.getFormattedMessage()).doesNotContain(diagnostics);
+                if (event.getThrowableProxy() != null)
+                    assertThat(ThrowableProxyUtil.asString(event.getThrowableProxy())).doesNotContain(diagnostics);
+            });
+        }
+
+        @Override public void close() {
             logger.detachAppender(events);
             logger.setLevel(previous);
             events.stop();
         }
-        assertNoTargetRows();
-        assertAssignmentBinding(restarted().startAssignment(command), publication, participant.id());
     }
 
     private static SQLException assignmentDatabaseFailure(int driverCode, String message) {
@@ -915,7 +959,7 @@ class AttemptStartMySqlIntegrationTest {
     static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> databaseFailureBoundaries() {
         record Boundary(String sql, int occurrence) { }
         return List.of(
-                new Boundary("from users ", 1), // AuthenticatedSubjectResolver.
+                new Boundary("SELECT BIN_TO_UUID(user_id) FROM users WHERE username=", 1), // AuthenticatedSubjectResolver.
                 new Boundary("LEFT JOIN quiz_revision_items i ON i.quiz_revision_id=r.id", 1), // Contract scope.
                 new Boundary("FROM question_revision_contract_bindings b", 1), // Contract resolution.
                 new Boundary("INSERT INTO attempt_policy_snapshot", 1),

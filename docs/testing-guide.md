@@ -992,14 +992,15 @@ before repository TransactionInterceptor logging, not just the later service tra
 
 Apply the same boundary rule to `AuthenticatedUserLookupImpl`: both ordinary and locking lookup
 sanitize DataAccessException before their own transaction proxy. The Learning Spring/MySQL suite
-injects faults after the real Spring Data/JPA identity query for create, read and exact replay, with
+injects faults after the real Spring Data identity query for create, read and exact replay, with
 ordinary/1205/1213 failures. Require the reached lookup-proxy TRACE event, clean messages/throwable
 graphs, preserved conflict classification, rollback of successful caller writes and same-command
 retry. Direct facade tests cover both methods, including standalone read-only lookup. Run
 `AuthenticatedUserLookupTest`, `AuthenticatedSubjectResolverTest`,
 `AuthenticatedSubjectResolverMySqlIntegrationTest` and `AuthenticatedSubjectResolverWiringTest`
 for shared-consumer compatibility. The multi-user role/permission fixture measures one scalar
-query per identity and zero entity/collection loading for both ordinary and locking reads.
+JDBC query per identity and zero Hibernate statements or entity/collection loading for both
+ordinary and locking reads.
 
 The metadata read fixture has three sessions for each of 1- and 100-item revisions. Count selected
 statements and assert no question/form/answer/schedule content is queried. These JDBC metadata paths
@@ -1595,8 +1596,9 @@ rollback both leave the durable start tables empty. The same command can then su
 The review regressions try to change a committed binding to another valid publication with a
 different quiz revision and delete the original binding. MySQL rejects both. The exact replay
 then returns the original attempt and form. Identity-read faults after receipt reservation keep
-their bounded storage or contention reason, and authority faults are sanitized before Spring
-transaction TRACE. Each fault test checks rollback and a successful retry with the same key.
+their bounded storage or contention reason. The identity test captures Hibernate ERROR and Spring
+transaction TRACE. The authority test checks TRACE at both its MANDATORY adapter proxy and the
+outer assignment proxy. Each fault test checks rollback and a successful retry with the same key.
 Check metrics during and after outer commit/rollback, including replay, access denial, a stale
 version and a lost commit acknowledgement.
 

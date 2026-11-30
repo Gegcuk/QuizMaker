@@ -2693,7 +2693,8 @@ and allowance integration, guests, revocation/cancellation and participant HTTP 
 separate delivery gates.
 
 Fresh start distinguishes denied access, unavailable identity storage and recoverable database
-contention. Authority failures carry only bounded details through transaction logging.
+contention. The participant authority adapter discards diagnostics within its own transaction
+boundary. The assignment facade also bounds failures before its transaction interceptor.
 `quizmaker.attempt.assignment.start.eligible` counts successful fresh eligibility checks.
 `quizmaker.attempt.assignment.start` records the elapsed time and bounded command outcome,
 including committed start/replay, access denial and stale publication. A provisional result uses
@@ -2819,12 +2820,14 @@ invalid principals fail closed. Principal account flags must be valid; a contrad
 name and principal username is rejected. String/UUID principals and authentication details
 cannot supply an alternative user, subject or guest identity. No raw credentials are inspected.
 
-The user-owned `AuthenticatedUserLookup` performs one indexed scalar username query for current
+The user-owned `AuthenticatedUserLookup` performs one indexed scalar JDBC username query for current
 active, non-deleted users, excluding the reserved `anonymous` sentinel. It does not load user
 entities, roles, permissions, passwords or contact fields, and does not fall back to email or
 interpret UUID-shaped usernames as user IDs. A missing or ineligible account receives the same
 non-enumerating failure as an invalid principal. Database/transaction failures produce a typed
 unavailable outcome; bounded outcome-only timing must never change success or failure semantics.
+The repository fragment sanitizes driver failures at the SQL boundary and redacts the username
+in JDBC parameter logging. Both reads use the caller's transaction connection when joining.
 
 Resolution performs no writes and grants no resource permission. Its lookup checks current
 eligibility, not a lifetime guarantee: #535 rechecks and locks eligibility when binding within
@@ -2845,7 +2848,7 @@ deny access. Loss of editing rights also denies access to an already started pub
 
 The existing #536 principal validation is reused through `resolveCurrent`, whose user-owned scalar
 query takes a current shared lock rather than using the caller's earlier transaction snapshot.
-The ordinary `resolve` lookup remains unchanged. First, a separate current locking read checks the
+The ordinary `resolve` lookup is nonlocking. First, a separate current locking read checks the
 #535 binding using the exact `(user_id, attempt_id)` range and forces `ix_attempt_subject_user`.
 Only a matching participant binding permits the subsequent bounded metadata read of lifecycle, trace scope, form,
 policy snapshot and immutable quiz revision. This ordering and index selection prevent a locked

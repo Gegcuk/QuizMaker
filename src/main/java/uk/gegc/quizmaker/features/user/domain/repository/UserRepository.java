@@ -12,19 +12,9 @@ import java.util.Optional;
 import java.util.UUID;
 
 @Repository
-public interface UserRepository extends JpaRepository<User, UUID> {
+public interface UserRepository extends JpaRepository<User, UUID>, AuthenticatedUserIdentityQueries {
 
     Optional<User> findByUsername(String username);
-
-    // Resolve current target identity without loading user secrets or role/permission graphs.
-    @Query("SELECT u.id FROM User u WHERE u.username = :username " +
-           "AND u.isActive = true AND u.isDeleted = false AND u.username <> 'anonymous'")
-    Optional<UUID> findActiveAuthenticatedUserId(@Param("username") String username);
-
-    @Lock(LockModeType.PESSIMISTIC_READ)
-    @Query("SELECT u.id FROM User u WHERE u.username = :username " +
-           "AND u.isActive = true AND u.isDeleted = false AND u.username <> 'anonymous'")
-    Optional<UUID> lockActiveAuthenticatedUserId(@Param("username") String username);
 
     @Lock(LockModeType.PESSIMISTIC_READ)
     @Query("SELECT u FROM User u WHERE u.id = :id")
