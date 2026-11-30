@@ -2592,7 +2592,40 @@ and shared JPA/JDBC caller rollback. Source/membership/scope-role fixtures remai
 from production source or grant integration; the original standalone suite uses a SQL-backed
 active-user test adapter and `DataSourceTransactionManager` for its concurrency/fault scenarios.
 Retention/erasure periods are unchanged; recovery after target writes is forward-fix. Runtime
-source integration, #533/#622 HTTP, #534 start and formal release gates remain separately owned.
+source integration, #622 publication HTTP, #534 start and formal release gates remain separately owned.
+
+### Private assignment draft HTTP (#533)
+
+The draft API is disabled by default. The `quizmaker.assignments.drafts-enabled` property
+controls the three operations and their `assignments` documentation group. The group is listed
+in `/api/v1/api-summary` when enabled. Exposure requires real scope-specific permission and
+immutable roster/group source readers. The only delivered policy reference remains
+`FREE_PRACTICE/v1` for the authoring fixtures.
+
+- `POST /api/v1/assignments/drafts` uses a caller-generated assignment UUID and command UUID.
+  It returns the original draft acknowledgement with `201` and a `Location` for the draft.
+- `GET /api/v1/assignments/{assignmentId}/draft` returns the current private draft and its
+  assignment version. The assignment version can advance independently of the draft number.
+- `PUT /api/v1/assignments/{assignmentId}/draft` replaces the complete configuration with
+  a fresh command UUID and `expectedVersion` from the current draft. A stale version or reuse
+  of the same command identity with changed inputs returns `409`.
+
+All three operations require a current authenticated owner and `ASSIGNMENT_CREATE` in the
+assignment scope. The stored scope governs existing drafts and cannot be reassigned. The writer
+checks the requested content, policy and audience against their exact trusted references inside
+its transaction. Responses are private and non-cacheable. Missing and inaccessible drafts return
+the same `404` problem. A temporary dependency or storage failure returns `503`. After an uncertain
+write, repeat the original assignment/command UUIDs and input. Replays still require current
+authorization and return the originally recorded draft/version. Subsequent reads return the
+current draft. Draft operations keep publication and participant execution under their own contracts.
+An inconsistent stored snapshot returns a sanitized `500` on both read and exact replay.
+The designation object is checked for JSON string values before conversion.
+Distinct JSON keys that resolve to the same participant UUID are treated as corrupt evidence.
+New commands with invalid references still return `422`. The JDBC writer binds the audience
+member IDs and designations without printing their values in parameter TRACE logs.
+The existing assignment metric counts pre-service configuration failures once with
+outcome `invalid_configuration`. Bean Validation failures return `400`. Domain configuration
+failures return `422`.
 
 ### Assignment storage foundation (#531)
 

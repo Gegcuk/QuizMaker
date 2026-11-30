@@ -459,17 +459,20 @@ class AssignmentPublicationMySqlIntegrationTest {
         try { return work.get(); } finally { SecurityContextHolder.clearContext(); }
     }
     static void waitForHeadLockWait() throws Exception {
+        waitForHeadLockWait(admin, SCHEMA);
+    }
+    static void waitForHeadLockWait(JdbcTemplate database, String schema) throws Exception {
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
         while(System.nanoTime()<deadline) {
-            int waits=admin.queryForObject("""
+            int waits=database.queryForObject("""
                     SELECT COUNT(*) FROM performance_schema.data_lock_waits w
                     JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
                     WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='assignment_publication_heads'
-                    """,Integer.class,SCHEMA);
+                    """,Integer.class,schema);
             if(waits>0) return;
             Thread.sleep(20);
         }
-        fail("Publication peer never reached the assignment root lock");
+        fail("Concurrent command never reached the assignment root lock");
     }
 
     class HookRepository extends JdbcAssignmentPublicationRepository {
