@@ -25,4 +25,11 @@ public interface QuizPracticeSourceService {
 
     /** Same transaction as lockAccess; this internal value must never be accepted from transport. */
     QuizRevision readRevision(Access access, UUID revisionId);
+
+    /** Current source identity for an already authorized assignment's exact published revision. */
+    record PublishedRevision(UUID quizId, UUID ownerId, UUID revisionId) { }
+
+    PublishedRevision lockPublishedRevision(UUID revisionId);
+
+    QuizRevision readRevision(PublishedRevision source);
 }

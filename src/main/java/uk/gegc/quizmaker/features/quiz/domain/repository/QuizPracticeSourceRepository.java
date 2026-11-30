@@ -7,8 +7,10 @@ import java.util.UUID;
 /** Scalar locking reads; no role names or cached entity relationships establish authority. */
 public interface QuizPracticeSourceRepository {
     record Source(UUID ownerId, Boolean timerEnabled, UUID currentRevisionId, long publicationVersion) { }
+    record RevisionSource(UUID quizId, UUID ownerId) { }
     boolean lockActiveUser(UUID userId);
     Set<String> lockPermissions(UUID userId);
     Optional<Source> lockQuiz(UUID quizId);
     Optional<Source> lockSource(UUID quizId);
+    Optional<RevisionSource> lockPublishedRevision(UUID revisionId);
 }

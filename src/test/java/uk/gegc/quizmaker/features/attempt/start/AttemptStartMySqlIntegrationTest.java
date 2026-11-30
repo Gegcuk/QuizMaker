@@ -23,6 +23,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
@@ -32,6 +33,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.*;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.*;
@@ -39,6 +41,16 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.*;
+import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentEligibilityServiceImpl;
+import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentPublicationServiceImpl;
+import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentStartContextServiceImpl;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Scope;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication;
+import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.FixedFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
@@ -91,6 +103,7 @@ import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupI
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
+import uk.gegc.quizmaker.shared.security.MembershipResolver;
 
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
@@ -122,6 +135,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         AttemptLifecycleServiceImpl.class, JdbcLifecycleStateRepository.class,
         ExecutionTraceServiceImpl.class, JdbcExecutionTraceRepository.class,
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class,
+        AssignmentEligibilityServiceImpl.class, AssignmentStartContextServiceImpl.class,
+        AssignmentPublicationServiceImpl.class, JdbcAssignmentPublicationRepository.class,
         AttemptStartMySqlIntegrationTest.Config.class})
 class AttemptStartMySqlIntegrationTest {
     static final String SCHEMA = "attempt_start_" + UUID.randomUUID().toString().replace("-", "");
@@ -140,14 +155,62 @@ class AttemptStartMySqlIntegrationTest {
         p.add("spring.datasource.url", () -> base + SCHEMA + options);
         p.add("spring.datasource.username", () -> user); p.add("spring.datasource.password", () -> password);
     }
+    @BeforeAll static void createAssignmentAuthorityFixture(@Autowired JdbcTemplate sql) {
+        sql.execute("""
+                CREATE TABLE assignment_start_test_access (
+                    assignment_id BINARY(16) NOT NULL, publication_id BINARY(16) NOT NULL,
+                    revision_id BINARY(16) NOT NULL, owner_id BINARY(16) NOT NULL,
+                    participant_id BINARY(16) NOT NULL, organization_id BINARY(16),
+                    can_start BOOLEAN NOT NULL, visible BOOLEAN NOT NULL, member BOOLEAN NOT NULL,
+                    PRIMARY KEY (publication_id, participant_id)
+                ) ENGINE=InnoDB
+                """);
+    }
     @AfterAll static void dropDatabase() { if (schemaCreated) admin.execute("DROP DATABASE " + SCHEMA); }
 
     @TestConfiguration(proxyBeanMethods = false)
     @EnableAspectJAutoProxy
+    @EnableMethodSecurity
     static class Config {
         @Bean Clock clock() { return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC); }
         @Bean SimpleMeterRegistry metrics() { return new SimpleMeterRegistry(); }
         @Bean MediaStorageProperties mediaProperties() { return new MediaStorageProperties(); }
+        @Bean ObjectMapper assignmentMapper() { return new ObjectMapper().findAndRegisterModules(); }
+        @Bean MembershipResolver authorMembership() {
+            return new MembershipResolver() {
+                @Override public boolean isMemberOfOrganization(UUID userId, UUID organizationId) { return true; }
+            };
+        }
+        @Bean AssignmentManagementAuthority assignmentManagement(QuizPracticeSourceRepository authority) {
+            return context -> authority.lockPermissions(context.actorId()).contains(context.action().permission().name());
+        }
+        @Bean AssignmentSourceVerifier assignmentSource(JdbcTemplate sql) {
+            return (actor, scope, definition) -> {
+                assertThat(sql.queryForObject("SELECT BIN_TO_UUID(owner_id) FROM quiz_revisions WHERE id=UUID_TO_BIN(?)",
+                        String.class, definition.quizRevisionId().toString())).isEqualTo(actor.toString());
+                var designations = new HashMap<UUID, String>();
+                for (UUID participant : definition.audience().memberIds()) designations.put(participant, "Test participant");
+                return designations;
+            };
+        }
+        @Bean AssignmentParticipantAuthority participantAuthority(JdbcTemplate sql) {
+            return (binding, revision) -> sql.query("""
+                    SELECT can_start, visible, member FROM assignment_start_test_access
+                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)
+                      AND revision_id=UUID_TO_BIN(?) AND owner_id=UUID_TO_BIN(?)
+                      AND participant_id=UUID_TO_BIN(?) AND organization_id <=> UUID_TO_BIN(?)
+                    FOR SHARE
+                    """, (rs, row) -> new AssignmentParticipantAuthority.Access(verified(rs.getBoolean(1)),
+                            verified(rs.getBoolean(2)), binding.scope().kind() == ScopeKind.PERSONAL
+                            ? Verification.NOT_APPLICABLE : verified(rs.getBoolean(3))),
+                    binding.assignmentId().toString(), binding.snapshotId().toString(), revision.toString(),
+                    binding.ownerId().toString(), binding.subjectId().toString(),
+                    binding.scope().organizationId() == null ? null : binding.scope().organizationId().toString())
+                    .stream().findFirst().orElse(null);
+        }
+        private static Verification verified(boolean allowed) {
+            return allowed ? Verification.VERIFIED : Verification.DENIED;
+        }
         @Bean SavedImageStorage storage() {
             return new SavedImageStorage() {
                 public Source inspect(String key) { throw new AssertionError("Text fixture must not call storage"); }
@@ -178,6 +241,8 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired DataSource source;
     @Autowired PlatformTransactionManager manager;
     @Autowired AttemptStartService starts;
+    @Autowired AssignmentPublicationService assignments;
+    @Autowired ObjectProvider<AssignmentStartContextService> assignmentStartContexts;
     @Autowired AttemptAllowanceService allowance;
     @Autowired AttemptTimingService timing;
     @Autowired AuthenticatedSubjectResolver identity;
@@ -194,7 +259,7 @@ class AttemptStartMySqlIntegrationTest {
     static final ObjectMapper JSON = new ObjectMapper();
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+    static final List<String> TARGET_TABLES = List.of("attempt_assignment_start_binding", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     StartDataSource observer() { return (StartDataSource) source; }
@@ -213,9 +278,27 @@ class AttemptStartMySqlIntegrationTest {
 
     @AfterEach void cleanup() {
         observer().reset(); SecurityContextHolder.clearContext();
+        if (count("assignment_versions") > 0) {
+            // The class owns this catalog. TRUNCATE leaves the immutable-row triggers installed.
+            sql.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+                try (var statement = connection.createStatement()) {
+                    statement.execute("SET SESSION FOREIGN_KEY_CHECKS=0");
+                    try {
+                        for (String table : List.of("attempt_assignment_start_binding", "assignment_publication_receipts",
+                                "assignment_publication_heads", "assignment_versions", "assignment_drafts", "assignments")) {
+                            statement.execute("TRUNCATE TABLE " + table);
+                        }
+                    } finally {
+                        statement.execute("SET SESSION FOREIGN_KEY_CHECKS=1");
+                    }
+                    return null;
+                }
+            });
+        }
         tx.executeWithoutResult(s -> {
             TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
-            for (String table : List.of("question_revision_contract_bindings", "quiz_publication_receipts", "quiz_publication_heads",
+            for (String table : List.of("assignment_start_test_access", "question_revision_contract_bindings",
+                    "quiz_publication_receipts", "quiz_publication_heads",
                     "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
                     "quiz_revisions", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
                     "categories", "user_roles", "users")) sql.update("DELETE FROM " + table);
@@ -238,6 +321,344 @@ class AttemptStartMySqlIntegrationTest {
         var policy = sql.queryForObject("SELECT canonical_json FROM attempt_policy_snapshot", String.class);
         assertThat(policy).contains(order.name(), "FREE_PRACTICE", "ALL_AT_ONCE");
         assertThat(count("attempts")).isZero(); assertThat(count("answers")).isZero();
+    }
+
+    @Test void assignmentStartBindsThePublishedPolicyAndRevisionAndReplaysAfterSupersession() {
+        var participant = assignmentParticipant();
+        var question = draft(QuestionType.TRUE_FALSE);
+        UUID originalRevision = publish(0, List.of(question));
+        binding.bind(quizId, originalRevision);
+        var first = publishAssignment(originalRevision, participant.id(), personal(), new Availability(null, null), null);
+        UUID laterRevision = publish(1, List.of(question, draft(QuestionType.MCQ_SINGLE)));
+        binding.bind(quizId, laterRevision);
+        var requested = assignmentCommand(first, "assignment-original");
+
+        // Even the author cannot substitute an ordinary practice command for an assignment policy.
+        var override = new AttemptStartService.Command(1, quizId, content(laterRevision), 2,
+                CommandReceipt.Key.from("assignment-override"), BuiltInPracticePreset.REFERENCE,
+                LegacyPracticeRequest.LaunchContext.ASSIGNMENT, "ALL_AT_ONCE", AnswerOrder.SHUFFLED_PER_ATTEMPT);
+        denied(() -> starts.start(override), UNSUPPORTED_CAPABILITY);
+        authenticate(participant.name());
+        denied(() -> starts.start(command(originalRevision, AnswerOrder.AUTHORED, "ordinary")), ACCESS_DENIED);
+        var started = starts.startAssignment(requested);
+        assertCoherent(started, 1);
+        assertThat(started.quizRevisionId()).isEqualTo(originalRevision);
+        assertThat(sql.queryForObject("SELECT canonical_json FROM attempt_policy_snapshot", String.class))
+                .contains("FREE_PRACTICE", "AUTHORED", "ALL_AT_ONCE").doesNotContain("SHUFFLED_PER_ATTEMPT");
+        assertAssignmentBinding(started, first, participant.id());
+        assertThat(count("attempt_start_binding")).isZero();
+
+        authenticate(username);
+        var second = publishAssignment(laterRevision, participant.id(), personal(), new Availability(null, null), first);
+        authenticate(participant.name());
+        var state = targetSnapshot();
+        var replay = restarted().startAssignment(requested);
+        assertThat(replay).isEqualTo(new AttemptStartService.Result(started.attemptId(), started.formId(), originalRevision, 1, true));
+        denied(() -> starts.startAssignment(assignmentCommand(first, "stale-version")), STALE_PUBLICATION);
+        denied(() -> starts.startAssignment(assignmentCommand(second, "assignment-original")), CONFLICT);
+        assertThat(targetSnapshot()).isEqualTo(state);
+        assertAssignmentBinding(started, first, participant.id());
+        assertAssignmentBinding(starts.startAssignment(assignmentCommand(second, "assignment-current")), second, participant.id());
+    }
+
+    @Test void assignmentStartRechecksAudienceScopeIdentityAndTheExactWindow() {
+        var participant = assignmentParticipant();
+        var outsider = assignmentParticipant();
+        var scope = new Scope(ScopeKind.ORGANIZATION, UUID.randomUUID());
+        UUID revision = prepared();
+        var closed = publishAssignment(revision, participant.id(), scope,
+                new Availability(clock.instant().minusSeconds(10), clock.instant()), null);
+        var open = publishAssignment(revision, participant.id(), scope,
+                new Availability(clock.instant(), clock.instant().plusSeconds(10)), null);
+        grantAssignment(open, outsider.id());
+        var command = assignmentCommand(open, "scoped-assignment");
+        SecurityContextHolder.clearContext();
+        denied(() -> starts.startAssignment(command), UNAUTHENTICATED);
+        authenticate(outsider.name());
+        denied(() -> starts.startAssignment(command), ACCESS_DENIED);
+        authenticate(participant.name());
+        denied(() -> starts.startAssignment(assignmentCommand(closed, "closed-assignment")), ENTRY_CLOSED);
+        var rr = new TransactionTemplate(manager);
+        rr.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        assertThatThrownBy(() -> rr.execute(s -> starts.startAssignment(command)))
+                .isInstanceOf(uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException.class);
+        for (String column : List.of("can_start", "visible", "member")) {
+            changeAssignmentAccess(open, column, false);
+            denied(() -> starts.startAssignment(command), ACCESS_DENIED);
+            changeAssignmentAccess(open, column, true);
+        }
+        assertNoTargetRows();
+        var started = starts.startAssignment(command);
+        assertAssignmentBinding(started, open, participant.id());
+        var committed = targetSnapshot();
+        changeAssignmentAccess(open, "member", false);
+        denied(() -> restarted().startAssignment(command), ACCESS_DENIED);
+        assertThat(targetSnapshot()).isEqualTo(committed);
+    }
+
+    @Test void assignmentStartAndExactRetryWaitForTheSameReceiptAndCommitOnce() throws Exception {
+        var participant = assignmentParticipant();
+        var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
+        var command = assignmentCommand(publication, "exact-parallel-assignment");
+        var storedBinding = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO attempt_assignment_start_binding")) {
+                    storedBinding.countDown();
+                    awaitAssignmentGate(release);
+                }
+            };
+            var first = pool.submit(() -> withAssignmentParticipant(participant, command));
+            assertThat(storedBinding.await(15, TimeUnit.SECONDS)).isTrue();
+            var duplicate = pool.submit(() -> withAssignmentParticipant(participant, command));
+            awaitAssignmentLock("attempt_command_receipt", duplicate);
+            release.countDown();
+            var started = first.get(20, TimeUnit.SECONDS);
+            var repeated = duplicate.get(20, TimeUnit.SECONDS);
+            assertThat(started.replayed()).isFalse();
+            assertThat(repeated).isEqualTo(new AttemptStartService.Result(
+                    started.attemptId(), started.formId(), started.quizRevisionId(), started.stateVersion(), true));
+            assertCoherent(started, 5);
+            assertAssignmentBinding(started, publication, participant.id());
+            assertThat(count("attempt_assignment_start_binding")).isEqualTo(1);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void assignmentStartWaitingForRepublishRejectsTheStaleVersionWithoutCommittingEvidence() throws Exception {
+        var participant = assignmentParticipant();
+        UUID revision = prepared();
+        var first = publishAssignment(revision, participant.id(), personal(), new Availability(null, null), null);
+        var updatedHead = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var updates = new AtomicInteger();
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("UPDATE assignment_publication_heads") && updates.incrementAndGet() == 2) {
+                    updatedHead.countDown();
+                    awaitAssignmentGate(release);
+                }
+            };
+            var publication = pool.submit(() -> {
+                authenticate(username);
+                try { return publishAssignment(revision, participant.id(), personal(),
+                        new Availability(clock.instant().minusSeconds(1), null), first); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            assertThat(updatedHead.await(15, TimeUnit.SECONDS)).isTrue();
+            var start = pool.submit(() -> {
+                authenticate(participant.name());
+                try { denied(() -> starts.startAssignment(assignmentCommand(first, "raced-version")), STALE_PUBLICATION); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            awaitAssignmentLock("assignment_publication_heads", start);
+            release.countDown();
+            var second = publication.get(20, TimeUnit.SECONDS);
+            start.get(20, TimeUnit.SECONDS);
+            assertNoTargetRows();
+            assertAssignmentBinding(withAssignmentParticipant(participant, assignmentCommand(second, "raced-version")),
+                    second, participant.id());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void otherParticipantsCanStartOnTheSameRevisionBeforeTheFirstCommit() throws Exception {
+        var first = assignmentParticipant();
+        var peer = assignmentParticipant();
+        var other = assignmentParticipant();
+        UUID revision = prepared();
+        starts.start(command(revision, AnswerOrder.AUTHORED, "committed-shared-policy"));
+        var window = new Availability(null, null);
+        var shared = publishAssignmentForAudience(revision, List.of(first.id(), peer.id()), personal(), window, null);
+        var separate = publishAssignment(revision, other.id(), personal(), window, null);
+        var holderReachedBinding = new CountDownLatch(1);
+        var releaseHolder = new CountDownLatch(1);
+        var firstBind = new AtomicBoolean(true);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO attempt_assignment_start_binding") && firstBind.getAndSet(false)) {
+                    holderReachedBinding.countDown();
+                    awaitAssignmentGate(releaseHolder);
+                }
+            };
+            var held = pool.submit(() -> withAssignmentParticipant(first, assignmentCommand(shared, "held-assignment")));
+            assertThat(holderReachedBinding.await(15, TimeUnit.SECONDS)).isTrue();
+            var related = pool.submit(() -> withAssignmentParticipant(peer, assignmentCommand(shared, "shared-assignment")));
+            var independent = pool.submit(() -> withAssignmentParticipant(other, assignmentCommand(separate, "other-assignment")));
+            assertAssignmentBinding(related.get(20, TimeUnit.SECONDS), shared, peer.id());
+            assertAssignmentBinding(independent.get(20, TimeUnit.SECONDS), separate, other.id());
+            assertThat(count("attempt_assignment_start_binding")).isEqualTo(2);
+            releaseHolder.countDown();
+            assertAssignmentBinding(held.get(20, TimeUnit.SECONDS), shared, first.id());
+            assertThat(count("attempt_assignment_start_binding")).isEqualTo(3);
+        } finally {
+            releaseHolder.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void assignmentStartRollsBackAfterTheBindingInsertAndWithItsOuterCaller() {
+        var participant = assignmentParticipant();
+        var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
+        var command = assignmentCommand(publication, "rollback-assignment");
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_assignment_start_binding")) {
+                reached.set(true);
+                throw new SQLException("Synthetic failure after assignment binding", "HY000");
+            }
+        };
+        authenticate(participant.name());
+        denied(() -> starts.startAssignment(command), PERSISTENCE_UNAVAILABLE);
+        assertThat(reached).isTrue();
+        observer().reset();
+        assertNoTargetRows();
+        tx.executeWithoutResult(status -> {
+            var provisional = starts.startAssignment(command);
+            assertAssignmentBinding(provisional, publication, participant.id());
+            status.setRollbackOnly();
+        });
+        assertNoTargetRows();
+        var retry = restarted().startAssignment(command);
+        assertThat(retry.replayed()).isFalse();
+        assertCoherent(retry, 5);
+        assertAssignmentBinding(retry, publication, participant.id());
+    }
+
+    @Test void assignmentStartAndReplayUseBoundedReadsAcrossDifferentPublishedForms(TestReporter reporter) {
+        var participant = assignmentParticipant();
+        var startReads = new ArrayList<Integer>();
+        var replayReads = new ArrayList<Integer>();
+        for (int size : List.of(5, 10, 20)) {
+            authenticate(username);
+            quizId = newQuiz();
+            UUID revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+            binding.bind(quizId, revision);
+            var publication = publishAssignment(revision, participant.id(), personal(), new Availability(null, null), null);
+            var command = assignmentCommand(publication, "measure-assignment-" + size);
+            observer().selects.clear();
+            var started = withAssignmentParticipant(participant, command);
+            startReads.add(observer().selects.size());
+            observer().selects.clear();
+            assertThat(withAssignmentParticipant(participant, command).attemptId()).isEqualTo(started.attemptId());
+            replayReads.add(observer().selects.size());
+            assertThat(observer().selects).noneMatch(statement -> statement.contains("quiz_revision_items"));
+        }
+        assertThat(startReads).allMatch(n -> n > 0 && n.equals(startReads.get(0)));
+        assertThat(replayReads).allMatch(n -> n > 0 && n < startReads.get(0) && n.equals(replayReads.get(0)));
+        reporter.publishEntry("assignmentStartSelectCountsFor5_10_20Items", startReads.toString());
+        reporter.publishEntry("assignmentReplaySelectCountsFor5_10_20Items", replayReads.toString());
+    }
+
+    private record AssignmentParticipant(UUID id, String name) { }
+
+    private AssignmentParticipant assignmentParticipant() {
+        String name = "roster-" + UUID.randomUUID().toString().substring(0, 12);
+        return new AssignmentParticipant(user(name, false), name);
+    }
+
+    private static Scope personal() { return new Scope(ScopeKind.PERSONAL, null); }
+
+    private AssignmentPublication.Result publishAssignment(UUID revision, UUID participant, Scope scope,
+            Availability window, AssignmentPublication.Result previous) {
+        return publishAssignmentForAudience(revision, List.of(participant), scope, window, previous);
+    }
+
+    private AssignmentPublication.Result publishAssignmentForAudience(UUID revision, List<UUID> participants, Scope scope,
+            Availability window, AssignmentPublication.Result previous) {
+        if (previous == null) grant(ownerId, "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        UUID id = previous == null ? UUID.randomUUID() : previous.captured().snapshot().assignmentId();
+        var definition = new Definition(revision, 1, new PolicyReference(1, BuiltInPracticePreset.REFERENCE),
+                new Audience(1, AudienceKind.ROSTER, UUID.randomUUID(), participants), window,
+                new Capacity(null, null), new GuestAccess(false, DisplayNameRequirement.NONE, EmailRequirement.NONE));
+        var save = new AssignmentPublication.Save(id, previous == null ? 0 : previous.version(),
+                UUID.randomUUID(), scope, definition);
+        var draft = previous == null ? assignments.create(save) : assignments.save(save);
+        var result = assignments.publish(new AssignmentPublication.Publish(id, draft.version(), UUID.randomUUID()));
+        participants.forEach(participant -> grantAssignment(result, participant));
+        return result;
+    }
+
+    private void grantAssignment(AssignmentPublication.Result result, UUID participant) {
+        var snapshot = result.captured().snapshot();
+        UUID organization = snapshot.scope().organizationId();
+        sql.update("""
+                INSERT INTO assignment_start_test_access VALUES
+                    (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),
+                     UUID_TO_BIN(?),UUID_TO_BIN(?),TRUE,TRUE,TRUE)
+                """, snapshot.assignmentId().toString(), snapshot.id().toString(),
+                snapshot.definition().quizRevisionId().toString(), snapshot.ownerId().toString(), participant.toString(),
+                organization == null ? null : organization.toString());
+    }
+
+    private void changeAssignmentAccess(AssignmentPublication.Result result, String column, boolean enabled) {
+        assertThat(sql.update("UPDATE assignment_start_test_access SET " + column + "=? WHERE publication_id=UUID_TO_BIN(?)",
+                enabled, result.captured().snapshot().id().toString())).isPositive();
+    }
+
+    private static AttemptStartService.AssignmentCommand assignmentCommand(AssignmentPublication.Result result, String key) {
+        var snapshot = result.captured().snapshot();
+        return new AttemptStartService.AssignmentCommand(1,
+                new Reference(snapshot.assignmentId(), snapshot.id(), snapshot.version()), CommandReceipt.Key.from(key));
+    }
+
+    private void assertAssignmentBinding(AttemptStartService.Result result, AssignmentPublication.Result publication, UUID participant) {
+        var snapshot = publication.captured().snapshot();
+        assertThat(sql.queryForMap("""
+                SELECT BIN_TO_UUID(b.assignment_id) assignment_id, BIN_TO_UUID(b.assignment_version_id) version_id,
+                       BIN_TO_UUID(s.user_id) participant_id
+                FROM attempt_assignment_start_binding b
+                JOIN attempt_participant_subject s ON s.attempt_id=b.attempt_id
+                WHERE b.attempt_id=UUID_TO_BIN(?)
+                """, result.attemptId().toString()))
+                .containsEntry("assignment_id", snapshot.assignmentId().toString())
+                .containsEntry("version_id", snapshot.id().toString()).containsEntry("participant_id", participant.toString());
+        assertThat(result.quizRevisionId()).isEqualTo(snapshot.definition().quizRevisionId());
+    }
+
+    private AttemptStartService.Result withAssignmentParticipant(AssignmentParticipant participant,
+            AttemptStartService.AssignmentCommand command) {
+        authenticate(participant.name());
+        try { return starts.startAssignment(command); }
+        finally { SecurityContextHolder.clearContext(); }
+    }
+
+    private static void awaitAssignmentGate(CountDownLatch gate) throws SQLException {
+        try {
+            if (!gate.await(30, TimeUnit.SECONDS)) throw new SQLException("Assignment test gate timed out");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new SQLException("Assignment test gate interrupted");
+        }
+    }
+
+    private static void awaitAssignmentLock(String table, Future<?> waiter) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        do {
+            if (waiter.isDone()) {
+                waiter.get();
+                fail("The contender finished before reaching the expected database lock");
+            }
+            Integer waiting = admin.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME=?
+                    """, Integer.class, SCHEMA, table);
+            if (waiting != null && waiting > 0) return;
+            Thread.sleep(20);
+        } while (System.nanoTime() < deadline);
+        fail("No database lock wait observed for " + table);
     }
 
     @Test void freshStartUsesCurrentPublicationWhileCommittedReplayKeepsOriginalAfterDraftEditAndRepublish() {
@@ -1506,7 +1927,7 @@ class AttemptStartMySqlIntegrationTest {
     private AttemptStartService withGate(AttemptAllowanceService gate, Clock at) {
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, selector, materializer, subjects, lifecycle, trace,
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, at, metrics),
-                metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), gate, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages);
+                metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), gate, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts);
     }
 
     private AttemptStartService randomStarts() {
@@ -1516,7 +1937,7 @@ class AttemptStartMySqlIntegrationTest {
     private AttemptStartService withSelector(QuestionSelectionService configured) {
         var receipt = new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, clock, metrics);
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, configured, materializer,
-                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages);
+                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts);
     }
     private static AttemptStartService.Command selected(AttemptStartService.Command c, Configuration selection) {
         return new AttemptStartService.Command(c.version(), c.quizId(), c.content(), c.publicationVersion(), c.key(), c.preset(),
@@ -1532,7 +1953,7 @@ class AttemptStartMySqlIntegrationTest {
     private AttemptStartService restarted() {
         var receipt = new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, clock, metrics);
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, selector, materializer,
-                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages);
+                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts);
     }
     private Object raced(AttemptStartService.Command command, int isolation) {
         authenticate(username);

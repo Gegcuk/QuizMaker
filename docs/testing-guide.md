@@ -1578,6 +1578,26 @@ HTTP DTO projects the captured snapshot without traversing JPA relationships.
 The default local HTTP environment keeps draft authoring disabled until real
 scoped authority and roster/group readers are available.
 
+## Internal assignment start (#534)
+
+Run `AttemptStartMySqlIntegrationTest`, `AttemptStartValidationTest`,
+`AssignmentEligibilityTest` and `AssignmentEligibilityServiceTest` on the isolated test
+database. The assignment scenarios use the real publication and canonical start writers.
+Scoped participant authority comes from SQL-backed fixtures and is independent of the real
+captured roster. The scenarios cover current access and replay, exact window boundaries,
+supersession, and a historical form after quiz republication.
+
+The concurrency scenarios observe the database lock wait for duplicate commands and for a
+start competing with an assignment publication. Separate participants on the same revision
+can commit while the first binding is held. A reached binding insert and an outer caller
+rollback both leave the durable start tables empty. The same command can then succeed.
+
+Compare application SELECTs across three revisions with 5, 10 and 20 items, including
+replays. Fresh start loads the chosen revision to create the fixed form. Replay reads
+the exact assignment snapshot and scalar source/receipt state without reloading its question
+aggregate. The snapshot reader decodes the captured audience of that version. The feature
+has an internal service boundary, so the new behavior is covered by the MySQL suite.
+
 ## V2 READ_COMMITTED contract (#905)
 
 V2 standalone start/answer/submit/draft/navigation and participant reads explicitly own RC.

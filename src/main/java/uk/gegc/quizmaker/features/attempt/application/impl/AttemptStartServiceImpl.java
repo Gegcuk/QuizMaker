@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -9,6 +10,9 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import org.springframework.transaction.TransactionException;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
@@ -21,6 +25,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
@@ -34,10 +39,12 @@ import uk.gegc.quizmaker.features.attempt.infra.receipt.ReceiptDatabaseFailure;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.util.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -51,6 +58,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final AttemptAllowanceService allowance;
     private final UngradedActivityRepository activities;
     private final PracticeLanguageCapture practiceLanguages;
+    private final ObjectProvider<AssignmentStartContextService> assignmentStarts;
     private final AttemptTimingService timing;
     private final AuthenticatedSubjectResolver identity;
     private final QuizPracticeSourceService sources;
@@ -75,10 +83,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                    ExecutionTraceService trace, CommandReceiptService receipts, MeterRegistry metrics,
                                    uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository navigation, AttemptAllowanceService allowance, AttemptTimingService timing,
                                    UngradedActivityRepository activities, PlatformTransactionManager manager,
-                                   PracticeLanguageCapture practiceLanguages) {
+                                   PracticeLanguageCapture practiceLanguages,
+                                   ObjectProvider<AssignmentStartContextService> assignmentStarts) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.allowance = allowance; this.timing = timing; this.activities = activities;
         this.practiceLanguages = practiceLanguages;
+        this.assignmentStarts = assignmentStarts;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
         this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
@@ -100,6 +110,76 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         return start(command, configuration, null);
     }
 
+    @Override public Result startAssignment(AssignmentCommand command) {
+        AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
+        try {
+            require(command != null && command.publication() != null && command.key() != null, INVALID_INPUT);
+            require(command.version() == 1, UNSUPPORTED_VERSION);
+            var service = assignmentStarts.getIfUnique();
+            require(service != null, ELIGIBILITY_UNAVAILABLE);
+            var subject = resolveSubject();
+            var publication = command.publication();
+            var input = JsonNodeFactory.instance.objectNode()
+                    .put("context", LaunchContext.ASSIGNMENT.name()).put("version", command.version())
+                    .put("assignment", publication.assignmentId().toString())
+                    .put("publication", publication.snapshotId().toString())
+                    .put("publicationVersion", publication.assignmentVersion());
+            var request = new CommandReceipt.Request(1, subject.userId(), publication.assignmentId(),
+                    AttemptCommands.Type.START, publication.snapshotId(), publication.assignmentVersion(),
+                    command.key(), CanonicalCommandInput.fingerprint(1, input));
+            var result = execute(request, () -> {
+                require(subject.equals(identity.resolveCurrent(subject.attemptId())), ACCESS_DENIED);
+                var context = service.lockAuthorizedPublication(publication, subject);
+                var source = sources.lockPublishedRevision(context.assignment().definition().quizRevisionId());
+                return new AssignmentInput(context, source);
+            }, (authorized, commandId) -> createAssignment(command, subject, service, authorized, commandId));
+            return result(result.receipt(), result.access().source().revisionId());
+        } catch (RuntimeException failure) {
+            throw translate(failure);
+        }
+    }
+
+    private record AssignmentInput(AssignmentEligibility.Context context, QuizPracticeSourceService.PublishedRevision source) { }
+
+    private CommandReceipt.Acknowledgement createAssignment(AssignmentCommand command, AttemptSubject subject,
+            AssignmentStartContextService service, AssignmentInput input, UUID commandId) {
+        var decision = service.evaluateFreshStart(input.context());
+        if (decision.outcome() != AssignmentEligibility.Outcome.ALLOW) {
+            throw new AttemptStartException(switch (decision.reason()) {
+                case SUPERSEDED -> STALE_PUBLICATION;
+                case NOT_OPEN, CLOSED -> ENTRY_CLOSED;
+                case CLOCK_UNAVAILABLE -> ELIGIBILITY_UNAVAILABLE;
+                default -> ACCESS_DENIED;
+            });
+        }
+        require(command.publication().equals(decision.eligibleVersion()), ELIGIBILITY_UNAVAILABLE);
+        var definition = input.context().assignment().definition();
+        require(definition.policy().schemaVersion() == 1 && BuiltInPracticePreset.REFERENCE.equals(definition.policy().preset()),
+                UNSUPPORTED_PRESET);
+        require(definition.capacity().limit() == null, UNSUPPORTED_CAPABILITY);
+        var source = input.source();
+        contracts.declareScope(source.ownerId(), Set.of(source.revisionId()));
+        var revision = sources.readRevision(source);
+        require(revision.schemaVersion() == definition.contentSchemaVersion(), UNSUPPORTED_VERSION);
+        require(revision.flat(), UNSUPPORTED_CAPABILITY);
+        contracts.resolve(source.ownerId(), revision.id());
+        var content = new ContentPolicy(revision.id(), revision.schemaVersion(), FormMode.PRECOMPUTED,
+                SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
+        var resolution = policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
+                definition.policy().preset(), content, List.of()));
+        var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution,
+                commandId, null, null, null, null, false);
+        service.bindAttempt(command.publication(), acknowledgement.attemptId());
+        return acknowledgement;
+    }
+
+    private AttemptSubject resolveSubject() {
+        return read.execute(status -> {
+            try { return identity.resolve(UUID.randomUUID()); }
+            catch (RuntimeException failure) { throw translate(failure); }
+        });
+    }
+
     private Result start(Command command, UngradedConfiguration ungraded, PracticeTranslationService.Selection language) {
         AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
         Timer.Sample timer = null;
@@ -113,38 +193,14 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 require(PracticeLanguageCapture.validCode(language.language()) && language.previewFingerprint() != null
                         && language.previewFingerprint().matches("[0-9a-f]{64}"), INVALID_INPUT);
             }
-            var subject = read.execute(status -> {
-                try { return identity.resolve(UUID.randomUUID()); }
-                catch (RuntimeException failure) { throw translate(failure); }
-            });
+            var subject = resolveSubject();
             var request = new CommandReceipt.Request(1, subject.userId(), command.quizId(), AttemptCommands.Type.START,
                     command.content().quizRevisionId(), command.publicationVersion(), command.key(),
                     fingerprint(command, ungraded, language));
-            // Invocation-local state: never retained across a retry, thread or process restart.
-            class Invocation {
-                QuizPracticeSourceService.Access access;
-                AttemptStartException failure;
-                <T> T checked(Supplier<T> action) {
-                    try { return action.get(); }
-                    catch (RuntimeException rejected) { failure = translate(rejected); throw failure; }
-                }
-            }
-            var call = new Invocation();
-            CommandReceipt.Result result;
-            try {
-                result = receipts.execute(request,
-                        () -> call.checked(() -> call.access = sources.lockAccess(subject.userId(), command.quizId())),
-                        id -> call.checked(() -> create(command, subject, call.access, id, ungraded, language)));
-            } catch (ReceiptException failure) {
-                // Only the receipt's confirmed callback denial restores the bounded business reason.
-                // Commit uncertainty/deadlock/connection failure must retain the receipt semantics.
-                if (call.failure != null && (failure.reason() == ReceiptException.Reason.COMMAND_DENIED
-                        || failure.reason() == ReceiptException.Reason.ACCESS_DENIED)) throw call.failure;
-                throw failure;
-            }
-            var ack = result.receipt().acknowledgement();
+            var result = execute(request, () -> sources.lockAccess(subject.userId(), command.quizId()),
+                    (access, id) -> create(command, subject, access, id, ungraded, language)).receipt();
             outcome = result.replayed() ? "replayed" : "start_returned";
-            return new Result(ack.attemptId(), ack.resultId(), command.content().quizRevisionId(), ack.stateVersion(), result.replayed());
+            return result(result, command.content().quizRevisionId());
         } catch (RuntimeException failure) {
             var bounded = translate(failure);
             outcome = bounded.reason().name().toLowerCase(Locale.ROOT);
@@ -156,6 +212,38 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                 ? "none" : command.selection().strategy().name(), "outcome", outcome).register(metrics));
             } catch (RuntimeException ignored) { /* telemetry never changes command authority */ }
         }
+    }
+
+    private record AuthorizedReceipt<T>(CommandReceipt.Result receipt, T access) { }
+
+    private <T> AuthorizedReceipt<T> execute(CommandReceipt.Request request, Supplier<T> authorize,
+            BiFunction<T, UUID, CommandReceipt.Acknowledgement> write) {
+        // Invocation-local state: never retained across a retry, thread or process restart.
+        class Invocation {
+            T access;
+            AttemptStartException failure;
+
+            <V> V checked(Supplier<V> action) {
+                try { return action.get(); }
+                catch (RuntimeException rejected) { failure = translate(rejected); throw failure; }
+            }
+        }
+        var call = new Invocation();
+        try {
+            var receipt = receipts.execute(request, () -> call.checked(() -> call.access = authorize.get()),
+                    id -> call.checked(() -> write.apply(call.access, id)));
+            return new AuthorizedReceipt<>(receipt, call.access);
+        } catch (ReceiptException failure) {
+            // Restore bounded callback denials only when receipt execution confirms the outcome.
+            if (call.failure != null && (failure.reason() == ReceiptException.Reason.COMMAND_DENIED
+                    || failure.reason() == ReceiptException.Reason.ACCESS_DENIED)) throw call.failure;
+            throw failure;
+        }
+    }
+
+    private static Result result(CommandReceipt.Result result, UUID revisionId) {
+        var ack = result.receipt().acknowledgement();
+        return new Result(ack.attemptId(), ack.resultId(), revisionId, ack.stateVersion(), result.replayed());
     }
 
     private CommandReceipt.Acknowledgement create(Command command, AttemptSubject subject,
@@ -208,8 +296,16 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 revision.id(), command.publicationVersion());
         var resolution = policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
                 command.preset(), command.content(), overrides));
-        if (ungraded == null) allowance.check(allowanceScope, resolution.policy().attempts());
-        var snapshot = snapshots.createOrReplay(access.ownerId(), new PolicySnapshot(UUID.randomUUID(), resolution));
+        return persistStart(subject, access.ownerId(), revision, resolution, commandId,
+                ungraded == null ? allowanceScope : null, ungraded, languages, language, command.editable() != null);
+    }
+
+    private CommandReceipt.Acknowledgement persistStart(AttemptSubject subject, UUID ownerId,
+            QuizRevision revision, PolicyResolution resolution,
+            UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
+            PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language, boolean editable) {
+        if (allowanceScope != null) allowance.check(allowanceScope, resolution.policy().attempts());
+        var snapshot = snapshots.createOrReplay(ownerId, new PolicySnapshot(UUID.randomUUID(), resolution));
         var policy = resolution.policy();
         var config = policy.questionSelection().configuration();
         var context = config.strategy().random() ? new QuestionSelection.SelectionContext(1, commandId) : null;
@@ -219,10 +315,10 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 && selected.evidence().quizRevisionId().equals(revision.id())
                 && selected.evidence().revisionSchemaVersion() == revision.schemaVersion()
                 && selected.itemIds().size() == config.selectionSize(revision.items().size())
-                && (!configuredSelection || !selected.itemIds().isEmpty()), SELECTION_REJECTED);
+                && (config.equals(QuestionSelection.Configuration.all()) || !selected.itemIds().isEmpty()), SELECTION_REJECTED);
         if (config.strategy().random()) require(selected.evidence().random().context().equals(context)
                 && selected.evidence().random().candidateCount() == revision.items().size(), SELECTION_REJECTED);
-        if (command.editable() != null) {
+        if (editable) {
             var chosen = new HashSet<>(selected.itemIds());
             require(!chosen.isEmpty() && revision.items().stream().noneMatch(item -> chosen.contains(item.id())
                     && item.question().type() == uk.gegc.quizmaker.features.question.domain.model.QuestionType.HOTSPOT),
@@ -231,7 +327,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var ordered = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(policy, revision, selected.itemIds()));
         var form = new FixedForm(UUID.randomUUID(), 1, revision.id(), IntStream.range(0, ordered.itemIds().size())
                 .mapToObj(n -> new FixedForm.Item(UUID.randomUUID(), ordered.itemIds().get(n), n)).toList());
-        forms.materializeSelected(access.ownerId(), new FixedFormMaterializer.Command(form, selected, ordered, policy.answerOrdering()));
+        forms.materializeSelected(ownerId, new FixedFormMaterializer.Command(form, selected, ordered, policy.answerOrdering()));
         subjects.bindOrReplay(subject.userId(), subject);
         if (languages != null) practiceLanguages.save(subject.attemptId(), languages, language);
         var initial = ungraded == null ? lifecycle.initialize(subject.attemptId())
@@ -258,9 +354,9 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         if (policy.delivery().mode() == DeliveryMode.ONE_AT_A_TIME)
             trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.QUESTION_DELIVERED,
                     ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(commandId, form.items().get(0).id(), null, null, ExecutionTrace.ReasonCode.DELIVERED)));
-        if (ungraded == null) {
+        if (allowanceScope != null) {
             allowance.bind(allowanceScope, subject.attemptId(), startEventId);
-        } else {
+        } else if (ungraded != null) {
             bindUngraded(subject.attemptId(), form, ungraded);
         }
         return new CommandReceipt.Acknowledgement(1, subject.attemptId(), form.id(), started.rowVersion());
@@ -393,6 +489,9 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     ? PERSISTENCE_UNAVAILABLE : MATERIAL_UNAVAILABLE);
         if (failure instanceof uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException)
             return new AttemptStartException(ACCESS_DENIED);
+        if (failure instanceof AssignmentPublicationException assignment)
+            return new AttemptStartException(assignment.reason() == AssignmentPublicationException.Reason.UNAVAILABLE
+                    ? ACCESS_DENIED : PERSISTENCE_UNAVAILABLE);
         if (failure instanceof uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTimingException timed)
             return new AttemptStartException(switch (timed.reason()) {
                 case CLOSED -> ENTRY_CLOSED; case INVALID -> INVALID_INPUT; case UNSUPPORTED -> UNSUPPORTED_VERSION;
