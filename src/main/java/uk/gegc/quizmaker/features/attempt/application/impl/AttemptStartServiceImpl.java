@@ -4,6 +4,8 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -44,6 +46,7 @@ import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.util.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -111,8 +114,9 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     }
 
     @Override public Result startAssignment(AssignmentCommand command) {
-        AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
+        long started = System.nanoTime();
         try {
+            AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
             require(command != null && command.publication() != null && command.key() != null, INVALID_INPUT);
             require(command.version() == 1, UNSUPPORTED_VERSION);
             var service = assignmentStarts.getIfUnique();
@@ -133,10 +137,45 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 var source = sources.lockPublishedRevision(context.assignment().definition().quizRevisionId());
                 return new AssignmentInput(context, source);
             }, (authorized, commandId) -> createAssignment(command, subject, service, authorized, commandId));
-            return result(result.receipt(), result.access().source().revisionId());
+            var acknowledgement = result(result.receipt(), result.access().source().revisionId());
+            recordAssignmentStartAfterCompletion(acknowledgement.replayed() ? "replayed" : "success", started);
+            return acknowledgement;
+        } catch (AttemptTransactionException failure) {
+            recordAssignmentStart(failure.reason().name().toLowerCase(Locale.ROOT), started);
+            throw failure;
         } catch (RuntimeException failure) {
-            throw translate(failure);
+            var bounded = translate(failure);
+            recordAssignmentStart(bounded.reason().name().toLowerCase(Locale.ROOT), started);
+            throw bounded;
         }
+    }
+
+    private void recordAssignmentStartAfterCompletion(String committed, long started) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+            // The receipt service has already committed its own transaction.
+            recordAssignmentStart(committed, started);
+            return;
+        }
+        try {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCompletion(int status) {
+                    recordAssignmentStart(switch (status) {
+                        case STATUS_COMMITTED -> committed;
+                        case STATUS_ROLLED_BACK -> "rolled_back";
+                        default -> "unknown_outcome";
+                    }, started);
+                }
+            });
+        } catch (RuntimeException ignored) {
+            recordAssignmentStart("unknown_outcome", started);
+        }
+    }
+
+    private void recordAssignmentStart(String outcome, long started) {
+        try {
+            metrics.timer("quizmaker.attempt.assignment.start", "version", "1", "outcome", outcome)
+                    .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+        } catch (RuntimeException ignored) { /* Telemetry must not affect transaction outcomes. */ }
     }
 
     private record AssignmentInput(AssignmentEligibility.Context context, QuizPracticeSourceService.PublishedRevision source) { }
@@ -153,6 +192,9 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             });
         }
         require(command.publication().equals(decision.eligibleVersion()), ELIGIBILITY_UNAVAILABLE);
+        try {
+            metrics.counter("quizmaker.attempt.assignment.start.eligible", "version", "1").increment();
+        } catch (RuntimeException ignored) { /* Eligibility remains valid when telemetry is unavailable. */ }
         var definition = input.context().assignment().definition();
         require(definition.policy().schemaVersion() == 1 && BuiltInPracticePreset.REFERENCE.equals(definition.policy().preset()),
                 UNSUPPORTED_PRESET);

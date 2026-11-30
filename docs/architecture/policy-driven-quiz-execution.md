@@ -2684,12 +2684,20 @@ conflicts. The start transaction requires actual writable `READ_COMMITTED` and j
 caller. An outer rollback also rolls back the assignment binding and receipt.
 
 V143 adds the binding from an attempt to the exact immutable assignment version. Insertion
-checks that the persisted form uses the quiz revision captured in that version. The stable subject
-and published version identify the captured participant designation without duplicating personal data.
+checks that the persisted form uses the quiz revision captured in that version. V144 rejects
+updates and deletes of committed bindings at the database boundary. The stable subject and
+published version identify the captured participant designation without duplicating personal data.
 Existing records are preserved. The supported internal configuration is flat, authenticated
 `FREE_PRACTICE/v1` without configured assignment capacity. Formal policy and release, capacity
 and allowance integration, guests, revocation/cancellation and participant HTTP access have
 separate delivery gates.
+
+Fresh start distinguishes denied access, unavailable identity storage and recoverable database
+contention. Authority failures carry only bounded details through transaction logging.
+`quizmaker.attempt.assignment.start.eligible` counts successful fresh eligibility checks.
+`quizmaker.attempt.assignment.start` records the elapsed time and bounded command outcome,
+including committed start/replay, access denial and stale publication. A provisional result uses
+the caller's transaction completion to distinguish commit, rollback and unknown outcome.
 
 ### Assignment storage foundation (#531)
 

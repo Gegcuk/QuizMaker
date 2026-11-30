@@ -1592,6 +1592,14 @@ start competing with an assignment publication. Separate participants on the sam
 can commit while the first binding is held. A reached binding insert and an outer caller
 rollback both leave the durable start tables empty. The same command can then succeed.
 
+The review regressions try to change a committed binding to another valid publication with a
+different quiz revision and delete the original binding. MySQL rejects both. The exact replay
+then returns the original attempt and form. Identity-read faults after receipt reservation keep
+their bounded storage or contention reason, and authority faults are sanitized before Spring
+transaction TRACE. Each fault test checks rollback and a successful retry with the same key.
+Check metrics during and after outer commit/rollback, including replay, access denial, a stale
+version and a lost commit acknowledgement.
+
 Compare application SELECTs across three revisions with 5, 10 and 20 items, including
 replays. Fresh start loads the chosen revision to create the fixed form. Replay reads
 the exact assignment snapshot and scalar source/receipt state without reloading its question

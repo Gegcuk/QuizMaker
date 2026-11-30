@@ -27,7 +27,20 @@ public final class AssignmentEligibilityServiceImpl implements AssignmentEligibi
     }
 
     @Override public Decision evaluate(Context context) {
-        var decision = decide(context);
+        Decision decision;
+        try {
+            decision = decide(context);
+        } catch (SubjectResolutionException | DatabaseConflictException unavailable) {
+            decision = AssignmentEligibility.denied(Reason.SUBJECT_UNAVAILABLE);
+        }
+        return record(context, decision);
+    }
+
+    @Override public Decision evaluateForStart(Context context) {
+        return record(context, decide(context));
+    }
+
+    private Decision record(Context context, Decision decision) {
         try {
             metrics.counter("quizmaker.assignment.eligibility",
                     "version", context != null && context.version() == AssignmentEligibility.VERSION ? "1" : "unsupported",
@@ -41,13 +54,9 @@ public final class AssignmentEligibilityServiceImpl implements AssignmentEligibi
         if (context == null) return AssignmentEligibility.denied(Reason.INVALID_INPUT);
         if (context.version() != AssignmentEligibility.VERSION) return AssignmentEligibility.denied(Reason.UNSUPPORTED_VERSION);
         if (context.subject() == null) return AssignmentEligibility.denied(Reason.SUBJECT_UNAVAILABLE);
-        try {
-            // A structurally valid AttemptSubject is evidence, never authentication by itself.
-            var authenticated = subjects.resolve(context.subject().attemptId());
-            if (!context.subject().equals(authenticated)) return AssignmentEligibility.denied(Reason.SUBJECT_MISMATCH);
-        } catch (SubjectResolutionException | DatabaseConflictException unavailable) {
-            return AssignmentEligibility.denied(Reason.SUBJECT_UNAVAILABLE);
-        }
+        // A structurally valid AttemptSubject is evidence, never authentication by itself.
+        var authenticated = subjects.resolve(context.subject().attemptId());
+        if (!context.subject().equals(authenticated)) return AssignmentEligibility.denied(Reason.SUBJECT_MISMATCH);
         Instant now = null;
         try { now = clock.instant(); }
         catch (RuntimeException unavailable) { /* Never substitute a client timestamp or fallback clock. */ }

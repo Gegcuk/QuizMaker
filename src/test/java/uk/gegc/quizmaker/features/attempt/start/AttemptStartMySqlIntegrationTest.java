@@ -29,6 +29,7 @@ import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabas
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.*;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.*;
@@ -352,9 +353,20 @@ class AttemptStartMySqlIntegrationTest {
         var second = publishAssignment(laterRevision, participant.id(), personal(), new Availability(null, null), first);
         authenticate(participant.name());
         var state = targetSnapshot();
+        assertThatThrownBy(() -> sql.update("""
+                UPDATE attempt_assignment_start_binding SET assignment_version_id=UUID_TO_BIN(?)
+                WHERE attempt_id=UUID_TO_BIN(?)
+                """, second.captured().snapshot().id().toString(), started.attemptId().toString()))
+                .isInstanceOf(DataAccessException.class).hasMessageContaining("Assignment start binding is immutable");
+        assertThatThrownBy(() -> sql.update("""
+                DELETE FROM attempt_assignment_start_binding WHERE attempt_id=UUID_TO_BIN(?)
+                """, started.attemptId().toString()))
+                .isInstanceOf(DataAccessException.class).hasMessageContaining("Assignment start binding is immutable");
         var replay = restarted().startAssignment(requested);
         assertThat(replay).isEqualTo(new AttemptStartService.Result(started.attemptId(), started.formId(), originalRevision, 1, true));
+        long stale = assignmentStartCount("stale_publication");
         denied(() -> starts.startAssignment(assignmentCommand(first, "stale-version")), STALE_PUBLICATION);
+        assertThat(assignmentStartCount("stale_publication")).isEqualTo(stale + 1);
         denied(() -> starts.startAssignment(assignmentCommand(second, "assignment-original")), CONFLICT);
         assertThat(targetSnapshot()).isEqualTo(state);
         assertAssignmentBinding(started, first, participant.id());
@@ -375,7 +387,9 @@ class AttemptStartMySqlIntegrationTest {
         SecurityContextHolder.clearContext();
         denied(() -> starts.startAssignment(command), UNAUTHENTICATED);
         authenticate(outsider.name());
+        long deniedCount = assignmentStartCount("access_denied");
         denied(() -> starts.startAssignment(command), ACCESS_DENIED);
+        assertThat(assignmentStartCount("access_denied")).isEqualTo(deniedCount + 1);
         authenticate(participant.name());
         denied(() -> starts.startAssignment(assignmentCommand(closed, "closed-assignment")), ENTRY_CLOSED);
         var rr = new TransactionTemplate(manager);
@@ -534,6 +548,180 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(retry.replayed()).isFalse();
         assertCoherent(retry, 5);
         assertAssignmentBinding(retry, publication, participant.id());
+    }
+
+    @ParameterizedTest @CsvSource({"0,PERSISTENCE_UNAVAILABLE", "1213,RETRYABLE", "1205,IN_PROGRESS"})
+    void assignmentStartPreservesIdentityDatabaseFailureAfterReceiptReservation(
+            int driverCode, AttemptStartException.Reason reason) {
+        var participant = assignmentParticipant();
+        var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
+        var command = assignmentCommand(publication, "identity-read-after-reserve");
+        var reserved = new AtomicBoolean();
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_command_receipt")) reserved.set(true);
+            if (reserved.get() && statement.toLowerCase(Locale.ROOT).contains("from users ")
+                    && reached.compareAndSet(false, true)) {
+                throw assignmentDatabaseFailure(driverCode, "Synthetic assignment identity read failure");
+            }
+        };
+        authenticate(participant.name());
+        try {
+            denied(() -> starts.startAssignment(command), reason);
+            assertThat(reserved).isTrue();
+            assertThat(reached).isTrue();
+        } finally {
+            observer().reset();
+        }
+        assertNoTargetRows();
+        var started = restarted().startAssignment(command);
+        assertThat(started.replayed()).isFalse();
+        assertAssignmentBinding(started, publication, participant.id());
+        assertThat(count("attempt_command_receipt")).isEqualTo(1);
+    }
+
+    @ParameterizedTest @CsvSource({"0,PERSISTENCE_UNAVAILABLE", "1213,RETRYABLE", "1205,IN_PROGRESS"})
+    void assignmentStartSanitizesTheAuthorityFailureBeforeTransactionTrace(
+            int driverCode, AttemptStartException.Reason reason) {
+        var participant = assignmentParticipant();
+        var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
+        var command = assignmentCommand(publication, "scoped-authority-failure");
+        var marker = "synthetic-assignment-authority-diagnostic";
+        var attempted = new AtomicBoolean();
+        var logger = (Logger) LoggerFactory.getLogger(org.springframework.transaction.interceptor.TransactionInterceptor.class);
+        var previous = logger.getLevel();
+        var requestThread = Thread.currentThread();
+        var events = new ListAppender<ILoggingEvent>() {
+            @Override protected void append(ILoggingEvent event) {
+                if (Thread.currentThread() == requestThread) {
+                    event.prepareForDeferredProcessing();
+                    super.append(event);
+                }
+            }
+        };
+        events.setContext(logger.getLoggerContext());
+        events.start();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("FROM assignment_start_test_access") && attempted.compareAndSet(false, true)) {
+                var failure = assignmentDatabaseFailure(driverCode, marker);
+                failure.initCause(new IllegalStateException(marker + "-cause"));
+                failure.addSuppressed(new IllegalArgumentException(marker + "-suppressed"));
+                failure.setNextException(new SQLException(marker + "-next"));
+                throw failure;
+            }
+        };
+        authenticate(participant.name());
+        logger.addAppender(events);
+        logger.setLevel(Level.TRACE);
+        try {
+            denied(() -> starts.startAssignment(command), reason);
+            assertThat(attempted).isTrue();
+            assertThat(events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("AssignmentStartContextServiceImpl.lockAuthorizedPublication", "after exception:"));
+            assertThat(events.list).allSatisfy(event -> {
+                assertThat(event.getFormattedMessage()).doesNotContain(marker);
+                if (event.getThrowableProxy() != null)
+                    assertThat(ThrowableProxyUtil.asString(event.getThrowableProxy())).doesNotContain(marker);
+            });
+        } finally {
+            observer().reset();
+            logger.detachAppender(events);
+            logger.setLevel(previous);
+            events.stop();
+        }
+        assertNoTargetRows();
+        assertAssignmentBinding(restarted().startAssignment(command), publication, participant.id());
+    }
+
+    private static SQLException assignmentDatabaseFailure(int driverCode, String message) {
+        return new SQLException(message, switch (driverCode) {
+            case 1213 -> "40001";
+            case 1205 -> "HY000";
+            default -> "08006";
+        }, driverCode);
+    }
+
+    @Test void assignmentStartCountsCommitAndReplayOnlyAfterTheCallerCompletes() {
+        var participant = assignmentParticipant();
+        var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
+        var command = assignmentCommand(publication, "assignment-metric-completion");
+        authenticate(participant.name());
+        long success = assignmentStartCount("success");
+        long replayed = assignmentStartCount("replayed");
+        long rollback = assignmentStartCount("rolled_back");
+        var eligible = metrics.counter("quizmaker.attempt.assignment.start.eligible", "version", "1");
+        double eligibleBefore = eligible.count();
+
+        tx.executeWithoutResult(status -> {
+            assertThat(starts.startAssignment(command).replayed()).isFalse();
+            assertThat(assignmentStartCount("success")).isEqualTo(success);
+            assertThat(assignmentStartCount("rolled_back")).isEqualTo(rollback);
+            status.setRollbackOnly();
+        });
+        assertNoTargetRows();
+        assertThat(assignmentStartCount("success")).isEqualTo(success);
+        assertThat(assignmentStartCount("rolled_back")).isEqualTo(rollback + 1);
+
+        var committed = tx.execute(status -> {
+            var provisional = starts.startAssignment(command);
+            assertThat(provisional.replayed()).isFalse();
+            assertThat(assignmentStartCount("success")).isEqualTo(success);
+            return provisional;
+        });
+        assertAssignmentBinding(committed, publication, participant.id());
+        assertThat(assignmentStartCount("success")).isEqualTo(success + 1);
+
+        tx.executeWithoutResult(status -> {
+            assertThat(starts.startAssignment(command).replayed()).isTrue();
+            assertThat(assignmentStartCount("replayed")).isEqualTo(replayed);
+            status.setRollbackOnly();
+        });
+        assertThat(assignmentStartCount("rolled_back")).isEqualTo(rollback + 2);
+        assertThat(assignmentStartCount("replayed")).isEqualTo(replayed);
+        tx.executeWithoutResult(status -> {
+            assertThat(starts.startAssignment(command).attemptId()).isEqualTo(committed.attemptId());
+            assertThat(assignmentStartCount("replayed")).isEqualTo(replayed);
+        });
+        assertThat(assignmentStartCount("replayed")).isEqualTo(replayed + 1);
+        assertThat(eligible.count()).isEqualTo(eligibleBefore + 2);
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(1);
+    }
+
+    @Test void assignmentStartReportsUncertainCommitUntilExactReplayReconcilesIt() {
+        var participant = assignmentParticipant();
+        var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
+        var command = assignmentCommand(publication, "assignment-metric-unknown");
+        var bindingWritten = new AtomicBoolean();
+        var commitReached = new AtomicBoolean();
+        long success = assignmentStartCount("success");
+        long unknown = assignmentStartCount("unknown_outcome");
+        long replayed = assignmentStartCount("replayed");
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_assignment_start_binding")) bindingWritten.set(true);
+        };
+        observer().afterCommit = connection -> {
+            if (bindingWritten.get() && commitReached.compareAndSet(false, true))
+                throw new SQLException("Synthetic assignment commit acknowledgement failure", "08006");
+        };
+        authenticate(participant.name());
+        try {
+            denied(() -> starts.startAssignment(command), UNKNOWN_OUTCOME);
+            assertThat(commitReached).isTrue();
+        } finally {
+            observer().reset();
+        }
+        assertThat(assignmentStartCount("success")).isEqualTo(success);
+        assertThat(assignmentStartCount("unknown_outcome")).isEqualTo(unknown + 1);
+        var replay = restarted().startAssignment(command);
+        assertThat(replay.replayed()).isTrue();
+        assertAssignmentBinding(replay, publication, participant.id());
+        assertThat(assignmentStartCount("replayed")).isEqualTo(replayed + 1);
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(1);
+    }
+
+    private long assignmentStartCount(String outcome) {
+        var timer = metrics.find("quizmaker.attempt.assignment.start").tags("version", "1", "outcome", outcome).timer();
+        return timer == null ? 0 : timer.count();
     }
 
     @Test void assignmentStartAndReplayUseBoundedReadsAcrossDifferentPublishedForms(TestReporter reporter) {

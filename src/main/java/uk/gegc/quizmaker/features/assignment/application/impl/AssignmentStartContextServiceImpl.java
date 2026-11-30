@@ -13,10 +13,12 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.util.UUID;
 
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.CORRUPT;
+import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.PERSISTENCE_UNAVAILABLE;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.UNAVAILABLE;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.require;
 
@@ -45,11 +47,8 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
         require(snapshot.version() == reference.assignmentVersion()
                 && snapshot.ownerId().equals(head.ownerId()) && snapshot.scope().equals(head.scope()), UNAVAILABLE);
 
-        // A primary bean cannot override ambiguous authority providers.
-        var providers = authorities.stream().limit(2).toList();
-        require(providers.size() == 1, UNAVAILABLE);
         var binding = Binding.of(snapshot, subject);
-        var access = providers.get(0).lockAccess(binding, snapshot.definition().quizRevisionId());
+        var access = lockParticipantAccess(binding, snapshot.definition().quizRevisionId());
         require(access != null, UNAVAILABLE);
         var publication = snapshot.id().equals(head.publicationId()) ? Publication.CURRENT : Publication.SUPERSEDED;
         var facts = new Facts(AssignmentEligibility.VERSION, binding, publication,
@@ -59,9 +58,25 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
         return context;
     }
 
+    private AssignmentParticipantAuthority.Access lockParticipantAccess(Binding binding, UUID quizRevisionId) {
+        try {
+            // A primary bean cannot override ambiguous authority providers.
+            var providers = authorities.stream().limit(2).toList();
+            require(providers.size() == 1, UNAVAILABLE);
+            return providers.get(0).lockAccess(binding, quizRevisionId);
+        } catch (AssignmentPublicationException bounded) {
+            throw new AssignmentPublicationException(bounded.reason());
+        } catch (RuntimeException failure) {
+            // Classify and discard provider diagnostics before this service's transaction interceptor.
+            var conflict = DatabaseConflictException.from(failure);
+            if (conflict.isPresent()) throw conflict.get();
+            throw new AssignmentPublicationException(PERSISTENCE_UNAVAILABLE);
+        }
+    }
+
     @Override
     public Decision evaluateFreshStart(Context context) {
-        return eligibility.evaluate(context);
+        return eligibility.evaluateForStart(context);
     }
 
     @Override
