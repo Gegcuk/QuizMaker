@@ -2618,6 +2618,11 @@ the same `404` problem. A temporary dependency or storage failure returns `503`.
 write, repeat the original assignment/command UUIDs and input. Replays still require current
 authorization and return the originally recorded draft/version. Subsequent reads return the
 current draft. Draft operations keep publication and participant execution under their own contracts.
+An inconsistent stored snapshot returns a sanitized `500` on both read and exact replay.
+New commands with invalid references still return `422`. The JDBC writer binds the audience
+member IDs and designations without printing their values in parameter TRACE logs.
+Configuration rejected before a write command is built is counted once with outcome
+`invalid_configuration` on the existing assignment metric.
 
 ### Assignment storage foundation (#531)
 

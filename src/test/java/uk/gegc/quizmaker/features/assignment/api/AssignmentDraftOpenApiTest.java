@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.assignment.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springdoc.core.configuration.SpringDocConfiguration;
 import org.springdoc.core.models.GroupedOpenApi;
@@ -12,6 +13,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.TestPropertySource;
@@ -58,7 +60,9 @@ import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPubli
 class AssignmentDraftOpenApiTest {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableConfigurationProperties(SpringDocConfigProperties.class)
-    static class Docs { }
+    static class Docs {
+        @Bean SimpleMeterRegistry assignmentMetrics() { return new SimpleMeterRegistry(); }
+    }
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;

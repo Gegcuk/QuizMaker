@@ -8,9 +8,12 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.sql.*;
 import java.time.Instant;
@@ -57,7 +60,11 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
     }
     @Override public Optional<Captured> snapshot(UUID assignmentId, UUID id, Status status) {
         return safe(() -> sql.query("SELECT * FROM " + table(status) + " WHERE assignment_id=UUID_TO_BIN(:assignment) AND id=UUID_TO_BIN(:id)",
-                ids(id).addValue("assignment",assignmentId.toString()), (rs,row) -> {
+                ids(id).addValue("assignment",assignmentId.toString()), (rs,row) -> readSnapshot(rs, assignmentId, id, status))
+                .stream().findFirst());
+    }
+    private Captured readSnapshot(ResultSet rs, UUID assignmentId, UUID id, Status status) throws SQLException {
+        try {
             var audience = new Audience(rs.getInt("audience_schema_version"), AudienceKind.valueOf(rs.getString("audience_kind")),
                     uuid(rs,"audience_source_version_id"), json(rs.getString("audience_members"),new TypeReference<List<UUID>>(){}));
             var definition = new Definition(uuid(rs,"quiz_revision_id"),rs.getInt("content_schema_version"),
@@ -71,7 +78,10 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
             return new Captured(new Snapshot(id,assignmentId,rs.getInt("version"),rs.getInt("schema_version"),status,
                     uuid(rs,"owner_id"),new Scope(ScopeKind.valueOf(rs.getString("scope_kind")),uuid(rs,"organization_id")),
                     definition,instant(rs,"recorded_at")),json(rs.getString("participant_designations"),new TypeReference<Map<UUID,String>>(){}));
-        }).stream().findFirst());
+        } catch (AssignmentPublicationException | PresetResolutionException invalidSnapshot) {
+            // These invariants describe persisted evidence, so a caller cannot repair them by resubmitting.
+            throw new AssignmentPublicationException(CORRUPT);
+        }
     }
     @Override public boolean revisionExists(UUID id, int version) {
         return safe(() -> !sql.query("SELECT id FROM quiz_revisions WHERE id=UUID_TO_BIN(:id) AND schema_version=:version FOR SHARE",
@@ -86,7 +96,8 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                     .addValue("revision",d.quizRevisionId().toString()).addValue("contentVersion",d.contentSchemaVersion())
                     .addValue("policyVersion",p.schemaVersion()).addValue("preset",p.preset().id()).addValue("presetVersion",p.preset().version())
                     .addValue("audienceVersion",a.schemaVersion()).addValue("audienceKind",a.kind().name()).addValue("source",a.sourceVersionId().toString())
-                    .addValue("members",json(a.memberIds())).addValue("labels",json(capture.designations()))
+                    .addValue("members", PrivateSqlText.of(json(a.memberIds())))
+                    .addValue("labels", PrivateSqlText.of(json(capture.designations())))
                     .addValue("opens",timestamp(d.availability().opensAt())).addValue("closes",timestamp(d.availability().closesAt()))
                     .addValue("capacity",d.capacity().limit()).addValue("enforcement",d.capacity().enforcement()==null?null:d.capacity().enforcement().name())
                     .addValue("guest",d.guests().enabled()).addValue("name",d.guests().displayName().name()).addValue("email",d.guests().email().name())

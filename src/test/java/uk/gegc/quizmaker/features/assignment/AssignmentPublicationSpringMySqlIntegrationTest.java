@@ -1,12 +1,18 @@
 package uk.gegc.quizmaker.features.assignment;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.junit.jupiter.api.*;
+import org.slf4j.LoggerFactory;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
@@ -15,6 +21,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
@@ -57,6 +64,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -88,6 +96,8 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     static final UUID SCHOOL_B=UUID.randomUUID();
     static final UUID OTHER_AUTHOR = UUID.randomUUID();
     static final String CREATE_DRAFT = "/api/v1/assignments/drafts";
+    private static final String DRAFT_METRIC = "quizmaker.assignment.publication";
+    private static final String MEMBER_DESIGNATION = "Participant A";
     static final String PORT=System.getenv().getOrDefault("TEST_MYSQL_PORT","3306");
     static final String ADMIN=System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME","root");
     static final String PASSWORD=System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD","root");
@@ -140,7 +150,7 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
                 if(!state.sourceAvailable || !actor.equals(OWNER)
                         || !Set.of(definition(), draftWithLaterOpening()).contains(definition))
                     throw new AssignmentPublicationException(INVALID_REFERENCE);
-                return Map.of(MEMBER,"Participant A");
+                return Map.of(MEMBER, MEMBER_DESIGNATION);
             };
         }
     }
@@ -150,6 +160,7 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     @Autowired JdbcTemplate sql;
     @Autowired DataSource dataSource;
     @Autowired ObjectMapper mapper;
+    @Autowired SimpleMeterRegistry metrics;
     @Autowired State state;
     @MockitoSpyBean JdbcAssignmentPublicationRepository repository;
     @PersistenceContext EntityManager entityManager;
@@ -299,6 +310,128 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     }
 
     @Test
+    void draftingWithANonEmptyAudienceStoresBothJsonValuesWithoutLoggingEither() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        var replacement = new Save(initial.assignmentId(), 1, UUID.randomUUID(), initial.scope(), draftWithLaterOpening());
+        String path = draftPath(initial.assignmentId());
+        var logger = (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class);
+        var previousLevel = logger.getLevel();
+        boolean previousAdditivity = logger.isAdditive();
+        var trace = new ListAppender<ILoggingEvent>();
+        trace.start();
+        logger.addAppender(trace);
+        logger.setAdditive(false);
+        logger.setLevel(Level.TRACE);
+        try {
+            mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(draftCommand(initial).toString()))
+                    .andExpect(status().isCreated());
+            mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON).content(draftCommand(replacement).toString()))
+                    .andExpect(status().isOk());
+        } finally {
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+            logger.detachAppender(trace);
+            trace.stop();
+        }
+
+        var stored = sql.query("""
+                SELECT audience_members, participant_designations FROM assignment_drafts
+                WHERE assignment_id=UUID_TO_BIN(?) ORDER BY version
+                """, (row, number) -> List.of(row.getString(1), row.getString(2)), initial.assignmentId().toString());
+        assertThat(stored).hasSize(2);
+        for (var row : stored) {
+            assertThat(mapper.readTree(row.get(0))).isEqualTo(mapper.createArrayNode().add(MEMBER.toString()));
+            assertThat(mapper.readTree(row.get(1))).isEqualTo(mapper.createObjectNode().put(MEMBER.toString(), MEMBER_DESIGNATION));
+        }
+        var messages = trace.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        assertThat(messages).isNotEmpty();
+        assertThat(messages.stream().anyMatch(message -> message.contains(MEMBER.toString())
+                || message.contains(MEMBER_DESIGNATION))).as("No private audience values in JDBC TRACE").isFalse();
+        assertThat(messages.stream().filter(message -> message.contains("[private SQL text]")).count()).isEqualTo(4);
+    }
+
+    @Test
+    void damagedStoredAudienceReturnsInternalErrorOnReadAndExactReplay() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        String body = draftCommand(initial).toString();
+        var post = post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(body);
+        // Inject a persisted inconsistency without removing the normal snapshot immutability guard.
+        sql.execute("""
+                CREATE TRIGGER fixture_assignment_missing_designation BEFORE INSERT ON assignment_drafts FOR EACH ROW
+                SET NEW.participant_designations = IF(NEW.assignment_id = UUID_TO_BIN('%s'),
+                    JSON_OBJECT(), NEW.participant_designations)
+                """.formatted(initial.assignmentId()));
+        try {
+            mvc.perform(post).andExpect(status().isCreated());
+        } finally {
+            sql.execute("DROP TRIGGER fixture_assignment_missing_designation");
+        }
+        assertThat(sql.queryForObject("""
+                SELECT JSON_LENGTH(participant_designations) FROM assignment_drafts
+                WHERE assignment_id=UUID_TO_BIN(?) AND JSON_LENGTH(audience_members)=1
+                """, Integer.class, initial.assignmentId().toString())).isZero();
+
+        assertAll(
+                () -> mvc.perform(get(draftPath(initial.assignmentId()))).andExpect(status().isInternalServerError())
+                        .andExpect(jsonPath("$.detail").value("The assignment draft could not be processed.")),
+                () -> mvc.perform(post).andExpect(status().isInternalServerError())
+                        .andExpect(jsonPath("$.detail").value("The assignment draft could not be processed.")),
+                () -> assertThat(count(initial.assignmentId(), "assignment_drafts")).isEqualTo(1),
+                () -> assertThat(count(initial.assignmentId(), "assignment_publication_receipts")).isEqualTo(1),
+                () -> assertThat(state.sourceCalls).hasValue(1)
+        );
+    }
+
+    @Test
+    void countsEachDraftRejectionOnTheBoundaryThatHandledIt() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        var draft = service.create(initial);
+        var rejectedCreate = create(ORGANIZATION);
+        var rejectedEdit = new Save(initial.assignmentId(), draft.version(), UUID.randomUUID(), initial.scope(), initial.definition());
+        var badReference = draftCommand(rejectedCreate);
+        ((ObjectNode) badReference.get("configuration")).put("quizRevisionId", UUID.randomUUID().toString());
+        double before = totalDraftMetricCount();
+        double createBefore = draftMetricCount("create", "invalid_configuration");
+        double editBefore = draftMetricCount("save", "invalid_configuration");
+        double referenceBefore = draftMetricCount("create", "invalid_reference");
+
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(emptyWindow(rejectedCreate)))
+                .andExpect(status().isUnprocessableEntity());
+        mvc.perform(put(draftPath(initial.assignmentId())).contentType(MediaType.APPLICATION_JSON).content(emptyWindow(rejectedEdit)))
+                .andExpect(status().isUnprocessableEntity());
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(badReference.toString()))
+                .andExpect(status().isUnprocessableEntity());
+
+        assertAll(
+                () -> assertThat(draftMetricCount("create", "invalid_configuration") - createBefore).isEqualTo(1),
+                () -> assertThat(draftMetricCount("save", "invalid_configuration") - editBefore).isEqualTo(1),
+                () -> assertThat(draftMetricCount("create", "invalid_reference") - referenceBefore).isEqualTo(1),
+                () -> assertThat(totalDraftMetricCount() - before).isEqualTo(3)
+        );
+        assertThat(service.draft(initial.assignmentId())).isEqualTo(draft);
+        assertThat(count(rejectedCreate.assignmentId(), "assignment_publication_receipts")).isZero();
+    }
+
+    private String emptyWindow(Save command) {
+        var body = draftCommand(command);
+        var availability = (ObjectNode) body.at("/configuration/availability");
+        availability.set("closesAt", availability.get("opensAt"));
+        return body.toString();
+    }
+
+    private double draftMetricCount(String operation, String outcome) {
+        return metrics.find(DRAFT_METRIC).tags("operation", operation, "outcome", outcome)
+                .counters().stream().mapToDouble(Counter::count).sum();
+    }
+
+    private double totalDraftMetricCount() {
+        return metrics.find(DRAFT_METRIC).counters().stream().mapToDouble(Counter::count).sum();
+    }
+
+    @Test
     void httpDenialsAndFailedWriteLeaveNoDraftOrReceiptAndAllowExactRetry() throws Exception {
         var mvc = draftMvc();
         var initial = create(ORGANIZATION);
@@ -394,7 +527,7 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     private MockMvc draftMvc() {
         var json = new MappingJackson2HttpMessageConverter(mapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS));
         return MockMvcBuilders.standaloneSetup(new AssignmentDraftController(service))
-                .setControllerAdvice(new AssignmentDraftErrorHandler()).setMessageConverters(json).build();
+                .setControllerAdvice(new AssignmentDraftErrorHandler(metrics)).setMessageConverters(json).build();
     }
 
     private static String replaceAsAuthor(MockMvc mvc, String path, String body, int status) throws Exception {

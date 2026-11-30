@@ -1551,6 +1551,12 @@ reached-write failure, and one successful edit when two requests use the same
 version. It observes the second request waiting on the assignment row before
 the first is allowed to commit.
 
+Review regressions use the real JDBC parameter logger and verify both persisted audience
+JSON columns with a nonempty group. A disposable insert fixture stores mismatched audience
+evidence and verifies sanitized `500` responses for the read and exact replay, with one
+unchanged draft and receipt. Configuration errors on POST and PUT increment the existing
+assignment counter once each, separately from the service's invalid-reference outcome.
+
 Use the existing four-worker clean-verify gate on the final implementation.
 Draft reads continue to use scalar identity and JDBC head/snapshot reads. The
 HTTP DTO projects the captured snapshot without traversing JPA relationships.

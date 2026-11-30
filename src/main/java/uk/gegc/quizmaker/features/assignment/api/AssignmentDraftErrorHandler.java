@@ -1,6 +1,8 @@
 package uk.gegc.quizmaker.features.assignment.api;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.*;
@@ -19,7 +21,14 @@ import java.net.URI;
 
 @RestControllerAdvice(assignableTypes = AssignmentDraftController.class)
 @Order(Ordered.HIGHEST_PRECEDENCE)
+@ConditionalOnProperty(name = AssignmentDraftController.ENABLED_PROPERTY, havingValue = "true")
 public class AssignmentDraftErrorHandler {
+    private final MeterRegistry metrics;
+
+    public AssignmentDraftErrorHandler(MeterRegistry metrics) {
+        this.metrics = metrics;
+    }
+
     @ExceptionHandler(AssignmentPublicationException.class)
     ResponseEntity<ProblemDetail> assignmentFailure(AssignmentPublicationException failure, HttpServletRequest request) {
         return switch (failure.reason()) {
@@ -44,6 +53,20 @@ public class AssignmentDraftErrorHandler {
 
     @ExceptionHandler({AssignmentContractException.class, PresetResolutionException.class})
     ResponseEntity<ProblemDetail> invalidConfiguration(HttpServletRequest request) {
+        // The command failed construction before the service could record an outcome.
+        String operation = switch (request.getMethod()) {
+            case "POST" -> "create";
+            case "PUT" -> "save";
+            default -> null;
+        };
+        if (operation != null) {
+            try {
+                metrics.counter("quizmaker.assignment.publication", "operation", operation, "outcome", "invalid_configuration")
+                        .increment();
+            } catch (RuntimeException ignored) {
+                // Metric failures cannot change the validation response.
+            }
+        }
         return problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
                 "The draft configuration is invalid or unsupported.", request);
     }
