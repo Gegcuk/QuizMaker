@@ -3,6 +3,8 @@ package uk.gegc.quizmaker.features.attempt.infra.repository;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.*;
 import org.springframework.jdbc.core.namedparam.*;
 import org.springframework.dao.DataAccessException;
@@ -10,7 +12,11 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft.Reference;
+import uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCleanup.Candidate;
+import uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCleanup.Progress;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AnswerDraftRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.DraftCleanupRepository;
 import uk.gegc.quizmaker.features.question.domain.model.*;
 import uk.gegc.quizmaker.features.question.domain.model.contract.*;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
@@ -21,7 +27,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftE
 import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException.require;
 
 @Repository
-public class JdbcAnswerDraftRepository implements AnswerDraftRepository {
+public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCleanupRepository {
     private final NamedParameterJdbcTemplate jdbc;
     public JdbcAnswerDraftRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
@@ -147,6 +153,105 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository {
                     response_intent=:intent
                 WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_item_id=UUID_TO_BIN(:item) AND row_version=:expected
                 """, parameters(draft).addValue("expected", expected)) == 1;
+    }
+
+    @Override
+    public void beginSweep(UUID sweepId, UUID attemptId) {
+        transaction();
+        jdbc.update("""
+                INSERT INTO attempt_answer_draft_cleanup
+                    (sweep_id, attempt_id, after_item_id, examined_count, removed_count, complete)
+                VALUES (UUID_TO_BIN(:sweep), UUID_TO_BIN(:attempt), NULL, 0, 0, FALSE)
+                ON DUPLICATE KEY UPDATE sweep_id = sweep_id
+                """, Map.of("sweep", sweepId.toString(), "attempt", attemptId.toString()));
+    }
+
+    @Override
+    public Optional<Progress> lockProgress(UUID sweepId, UUID attemptId) {
+        transaction();
+        return jdbc.query("""
+                SELECT after_item_id, examined_count, removed_count, complete
+                FROM attempt_answer_draft_cleanup
+                WHERE sweep_id=UUID_TO_BIN(:sweep) AND attempt_id=UUID_TO_BIN(:attempt) FOR UPDATE
+                """, Map.of("sweep", sweepId.toString(), "attempt", attemptId.toString()), (row, index) ->
+                new Progress(uuid(row, "after_item_id"), row.getLong("examined_count"),
+                        row.getLong("removed_count"), row.getBoolean("complete"))).stream().findFirst();
+    }
+
+    @Override
+    public void saveProgress(UUID sweepId, Progress progress) {
+        transaction();
+        var params = new MapSqlParameterSource("sweep", sweepId.toString())
+                .addValue("afterItem", progress.afterItem() == null ? null : progress.afterItem().toString())
+                .addValue("examined", progress.examined()).addValue("removed", progress.removed())
+                .addValue("complete", progress.complete());
+        require(jdbc.update("""
+                UPDATE attempt_answer_draft_cleanup
+                SET after_item_id=UUID_TO_BIN(:afterItem), examined_count=:examined, removed_count=:removed, complete=:complete
+                WHERE sweep_id=UUID_TO_BIN(:sweep)
+                """, params) == 1, CORRUPT);
+    }
+
+    @Override
+    public List<Candidate> scan(UUID attemptId, UUID afterItem, int limit) {
+        transaction();
+        var params = new MapSqlParameterSource("attempt", attemptId.toString()).addValue("limit", limit);
+        String keyset = "";
+        if (afterItem != null) {
+            keyset = " AND form_item_id > UUID_TO_BIN(:afterItem)";
+            params.addValue("afterItem", afterItem.toString());
+        }
+        return jdbc.query("""
+                SELECT form_item_id, form_id, question_revision_id, schema_version, response_contract_id,
+                       response_contract_version, row_version, response_intent, updated_at
+                FROM attempt_answer_draft WHERE attempt_id=UUID_TO_BIN(:attempt)
+                """ + keyset + " ORDER BY form_item_id LIMIT :limit", params, (row, index) -> {
+            require(row.getInt("schema_version") == 1, CORRUPT);
+            var reference = new Reference(attemptId, uuid(row, "form_id"), uuid(row, "form_item_id"),
+                    uuid(row, "question_revision_id"),
+                    new ContractVersion(row.getString("response_contract_id"), row.getInt("response_contract_version")));
+            return new Candidate(reference, row.getLong("row_version"), AnswerDraft.Intent.valueOf(row.getString("response_intent")),
+                    row.getObject("updated_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
+        });
+    }
+
+    @Override
+    public boolean hasExactAcceptedResponse(Candidate draft) {
+        transaction();
+        return !jdbc.query("""
+                SELECT 1 FROM attempt_accepted_response
+                WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_item_id=UUID_TO_BIN(:item)
+                  AND schema_version=1 AND form_id=UUID_TO_BIN(:form) AND question_revision_id=UUID_TO_BIN(:question)
+                  AND response_contract_id=:contract AND response_contract_version=:contractVersion
+                """, parameters(draft.reference()), (row, index) -> true).isEmpty();
+    }
+
+    @Override
+    public boolean hasResolvedSubmission(Candidate draft, LifecycleState attempt) {
+        transaction();
+        var params = parameters(draft.reference()).addValue("version", attempt.rowVersion())
+                .addValue("submitted", LocalDateTime.ofInstant(attempt.submittedAt(), ZoneOffset.UTC));
+        return !jdbc.query("""
+                SELECT 1 FROM attempt_submission s
+                JOIN attempt_finalization_intent i ON i.submission_id=s.id AND i.attempt_id=s.attempt_id
+                WHERE s.attempt_id=UUID_TO_BIN(:attempt) AND s.form_id=UUID_TO_BIN(:form)
+                  AND s.schema_version=1 AND i.schema_version=1 AND s.state_version=:version AND s.submitted_at=:submitted
+                """, params, (row, index) -> true).isEmpty();
+    }
+
+    @Override
+    public boolean deleteExact(Candidate draft) {
+        transaction();
+        var params = parameters(draft.reference()).addValue("version", draft.version())
+                .addValue("intent", draft.intent().name())
+                .addValue("updated", LocalDateTime.ofInstant(draft.updatedAt(), ZoneOffset.UTC));
+        return jdbc.update("""
+                DELETE FROM attempt_answer_draft
+                WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_item_id=UUID_TO_BIN(:item)
+                  AND schema_version=1 AND form_id=UUID_TO_BIN(:form) AND question_revision_id=UUID_TO_BIN(:question)
+                  AND response_contract_id=:contract AND response_contract_version=:contractVersion
+                  AND row_version=:version AND response_intent=:intent AND updated_at=:updated
+                """, params) == 1;
     }
 
     private static MapSqlParameterSource parameters(Reference r) {
