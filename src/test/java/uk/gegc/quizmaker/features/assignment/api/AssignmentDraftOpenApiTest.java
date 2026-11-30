@@ -249,6 +249,12 @@ class AssignmentDraftOpenApiTest {
         assertThat(operation.path("operationId").asText()).isEqualTo("publishAssignmentDraft");
         assertThat(operation.at("/security/0").has("bearerAuth")).isTrue();
         assertThat(operation.path("description").asText()).contains("ASSIGNMENT_PUBLISH", "exact replay");
+        assertThat(StreamSupport.stream(operation.path("parameters").spliterator(), false)
+                .filter(parameter -> parameter.path("name").asText().equals("assignmentId")).toList())
+                .singleElement().satisfies(parameter -> {
+                    assertThat(parameter.path("in").asText()).isEqualTo("path");
+                    assertThat(parameter.at("/schema/format").asText()).isEqualTo("uuid");
+                });
         var requiredHeader = StreamSupport.stream(operation.path("parameters").spliterator(), false)
                 .filter(parameter -> parameter.path("name").asText().equals(KEY)).toList();
         assertThat(requiredHeader).singleElement().satisfies(parameter -> {

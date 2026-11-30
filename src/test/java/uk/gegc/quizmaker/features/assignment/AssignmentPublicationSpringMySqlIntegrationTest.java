@@ -228,20 +228,49 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     @Test void jdbcPublicationAndReceiptJoinTheJpaCallersRollback() throws Exception {
         var draft=service.create(create(ORGANIZATION)); var publish=publish(draft);
         var outer=new TransactionTemplate(manager); outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        var success = publishMetrics("success");
+        var rolledBack = publishMetrics("rolled_back");
         outer.executeWithoutResult(status->{
             var owner=entityManager.find(User.class,OWNER); owner.setDisplayName("Unrelated caller change"); entityManager.flush();
             assertThat(((Number)entityManager.createNativeQuery("SELECT CONNECTION_ID()").getSingleResult()).longValue())
                     .isEqualTo(sql.queryForObject("SELECT CONNECTION_ID()",Long.class));
             assertThat(service.publish(publish).replayed()).isFalse(); assertThat(entityManager.contains(owner)).isTrue();
             assertThat(count(publish.assignmentId(),"assignment_versions")).isEqualTo(1);
+            assertThat(publishMetrics("success")).isEqualTo(success);
+            assertThat(publishMetrics("rolled_back")).isEqualTo(rolledBack);
             status.setRollbackOnly();
         });
         assertThat(service.current(publish.assignmentId())).isEmpty();
         assertThat(count(publish.assignmentId(),"assignment_versions")).isZero();
         assertThat(count(publish.assignmentId(),"assignment_publication_receipts")).isEqualTo(1);
         assertThat(sql.queryForObject("SELECT display_name FROM users WHERE user_id=UUID_TO_BIN(?)",String.class,OWNER.toString())).isNull();
-        assertThat(service.publish(publish).replayed()).isFalse(); assertThat(service.publish(publish).replayed()).isTrue();
+        assertThat(publishMetrics("success")).isEqualTo(success);
+        assertThat(publishMetrics("rolled_back")).isEqualTo(rolledBack.plusOne());
+
+        outer.executeWithoutResult(status -> {
+            assertThat(service.publish(publish).replayed()).isFalse();
+            assertThat(publishMetrics("success")).isEqualTo(success);
+        });
+        assertThat(publishMetrics("success")).isEqualTo(success.plusOne());
+        assertThat(count(publish.assignmentId(), "assignment_versions")).isEqualTo(1);
+        assertThat(count(publish.assignmentId(), "assignment_publication_receipts")).isEqualTo(2);
+
+        var replayed = publishMetrics("replayed");
+        outer.executeWithoutResult(status -> {
+            assertThat(service.publish(publish).replayed()).isTrue();
+            assertThat(publishMetrics("replayed")).isEqualTo(replayed);
+        });
+        assertThat(publishMetrics("replayed")).isEqualTo(replayed.plusOne());
         restoredPoolIsolation();
+    }
+
+    private PublishMetrics publishMetrics(String outcome) {
+        return new PublishMetrics(metrics.counter("quizmaker.assignment.publication", "operation", "publish", "outcome", outcome).count(),
+                metrics.timer("quizmaker.assignment.publication.duration", "operation", "publish", "outcome", outcome).count());
+    }
+
+    private record PublishMetrics(double count, long timings) {
+        PublishMetrics plusOne() { return new PublishMetrics(count + 1, timings + 1); }
     }
     @Test void aReachedInsertFailureRollsBackThroughTheRepositoryAndJpaProxiesThenRetries() {
         var draft=service.create(create(ORGANIZATION)); var publish=publish(draft); var reached=new AtomicBoolean();
@@ -316,10 +345,11 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     }
 
     @Test
-    void draftingWithANonEmptyAudienceStoresBothJsonValuesWithoutLoggingEither() throws Exception {
+    void draftPublicationAndExactReplayBindPrivateValuesWithoutLoggingThem() throws Exception {
         var mvc = draftMvc();
         var initial = create(ORGANIZATION);
         var replacement = new Save(initial.assignmentId(), 1, UUID.randomUUID(), initial.scope(), draftWithLaterOpening());
+        var publish = new Publish(initial.assignmentId(), 2, UUID.randomUUID());
         String path = draftPath(initial.assignmentId());
         var logger = (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class);
         var previousLevel = logger.getLevel();
@@ -334,6 +364,9 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
                     .andExpect(status().isCreated());
             mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON).content(draftCommand(replacement).toString()))
                     .andExpect(status().isOk());
+            String acknowledgement = performPublish(mvc, publish).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            performPublish(mvc, publish).andExpect(status().isOk()).andExpect(content().json(acknowledgement));
         } finally {
             logger.setLevel(previousLevel);
             logger.setAdditive(previousAdditivity);
@@ -351,10 +384,15 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
             assertThat(mapper.readTree(row.get(1))).isEqualTo(mapper.createObjectNode().put(MEMBER.toString(), MEMBER_DESIGNATION));
         }
         var messages = trace.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
-        assertThat(messages).isNotEmpty();
-        assertThat(messages.stream().anyMatch(message -> message.contains(MEMBER.toString())
-                || message.contains(MEMBER_DESIGNATION))).as("No private audience values in JDBC TRACE").isFalse();
-        assertThat(messages.stream().filter(message -> message.contains("[private SQL text]")).count()).isEqualTo(4);
+        assertThat(messages).anyMatch(message -> message.contains(initial.assignmentId().toString()));
+        assertThat(messages).anyMatch(message -> message.contains("[private SQL text]"));
+        for (String value : List.of(OWNER.toString(), initial.commandId().toString(), replacement.commandId().toString(),
+                publish.commandId().toString(), MEMBER.toString(), MEMBER_DESIGNATION)) {
+            assertThat(messages.stream().anyMatch(message -> message.contains(value)))
+                    .as("Private identifiers and designations are absent from JDBC TRACE").isFalse();
+        }
+        assertThat(count(initial.assignmentId(), "assignment_versions")).isEqualTo(1);
+        assertThat(count(initial.assignmentId(), "assignment_publication_receipts")).isEqualTo(3);
     }
 
     @ParameterizedTest
@@ -625,6 +663,28 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
         sql.update("DELETE FROM fixture_assignment_role_scopes WHERE scope_id=UUID_TO_BIN(?)", ORGANIZATION.toString());
         performPublish(mvc, command).andExpect(status().isForbidden());
         performPublish(mvc, new Publish(id, 2, UUID.randomUUID())).andExpect(status().isForbidden());
+        assertThat(count(id, "assignment_versions")).isEqualTo(1);
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(2);
+    }
+
+    @Test
+    void httpPublicationRejectsAnAssignmentIdWithAShortenedUuidSegmentWithoutWriting() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        UUID id = UUID.fromString("00" + UUID.randomUUID().toString().substring(2));
+        var draft = service.create(new Save(id, 0, initial.commandId(), initial.scope(), initial.definition()));
+        var publish = publish(draft);
+
+        mvc.perform(post("/api/v1/assignments/{assignmentId}/publish", id.toString().substring(2))
+                        .header("Idempotency-Key", publish.commandId()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":1}"))
+                .andExpect(status().isBadRequest());
+        assertThat(service.current(id)).isEmpty();
+        assertThat(service.draft(id).version()).isEqualTo(1);
+        assertThat(count(id, "assignment_versions")).isZero();
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(1);
+
+        performPublish(mvc, publish).andExpect(status().isOk());
         assertThat(count(id, "assignment_versions")).isEqualTo(1);
         assertThat(count(id, "assignment_publication_receipts")).isEqualTo(2);
     }

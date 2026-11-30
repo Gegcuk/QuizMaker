@@ -193,7 +193,8 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         return run(operation, UNAVAILABLE, work);
     }
     private <T> T run(String operation, Reason unexpectedFailure, Supplier<T> work) {
-        require(!TransactionSynchronizationManager.isActualTransactionActive()
+        boolean joined = TransactionSynchronizationManager.isActualTransactionActive();
+        require(!joined
                 || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
                 && Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),TransactionDefinition.ISOLATION_READ_COMMITTED),
                 UNSUPPORTED_TRANSACTION);
@@ -206,19 +207,51 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                 catch(RuntimeException failure) { throw new AssignmentPublicationException(unexpectedFailure); }
             });
             outcome=result instanceof Result r && r.replayed()?"replayed":"success";
+            if (joined && operation.equals("publish")) {
+                recordJoinedPublication(outcome, started);
+                outcome = null;
+            }
             return result;
         } catch(AssignmentPublicationException failure) { outcome=failure.reason().name().toLowerCase(Locale.ROOT); throw failure; }
         catch(RuntimeException failure) {
             outcome=unexpectedFailure.name().toLowerCase(Locale.ROOT);
             throw new AssignmentPublicationException(unexpectedFailure);
         }
-        finally { try {
-            metrics.counter("quizmaker.assignment.publication","operation",operation,"outcome",outcome).increment();
+        finally {
+            if (outcome != null) recordMetrics(operation, outcome, started);
+        }
+    }
+
+    private void recordJoinedPublication(String committedOutcome, long started) {
+        try {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCompletion(int status) {
+                        String outcome = switch (status) {
+                            case STATUS_COMMITTED -> committedOutcome;
+                            case STATUS_ROLLED_BACK -> "rolled_back";
+                            default -> "unknown";
+                        };
+                        recordMetrics("publish", outcome, started);
+                    }
+                });
+                return;
+            }
+        } catch (RuntimeException ignored) {
+            // A missed synchronization cannot change the outcome of the command.
+        }
+        recordMetrics("publish", "unknown", started);
+    }
+
+    private void recordMetrics(String operation, String outcome, long started) {
+        try {
+            metrics.counter("quizmaker.assignment.publication", "operation", operation, "outcome", outcome).increment();
             if (operation.equals("publish")) {
                 metrics.timer("quizmaker.assignment.publication.duration", "operation", operation, "outcome", outcome)
                         .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
             }
+        } catch (RuntimeException ignored) {
+            // Telemetry cannot change the transaction outcome.
         }
-            catch(RuntimeException ignored) { /* Telemetry cannot change the transaction outcome. */ } }
     }
 }

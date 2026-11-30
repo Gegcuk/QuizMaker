@@ -2638,8 +2638,9 @@ scope. A known in-scope owner explicitly denied publication receives `403`. Miss
 otherwise inaccessible assignments return the same `404` problem. Quiz ownership does not confer
 assignment authority.
 
-Send one UUID in the `Idempotency-Key` header and the positive `expectedVersion` returned by
-the draft API. A successful publication returns `200` with a private, non-cacheable summary, the
+Send a UUID in the assignment path, one UUID in the `Idempotency-Key` header, and the positive
+`expectedVersion` returned by the draft API. Both UUIDs require the full hyphenated form. A
+successful publication returns `200` with a private, non-cacheable summary, the
 acknowledged assignment version, the immutable publication number, and an empty validation
 findings list. Republishing the same draft with a new key and current version reuses its published
 version. Exact retry with the original key and body rechecks current assignment authority and
@@ -2648,6 +2649,11 @@ reuse of a key with changed inputs returns `409`. An invalid exact source refere
 with a safe `INVALID_REFERENCE` finding. A `503` leaves the outcome uncertain from the caller's
 perspective. Retry with the original key and body. The existing writer commits the version, head,
 and receipt together.
+
+Assignment JDBC bindings redact owner, actor and command UUIDs from parameter TRACE logs.
+For publication that joins a caller transaction, the counter and timer record `success` or
+`replayed` after commit, `rolled_back` after rollback, and `unknown` when completion cannot be
+confirmed.
 
 The agreed increment covers the supported `FREE_PRACTICE/v1` reference. Full acceptance still
 requires a real formal-assignment draft bound to an explicit, supported result-release rule and a

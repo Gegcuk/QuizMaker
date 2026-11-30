@@ -81,24 +81,28 @@ public class AssignmentPublishController {
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "503", description = "Publication could not be confirmed. Retry with the original key and body.",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
-    public ResponseEntity<View> publish(@PathVariable UUID assignmentId,
+    public ResponseEntity<View> publish(@PathVariable
+            @Parameter(schema = @Schema(type = "string", format = "uuid")) String assignmentId,
             @Parameter(hidden = true) @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String[] keys,
             @Valid @RequestBody @io.swagger.v3.oas.annotations.parameters.RequestBody(content = @Content(
                     schema = @Schema(implementation = Request.class),
                     examples = @ExampleObject(name = "Publish assignment at version seven", value = "{\"expectedVersion\":7}")))
             Request request) {
-        var command = new Publish(assignmentId, request.expectedVersion(), commandId(keys));
+        var command = new Publish(canonicalUuid(assignmentId), request.expectedVersion(), commandId(keys));
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(View.from(assignments.publish(command)));
     }
 
-    private UUID commandId(String[] values) {
+    private static UUID commandId(String[] values) {
         if (values == null || values.length != 1) throw new AssignmentPublicationException(INVALID_INPUT);
-        var value = values[0];
+        return canonicalUuid(values[0]);
+    }
+
+    private static UUID canonicalUuid(String value) {
         try {
             var id = UUID.fromString(value);
             if (id.toString().equalsIgnoreCase(value)) return id;
         } catch (IllegalArgumentException invalid) {
-            // Report the same validation error for all malformed keys.
+            // Report the same validation error for all malformed identifiers.
         }
         throw new AssignmentPublicationException(INVALID_INPUT);
     }

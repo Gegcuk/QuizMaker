@@ -6,6 +6,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.springframework.jdbc.core.JdbcTemplate;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentManagementAuthority;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.ScopeKind;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 /** Local current scope-role reader; no production grant/delegation writer is claimed. */
 final class AssignmentAuthorityFixture implements AssignmentManagementAuthority {
@@ -24,7 +25,8 @@ final class AssignmentAuthorityFixture implements AssignmentManagementAuthority 
                 JOIN permissions p ON p.permission_id=rp.permission_id
                 WHERE s.actor_id=UUID_TO_BIN(?) AND s.scope_kind=? AND s.scope_id=UUID_TO_BIN(?)
                     AND p.permission_name=? FOR SHARE
-                """,(rs,row)->rs.getString(1),context.actorId().toString(),scope.kind().name(),scopeId.toString(),
+                """,(rs,row)->rs.getString(1),PrivateSqlText.of(context.actorId().toString()),scope.kind().name(),
+                PrivateSqlText.of(scopeId.toString()),
                 context.action().permission().name()).isEmpty();
     }
     static void createTable(JdbcTemplate sql) {
