@@ -112,7 +112,9 @@ class MavenVerificationContractTest {
         Element exclusive = findElementWithDirectChildText(profile, "execution", "id", "tests-context-exclusive").orElseThrow();
         assertThat(textOfDescendant(exclusive, "phase")).isEqualTo("test");
         assertThat(contexts.compareDocumentPosition(exclusive) & Node.DOCUMENT_POSITION_FOLLOWING).isNotZero();
-        assertThat(textOfDescendant(exclusive, "includesFile")).endsWith("/tools/testing/context-exclusive-suites.txt");
+        assertThat(textOfDescendant(exclusive, "includesFile")).isEqualTo("${context.exclusiveIncludesFile}");
+        assertThat(textOfDescendant(profile, "context.exclusiveIncludesFile"))
+                .isEqualTo("${project.basedir}/tools/testing/context-exclusive-suites.txt");
         assertThat(textOfDescendant(exclusive, "reportsDirectory")).endsWith("/surefire-reports/context-exclusive");
         assertThat(textOfDescendant(exclusive, "forkCount")).isEqualTo("1");
         assertThat(textOfDescendant(exclusive, "excludedGroups")).isEqualTo("real-provider");

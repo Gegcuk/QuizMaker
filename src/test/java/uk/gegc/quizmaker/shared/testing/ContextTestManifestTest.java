@@ -76,7 +76,7 @@ class ContextTestManifestTest {
         List<String> exclusive = new ArrayList<>();
         manifest.required("exclusive_contexts").forEach(n -> exclusive.add(n.asText()));
         assertThat(exclusive).isNotEmpty().doesNotHaveDuplicates();
-        assertThat(contexts).containsAll(exclusive);
+        assertThat(selected).containsAll(exclusive);
         assertThat(Files.readAllLines(ROOT.resolve("tools/testing/context-exclusive-suites.txt")))
                 .containsExactlyElementsOf(exclusive.stream().sorted().map(n -> n.replace('.', '/') + ".java").toList());
         assertThat(Files.readAllLines(ROOT.resolve("tools/testing/context-exclusive-excludes.txt")))

@@ -564,6 +564,7 @@
             <properties>
                 <context.workers>1</context.workers>
                 <context.includesFile>${project.basedir}/tools/testing/context-suites.txt</context.includesFile>
+                <context.exclusiveIncludesFile>${project.basedir}/tools/testing/context-exclusive-suites.txt</context.exclusiveIncludesFile>
                 <test></test>
             </properties>
             <build>
@@ -649,13 +650,13 @@
                                     </configurationParameters></properties>
                                 </configuration>
                             </execution>
-                            <!-- Keep the large write-cost fixture off competing workers without relaxing its timeouts. -->
+                            <!-- Run the resource-sensitive suites after the parallel pool. -->
                             <execution>
                                 <id>tests-context-exclusive</id>
                                 <phase>test</phase>
                                 <goals><goal>test</goal></goals>
                                 <configuration>
-                                    <includesFile>${project.basedir}/tools/testing/context-exclusive-suites.txt</includesFile>
+                                    <includesFile>${context.exclusiveIncludesFile}</includesFile>
                                     <reportsDirectory>${project.build.directory}/surefire-reports/context-exclusive</reportsDirectory>
                                     <excludedGroups>real-provider</excludedGroups>
                                     <failIfNoTests>true</failIfNoTests>

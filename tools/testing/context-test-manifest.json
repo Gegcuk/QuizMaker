@@ -2,7 +2,8 @@
   "version": 1,
   "source_commit": "5450e2972ea85ad3d302c42270bc5b99ed95fec7",
   "exclusive_contexts": [
-    "uk.gegc.quizmaker.features.attempt.application.impl.LegacyAnswerMembershipMySqlIntegrationTest"
+    "uk.gegc.quizmaker.features.attempt.application.impl.LegacyAnswerMembershipMySqlIntegrationTest",
+    "uk.gegc.quizmaker.features.learning.LearningScheduleMySqlIntegrationTest"
   ],
   "contexts": [
     "uk.gegc.quizmaker.QuizMakerApplicationTests",

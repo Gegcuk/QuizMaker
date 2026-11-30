@@ -2470,10 +2470,11 @@ on loopback port `33901`–`33904`. Classes remain sequential inside that JVM; t
 transactions created by individual concurrency tests are unchanged. The default Maven
 commands still use the existing fast and shared-database serial executions.
 
-One resource-sensitive suite, `LegacyAnswerMembershipMySqlIntegrationTest`, runs in a
-separate JVM after the pool finishes, reusing the first isolated MySQL server. The pool
-contains the remaining manifest-selected suites; the exclusive execution retains all 38 scenarios, including concurrent
-participants, the 2,048-answer fixture and rollback checks. This avoids other suites competing
+Two suites run in a separate JVM after the pool finishes, reusing the first isolated MySQL
+server. `LearningScheduleMySqlIntegrationTest` runs there so its database work cannot
+overlap with `QuestionRevisionContractsMySqlIntegrationTest` in the pool.
+`LegacyAnswerMembershipMySqlIntegrationTest` retains its concurrent participants,
+2,048-answer fixture and rollback checks. The separate execution avoids other suites competing
 for CPU during the large write-cost scenario. Scheduling alone is insufficient: a later
 exclusive run committed 2,048 peer rows in 23.3 seconds, beyond the old 20-second Future budget.
 #913 retains the three-second peer DB lock budget, uses a 120-second work/cleanup watchdog
@@ -2498,10 +2499,11 @@ contexts. Update the lists when adding or renaming a context/database suite. Ord
 unit tests continue to enter the default selection automatically. Excluded provider suites
 and the two existing `*IT` discovery gaps are not enabled by this profile.
 
-The manifest's `exclusive_contexts` subset is mirrored by `context-exclusive-suites.txt`
-and `context-exclusive-excludes.txt`: the selected classes run only after the pool.
-Separate reports, assignment records, and `jacoco-context/exclusive.exec` are mandatory;
-the evidence gate rejects missing or overlapping assignments and missing coverage.
+The manifest's `exclusive_contexts` subset can include selected Spring suites and database
+companions. It is mirrored by `context-exclusive-suites.txt` and
+`context-exclusive-excludes.txt`. The full gate runs those classes only after the pool.
+A context-only comparison selects Spring suites from both lanes. Separate reports, assignment
+records and JaCoCo evidence prove the selected assignments are complete and disjoint.
 
 Read `BaseIntegrationTest`, `DatabaseTestExecutionTagTest`, and
 `MavenVerificationContractTest` before changing test isolation. Do not remove transaction
