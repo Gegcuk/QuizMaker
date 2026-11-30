@@ -92,7 +92,10 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         for (var designation : designations) {
             require(designation.isTextual(), CORRUPT);
         }
-        return mapper.convertValue(designations, new TypeReference<Map<UUID, String>>() {});
+        var decoded = mapper.convertValue(designations, new TypeReference<Map<UUID, String>>() {});
+        // Distinct JSON keys can resolve to the same UUID and overwrite a designation.
+        require(decoded.size() == designations.size(), CORRUPT);
+        return decoded;
     }
 
     @Override public boolean revisionExists(UUID id, int version) {

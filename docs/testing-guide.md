@@ -1555,7 +1555,8 @@ Review regressions use the real JDBC parameter logger and verify both persisted 
 JSON columns with a nonempty group. A disposable insert fixture stores mismatched audience
 evidence and verifies sanitized `500` responses for the read and exact replay, with one
 unchanged draft and receipt. Numeric, boolean, null and structured designations are rejected.
-A string containing digits remains valid. Configuration errors on POST and PUT increment the
+Two keys for the same UUID in different cases are also rejected. One string designation
+with either key case remains valid. Configuration errors on POST and PUT increment the
 existing assignment counter once each for Bean Validation and domain validation, separately
 from the service's invalid-reference outcome.
 

@@ -354,7 +354,10 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"{}", "{\"%s\":17}", "{\"%s\":true}", "{\"%s\":null}", "{\"%s\":[]}", "{\"%s\":{}}"})
+    @ValueSource(strings = {
+            "{}", "{\"%s\":17}", "{\"%s\":true}", "{\"%s\":null}", "{\"%s\":[]}", "{\"%s\":{}}",
+            "{\"%1$s\":\"First designation\", \"%1$S\":\"Second designation\"}"
+    })
     void damagedStoredAudienceReturnsInternalErrorOnReadAndExactReplay(String jsonTemplate) throws Exception {
         var mvc = draftMvc();
         var initial = create(ORGANIZATION);
@@ -372,11 +375,12 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
         );
     }
 
-    @Test
-    void numericLookingTextRemainsAValidStoredDesignation() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"%s\":\"17\"}", "{\"%S\":\"17\"}"})
+    void numericLookingTextRemainsAValidStoredDesignation(String jsonTemplate) throws Exception {
         var mvc = draftMvc();
         var initial = create(ORGANIZATION);
-        String body = createDraftWithStoredDesignations(mvc, initial, "{\"%s\":\"17\"}".formatted(MEMBER));
+        String body = createDraftWithStoredDesignations(mvc, initial, jsonTemplate.formatted(MEMBER));
         mvc.perform(get(draftPath(initial.assignmentId()))).andExpect(status().isOk());
         mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isCreated());
         assertThat(service.draft(initial.assignmentId()).captured().designations()).containsExactlyEntriesOf(Map.of(MEMBER, "17"));

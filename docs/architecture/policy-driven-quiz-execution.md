@@ -2620,6 +2620,7 @@ authorization and return the originally recorded draft/version. Subsequent reads
 current draft. Draft operations keep publication and participant execution under their own contracts.
 An inconsistent stored snapshot returns a sanitized `500` on both read and exact replay.
 The designation object is checked for JSON string values before conversion.
+Distinct JSON keys that resolve to the same participant UUID are treated as corrupt evidence.
 New commands with invalid references still return `422`. The JDBC writer binds the audience
 member IDs and designations without printing their values in parameter TRACE logs.
 The existing assignment metric counts pre-service configuration failures once with
