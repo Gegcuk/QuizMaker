@@ -8,7 +8,7 @@ public interface DraftCleanupService {
     /**
      * Resume the same sweep with the same ID and attempt. Each inspected item commits separately.
      * Invoke without an open transaction. A transient or uncertain failure can be reconciled
-     * using the same ID. Items deferred in a completed sweep may be reconsidered in a later sweep.
+     * using the same ID. Skipped rows that still exist may be reconsidered in a later sweep.
      */
     Progress runBatch(UUID sweepId, UUID attemptId, int limit);
 

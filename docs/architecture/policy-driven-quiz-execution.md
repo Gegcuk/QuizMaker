@@ -2433,8 +2433,10 @@ Section, navigation-composition, cleanup and standard public admission remain se
 An internal caller can process up to 100 candidates from one attempt in a call to
 `DraftCleanupService`. A sweep ID is bound to its attempt. V142 stores one checkpoint per
 sweep, with the last inspected form-item ID and cumulative examined and removed counts.
-Completion means that the bounded scan reached the end of its candidates. Deferred items
-remain available for a later sweep with a new ID.
+Completion means that the bounded scan reached the end of its candidates. `skipped` counts
+candidates examined without a removal by this sweep, including rows already removed by a peer.
+The `attempt.draft.cleanup` counter uses the same `skipped` outcome. Rows still present can be
+reconsidered by a later sweep with a new ID.
 
 The service requires one transaction-local authority to confirm provenance, applicable
 retention and the absence of a hold for the exact draft and lifecycle versions. The authority

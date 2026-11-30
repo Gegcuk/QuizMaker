@@ -93,11 +93,14 @@ The focused tests use real draft writes, immutable responses, and voluntary and 
 finalization. A transaction-local authority fixture supplies record-specific retention
 and hold decisions. The tests verify that eligible copies are removed while active,
 unresolved and protected rows survive, and that immutable evidence and exact command
-replays remain intact. The restart fixture reaches the actual delete and checkpoint
-update before a fault, then verifies durable progress through fresh reads. A controlled
-interleaving commits a newer draft after the scan and proves that a stale candidate
-cannot delete it. A lost acknowledgement after commit is recovered using the same sweep
-ID. The metadata-read check measures three attempts with two versus seven drafts at a
+replays remain intact. On a completed attempt, an unsupported eligibility version and a
+missing finalization record each independently prevent deletion. The restart fixture reaches
+the actual delete and checkpoint update before a fault, then verifies durable progress
+through fresh reads. A controlled interleaving commits a newer draft after the scan and
+proves that a stale candidate cannot delete it. When two sweeps see the same row and one
+deletes it, the other records one skipped candidate while the database has zero drafts.
+A lost acknowledgement after commit is recovered using the same sweep ID. The metadata-read
+check measures three attempts with two versus seven drafts at a
 one-candidate batch size and verifies the ordered SQL limit and absence of response payloads.
 
 Finish with the existing four-worker clean-verify gate. This internal service does

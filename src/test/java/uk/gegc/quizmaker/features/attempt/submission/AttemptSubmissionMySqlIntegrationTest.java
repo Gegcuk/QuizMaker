@@ -1559,21 +1559,16 @@ class AttemptSubmissionMySqlIntegrationTest {
                 DraftCommandService.Intent.MARK_PENDING_CONFIRMATION, true);
         context.getBean(AnswerDraftStore.class).save(ownerId, draftReference(f, 3), 0, "{\"answer\":true}");
         context.getBean(AnswerDraftStore.class).save(ownerId, draftReference(f, 4), 0, "{\"answer\":false}");
-        var resolved = new AtomicBoolean();
         var eligibility = draftCleanup((draft, state) -> {
             UUID item = draft.reference().formItemId();
             if (item.equals(f.items().get(1).id()) || item.equals(f.items().get(2).id())
                     || item.equals(f.items().get(3).id())) return Optional.empty();
             var eligibleAt = item.equals(f.items().get(4).id()) ? effective(f.attempt()).plusSeconds(1) : Instant.EPOCH;
-            int version = resolved.get() ? 1 : 2;
-            return Optional.of(new Eligibility(version, draft, state.rowVersion(), Trigger.RESOLVED_SUBMISSION, eligibleAt));
+            return Optional.of(new Eligibility(1, draft, state.rowVersion(), Trigger.RESOLVED_SUBMISSION, eligibleAt));
         });
 
-        var unresolved = eligibility.runBatch(UUID.randomUUID(), f.attempt(), 10);
-        assertThat(unresolved.removed()).isZero();
         var deadline = effective(f.attempt());
         expiryClock().now = deadline;
-        resolved.set(true);
         var beforeFinalizer = eligibility.runBatch(UUID.randomUUID(), f.attempt(), 10);
         assertThat(beforeFinalizer.removed()).isZero();
         assertThat(count("attempt_answer_draft")).isEqualTo(5);
@@ -1586,7 +1581,7 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(cleaned.complete()).isTrue();
         assertThat(cleaned.examined()).isEqualTo(5);
         assertThat(cleaned.removed()).isOne();
-        assertThat(cleaned.deferred()).isEqualTo(4);
+        assertThat(cleaned.skipped()).isEqualTo(4);
         assertThat(presentDrafts()).containsExactlyInAnyOrderElementsOf(
                 f.items().subList(1, 5).stream().map(ParticipantForm.Item::id).toList());
         assertRetainedEvidence(beforeCleanup);
@@ -1600,6 +1595,38 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(eligibility.runBatch(UUID.randomUUID(), f.attempt(), 10).removed()).isOne();
         assertThat(presentDrafts()).containsExactlyInAnyOrderElementsOf(
                 f.items().subList(1, 4).stream().map(ParticipantForm.Item::id).toList());
+        assertRetainedEvidence(beforeCleanup);
+    }
+
+    @Test void draftCleanupChecksVersionAndFinalizationIndependentlyAfterSubmission() {
+        var f = answerEditableSelection(editableFixture(false, new TimingPolicy(TimingMode.NONE), 1));
+        var submitted = submissions.submit(submit(f, "draft-cleanup-terminal-evidence"));
+        String submissionId = submitted.submissionId().toString();
+        var itemId = f.items().get(0).id();
+        var beforeCleanup = targetSnapshot();
+
+        var unsupported = draftCleanup((draft, state) ->
+                Optional.of(new Eligibility(2, draft, state.rowVersion(), Trigger.RESOLVED_SUBMISSION, Instant.EPOCH)));
+        assertThat(unsupported.runBatch(UUID.randomUUID(), f.attempt(), 1).removed()).isZero();
+        assertThat(presentDrafts()).containsExactly(itemId);
+        assertRetainedEvidence(new LinkedHashMap<>(beforeCleanup));
+
+        var createdAt = sql.queryForObject("""
+                SELECT created_at FROM attempt_finalization_intent WHERE submission_id=UUID_TO_BIN(?)
+                """, (row, index) -> row.getObject(1, LocalDateTime.class), submissionId);
+        assertThat(sql.update("DELETE FROM attempt_finalization_intent WHERE submission_id=UUID_TO_BIN(?)",
+                submissionId)).isOne();
+        var supported = draftCleanupFor(Trigger.RESOLVED_SUBMISSION);
+        assertThat(supported.runBatch(UUID.randomUUID(), f.attempt(), 1).removed()).isZero();
+        assertThat(presentDrafts()).containsExactly(itemId);
+        assertThat(count("attempt_accepted_response")).isOne();
+
+        assertThat(sql.update("""
+                INSERT INTO attempt_finalization_intent (submission_id, attempt_id, schema_version, created_at)
+                SELECT id, attempt_id, 1, ? FROM attempt_submission WHERE id=UUID_TO_BIN(?)
+                """, createdAt, submissionId)).isOne();
+        assertThat(supported.runBatch(UUID.randomUUID(), f.attempt(), 1).removed()).isOne();
+        assertThat(presentDrafts()).isEmpty();
         assertRetainedEvidence(beforeCleanup);
     }
 
@@ -1691,9 +1718,58 @@ class AttemptSubmissionMySqlIntegrationTest {
         }
         var later = older.runBatch(UUID.randomUUID(), f.attempt(), 2);
         assertThat(later.removed()).isOne();
-        assertThat(later.deferred()).isOne();
+        assertThat(later.skipped()).isOne();
         assertThat(presentDrafts()).containsExactly(f.items().get(1).id());
         assertThat(count("attempt_accepted_response")).isOne();
+    }
+
+    @Test void draftCleanupCountsPeerRemovalAsSkipped() throws Exception {
+        var f = answerEditableSelection(editableFixture(false, new TimingPolicy(TimingMode.NONE), 1));
+        submissions.submit(submit(f, "draft-cleanup-concurrent-sweeps"));
+        var before = targetSnapshot();
+        var skippedCounter = metrics.counter("attempt.draft.cleanup", "outcome", "skipped");
+        double skippedBefore = skippedCounter.count();
+        var cleanup = draftCleanupFor(Trigger.RESOLVED_SUBMISSION);
+        var scanned = new CountDownLatch(1);
+        var peerCommitted = new CountDownLatch(1);
+        var workerThread = new AtomicReference<Thread>();
+        var locks = new AtomicInteger();
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            observer().beforeSql = (statement, connection) -> {
+                if (Thread.currentThread() == workerThread.get() && statement.contains("FROM attempt_lifecycle_state")
+                        && statement.contains("FOR UPDATE") && locks.incrementAndGet() == 2) {
+                    scanned.countDown();
+                    await(peerCommitted);
+                }
+            };
+            var sweepId = UUID.randomUUID();
+            var stale = worker.submit(() -> {
+                workerThread.set(Thread.currentThread());
+                return cleanup.runBatch(sweepId, f.attempt(), 1);
+            });
+            await(scanned);
+            var removed = cleanup.runBatch(UUID.randomUUID(), f.attempt(), 1);
+            assertThat(removed.complete()).isTrue();
+            assertThat(removed.removed()).isOne();
+            assertThat(removed.skipped()).isZero();
+            peerCommitted.countDown();
+
+            var skipped = stale.get(20, TimeUnit.SECONDS);
+            assertThat(skipped.complete()).isTrue();
+            assertThat(skipped.examined()).isOne();
+            assertThat(skipped.removed()).isZero();
+            assertThat(skipped.skipped()).isOne();
+            assertThat(cleanup.runBatch(sweepId, f.attempt(), 1)).isEqualTo(skipped);
+            assertThat(skippedCounter.count()).isEqualTo(skippedBefore + 1);
+            assertThat(presentDrafts()).isEmpty();
+            assertRetainedEvidence(before);
+        } finally {
+            peerCommitted.countDown();
+            worker.shutdownNow();
+            assertThat(worker.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
     }
 
     @Test void draftCleanupChecksAuthorityAndTransactionBeforeWork() {
@@ -1766,7 +1842,7 @@ class AttemptSubmissionMySqlIntegrationTest {
             for (var attempt : attempts) {
                 var progress = cleanup.runBatch(UUID.randomUUID(), attempt.attempt(), 1);
                 assertThat(progress.examined()).isOne();
-                assertThat(progress.deferred()).isOne();
+                assertThat(progress.skipped()).isOne();
                 assertThat(progress.complete()).isFalse();
             }
             var selects = List.copyOf(observer().selects);

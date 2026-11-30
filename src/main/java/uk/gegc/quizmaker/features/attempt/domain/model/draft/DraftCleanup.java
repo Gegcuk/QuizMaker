@@ -22,7 +22,8 @@ public final class DraftCleanup {
     }
 
     public record Progress(UUID afterItem, long examined, long removed, boolean complete) {
-        public long deferred() { return examined - removed; }
+        /** Candidates examined without removal by this sweep, including rows removed by a peer. */
+        public long skipped() { return examined - removed; }
 
         @Override public String toString() {
             return "DraftCleanup.Progress[examined=" + examined + ", removed=" + removed + ", complete=" + complete + "]";

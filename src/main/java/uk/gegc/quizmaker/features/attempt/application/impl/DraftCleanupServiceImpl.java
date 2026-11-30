@@ -65,7 +65,7 @@ public class DraftCleanupServiceImpl implements DraftCleanupService {
                 var expected = progress;
                 boolean last = batch.exhausted() && index == batch.candidates().size() - 1;
                 progress = execute(() -> process(sweepId, attemptId, expected, draft, last));
-                record(progress.removed() > expected.removed() ? "removed" : "deferred", draft);
+                record(progress.removed() > expected.removed() ? "removed" : "skipped", draft);
             }
             return progress;
         } catch (Failure failure) {
