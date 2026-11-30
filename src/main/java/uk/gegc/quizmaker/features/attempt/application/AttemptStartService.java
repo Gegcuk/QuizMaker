@@ -5,6 +5,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.LegacyPracticeRequest.LaunchContext;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 
 import java.util.Set;
 import java.util.UUID;
@@ -88,6 +89,13 @@ public interface AttemptStartService {
      * Database conflicts retain #599's RETRYABLE / IN_PROGRESS classification.
      */
     Result start(Command command);
+
+    /** Internal authenticated start for one exact published assignment. Policy comes from the publication. */
+    Result startAssignment(AssignmentCommand command);
+
+    record AssignmentCommand(int version, Reference publication, Key key) {
+        @Override public String toString() { return "AssignmentStartCommand[redacted]"; }
+    }
 
     /** Internal practice start after the caller has presented the matching language preview. */
     Result startTranslated(Command command, PracticeTranslationService.Selection selection);

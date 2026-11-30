@@ -90,27 +90,14 @@ public final class AssignmentEligibility {
 
     /** now is supplied only by the application Clock; snapshot timestamps already use UTC microseconds. */
     public static Decision evaluate(Context context, Instant now) {
-        if (context == null) return denied(Reason.INVALID_INPUT);
-        if (context.version() != VERSION) return denied(Reason.UNSUPPORTED_VERSION);
+        var denied = accessDenial(context);
+        if (denied != null) return denied(denied);
         var assignment = context.assignment();
-        if (assignment == null) return denied(Reason.ASSIGNMENT_UNAVAILABLE);
         var subject = context.subject();
-        if (subject == null) return denied(Reason.SUBJECT_UNAVAILABLE);
-        var facts = context.facts();
-        if (facts == null) return denied(Reason.FACTS_UNAVAILABLE);
-        if (facts.version() != VERSION) return denied(Reason.UNSUPPORTED_VERSION);
-        if (!Binding.of(assignment, subject).equals(facts.binding())) return denied(Reason.INCONSISTENT_FACTS);
-        if (facts.resourceAccess() != Verification.VERIFIED) return denied(Reason.ACCESS_DENIED);
-        if (facts.visibility() != Verification.VERIFIED) return denied(Reason.NOT_VISIBLE);
-        if (assignment.scope().kind() == ScopeKind.ORGANIZATION) {
-            if (facts.organizationMembership() != Verification.VERIFIED) return denied(Reason.ORGANIZATION_DENIED);
-        } else if (facts.organizationMembership() != Verification.NOT_APPLICABLE) {
-            return denied(Reason.INCONSISTENT_FACTS);
-        }
-        if (assignment.status() != Status.PUBLISHED) return denied(Reason.NOT_PUBLISHED);
-        if (facts.publication() != Publication.CURRENT) {
-            if (facts.publication() == Publication.SUPERSEDED) return denied(Reason.SUPERSEDED);
-            if (facts.publication() == Publication.REVOKED) return denied(Reason.REVOKED);
+        var publication = context.facts().publication();
+        if (publication != Publication.CURRENT) {
+            if (publication == Publication.SUPERSEDED) return denied(Reason.SUPERSEDED);
+            if (publication == Publication.REVOKED) return denied(Reason.REVOKED);
             return denied(Reason.FACTS_UNAVAILABLE);
         }
         if (!assignment.definition().audience().memberIds().contains(subject.userId())) return denied(Reason.AUDIENCE_MISMATCH);
@@ -120,6 +107,33 @@ public final class AssignmentEligibility {
         if (window.closesAt() != null && !now.isBefore(window.closesAt())) return denied(Reason.CLOSED);
         return new Decision(VERSION, Outcome.ALLOW, Reason.ALLOWED,
                 new Reference(assignment.assignmentId(), assignment.id(), assignment.version()));
+    }
+
+    /** Current access is required before looking up a receipt, even for a historical publication. */
+    public static boolean mayAccessPublication(Context context) {
+        return accessDenial(context) == null
+                && context.assignment().definition().audience().memberIds().contains(context.subject().userId());
+    }
+
+    private static Reason accessDenial(Context context) {
+        if (context == null) return Reason.INVALID_INPUT;
+        if (context.version() != VERSION) return Reason.UNSUPPORTED_VERSION;
+        var assignment = context.assignment();
+        if (assignment == null) return Reason.ASSIGNMENT_UNAVAILABLE;
+        var subject = context.subject();
+        if (subject == null) return Reason.SUBJECT_UNAVAILABLE;
+        var facts = context.facts();
+        if (facts == null) return Reason.FACTS_UNAVAILABLE;
+        if (facts.version() != VERSION) return Reason.UNSUPPORTED_VERSION;
+        if (!Binding.of(assignment, subject).equals(facts.binding())) return Reason.INCONSISTENT_FACTS;
+        if (facts.resourceAccess() != Verification.VERIFIED) return Reason.ACCESS_DENIED;
+        if (facts.visibility() != Verification.VERIFIED) return Reason.NOT_VISIBLE;
+        if (assignment.scope().kind() == ScopeKind.ORGANIZATION) {
+            if (facts.organizationMembership() != Verification.VERIFIED) return Reason.ORGANIZATION_DENIED;
+        } else if (facts.organizationMembership() != Verification.NOT_APPLICABLE) {
+            return Reason.INCONSISTENT_FACTS;
+        }
+        return assignment.status() == Status.PUBLISHED ? null : Reason.NOT_PUBLISHED;
     }
 
     public static Decision denied(Reason reason) { return new Decision(VERSION, Outcome.DENY, reason, null); }

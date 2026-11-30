@@ -8,7 +8,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.data.jpa.repository.support.JpaRepositoryFactory;
+import org.springframework.data.repository.core.support.RepositoryComposition.RepositoryFragments;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
@@ -28,8 +30,10 @@ import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupI
 import uk.gegc.quizmaker.features.user.domain.model.Permission;
 import uk.gegc.quizmaker.features.user.domain.model.Role;
 import uk.gegc.quizmaker.features.user.domain.model.User;
+import uk.gegc.quizmaker.features.user.domain.repository.AuthenticatedUserIdentityQueriesImpl;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -38,7 +42,7 @@ import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException.Reason.INVALID;
 import static uk.gegc.quizmaker.features.attempt.subject.AuthenticatedSubjectResolverTest.*;
 
-/** Real user query, JPA transactions, current principal shape and SQL counts; no target start is claimed. */
+/** Real JDBC identity reads inside JPA transactions, current principal shape and SQL counts. */
 @Tag("db-serial")
 class AuthenticatedSubjectResolverMySqlIntegrationTest {
     private static JdbcTemplate admin;
@@ -48,6 +52,7 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
     private static UserRepository users;
     private static AuthenticatedUserLookup lookup;
     private static SessionFactory sessions;
+    private static final List<String> identityStatements = new ArrayList<>();
     private SimpleMeterRegistry metrics;
     private AuthenticatedSubjectResolver resolver;
 
@@ -74,8 +79,16 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
         factory.afterPropertiesSet();
         var entityManagers = factory.getObject();
         sessions = entityManagers.unwrap(SessionFactory.class);
+        var identitySql = new JdbcTemplate(source) {
+            @Override
+            public <T> List<T> query(String statement, RowMapper<T> mapper, Object... args) {
+                identityStatements.add(statement);
+                return super.query(statement, mapper, args);
+            }
+        };
+        var identityQueries = RepositoryFragments.just(new AuthenticatedUserIdentityQueriesImpl(identitySql));
         users = new JpaRepositoryFactory(SharedEntityManagerCreator.createSharedEntityManager(entityManagers))
-                .getRepository(UserRepository.class);
+                .getRepository(UserRepository.class, identityQueries);
         var proxy = new ProxyFactory(new AuthenticatedUserLookupImpl(users));
         proxy.addAdvice(new TransactionInterceptor(new JpaTransactionManager(entityManagers), new AnnotationTransactionAttributeSource()));
         lookup = (AuthenticatedUserLookup) proxy.getProxy();
@@ -156,6 +169,7 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void multipleUsersWithRolesAndPermissionsRequireExactlyOneScalarQueryEach(boolean locking) {
         var fixtures = List.of(user(true, false), user(true, false), user(true, false));
+        identityStatements.clear();
         sessions.getStatistics().clear();
         Runnable read = () -> {
             for (var fixture : fixtures) {
@@ -170,8 +184,12 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
             transaction.executeWithoutResult(status -> read.run());
         } else read.run();
         var statistics = sessions.getStatistics();
-        assertThat(statistics.getPrepareStatementCount()).isEqualTo(3);
-        assertThat(statistics.getQueryExecutionCount()).isEqualTo(3);
+        assertThat(identityStatements).hasSize(3).allSatisfy(statement -> {
+            assertThat(statement).contains("SELECT BIN_TO_UUID(user_id) FROM users WHERE username=");
+            assertThat(statement.contains("FOR SHARE")).isEqualTo(locking);
+        });
+        assertThat(statistics.getPrepareStatementCount()).isZero();
+        assertThat(statistics.getQueryExecutionCount()).isZero();
         assertThat(statistics.getEntityLoadCount()).isZero();
         assertThat(statistics.getCollectionLoadCount()).isZero();
         assertThat(statistics.getEntityInsertCount()).isZero();

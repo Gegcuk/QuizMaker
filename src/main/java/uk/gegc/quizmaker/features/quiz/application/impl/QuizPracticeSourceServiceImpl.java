@@ -56,8 +56,21 @@ public class QuizPracticeSourceServiceImpl implements QuizPracticeSourceService 
     @Override public QuizRevision readRevision(Access access, UUID revisionId) {
         if (access == null || revisionId == null) throw new PublicationException(UNAVAILABLE);
         // Called by the RC start owner after lockAccess has stabilized publication and authority.
-        var revision = revisions.findById(access.ownerId(), revisionId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
-        if (!revision.quizId().equals(access.quizId())) throw new PublicationException(UNAVAILABLE);
+        return readRevision(access.ownerId(), access.quizId(), revisionId);
+    }
+
+    @Override public PublishedRevision lockPublishedRevision(UUID revisionId) {
+        var locked = source.lockPublishedRevision(revisionId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
+        return new PublishedRevision(locked.quizId(), locked.ownerId(), revisionId);
+    }
+
+    @Override public QuizRevision readRevision(PublishedRevision source) {
+        return readRevision(source.ownerId(), source.quizId(), source.revisionId());
+    }
+
+    private QuizRevision readRevision(UUID ownerId, UUID quizId, UUID revisionId) {
+        var revision = revisions.findById(ownerId, revisionId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
+        if (!revision.quizId().equals(quizId)) throw new PublicationException(UNAVAILABLE);
         return revision;
     }
 }

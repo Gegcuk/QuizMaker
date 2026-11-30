@@ -13,4 +13,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
  */
 public interface AssignmentEligibilityService {
     Decision evaluate(Context context);
+
+    /** Recheck a fresh start without collapsing identity storage failures into a preflight denial. */
+    Decision evaluateForStart(Context context);
 }

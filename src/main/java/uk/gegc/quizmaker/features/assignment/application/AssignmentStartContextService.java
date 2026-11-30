@@ -1,0 +1,17 @@
+package uk.gegc.quizmaker.features.assignment.application;
+
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Context;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Decision;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+
+import java.util.UUID;
+
+/** Assignment-owned inputs and evidence for canonical authenticated start, in its transaction. */
+public interface AssignmentStartContextService {
+    Context lockAuthorizedPublication(Reference reference, AttemptSubject subject);
+
+    Decision evaluateFreshStart(Context context);
+
+    void bindAttempt(Reference reference, UUID attemptId);
+}

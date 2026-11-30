@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.repository.core.support.RepositoryComposition.RepositoryFragments;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.annotation.DirtiesContext;
@@ -38,6 +39,7 @@ import uk.gegc.quizmaker.features.documentProcess.infra.mapper.DocumentNodeMappe
 import uk.gegc.quizmaker.features.documentProcess.infra.repository.DocumentNodeRepository;
 import uk.gegc.quizmaker.features.documentProcess.infra.repository.NormalizedDocumentRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
+import uk.gegc.quizmaker.features.user.domain.repository.AuthenticatedUserIdentityQueriesImpl;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.config.ClockConfig;
 import uk.gegc.quizmaker.shared.config.TransactionConfig;
@@ -438,7 +440,9 @@ class NormalizedDocumentStructureBuildMySqlIntegrationTest {
             var factory = new org.springframework.data.jpa.repository.support.JpaRepositoryFactory(shared);
             var restartDocuments = factory.getRepository(NormalizedDocumentRepository.class);
             var restartNodes = factory.getRepository(DocumentNodeRepository.class);
-            var restartUsers = factory.getRepository(UserRepository.class);
+            var identityQueries = RepositoryFragments.just(
+                    new AuthenticatedUserIdentityQueriesImpl(new JdbcTemplate(dataSource)));
+            var restartUsers = factory.getRepository(UserRepository.class, identityQueries);
             var query = new DocumentQueryService(restartDocuments);
             var structures = transactional(StructureService.class, new StructureServiceImpl(restartNodes,
                     restartDocuments, new DocumentNodeMapper(), provider, new AnchorOffsetCalculator(),

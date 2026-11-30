@@ -55,6 +55,17 @@ public class JdbcQuizPracticeSourceRepository implements QuizPracticeSourceRepos
         return head.stream().findFirst();
     }
 
+    @Override public Optional<RevisionSource> lockPublishedRevision(UUID revisionId) {
+        return safe(() -> sql.query("""
+                SELECT BIN_TO_UUID(q.quiz_id), BIN_TO_UUID(q.creator_id)
+                FROM quiz_publications p
+                JOIN quiz_revisions r ON r.id=p.revision_id
+                JOIN quizzes q ON q.quiz_id=p.quiz_id AND q.creator_id=r.owner_id
+                WHERE p.revision_id=UUID_TO_BIN(:id) AND q.is_deleted=FALSE FOR SHARE
+                """, Map.of("id", revisionId.toString()), (rs, row) ->
+                new RevisionSource(UUID.fromString(rs.getString(1)), UUID.fromString(rs.getString(2))))).stream().findFirst();
+    }
+
     private static <T> T safe(Supplier<T> query) {
         try {
             return query.get();

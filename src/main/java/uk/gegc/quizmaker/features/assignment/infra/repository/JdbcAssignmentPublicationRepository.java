@@ -8,6 +8,7 @@ import org.springframework.jdbc.core.namedparam.*;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
@@ -43,11 +44,33 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         });
     }
     @Override public Optional<Head> head(UUID id, boolean lock) {
+        return readHead(id, lock ? " FOR UPDATE" : "");
+    }
+
+    @Override public Optional<Head> headForStart(UUID id) {
+        return readHead(id, " FOR SHARE");
+    }
+
+    private Optional<Head> readHead(UUID id, String lock) {
         return safe(() -> sql.query("SELECT * FROM assignment_publication_heads WHERE assignment_id=UUID_TO_BIN(:id)"
-                + (lock ? " FOR UPDATE" : ""), ids(id), (rs, row) -> new Head(id, uuid(rs,"owner_id"),
+                + lock, ids(id), (rs, row) -> new Head(id, uuid(rs,"owner_id"),
                 new Scope(ScopeKind.valueOf(rs.getString("scope_kind")), uuid(rs,"organization_id")),
                 rs.getLong("row_version"), uuid(rs,"draft_id"), uuid(rs,"publication_id"), uuid(rs,"published_draft_id")))
                 .stream().findFirst());
+    }
+
+    @Override public boolean bindAttempt(Reference reference, UUID attemptId) {
+        var params = ids(reference.snapshotId()).addValue("assignment", reference.assignmentId().toString())
+                .addValue("version", reference.assignmentVersion()).addValue("attempt", attemptId.toString());
+        return safe(() -> sql.update("""
+                INSERT INTO attempt_assignment_start_binding (attempt_id, assignment_id, assignment_version_id)
+                SELECT t.attempt_id, v.assignment_id, v.id
+                FROM attempt_trace_stream t
+                JOIN attempt_form f ON f.id=t.form_id
+                JOIN assignment_versions v ON v.quiz_revision_id=f.quiz_revision_id
+                WHERE t.attempt_id=UUID_TO_BIN(:attempt) AND v.assignment_id=UUID_TO_BIN(:assignment)
+                  AND v.id=UUID_TO_BIN(:id) AND v.version=:version
+                """, params)) == 1;
     }
     @Override public Optional<Receipt> receipt(UUID id, UUID actor, UUID command) {
         return safe(() -> sql.query("""

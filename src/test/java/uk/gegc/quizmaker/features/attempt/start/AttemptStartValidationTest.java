@@ -30,7 +30,9 @@ class AttemptStartValidationTest {
                 mock(QuestionSelectionService.class), mock(FixedFormMaterializer.class), mock(AttemptSubjectService.class),
                 mock(AttemptLifecycleService.class), mock(ExecutionTraceService.class), receipts, metrics, mock(uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository.class), mock(AttemptAllowanceService.class), mock(AttemptTimingService.class),
                 mock(uk.gegc.quizmaker.features.attempt.domain.repository.UngradedActivityRepository.class), mock(org.springframework.transaction.PlatformTransactionManager.class),
-                mock(uk.gegc.quizmaker.features.attempt.application.impl.PracticeLanguageCapture.class));
+                mock(uk.gegc.quizmaker.features.attempt.application.impl.PracticeLanguageCapture.class),
+                new org.springframework.beans.factory.support.StaticListableBeanFactory()
+                        .getBeanProvider(uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService.class));
         var content = new ContentPolicy(UUID.randomUUID(), 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
         UUID quiz = UUID.randomUUID(); var key = CommandReceipt.Key.from("validation");
         var preset = BuiltInPracticePreset.REFERENCE; var context = LegacyPracticeRequest.LaunchContext.ORDINARY;

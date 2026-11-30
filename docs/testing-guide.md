@@ -992,14 +992,15 @@ before repository TransactionInterceptor logging, not just the later service tra
 
 Apply the same boundary rule to `AuthenticatedUserLookupImpl`: both ordinary and locking lookup
 sanitize DataAccessException before their own transaction proxy. The Learning Spring/MySQL suite
-injects faults after the real Spring Data/JPA identity query for create, read and exact replay, with
+injects faults after the real Spring Data identity query for create, read and exact replay, with
 ordinary/1205/1213 failures. Require the reached lookup-proxy TRACE event, clean messages/throwable
 graphs, preserved conflict classification, rollback of successful caller writes and same-command
 retry. Direct facade tests cover both methods, including standalone read-only lookup. Run
 `AuthenticatedUserLookupTest`, `AuthenticatedSubjectResolverTest`,
 `AuthenticatedSubjectResolverMySqlIntegrationTest` and `AuthenticatedSubjectResolverWiringTest`
 for shared-consumer compatibility. The multi-user role/permission fixture measures one scalar
-query per identity and zero entity/collection loading for both ordinary and locking reads.
+JDBC query per identity and zero Hibernate statements or entity/collection loading for both
+ordinary and locking reads.
 
 The metadata read fixture has three sessions for each of 1- and 100-item revisions. Count selected
 statements and assert no question/form/answer/schedule content is queried. These JDBC metadata paths
@@ -1577,6 +1578,35 @@ Draft reads continue to use scalar identity and JDBC head/snapshot reads. The
 HTTP DTO projects the captured snapshot without traversing JPA relationships.
 The default local HTTP environment keeps draft authoring disabled until real
 scoped authority and roster/group readers are available.
+
+## Internal assignment start (#534)
+
+Run `AttemptStartMySqlIntegrationTest`, `AttemptStartValidationTest`,
+`AssignmentEligibilityTest` and `AssignmentEligibilityServiceTest` on the isolated test
+database. The assignment scenarios use the real publication and canonical start writers.
+Scoped participant authority comes from SQL-backed fixtures and is independent of the real
+captured roster. The scenarios cover current access and replay, exact window boundaries,
+supersession, and a historical form after quiz republication.
+
+The concurrency scenarios observe the database lock wait for duplicate commands and for a
+start competing with an assignment publication. Separate participants on the same revision
+can commit while the first binding is held. A reached binding insert and an outer caller
+rollback both leave the durable start tables empty. The same command can then succeed.
+
+The review regressions try to change a committed binding to another valid publication with a
+different quiz revision and delete the original binding. MySQL rejects both. The exact replay
+then returns the original attempt and form. Identity-read faults after receipt reservation keep
+their bounded storage or contention reason. The identity test captures Hibernate ERROR and Spring
+transaction TRACE. The authority test checks TRACE at both its MANDATORY adapter proxy and the
+outer assignment proxy. Each fault test checks rollback and a successful retry with the same key.
+Check metrics during and after outer commit/rollback, including replay, access denial, a stale
+version and a lost commit acknowledgement.
+
+Compare application SELECTs across three revisions with 5, 10 and 20 items, including
+replays. Fresh start loads the chosen revision to create the fixed form. Replay reads
+the exact assignment snapshot and scalar source/receipt state without reloading its question
+aggregate. The snapshot reader decodes the captured audience of that version. The feature
+has an internal service boundary, so the new behavior is covered by the MySQL suite.
 
 ## V2 READ_COMMITTED contract (#905)
 

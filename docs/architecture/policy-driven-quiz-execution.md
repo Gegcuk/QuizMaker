@@ -2663,6 +2663,43 @@ source integrations. Before enabling cross-origin browser clients, the CORS depl
 must allow `Idempotency-Key`, which the current default allowlist omits. Starting attempts from
 the published version remains #534.
 
+### Internal authenticated assignment start (#534)
+
+`AttemptStartService.startAssignment` accepts the exact published assignment reference and
+command key. The authenticated subject comes from the current security context. Start locks the
+assignment head in shared mode through commit and uses the captured quiz revision and policy.
+Editing the source quiz or moving its publication head does not change the assignment.
+
+The participant authority port independently verifies the current scoped start permission, resource
+access, visibility and required organization membership. The published roster and the current
+server clock determine the remaining eligibility. Missing or ambiguous authority fails closed.
+The supplied integration fixtures prove the application boundary. Production authority adapters
+and public activation require their own integration evidence.
+
+Current access is rechecked on every command, including exact replay. For a new attempt, the
+assignment version must still be current and the clock must be in `[opensAt, closesAt)` after
+receipt reservation. A committed exact replay returns the original acknowledgement while
+current access to that publication remains valid. Reusing the key for a different version
+conflicts. The start transaction requires actual writable `READ_COMMITTED` and joins a compatible
+caller. An outer rollback also rolls back the assignment binding and receipt.
+
+V143 adds the binding from an attempt to the exact immutable assignment version. Insertion
+checks that the persisted form uses the quiz revision captured in that version. V144 rejects
+updates and deletes of committed bindings at the database boundary. The stable subject and
+published version identify the captured participant designation without duplicating personal data.
+Existing records are preserved. The supported internal configuration is flat, authenticated
+`FREE_PRACTICE/v1` without configured assignment capacity. Formal policy and release, capacity
+and allowance integration, guests, revocation/cancellation and participant HTTP access have
+separate delivery gates.
+
+Fresh start distinguishes denied access, unavailable identity storage and recoverable database
+contention. The participant authority adapter discards diagnostics within its own transaction
+boundary. The assignment facade also bounds failures before its transaction interceptor.
+`quizmaker.attempt.assignment.start.eligible` counts successful fresh eligibility checks.
+`quizmaker.attempt.assignment.start` records the elapsed time and bounded command outcome,
+including committed start/replay, access denial and stale publication. A provisional result uses
+the caller's transaction completion to distinguish commit, rollback and unknown outcome.
+
 ### Assignment storage foundation (#531)
 
 `AssignmentContract` defines a version-1 draft/published snapshot with its own stable ID,
@@ -2783,12 +2820,14 @@ invalid principals fail closed. Principal account flags must be valid; a contrad
 name and principal username is rejected. String/UUID principals and authentication details
 cannot supply an alternative user, subject or guest identity. No raw credentials are inspected.
 
-The user-owned `AuthenticatedUserLookup` performs one indexed scalar username query for current
+The user-owned `AuthenticatedUserLookup` performs one indexed scalar JDBC username query for current
 active, non-deleted users, excluding the reserved `anonymous` sentinel. It does not load user
 entities, roles, permissions, passwords or contact fields, and does not fall back to email or
 interpret UUID-shaped usernames as user IDs. A missing or ineligible account receives the same
 non-enumerating failure as an invalid principal. Database/transaction failures produce a typed
 unavailable outcome; bounded outcome-only timing must never change success or failure semantics.
+The repository fragment sanitizes driver failures at the SQL boundary and redacts the username
+in JDBC parameter logging. Both reads use the caller's transaction connection when joining.
 
 Resolution performs no writes and grants no resource permission. Its lookup checks current
 eligibility, not a lifetime guarantee: #535 rechecks and locks eligibility when binding within
@@ -2809,7 +2848,7 @@ deny access. Loss of editing rights also denies access to an already started pub
 
 The existing #536 principal validation is reused through `resolveCurrent`, whose user-owned scalar
 query takes a current shared lock rather than using the caller's earlier transaction snapshot.
-The ordinary `resolve` lookup remains unchanged. First, a separate current locking read checks the
+The ordinary `resolve` lookup is nonlocking. First, a separate current locking read checks the
 #535 binding using the exact `(user_id, attempt_id)` range and forces `ix_attempt_subject_user`.
 Only a matching participant binding permits the subsequent bounded metadata read of lifecycle, trace scope, form,
 policy snapshot and immutable quiz revision. This ordering and index selection prevent a locked
