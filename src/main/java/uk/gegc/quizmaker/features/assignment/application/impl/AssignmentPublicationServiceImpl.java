@@ -11,6 +11,7 @@ import org.springframework.transaction.*;
 import org.springframework.transaction.support.*;
 import uk.gegc.quizmaker.features.assignment.application.*;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentManagementAuthority.Action;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
@@ -53,7 +54,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     @Override public Result create(Save command) { return save(command,Operation.CREATE); }
     @Override public Result save(Save command) { return save(command,Operation.SAVE); }
     private Result save(Save c,Operation operation) {
-        return run(operation.name().toLowerCase(Locale.ROOT),()-> {
+        return run(operation.name().toLowerCase(Locale.ROOT), PERSISTENCE_UNAVAILABLE, ()-> {
             require(c!=null && c.assignmentId()!=null && c.commandId()!=null && c.scope()!=null && c.definition()!=null
                     && (operation==Operation.CREATE?c.expectedVersion()==0:c.expectedVersion()>0),INVALID_INPUT);
             var actor=actor();
@@ -122,7 +123,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         });
     }
     @Override public Result draft(UUID assignmentId) {
-        return run("draft",()-> { var actor=actor(); var h=owned(assignmentId,actor,false);
+        return run("draft", PERSISTENCE_UNAVAILABLE, ()-> { var actor=actor(); var h=owned(assignmentId,actor,false);
             requireAuthority(actor,Action.READ_DRAFT,h.assignmentId(),h.scope());
             require(h.draftId()!=null,CORRUPT); return new Result(h.version(),snapshot(h,h.draftId(),Status.DRAFT),false); });
     }
@@ -186,6 +187,9 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     }
     private Instant now() { return clock.instant().truncatedTo(ChronoUnit.MICROS); }
     private <T> T run(String operation,Supplier<T> work) {
+        return run(operation, UNAVAILABLE, work);
+    }
+    private <T> T run(String operation, Reason unexpectedFailure, Supplier<T> work) {
         require(!TransactionSynchronizationManager.isActualTransactionActive()
                 || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
                 && Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),TransactionDefinition.ISOLATION_READ_COMMITTED),
@@ -195,12 +199,15 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
             T result=transaction.execute(status->{
                 try { return work.get(); }
                 catch(AssignmentPublicationException failure) { throw new AssignmentPublicationException(failure.reason()); }
-                catch(RuntimeException failure) { throw new AssignmentPublicationException(UNAVAILABLE); }
+                catch(RuntimeException failure) { throw new AssignmentPublicationException(unexpectedFailure); }
             });
             outcome=result instanceof Result r && r.replayed()?"replayed":"success";
             return result;
         } catch(AssignmentPublicationException failure) { outcome=failure.reason().name().toLowerCase(Locale.ROOT); throw failure; }
-        catch(RuntimeException failure) { throw new AssignmentPublicationException(UNAVAILABLE); }
+        catch(RuntimeException failure) {
+            outcome=unexpectedFailure.name().toLowerCase(Locale.ROOT);
+            throw new AssignmentPublicationException(unexpectedFailure);
+        }
         finally { try { metrics.counter("quizmaker.assignment.publication","operation",operation,"outcome",outcome).increment(); }
             catch(RuntimeException ignored) { /* Telemetry cannot change the transaction outcome. */ } }
     }

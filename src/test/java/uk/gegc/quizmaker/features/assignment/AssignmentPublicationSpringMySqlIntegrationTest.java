@@ -1,6 +1,8 @@
 package uk.gegc.quizmaker.features.assignment;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
@@ -14,6 +16,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.http.MediaType;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.security.authentication.AuthenticationCredentialsNotFoundException;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -22,10 +26,14 @@ import org.springframework.test.context.*;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.support.AbstractTestExecutionListener;
 import org.springframework.test.util.AopTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.*;
 import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.assignment.application.*;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftErrorHandler;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentPublicationServiceImpl;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
@@ -43,14 +51,21 @@ import java.sql.Connection;
 import java.sql.Timestamp;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.assignment.AssignmentFixtures.*;
 import static uk.gegc.quizmaker.features.assignment.AssignmentPublicationMySqlIntegrationTest.login;
 import static uk.gegc.quizmaker.features.assignment.AssignmentPublicationMySqlIntegrationTest.rejected;
+import static uk.gegc.quizmaker.features.assignment.AssignmentPublicationMySqlIntegrationTest.await;
+import static uk.gegc.quizmaker.features.assignment.AssignmentPublicationMySqlIntegrationTest.waitForHeadLockWait;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.*;
 
 /** Production service/repository/identity proxies, real UserRepository and SafeJpaTransactionManager.
@@ -71,6 +86,8 @@ import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPubli
 class AssignmentPublicationSpringMySqlIntegrationTest {
     static final String SCHEMA="assignment_spring_"+UUID.randomUUID().toString().replace("-","");
     static final UUID SCHOOL_B=UUID.randomUUID();
+    static final UUID OTHER_AUTHOR = UUID.randomUUID();
+    static final String CREATE_DRAFT = "/api/v1/assignments/drafts";
     static final String PORT=System.getenv().getOrDefault("TEST_MYSQL_PORT","3306");
     static final String ADMIN=System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME","root");
     static final String PASSWORD=System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD","root");
@@ -120,7 +137,8 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
         @Bean AssignmentSourceVerifier sources(State state) {
             return (actor,scope,definition)->{
                 state.sourceCalls.incrementAndGet();
-                if(!state.sourceAvailable || !actor.equals(OWNER) || !definition.equals(definition()))
+                if(!state.sourceAvailable || !actor.equals(OWNER)
+                        || !Set.of(definition(), draftWithLaterOpening()).contains(definition))
                     throw new AssignmentPublicationException(INVALID_REFERENCE);
                 return Map.of(MEMBER,"Participant A");
             };
@@ -131,6 +149,7 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
     @Autowired PlatformTransactionManager manager;
     @Autowired JdbcTemplate sql;
     @Autowired DataSource dataSource;
+    @Autowired ObjectMapper mapper;
     @Autowired State state;
     @MockitoSpyBean JdbcAssignmentPublicationRepository repository;
     @PersistenceContext EntityManager entityManager;
@@ -235,5 +254,182 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
         outer.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         outer.executeWithoutResult(status->rejected(()->service.create(create),UNSUPPORTED_TRANSACTION));
         assertThat(state.scoped.requests).isEmpty(); assertThat(state.sourceCalls).hasValue(0);
+    }
+
+    @Test
+    void httpDraftLifecycleKeepsTheOriginalAcknowledgementAndPublishedSnapshot() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        var path = draftPath(initial.assignmentId());
+        var body = draftCommand(initial);
+        var created = mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isCreated()).andExpect(header().string("Location", path))
+                .andExpect(jsonPath("$.version").value(1)).andExpect(jsonPath("$.draftNumber").value(1))
+                .andExpect(jsonPath("$.ownerId").doesNotExist()).andExpect(jsonPath("$.designations").doesNotExist())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(service.current(initial.assignmentId())).isEmpty();
+        mvc.perform(get(path)).andExpect(status().isOk()).andExpect(content().json(created));
+
+        // A later published version is set up through the real separately owned writer.
+        var published = service.publish(publish(service.draft(initial.assignmentId())));
+        var edit = new Save(initial.assignmentId(), published.version(), UUID.randomUUID(), initial.scope(),
+                draftWithLaterOpening());
+        var replacement = draftCommand(edit);
+        var saved = mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON).content(replacement.toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.version").value(3))
+                .andExpect(jsonPath("$.draftNumber").value(2))
+                .andExpect(jsonPath("$.configuration.availability.opensAt").value(TIME.plusSeconds(600).toString()))
+                .andReturn().getResponse().getContentAsString();
+        mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON).content(replacement.toString()))
+                .andExpect(status().isOk()).andExpect(content().json(saved));
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isCreated()).andExpect(content().json(created));
+        mvc.perform(get(path)).andExpect(status().isOk()).andExpect(content().json(saved));
+
+        mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON)
+                        .content(replacement.deepCopy().put("expectedVersion", 3).toString()))
+                .andExpect(status().isConflict());
+        mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON)
+                        .content(replacement.deepCopy().put("commandId", UUID.randomUUID().toString()).toString()))
+                .andExpect(status().isConflict());
+        assertThat(service.current(initial.assignmentId()).orElseThrow().captured()).isEqualTo(published.captured());
+        assertThat(count(initial.assignmentId(), "assignment_drafts")).isEqualTo(2);
+        assertThat(count(initial.assignmentId(), "assignment_publication_receipts")).isEqualTo(3);
+        restoredPoolIsolation();
+    }
+
+    @Test
+    void httpDenialsAndFailedWriteLeaveNoDraftOrReceiptAndAllowExactRetry() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        var path = draftPath(initial.assignmentId());
+        var command = draftCommand(initial);
+        var invalidSource = command.deepCopy();
+        ((ObjectNode) invalidSource.get("configuration")).put("quizRevisionId", UUID.randomUUID().toString());
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(invalidSource.toString()))
+                .andExpect(status().isUnprocessableEntity());
+        var wrongOrganization = draftCommand(create(SCHOOL_B)).put("assignmentId", initial.assignmentId().toString());
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(wrongOrganization.toString()))
+                .andExpect(status().isNotFound());
+        assertThat(count(initial.assignmentId(), "assignment_publication_heads")).isZero();
+
+        JdbcAssignmentPublicationRepository target = AopTestUtils.getUltimateTargetObject(repository);
+        var reached = new AtomicBoolean();
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            assertThat(count(initial.assignmentId(), "assignment_drafts")).isEqualTo(1);
+            reached.set(true);
+            throw new IllegalStateException("Private backend diagnostic");
+        }).when(target).insert(any(Captured.class));
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(command.toString()))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().string(org.hamcrest.Matchers.not(
+                        org.hamcrest.Matchers.containsString("Private backend diagnostic"))));
+        assertThat(reached).isTrue();
+        for (String table : List.of("assignment_drafts", "assignment_publication_heads", "assignment_publication_receipts")) {
+            assertThat(count(initial.assignmentId(), table)).isZero();
+        }
+        doCallRealMethod().when(target).insert(any(Captured.class));
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(command.toString()))
+                .andExpect(status().isCreated());
+        sql.update("""
+                INSERT IGNORE INTO users(user_id,username,email,password)
+                VALUES(UUID_TO_BIN(?),'other-author','other-author@example.invalid','not-a-login')
+                """, OTHER_AUTHOR.toString());
+        login("other-author");
+        var denied = mvc.perform(get(path)).andExpect(status().isNotFound()).andReturn().getResponse().getContentAsString();
+        var absent = mvc.perform(get(draftPath(UUID.randomUUID()))).andExpect(status().isNotFound())
+                .andReturn().getResponse().getContentAsString();
+        for (String field : List.of("type", "title", "status", "detail")) {
+            assertThat(mapper.readTree(denied).path(field)).isEqualTo(mapper.readTree(absent).path(field));
+        }
+        login("author");
+        sql.update("DELETE FROM fixture_assignment_role_scopes WHERE scope_id=UUID_TO_BIN(?)", ORGANIZATION.toString());
+        mvc.perform(get(path)).andExpect(status().isNotFound());
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(command.toString()))
+                .andExpect(status().isNotFound());
+        assertThat(count(initial.assignmentId(), "assignment_drafts")).isEqualTo(1);
+        assertThat(count(initial.assignmentId(), "assignment_publication_receipts")).isEqualTo(1);
+        restoredPoolIsolation();
+    }
+
+    @Test
+    void twoHttpReplacementsAtTheSameVersionSerializeWithOneCommittedEdit() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        var draft = service.create(initial);
+        var edit = new Save(initial.assignmentId(), draft.version(), UUID.randomUUID(), initial.scope(), draftWithLaterOpening());
+        var path = draftPath(initial.assignmentId());
+        String first = draftCommand(edit).toString();
+        String other = draftCommand(edit).put("commandId", UUID.randomUUID().toString()).toString();
+        var inserted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        JdbcAssignmentPublicationRepository target = AopTestUtils.getUltimateTargetObject(repository);
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            inserted.countDown();
+            await(release);
+            return null;
+        }).when(target).insert(any(Captured.class));
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var winner = workers.submit(() -> replaceAsAuthor(mvc, path, first, 200));
+            await(inserted);
+            var peer = workers.submit(() -> replaceAsAuthor(mvc, path, other, 409));
+            waitForHeadLockWait(sql, SCHEMA);
+            release.countDown();
+            String acknowledgement = winner.get(20, TimeUnit.SECONDS);
+            peer.get(20, TimeUnit.SECONDS);
+            mvc.perform(get(path)).andExpect(status().isOk()).andExpect(content().json(acknowledgement));
+            assertThat(count(initial.assignmentId(), "assignment_drafts")).isEqualTo(2);
+            assertThat(count(initial.assignmentId(), "assignment_publication_receipts")).isEqualTo(2);
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+        restoredPoolIsolation();
+    }
+
+    private MockMvc draftMvc() {
+        var json = new MappingJackson2HttpMessageConverter(mapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS));
+        return MockMvcBuilders.standaloneSetup(new AssignmentDraftController(service))
+                .setControllerAdvice(new AssignmentDraftErrorHandler()).setMessageConverters(json).build();
+    }
+
+    private static String replaceAsAuthor(MockMvc mvc, String path, String body, int status) throws Exception {
+        login("author");
+        try {
+            return mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().is(status)).andReturn().getResponse().getContentAsString();
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    private ObjectNode draftCommand(Save draft) {
+        ObjectNode configuration = mapper.valueToTree(draft.definition());
+        configuration.set("scope", mapper.valueToTree(draft.scope()));
+        var policy = (ObjectNode) configuration.get("policy");
+        var preset = policy.remove("preset");
+        policy.put("presetId", preset.path("id").asText());
+        policy.put("presetVersion", preset.path("version").asInt());
+        var availability = (ObjectNode) configuration.get("availability");
+        availability.put("opensAt", draft.definition().availability().opensAt().toString());
+        availability.put("closesAt", draft.definition().availability().closesAt().toString());
+        var body = mapper.createObjectNode().put("commandId", draft.commandId().toString());
+        if (draft.expectedVersion() == 0) body.put("assignmentId", draft.assignmentId().toString());
+        else body.put("expectedVersion", draft.expectedVersion());
+        return body.set("configuration", configuration);
+    }
+
+    private static Definition draftWithLaterOpening() {
+        var initial = definition();
+        return new Definition(initial.quizRevisionId(), initial.contentSchemaVersion(), initial.policy(), initial.audience(),
+                new Availability(TIME.plusSeconds(600), initial.availability().closesAt()), initial.capacity(), initial.guests());
+    }
+
+    private static String draftPath(UUID id) {
+        return "/api/v1/assignments/" + id + "/draft";
     }
 }

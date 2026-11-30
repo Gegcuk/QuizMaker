@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.shared.config;
 import org.springdoc.core.models.GroupedOpenApi;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
 
 /**
  * Configuration for API documentation groups.
@@ -65,6 +66,17 @@ public class OpenApiGroupConfig {
                 .group("attempts")
                 .displayName("Quiz Attempts & Scoring")
                 .pathsToMatch("/api/v1/attempts/**")
+                .build();
+    }
+
+    @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = AssignmentDraftController.ENABLED_PROPERTY,
+            havingValue = "true")
+    public GroupedOpenApi assignmentsGroup() {
+        return GroupedOpenApi.builder()
+                .group("assignments")
+                .displayName("Assignments")
+                .pathsToMatch("/api/v1/assignments/**")
                 .build();
     }
 

@@ -115,6 +115,10 @@ uk/gegc/quizmaker/features/assignment/AssignmentPublicationSpringMySqlIntegratio
 uk/gegc/quizmaker/features/assignment/AssignmentPublicationSpringMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/assignment/AssignmentSchemaMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/assignment/AssignmentSchemaMySqlIntegrationTest$*.java
+uk/gegc/quizmaker/features/assignment/api/AssignmentDraftActivationTest.java
+uk/gegc/quizmaker/features/assignment/api/AssignmentDraftActivationTest$*.java
+uk/gegc/quizmaker/features/assignment/api/AssignmentDraftOpenApiTest.java
+uk/gegc/quizmaker/features/assignment/api/AssignmentDraftOpenApiTest$*.java
 uk/gegc/quizmaker/features/attempt/access/AttemptAccessMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/access/AttemptAccessMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/api/AttemptControllerReviewTest.java

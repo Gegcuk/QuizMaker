@@ -1,0 +1,204 @@
+package uk.gegc.quizmaker.features.assignment.api;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springdoc.core.configuration.SpringDocConfiguration;
+import org.springdoc.core.models.GroupedOpenApi;
+import org.springdoc.core.properties.SpringDocConfigProperties;
+import org.springdoc.webmvc.core.configuration.MultipleOpenApiSupportConfiguration;
+import org.springdoc.webmvc.core.configuration.SpringDocWebMvcConfiguration;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Import;
+import org.springframework.security.test.context.support.WithMockUser;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.util.AntPathMatcher;
+import org.springframework.web.cors.CorsConfigurationSource;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentPublicationService;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Snapshot;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Status;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Captured;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Result;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Save;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.auth.application.AuthSessionMetricsService;
+import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
+import uk.gegc.quizmaker.features.auth.infra.security.*;
+import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
+import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
+import uk.gegc.quizmaker.shared.config.OpenApiConfig;
+import uk.gegc.quizmaker.shared.config.OpenApiGroupConfig;
+import uk.gegc.quizmaker.shared.config.SecurityConfig;
+import uk.gegc.quizmaker.shared.util.TrustedProxyUtil;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.stream.StreamSupport;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController.PATH;
+import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.*;
+
+@WebMvcTest(controllers = {AssignmentDraftController.class, ApiDiscoveryController.class})
+@TestPropertySource(properties = AssignmentDraftController.ENABLED_PROPERTY + "=true")
+@Import({SecurityConfig.class, AssignmentDraftErrorHandler.class, AssignmentDraftJsonConfig.class, AssignmentDraftOpenApi.class,
+        OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class, SpringDocConfiguration.class,
+        SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class, AssignmentDraftOpenApiTest.Docs.class})
+class AssignmentDraftOpenApiTest {
+    @TestConfiguration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(SpringDocConfigProperties.class)
+    static class Docs { }
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+    @Autowired List<GroupedOpenApi> groups;
+    @MockitoBean AssignmentPublicationService assignments;
+    @MockitoBean AuthSessionService sessions;
+    @MockitoBean AuthSessionMetricsService metrics;
+    @MockitoBean(name = "corsConfigurationSource") CorsConfigurationSource cors;
+    @MockitoBean TrustedProxyUtil proxy;
+    @MockitoBean CustomOAuth2UserService oauthUsers;
+    @MockitoBean OAuth2AuthenticationSuccessHandler oauthSuccess;
+    @MockitoBean OAuth2AuthenticationFailureHandler oauthFailure;
+    @MockitoBean OAuth2LoginAuthorizationRequestResolver oauthResolver;
+    @MockitoBean OAuth2AuthorizationRequestContextRepository oauthRequests;
+
+    private static final String CREATE = PATH + "/drafts";
+    private static final UUID ID = UUID.fromString("44444444-4444-4444-8444-444444444444");
+    private static final String READ = PATH + "/" + ID + "/draft";
+
+    @Test
+    void allThreeOperationsRequireAuthenticationBeforeTheService() throws Exception {
+        mvc.perform(post(CREATE).contentType("application/json").content("{}")).andExpect(status().isUnauthorized())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        mvc.perform(put(READ).contentType("application/json").content("{}")).andExpect(status().isUnauthorized());
+        mvc.perform(get(READ)).andExpect(status().isUnauthorized());
+        verifyNoInteractions(assignments);
+    }
+
+    @Test
+    @WithMockUser
+    void rejectsMalformedAndPrivateInputWithoutEchoOrServiceCall() throws Exception {
+        var operation = specification("/v3/api-docs/assignments").path("paths").path(CREATE).path("post");
+        var example = example(operation, "/requestBody/content/application~1json");
+        for (String invalid : List.of("{}", "null", example + " {}", example.replace("\"commandId\"", "\"ownerId\""),
+                example.replace("\"scope\"", "\"ownerId\":\"private-test-value\",\"scope\""),
+                example.replace("\"schemaVersion\":1", "\"schemaVersion\":\"1\""),
+                example.replace("\"presetId\":\"FREE_PRACTICE\"", "\"presetId\":1"),
+                example.replace("\"enabled\":false", "\"enabled\":\"false\""),
+                example.replace("\"PERSONAL\"", "0"),
+                example.replace("\"scope\":{", "\"scope\":{\"kind\":\"PERSONAL\","),
+                example.replace("\"2026-12-08T09:00:00Z\"", "1796710800"))) {
+            mvc.perform(post(CREATE).contentType("application/json").content(invalid)).andExpect(status().isBadRequest())
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("private-test-value"))));
+        }
+        mvc.perform(get(PATH + "/malformed-id/draft")).andExpect(status().isBadRequest());
+        verifyNoInteractions(assignments);
+    }
+
+    @Test
+    @WithMockUser
+    void errorsKeepDenialsAndOutagesDistinctAndPrivate() throws Exception {
+        for (var entry : Map.of(UNAVAILABLE, 404, CORRUPT, 500, PERSISTENCE_UNAVAILABLE, 503).entrySet()) {
+            doThrow(new AssignmentPublicationException(entry.getKey())).when(assignments).draft(ID);
+            mvc.perform(get(READ)).andExpect(status().is(entry.getValue()))
+                    .andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(jsonPath("$.status").value(entry.getValue()))
+                    .andExpect(jsonPath("$.parseError").doesNotExist());
+        }
+        var operation = specification("/v3/api-docs/assignments").path("paths").path(PATH + "/{assignmentId}/draft").path("put");
+        var replacement = example(operation, "/requestBody/content/application~1json");
+        for (var entry : Map.of(STALE, 409, CONFLICT, 409, INVALID_REFERENCE, 422).entrySet()) {
+            doThrow(new AssignmentPublicationException(entry.getKey())).when(assignments).save(any());
+            mvc.perform(put(READ).contentType("application/json").content(replacement)).andExpect(status().is(entry.getValue()))
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(jsonPath("$.status").value(entry.getValue()));
+        }
+    }
+
+    @Test
+    @WithMockUser
+    void publishesNamedContractsAndRunnableExamplesInTheGroupAndFullSpec() throws Exception {
+        var grouped = specification("/v3/api-docs/assignments");
+        var full = specification("/v3/api-docs");
+        var draftPath = PATH + "/{assignmentId}/draft";
+        var create = grouped.path("paths").path(CREATE).path("post");
+        var replace = grouped.path("paths").path(draftPath).path("put");
+        var read = grouped.path("paths").path(draftPath).path("get");
+        assertThat(grouped.path("paths").size()).isEqualTo(2);
+        for (String path : List.of(CREATE, draftPath)) {
+            assertThat(full.path("paths").path(path)).isEqualTo(grouped.path("paths").path(path));
+            var matcher = new AntPathMatcher();
+            assertThat(groups.stream().filter(group -> group.getPathsToMatch().stream()
+                    .anyMatch(pattern -> matcher.match(pattern, path))).map(GroupedOpenApi::getGroup).toList())
+                    .containsExactly("assignments");
+        }
+        assertThat(ref(create, "/requestBody/content/application~1json")).endsWith("/CreateAssignmentDraftRequest");
+        assertThat(ref(replace, "/requestBody/content/application~1json")).endsWith("/ReplaceAssignmentDraftRequest");
+        assertThat(ref(create, "/responses/201/content/application~1json")).endsWith("/AssignmentDraft");
+        for (JsonNode operation : List.of(replace, read)) {
+            assertThat(ref(operation, "/responses/200/content/application~1json")).endsWith("/AssignmentDraft");
+        }
+        for (JsonNode operation : List.of(create, replace, read)) {
+            assertThat(operation.at("/security/0").has("bearerAuth")).isTrue();
+            assertThat(operation.path("description").asText()).contains("ASSIGNMENT_CREATE");
+            for (String code : List.of("400", "401", "404", "500", "503")) {
+                assertThat(ref(operation, "/responses/" + code + "/content/application~1problem+json")).endsWith("/ProblemDetail");
+            }
+        }
+        assertThat(ref(replace, "/responses/409/content/application~1problem+json")).endsWith("/ProblemDetail");
+        assertThat(ref(replace, "/responses/422/content/application~1problem+json")).endsWith("/ProblemDetail");
+        var schemas = grouped.at("/components/schemas");
+        assertThat(schemas.at("/CreateAssignmentDraftRequest/additionalProperties").asBoolean(true)).isFalse();
+        assertThat(schemas.at("/ReplaceAssignmentDraftRequest/required").toString())
+                .contains("commandId", "expectedVersion", "configuration");
+        assertThat(schemas.at("/AssignmentDraftAudience/properties/memberIds/uniqueItems").asBoolean()).isTrue();
+        assertThat(schemas.at("/AssignmentDraft/properties/recordedAt/format").asText()).isEqualTo("date-time");
+        assertThat(schemas.at("/ProblemDetail/properties/instance/format").asText()).isEqualTo("uri-reference");
+        assertThat(schemas.at("/AssignmentDraftCapacity/properties/enforcement/anyOf/0/enum").toString())
+                .isEqualTo("[\"HARD\",\"SOFT\"]");
+        assertThat(schemas.at("/AssignmentDraftCapacity/properties/enforcement/anyOf/1/type").toString()).contains("null");
+
+        when(assignments.create(any())).thenAnswer(call -> {
+            Save command = call.getArgument(0);
+            var snapshot = new Snapshot(UUID.fromString("77777777-7777-4777-8777-777777777777"), command.assignmentId(),
+                    1, 1, Status.DRAFT, UUID.randomUUID(), command.scope(), command.definition(), Instant.parse("2026-12-01T10:00:00Z"));
+            return new Result(1, new Captured(snapshot, Map.of()), false);
+        });
+        var actual = mvc.perform(post(CREATE).contentType("application/json")
+                        .content(example(create, "/requestBody/content/application~1json")))
+                .andExpect(status().isCreated()).andExpect(header().string("Location", READ))
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(actual)).isEqualTo(json.readTree(example(create, "/responses/201/content/application~1json")));
+
+        var discovery = specification("/api/v1/api-summary");
+        assertThat(StreamSupport.stream(discovery.path("groups").spliterator(), false)
+                .filter(group -> group.path("group").asText().equals("assignments")).toList()).hasSize(1);
+    }
+
+    private JsonNode specification(String path) throws Exception {
+        return json.readTree(mvc.perform(get(path)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+
+    private String example(JsonNode operation, String contentPath) throws Exception {
+        var value = operation.at(contentPath + "/examples").elements().next().path("value");
+        return (value.isTextual() ? json.readTree(value.asText()) : value).toString();
+    }
+
+    private static String ref(JsonNode operation, String contentPath) {
+        return operation.at(contentPath + "/schema/$ref").asText();
+    }
+}

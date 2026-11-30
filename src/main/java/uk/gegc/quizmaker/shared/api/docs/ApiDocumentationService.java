@@ -114,17 +114,23 @@ public class ApiDocumentationService {
 
     private final List<ApiGroupSummary> visibleGroups;
 
-    public ApiDocumentationService() { this(false); }
+    public ApiDocumentationService() { this(false, "false"); }
 
     @org.springframework.beans.factory.annotation.Autowired
-    public ApiDocumentationService(@org.springframework.beans.factory.annotation.Value("${quizmaker.learning.sessions-enabled:false}") boolean learningEnabled) {
+    public ApiDocumentationService(
+            @org.springframework.beans.factory.annotation.Value("${quizmaker.learning.sessions-enabled:false}") boolean learningEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController.ENABLED_PROPERTY + ":false}")
+            String assignmentDraftsEnabled
+    ) {
+        var groups = new java.util.ArrayList<>(GROUPS);
         if (learningEnabled) {
-            var groups = new java.util.ArrayList<>(GROUPS);
             groups.add(ApiGroupSummary.of("learning", "Learning", "Enroll and resume fixed personal study sessions", "📚", 3));
-            visibleGroups = List.copyOf(groups);
-        } else {
-            visibleGroups = GROUPS;
         }
+        if ("true".equalsIgnoreCase(assignmentDraftsEnabled)) {
+            groups.add(ApiGroupSummary.of("assignments", "Assignments", "Create, replace and read private assignment drafts", "📝", 3));
+        }
+        visibleGroups = List.copyOf(groups);
     }
 
     public ApiSummary buildSummary() {

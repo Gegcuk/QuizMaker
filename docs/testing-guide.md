@@ -1539,6 +1539,24 @@ reads each use four scalar application SELECTs with the SQL authority fixture, w
 aggregate load. Production authority readers need their own bounded-query evidence. Driver
 transaction-control commands are separate from this measured application count.
 
+## Private assignment draft HTTP (#533)
+
+Run `AssignmentDraftActivationTest`, `AssignmentDraftOpenApiTest` and
+`AssignmentPublicationSpringMySqlIntegrationTest` first. The MVC contract suite checks
+authenticated routing, strict draft input, safe errors, both OpenAPI documents
+and API discovery. The Spring/MySQL suite uses the real draft controller, service
+and writer with local scope and source fixtures. It verifies exact replay after
+a later edit, published-version immutability, unchanged state after denial or
+reached-write failure, and one successful edit when two requests use the same
+version. It observes the second request waiting on the assignment row before
+the first is allowed to commit.
+
+Use the existing four-worker clean-verify gate on the final implementation.
+Draft reads continue to use scalar identity and JDBC head/snapshot reads. The
+HTTP DTO projects the captured snapshot without traversing JPA relationships.
+The default local HTTP environment keeps draft authoring disabled until real
+scoped authority and roster/group readers are available.
+
 ## V2 READ_COMMITTED contract (#905)
 
 V2 standalone start/answer/submit/draft/navigation and participant reads explicitly own RC.
