@@ -2619,10 +2619,12 @@ write, repeat the original assignment/command UUIDs and input. Replays still req
 authorization and return the originally recorded draft/version. Subsequent reads return the
 current draft. Draft operations keep publication and participant execution under their own contracts.
 An inconsistent stored snapshot returns a sanitized `500` on both read and exact replay.
+The designation object is checked for JSON string values before conversion.
 New commands with invalid references still return `422`. The JDBC writer binds the audience
 member IDs and designations without printing their values in parameter TRACE logs.
-Configuration rejected before a write command is built is counted once with outcome
-`invalid_configuration` on the existing assignment metric.
+The existing assignment metric counts pre-service configuration failures once with
+outcome `invalid_configuration`. Bean Validation failures return `400`. Domain configuration
+failures return `422`.
 
 ### Assignment storage foundation (#531)
 

@@ -2,6 +2,8 @@ package uk.gegc.quizmaker.features.assignment.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springdoc.core.configuration.SpringDocConfiguration;
@@ -67,6 +69,7 @@ class AssignmentDraftOpenApiTest {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired List<GroupedOpenApi> groups;
+    @Autowired SimpleMeterRegistry assignmentMetrics;
     @MockitoBean AssignmentPublicationService assignments;
     @MockitoBean AuthSessionService sessions;
     @MockitoBean AuthSessionMetricsService metrics;
@@ -110,6 +113,40 @@ class AssignmentDraftOpenApiTest {
         }
         mvc.perform(get(PATH + "/malformed-id/draft")).andExpect(status().isBadRequest());
         verifyNoInteractions(assignments);
+    }
+
+    @Test
+    @WithMockUser
+    void countsBeanValidationOncePerWriteAndKeepsMalformedJsonSeparate() throws Exception {
+        var paths = specification("/v3/api-docs/assignments").path("paths");
+        var create = paths.path(CREATE).path("post");
+        var replace = paths.path(PATH + "/{assignmentId}/draft").path("put");
+        String invalidCreate = zeroPresetVersion(create);
+        String invalidReplace = zeroPresetVersion(replace);
+        double createBefore = configurationRejections("create");
+        double replaceBefore = configurationRejections("save");
+        mvc.perform(post(CREATE).contentType("application/json").content(invalidCreate))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("The draft request is invalid."));
+        mvc.perform(put(READ).contentType("application/json").content(invalidReplace))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("The draft request is invalid."));
+        mvc.perform(post(CREATE).contentType("application/json").content("{")).andExpect(status().isBadRequest());
+        assertThat(configurationRejections("create") - createBefore).isEqualTo(1);
+        assertThat(configurationRejections("save") - replaceBefore).isEqualTo(1);
+        verifyNoInteractions(assignments);
+    }
+
+    private String zeroPresetVersion(JsonNode operation) throws Exception {
+        var body = json.readTree(example(operation, "/requestBody/content/application~1json"));
+        ((ObjectNode) body.at("/configuration/policy")).put("presetVersion", 0);
+        return body.toString();
+    }
+
+    private double configurationRejections(String operation) {
+        return assignmentMetrics.find("quizmaker.assignment.publication")
+                .tags("operation", operation, "outcome", "invalid_configuration").counters().stream()
+                .mapToDouble(Counter::count).sum();
     }
 
     @Test

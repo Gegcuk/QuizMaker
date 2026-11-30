@@ -1554,8 +1554,10 @@ the first is allowed to commit.
 Review regressions use the real JDBC parameter logger and verify both persisted audience
 JSON columns with a nonempty group. A disposable insert fixture stores mismatched audience
 evidence and verifies sanitized `500` responses for the read and exact replay, with one
-unchanged draft and receipt. Configuration errors on POST and PUT increment the existing
-assignment counter once each, separately from the service's invalid-reference outcome.
+unchanged draft and receipt. Numeric, boolean, null and structured designations are rejected.
+A string containing digits remains valid. Configuration errors on POST and PUT increment the
+existing assignment counter once each for Bean Validation and domain validation, separately
+from the service's invalid-reference outcome.
 
 Use the existing four-worker clean-verify gate on the final implementation.
 Draft reads continue to use scalar identity and JDBC head/snapshot reads. The

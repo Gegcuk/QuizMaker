@@ -53,7 +53,19 @@ public class AssignmentDraftErrorHandler {
 
     @ExceptionHandler({AssignmentContractException.class, PresetResolutionException.class})
     ResponseEntity<ProblemDetail> invalidConfiguration(HttpServletRequest request) {
-        // The command failed construction before the service could record an outcome.
+        countInvalidConfiguration(request);
+        return problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
+                "The draft configuration is invalid or unsupported.", request);
+    }
+
+    @ExceptionHandler({AssignmentDraftJsonConfig.InvalidDraftFields.class, MethodArgumentNotValidException.class})
+    ResponseEntity<ProblemDetail> invalidFields(HttpServletRequest request) {
+        countInvalidConfiguration(request);
+        return invalidInput(request);
+    }
+
+    private void countInvalidConfiguration(HttpServletRequest request) {
+        // The request was rejected before the service could record an outcome.
         String operation = switch (request.getMethod()) {
             case "POST" -> "create";
             case "PUT" -> "save";
@@ -67,12 +79,9 @@ public class AssignmentDraftErrorHandler {
                 // Metric failures cannot change the validation response.
             }
         }
-        return problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
-                "The draft configuration is invalid or unsupported.", request);
     }
 
-    @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentNotValidException.class,
-            MethodArgumentTypeMismatchException.class})
+    @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
     ResponseEntity<ProblemDetail> invalidInput(HttpServletRequest request) {
         return problem(HttpStatus.BAD_REQUEST, ErrorTypes.INVALID_ARGUMENT, "The draft request is invalid.", request);
     }

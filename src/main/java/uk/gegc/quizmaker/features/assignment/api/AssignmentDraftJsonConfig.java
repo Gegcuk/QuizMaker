@@ -100,10 +100,19 @@ public class AssignmentDraftJsonConfig implements WebMvcConfigurer {
 
         private Object validate(Object command) {
             // MVC can log conversion or validation errors before advice handles the response.
-            if (command == null || !validator.validate(command).isEmpty()) {
+            if (command == null) {
                 throw new AssignmentPublicationException(INVALID_INPUT);
             }
+            if (!validator.validate(command).isEmpty()) {
+                throw new InvalidDraftFields();
+            }
             return command;
+        }
+    }
+
+    static final class InvalidDraftFields extends RuntimeException {
+        InvalidDraftFields() {
+            super("Invalid assignment draft fields");
         }
     }
 

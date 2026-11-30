@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.assignment.infra.repository;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.namedparam.*;
@@ -77,12 +78,23 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
             require(status.name().equals(rs.getString("status")),CORRUPT);
             return new Captured(new Snapshot(id,assignmentId,rs.getInt("version"),rs.getInt("schema_version"),status,
                     uuid(rs,"owner_id"),new Scope(ScopeKind.valueOf(rs.getString("scope_kind")),uuid(rs,"organization_id")),
-                    definition,instant(rs,"recorded_at")),json(rs.getString("participant_designations"),new TypeReference<Map<UUID,String>>(){}));
+                    definition,instant(rs,"recorded_at")),readDesignations(rs.getString("participant_designations")));
         } catch (AssignmentPublicationException | PresetResolutionException invalidSnapshot) {
             // These invariants describe persisted evidence, so a caller cannot repair them by resubmitting.
             throw new AssignmentPublicationException(CORRUPT);
         }
     }
+
+    private Map<UUID, String> readDesignations(String value) {
+        var designations = json(value, new TypeReference<JsonNode>() {});
+        require(designations != null && designations.isObject(), CORRUPT);
+        // Validate the stored JSON types before Jackson can coerce a scalar to text.
+        for (var designation : designations) {
+            require(designation.isTextual(), CORRUPT);
+        }
+        return mapper.convertValue(designations, new TypeReference<Map<UUID, String>>() {});
+    }
+
     @Override public boolean revisionExists(UUID id, int version) {
         return safe(() -> !sql.query("SELECT id FROM quiz_revisions WHERE id=UUID_TO_BIN(:id) AND schema_version=:version FOR SHARE",
                 ids(id).addValue("version",version),(rs,row)->rs.getBytes(1)).isEmpty());

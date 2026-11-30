@@ -12,6 +12,8 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -351,27 +353,13 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
         assertThat(messages.stream().filter(message -> message.contains("[private SQL text]")).count()).isEqualTo(4);
     }
 
-    @Test
-    void damagedStoredAudienceReturnsInternalErrorOnReadAndExactReplay() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"%s\":17}", "{\"%s\":true}", "{\"%s\":null}", "{\"%s\":[]}", "{\"%s\":{}}"})
+    void damagedStoredAudienceReturnsInternalErrorOnReadAndExactReplay(String jsonTemplate) throws Exception {
         var mvc = draftMvc();
         var initial = create(ORGANIZATION);
-        String body = draftCommand(initial).toString();
+        String body = createDraftWithStoredDesignations(mvc, initial, jsonTemplate.formatted(MEMBER));
         var post = post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(body);
-        // Inject a persisted inconsistency without removing the normal snapshot immutability guard.
-        sql.execute("""
-                CREATE TRIGGER fixture_assignment_missing_designation BEFORE INSERT ON assignment_drafts FOR EACH ROW
-                SET NEW.participant_designations = IF(NEW.assignment_id = UUID_TO_BIN('%s'),
-                    JSON_OBJECT(), NEW.participant_designations)
-                """.formatted(initial.assignmentId()));
-        try {
-            mvc.perform(post).andExpect(status().isCreated());
-        } finally {
-            sql.execute("DROP TRIGGER fixture_assignment_missing_designation");
-        }
-        assertThat(sql.queryForObject("""
-                SELECT JSON_LENGTH(participant_designations) FROM assignment_drafts
-                WHERE assignment_id=UUID_TO_BIN(?) AND JSON_LENGTH(audience_members)=1
-                """, Integer.class, initial.assignmentId().toString())).isZero();
 
         assertAll(
                 () -> mvc.perform(get(draftPath(initial.assignmentId()))).andExpect(status().isInternalServerError())
@@ -382,6 +370,39 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
                 () -> assertThat(count(initial.assignmentId(), "assignment_publication_receipts")).isEqualTo(1),
                 () -> assertThat(state.sourceCalls).hasValue(1)
         );
+    }
+
+    @Test
+    void numericLookingTextRemainsAValidStoredDesignation() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        String body = createDraftWithStoredDesignations(mvc, initial, "{\"%s\":\"17\"}".formatted(MEMBER));
+        mvc.perform(get(draftPath(initial.assignmentId()))).andExpect(status().isOk());
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isCreated());
+        assertThat(service.draft(initial.assignmentId()).captured().designations()).containsExactlyEntriesOf(Map.of(MEMBER, "17"));
+        assertThat(count(initial.assignmentId(), "assignment_drafts")).isEqualTo(1);
+        assertThat(count(initial.assignmentId(), "assignment_publication_receipts")).isEqualTo(1);
+    }
+
+    private String createDraftWithStoredDesignations(MockMvc mvc, Save initial, String storedJson) throws Exception {
+        String body = draftCommand(initial).toString();
+        // Seed the exact stored JSON without removing the snapshot immutability guard.
+        sql.execute("""
+                CREATE TRIGGER fixture_assignment_missing_designation BEFORE INSERT ON assignment_drafts FOR EACH ROW
+                SET NEW.participant_designations = IF(NEW.assignment_id = UUID_TO_BIN('%s'),
+                    CAST('%s' AS JSON), NEW.participant_designations)
+                """.formatted(initial.assignmentId(), storedJson));
+        try {
+            mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isCreated());
+        } finally {
+            sql.execute("DROP TRIGGER fixture_assignment_missing_designation");
+        }
+        String actualJson = sql.queryForObject("""
+                SELECT participant_designations FROM assignment_drafts
+                WHERE assignment_id=UUID_TO_BIN(?) AND JSON_LENGTH(audience_members)=1
+                """, String.class, initial.assignmentId().toString());
+        assertThat(mapper.readTree(actualJson)).isEqualTo(mapper.readTree(storedJson));
+        return body;
     }
 
     @Test
