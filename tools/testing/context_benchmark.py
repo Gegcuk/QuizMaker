@@ -57,8 +57,8 @@ def inventory():
     if excludes != [name.replace('.', '/') + suffix for name in selected for suffix in ('.java', '$*.java')]:
         raise ValueError('context-excludes.txt must exclude enclosing and nested discovery roots')
     exclusive = data['exclusive_contexts']
-    if not exclusive or len(exclusive) != len(set(exclusive)) or not set(exclusive) <= set(data['contexts']):
-        raise ValueError('Exclusive suites must be a nonempty, unique subset of context suites')
+    if not exclusive or len(exclusive) != len(set(exclusive)) or not set(exclusive).issubset(selected):
+        raise ValueError('Exclusive suites must be a nonempty, unique subset of the selected suites')
     for filename, suffixes in (('context-exclusive-suites.txt', ('.java',)),
                                ('context-exclusive-excludes.txt', ('.java', '$*.java'))):
         actual = [line for line in (MANIFEST.parent / filename).read_text().splitlines()
@@ -278,7 +278,7 @@ def check_evidence(workers, scope, accelerated=True, target=None):
             assigned |= classes
             if (target / f'jacoco-context/{index}.exec').stat().st_size < 10:
                 raise ValueError('Worker coverage is missing/empty')
-        exclusive = set(data['exclusive_contexts'])
+        exclusive = expected.intersection(data['exclusive_contexts'])
         if len(server_ids) != workers or assigned != expected - exclusive:
             raise ValueError('Workers share a database or do not cover the expected inventory')
         if exclusive:
@@ -313,6 +313,22 @@ def check_coverage_log(log):
         raise ValueError('JaCoCo class/bytecode mismatch')
 
 
+def context_only_maven_arguments(output):
+    data = inventory()
+    contexts = data['contexts']
+    includes = output / 'contexts.txt'
+    includes.write_text('\n'.join(name.replace('.', '/') + '.java' for name in contexts) + '\n')
+    args = [f'-Dcontext.includesFile={includes}', 'jacoco:prepare-agent@prepare-context-agent',
+            'surefire:test@tests-context']
+    exclusive = sorted(set(contexts).intersection(data['exclusive_contexts']))
+    if exclusive:
+        exclusive_includes = output / 'exclusive-contexts.txt'
+        exclusive_includes.write_text('\n'.join(name.replace('.', '/') + '.java' for name in exclusive) + '\n')
+        args += [f'-Dcontext.exclusiveIncludesFile={exclusive_includes}',
+                 'jacoco:prepare-agent@prepare-exclusive-context-agent', 'surefire:test@tests-context-exclusive']
+    return args + ['jacoco:merge@merge-context-coverage', 'jacoco:report@report-context-coverage']
+
+
 def run(workers, output, image, scope, serial=False, resource_diagnostics=False):
     env = safe_environment()
     before = fingerprint()
@@ -328,13 +344,7 @@ def run(workers, output, image, scope, serial=False, resource_diagnostics=False)
             args += ['clean', 'verify']
         else:
             reset_test_outputs()
-            includes = output / 'contexts.txt'
-            includes.write_text('\n'.join(n.replace('.', '/') + '.java' for n in inventory()['contexts']) + '\n')
-            args += [f'-Dcontext.includesFile={includes}', 'jacoco:prepare-agent@prepare-context-agent',
-                     'jacoco:prepare-agent@prepare-exclusive-context-agent',
-                     'surefire:test@tests-context', 'surefire:test@tests-context-exclusive',
-                     'jacoco:merge@merge-context-coverage',
-                     'jacoco:report@report-context-coverage']
+            args += context_only_maven_arguments(output)
         test_start = time.monotonic()
         maven(args, output / 'maven.log', env)
         elapsed = time.monotonic() - test_start

@@ -63,6 +63,19 @@ class RunnerTest(unittest.TestCase):
         log.write_text('Validation test: password does not match')
         bench.check_coverage_log(log)
 
+    def test_context_only_command_excludes_database_companions_from_both_lanes(self):
+        data = {'contexts': ['example.Context', 'example.ExclusiveContext'],
+                'database_companions': ['example.ExclusiveDatabase'],
+                'exclusive_contexts': ['example.ExclusiveContext', 'example.ExclusiveDatabase']}
+        with patch.object(bench, 'inventory', return_value=data):
+            args = bench.context_only_maven_arguments(self.root)
+        self.assertIn('surefire:test@tests-context-exclusive', args)
+        self.assertIn(f'-Dcontext.exclusiveIncludesFile={self.root / "exclusive-contexts.txt"}', args)
+        self.assertEqual('example/Context.java\nexample/ExclusiveContext.java\n',
+                         (self.root / 'contexts.txt').read_text())
+        self.assertEqual('example/ExclusiveContext.java\n',
+                         (self.root / 'exclusive-contexts.txt').read_text())
+
     def state(self, identifier='a' * 32):
         state = self.root / 'resources.json'
         name = 'qm-context-' + identifier + '-1'
@@ -184,11 +197,18 @@ class RunnerTest(unittest.TestCase):
         (exclusive / 'worker-1.classes').write_text('example.C\n')
         coverage = target / 'jacoco-context/exclusive.exec'
         coverage.write_bytes(b'fixture-data')
-        data = {'contexts': ['example.A', 'example.B', 'example.C'], 'exclusive_contexts': ['example.C'],
-                'database_companions': [], 'excluded': [], 'not_discovered': []}
+        data = {'contexts': ['example.A', 'example.B', 'example.C'],
+                'exclusive_contexts': ['example.C', 'example.D'], 'database_companions': ['example.D'],
+                'excluded': [], 'not_discovered': []}
         result = {'suites': data['contexts']}
         with patch.object(bench, 'inventory', return_value=data), patch.object(bench, 'reports', return_value=result):
             bench.check_evidence(2, 'contexts', target=target)
+            result['suites'] = data['contexts'] + data['database_companions']
+            with self.assertRaisesRegex(ValueError, 'exclusive suite assignment'):
+                bench.check_evidence(2, 'full', target=target)
+            (exclusive / 'worker-1.classes').write_text('example.C\nexample.D\n')
+            bench.check_evidence(2, 'full', target=target)
+            result['suites'] = data['contexts']
             for classes in ('', 'example.A\n', 'example.C\nexample.A\n'):
                 (exclusive / 'worker-1.classes').write_text(classes)
                 with self.subTest(classes=classes), self.assertRaisesRegex(ValueError, 'exclusive suite assignment'):
