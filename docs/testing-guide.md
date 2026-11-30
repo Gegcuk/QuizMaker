@@ -1539,6 +1539,18 @@ reads each use four scalar application SELECTs with the SQL authority fixture, w
 aggregate load. Production authority readers need their own bounded-query evidence. Driver
 transaction-control commands are separate from this measured application count.
 
+For the #622 HTTP command, run `AssignmentDraftActivationTest`, `AssignmentDraftOpenApiTest`,
+`AssignmentPublicationSpringMySqlIntegrationTest` and `AssignmentPublicationMySqlIntegrationTest`
+in the same offline environment. The grouped and full OpenAPI specs, the request example and
+success summary, and the typed problems are exercised through MVC. MySQL-backed HTTP tests
+verify historical replay after a later publication, current authorization on replay, stale and
+changed command conflicts, and rollback after a reached version insert followed by exact retry.
+The existing writer concurrency tests observe real root lock waits. The HTTP summary reads
+scalar fields of the returned snapshot and adds no query or JPA relationship traversal.
+The formal-release negative case remains a full-acceptance condition. The dedicated Postman
+runtime does not expose this command while the public activation gate is closed. Finish with
+the complete four-worker clean-verify gate.
+
 ## Private assignment draft HTTP (#533)
 
 Run `AssignmentDraftActivationTest`, `AssignmentDraftOpenApiTest` and

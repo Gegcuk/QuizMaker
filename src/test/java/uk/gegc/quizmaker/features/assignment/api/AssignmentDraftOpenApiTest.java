@@ -27,6 +27,7 @@ import uk.gegc.quizmaker.features.assignment.application.AssignmentPublicationSe
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Snapshot;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Status;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Captured;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Publish;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Result;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Save;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
@@ -54,9 +55,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController.PATH;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.*;
 
-@WebMvcTest(controllers = {AssignmentDraftController.class, ApiDiscoveryController.class})
-@TestPropertySource(properties = AssignmentDraftController.ENABLED_PROPERTY + "=true")
-@Import({SecurityConfig.class, AssignmentDraftErrorHandler.class, AssignmentDraftJsonConfig.class, AssignmentDraftOpenApi.class,
+@WebMvcTest(controllers = {AssignmentDraftController.class, AssignmentPublishController.class, ApiDiscoveryController.class})
+@TestPropertySource(properties = {AssignmentDraftController.ENABLED_PROPERTY + "=true",
+        AssignmentPublishController.ENABLED_PROPERTY + "=true"})
+@Import({SecurityConfig.class, AssignmentDraftErrorHandler.class, AssignmentPublishErrorHandler.class,
+        AssignmentDraftJsonConfig.class, AssignmentDraftOpenApi.class,
         OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class, SpringDocConfiguration.class,
         SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class, AssignmentDraftOpenApiTest.Docs.class})
 class AssignmentDraftOpenApiTest {
@@ -84,13 +87,20 @@ class AssignmentDraftOpenApiTest {
     private static final String CREATE = PATH + "/drafts";
     private static final UUID ID = UUID.fromString("44444444-4444-4444-8444-444444444444");
     private static final String READ = PATH + "/" + ID + "/draft";
+    private static final String PUBLISH_PATH = PATH + "/{assignmentId}/publish";
+    private static final String PUBLISH = PATH + "/" + ID + "/publish";
+    private static final String KEY = "Idempotency-Key";
+    private static final String VALID_KEY = "55555555-5555-4555-8555-555555555555";
+    private static final String PUBLISH_BODY = "{\"expectedVersion\":7}";
 
     @Test
-    void allThreeOperationsRequireAuthenticationBeforeTheService() throws Exception {
+    void assignmentOperationsRequireAuthenticationBeforeTheService() throws Exception {
         mvc.perform(post(CREATE).contentType("application/json").content("{}")).andExpect(status().isUnauthorized())
                 .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
         mvc.perform(put(READ).contentType("application/json").content("{}")).andExpect(status().isUnauthorized());
         mvc.perform(get(READ)).andExpect(status().isUnauthorized());
+        mvc.perform(post(PUBLISH).header(KEY, VALID_KEY).contentType("application/json").content(PUBLISH_BODY))
+                .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
         verifyNoInteractions(assignments);
     }
 
@@ -179,8 +189,8 @@ class AssignmentDraftOpenApiTest {
         var create = grouped.path("paths").path(CREATE).path("post");
         var replace = grouped.path("paths").path(draftPath).path("put");
         var read = grouped.path("paths").path(draftPath).path("get");
-        assertThat(grouped.path("paths").size()).isEqualTo(2);
-        for (String path : List.of(CREATE, draftPath)) {
+        assertThat(grouped.path("paths").size()).isEqualTo(3);
+        for (String path : List.of(CREATE, draftPath, PUBLISH_PATH)) {
             assertThat(full.path("paths").path(path)).isEqualTo(grouped.path("paths").path(path));
             var matcher = new AntPathMatcher();
             assertThat(groups.stream().filter(group -> group.getPathsToMatch().stream()
@@ -227,7 +237,85 @@ class AssignmentDraftOpenApiTest {
 
         var discovery = specification("/api/v1/api-summary");
         assertThat(StreamSupport.stream(discovery.path("groups").spliterator(), false)
-                .filter(group -> group.path("group").asText().equals("assignments")).toList()).hasSize(1);
+                .filter(group -> group.path("group").asText().equals("assignments")).toList()).singleElement()
+                .satisfies(group -> assertThat(group.path("description").asText()).contains("publish immutable assignment versions"));
+    }
+
+    @Test
+    @WithMockUser
+    void publicationContractExampleExecutesWithTheDocumentedRequiredHeaderAndReturnsOnlyTheSummary() throws Exception {
+        var grouped = specification("/v3/api-docs/assignments");
+        var operation = grouped.path("paths").path(PUBLISH_PATH).path("post");
+        assertThat(operation.path("operationId").asText()).isEqualTo("publishAssignmentDraft");
+        assertThat(operation.at("/security/0").has("bearerAuth")).isTrue();
+        assertThat(operation.path("description").asText()).contains("ASSIGNMENT_PUBLISH", "exact replay");
+        var requiredHeader = StreamSupport.stream(operation.path("parameters").spliterator(), false)
+                .filter(parameter -> parameter.path("name").asText().equals(KEY)).toList();
+        assertThat(requiredHeader).singleElement().satisfies(parameter -> {
+            assertThat(parameter.path("in").asText()).isEqualTo("header");
+            assertThat(parameter.path("required").asBoolean()).isTrue();
+            assertThat(parameter.at("/schema/format").asText()).isEqualTo("uuid");
+        });
+        assertThat(ref(operation, "/requestBody/content/application~1json")).endsWith("/PublishAssignmentRequest");
+        assertThat(ref(operation, "/responses/200/content/application~1json")).endsWith("/AssignmentPublicationSummary");
+        assertThat(ref(operation, "/responses/422/content/application~1problem+json")).endsWith("/AssignmentPublicationValidationProblem");
+        for (String code : List.of("400", "401", "403", "404", "409", "500", "503")) {
+            assertThat(ref(operation, "/responses/" + code + "/content/application~1problem+json")).endsWith("/ProblemDetail");
+        }
+        var schemas = grouped.at("/components/schemas");
+        assertThat(schemas.at("/PublishAssignmentRequest/additionalProperties").asBoolean(true)).isFalse();
+        assertThat(schemas.at("/PublishAssignmentRequest/required/0").asText()).isEqualTo("expectedVersion");
+        assertThat(schemas.at("/AssignmentPublicationSummary/properties/publishedAt/format").asText()).isEqualTo("date-time");
+        assertThat(schemas.at("/AssignmentPublicationValidationProblem/properties/validationFindings/items/enum/0").asText())
+                .isEqualTo("INVALID_REFERENCE");
+
+        var draft = grouped.path("paths").path(CREATE).path("post");
+        var setup = json.readValue(example(draft, "/requestBody/content/application~1json"), AssignmentDraftDto.CreateRequest.class).command();
+        var snapshot = new Snapshot(UUID.fromString("77777777-7777-4777-8777-777777777777"), ID, 1, 1, Status.PUBLISHED,
+                UUID.randomUUID(), setup.scope(), setup.definition(), Instant.parse("2026-12-01T10:00:00Z"));
+        when(assignments.publish(any())).thenReturn(new Result(8, new Captured(snapshot, Map.of()), false));
+        String actual = mvc.perform(post(PUBLISH).header(KEY, requiredHeader.get(0).path("example").asText())
+                        .contentType("application/json").content(example(operation, "/requestBody/content/application~1json")))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(actual)).isEqualTo(json.readTree(example(operation, "/responses/200/content/application~1json")));
+        verify(assignments).publish(new Publish(ID, 7, UUID.fromString(VALID_KEY)));
+    }
+
+    @Test
+    @WithMockUser
+    void publicationRejectsInvalidCommandsWithoutCallingTheService() throws Exception {
+        for (String body : List.of("", "{}", "null", "{\"expectedVersion\":0}", "{\"expectedVersion\":\"7\"}",
+                "{\"expectedVersion\":7.0}", "{\"expectedVersion\":7,\"expectedVersion\":8}",
+                PUBLISH_BODY + "{}", "{\"expectedVersion\":7,\"scope\":\"private-test-value\"}")) {
+            mvc.perform(post(PUBLISH).header(KEY, VALID_KEY).contentType("application/json").content(body))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.detail").value("The publish request is invalid."));
+        }
+        mvc.perform(post(PUBLISH).contentType("application/json").content(PUBLISH_BODY))
+                .andExpect(status().isBadRequest());
+        for (String[] keys : List.of(new String[]{""}, new String[]{"5-5-5-5-5"},
+                new String[]{VALID_KEY, VALID_KEY}, new String[]{VALID_KEY + "," + VALID_KEY})) {
+            mvc.perform(post(PUBLISH).header(KEY, (Object[]) keys).contentType("application/json").content(PUBLISH_BODY))
+                    .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        }
+        mvc.perform(post(PATH + "/malformed-id/publish").header(KEY, VALID_KEY).contentType("application/json").content(PUBLISH_BODY))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(assignments);
+    }
+
+    @Test
+    @WithMockUser
+    void publicationReturnsSafeTypedFailures() throws Exception {
+        for (var entry : Map.of(FORBIDDEN, 403, UNAVAILABLE, 404, STALE, 409, CONFLICT, 409,
+                INVALID_REFERENCE, 422, CORRUPT, 500, PERSISTENCE_UNAVAILABLE, 503).entrySet()) {
+            doThrow(new AssignmentPublicationException(entry.getKey())).when(assignments).publish(any());
+            var response = mvc.perform(post(PUBLISH).header(KEY, VALID_KEY).contentType("application/json").content(PUBLISH_BODY))
+                    .andExpect(status().is(entry.getValue())).andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(jsonPath("$.status").value(entry.getValue()));
+            if (entry.getKey() == INVALID_REFERENCE) response.andExpect(jsonPath("$.validationFindings[0]").value("INVALID_REFERENCE"));
+            else response.andExpect(jsonPath("$.validationFindings").doesNotExist());
+        }
     }
 
     private JsonNode specification(String path) throws Exception {

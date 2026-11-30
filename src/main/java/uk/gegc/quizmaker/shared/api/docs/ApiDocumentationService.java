@@ -1,6 +1,8 @@
 package uk.gegc.quizmaker.shared.api.docs;
 
 import org.springframework.stereotype.Component;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentPublishController;
 import uk.gegc.quizmaker.shared.api.dto.ApiGroupSummary;
 import uk.gegc.quizmaker.shared.api.dto.ApiSummary;
 
@@ -114,21 +116,26 @@ public class ApiDocumentationService {
 
     private final List<ApiGroupSummary> visibleGroups;
 
-    public ApiDocumentationService() { this(false, "false"); }
+    public ApiDocumentationService() { this(false, "false", "false"); }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ApiDocumentationService(
             @org.springframework.beans.factory.annotation.Value("${quizmaker.learning.sessions-enabled:false}") boolean learningEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
-                    + uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController.ENABLED_PROPERTY + ":false}")
-            String assignmentDraftsEnabled
+                    + AssignmentDraftController.ENABLED_PROPERTY + ":false}") String assignmentDraftsEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + AssignmentPublishController.ENABLED_PROPERTY + ":false}") String assignmentPublicationEnabled
     ) {
         var groups = new java.util.ArrayList<>(GROUPS);
         if (learningEnabled) {
             groups.add(ApiGroupSummary.of("learning", "Learning", "Enroll and resume fixed personal study sessions", "📚", 3));
         }
         if ("true".equalsIgnoreCase(assignmentDraftsEnabled)) {
-            groups.add(ApiGroupSummary.of("assignments", "Assignments", "Create, replace and read private assignment drafts", "📝", 3));
+            var description = "Create, replace and read private assignment drafts";
+            boolean publicationEnabled = "true".equalsIgnoreCase(assignmentPublicationEnabled);
+            groups.add(ApiGroupSummary.of("assignments", "Assignments",
+                    publicationEnabled ? description + ", and publish immutable assignment versions" : description,
+                    "📝", 3));
         }
         visibleGroups = List.copyOf(groups);
     }

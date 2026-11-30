@@ -55,27 +55,27 @@ public class AssignmentDraftJsonConfig implements WebMvcConfigurer {
         text.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail);
         text.setCoercion(CoercionInputShape.Float, CoercionAction.Fail);
         text.setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail);
-        converters.add(0, new DraftCommandConverter(strict, validator));
+        converters.add(0, new AssignmentCommandConverter(strict, validator));
     }
 
-    private static final class DraftCommandConverter extends MappingJackson2HttpMessageConverter {
+    private static final class AssignmentCommandConverter extends MappingJackson2HttpMessageConverter {
         private final Validator validator;
 
-        private DraftCommandConverter(ObjectMapper mapper, Validator validator) {
+        private AssignmentCommandConverter(ObjectMapper mapper, Validator validator) {
             super(mapper);
             this.validator = validator;
         }
 
-        private boolean isDraftCommand(Type type) {
-            return type == CreateRequest.class || type == ReplaceRequest.class;
+        private boolean isAssignmentCommand(Type type) {
+            return type == CreateRequest.class || type == ReplaceRequest.class || type == AssignmentPublishDto.Request.class;
         }
 
         @Override public boolean canRead(Class<?> type, MediaType media) {
-            return isDraftCommand(type) && super.canRead(type, media);
+            return isAssignmentCommand(type) && super.canRead(type, media);
         }
 
         @Override public boolean canRead(Type type, Class<?> context, MediaType media) {
-            return isDraftCommand(type) && super.canRead(type, context, media);
+            return isAssignmentCommand(type) && super.canRead(type, context, media);
         }
 
         @Override public boolean canWrite(Class<?> type, MediaType media) { return false; }
@@ -104,15 +104,15 @@ public class AssignmentDraftJsonConfig implements WebMvcConfigurer {
                 throw new AssignmentPublicationException(INVALID_INPUT);
             }
             if (!validator.validate(command).isEmpty()) {
-                throw new InvalidDraftFields();
+                throw new InvalidAssignmentFields();
             }
             return command;
         }
     }
 
-    static final class InvalidDraftFields extends RuntimeException {
-        InvalidDraftFields() {
-            super("Invalid assignment draft fields");
+    static final class InvalidAssignmentFields extends RuntimeException {
+        InvalidAssignmentFields() {
+            super("Invalid assignment command fields");
         }
     }
 

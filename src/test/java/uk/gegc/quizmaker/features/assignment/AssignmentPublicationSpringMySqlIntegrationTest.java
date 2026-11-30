@@ -36,6 +36,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.support.AbstractTestExecutionListener;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.*;
 import org.springframework.transaction.annotation.*;
@@ -43,6 +44,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.assignment.application.*;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftErrorHandler;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentPublishController;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentPublishErrorHandler;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentPublicationServiceImpl;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
@@ -207,9 +210,10 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
         assertThat(state.scoped.requests).extracting(AssignmentManagementAuthority.Context::action).containsAll(EnumSet.allOf(AssignmentManagementAuthority.Action.class));
         assertThat(state.scoped.requests).allSatisfy(c->{ assertThat(c.actorId()).isEqualTo(OWNER); assertThat(c.assignmentId()).isEqualTo(create.assignmentId()); assertThat(c.scope()).isEqualTo(create.scope()); });
         sql.update("DELETE FROM fixture_assignment_role_scopes WHERE scope_id=UUID_TO_BIN(?)",ORGANIZATION.toString());
-        for(Runnable operation:List.<Runnable>of(()->service.create(create),()->service.save(edit),()->service.publish(publish),
+        for(Runnable operation:List.<Runnable>of(()->service.create(create),()->service.save(edit),
                 ()->service.draft(create.assignmentId()),()->service.current(create.assignmentId()),
                 ()->service.read(create.assignmentId(),result.captured().snapshot().id()))) rejected(operation,UNAVAILABLE);
+        rejected(()->service.publish(publish),FORBIDDEN);
         assertThat(count(create.assignmentId(),"assignment_publication_receipts")).isEqualTo(3);
         assertThat(count(create.assignmentId(),"assignment_versions")).isEqualTo(1);
         assertThat(state.isolations).containsOnly("READ-COMMITTED"); restoredPoolIsolation();
@@ -551,8 +555,113 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
 
     private MockMvc draftMvc() {
         var json = new MappingJackson2HttpMessageConverter(mapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS));
-        return MockMvcBuilders.standaloneSetup(new AssignmentDraftController(service))
-                .setControllerAdvice(new AssignmentDraftErrorHandler(metrics)).setMessageConverters(json).build();
+        return MockMvcBuilders.standaloneSetup(new AssignmentDraftController(service), new AssignmentPublishController(service))
+                .setControllerAdvice(new AssignmentDraftErrorHandler(metrics), new AssignmentPublishErrorHandler(metrics))
+                .setMessageConverters(json).build();
+    }
+
+    @Test
+    void httpPublicationReplaysItsOriginalSummaryAfterASecondVersionIsPublished() throws Exception {
+        var mvc = draftMvc();
+        var initial = create(ORGANIZATION);
+        mvc.perform(post(CREATE_DRAFT).contentType(MediaType.APPLICATION_JSON).content(draftCommand(initial).toString()))
+                .andExpect(status().isCreated());
+        UUID id = initial.assignmentId();
+        var first = new Publish(id, 1, UUID.randomUUID());
+        var firstResponse = performPublish(mvc, first).andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(2)).andExpect(jsonPath("$.publicationNumber").value(1))
+                .andExpect(jsonPath("$.quizRevisionId").value(CONTENT.toString()))
+                .andExpect(jsonPath("$.publishedAt").value(TIME.toString()))
+                .andExpect(jsonPath("$.validationFindings").isEmpty())
+                .andExpect(jsonPath("$.configuration").doesNotExist()).andExpect(jsonPath("$.designations").doesNotExist())
+                .andReturn().getResponse().getContentAsString();
+        var firstVersion = service.current(id).orElseThrow().captured();
+        assertThat(mapper.readTree(firstResponse).path("publicationId").asText()).isEqualTo(firstVersion.snapshot().id().toString());
+
+        performPublish(mvc, new Publish(id, 1, UUID.randomUUID())).andExpect(status().isConflict());
+        performPublish(mvc, new Publish(id, 2, first.commandId())).andExpect(status().isConflict());
+        performPublish(mvc, new Publish(id, 2, UUID.randomUUID())).andExpect(status().isOk())
+                .andExpect(content().json(firstResponse));
+        var edited = service.save(new Save(id, 2, UUID.randomUUID(), initial.scope(), draftWithLaterOpening()));
+        performPublish(mvc, publish(edited)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(4)).andExpect(jsonPath("$.publicationNumber").value(2));
+        performPublish(mvc, first).andExpect(status().isOk()).andExpect(content().json(firstResponse));
+        assertThat(service.read(id, firstVersion.snapshot().id()).captured()).isEqualTo(firstVersion);
+        assertThat(service.current(id).orElseThrow().captured().snapshot().definition()).isEqualTo(draftWithLaterOpening());
+        assertThat(count(id, "assignment_versions")).isEqualTo(2);
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(5);
+    }
+
+    @Test
+    void httpPublicationDeniesForeignOwnersWrongScopeAndRevokedRightsBeforeWriting() throws Exception {
+        var mvc = draftMvc();
+        var draft = service.create(create(ORGANIZATION));
+        var command = publish(draft);
+        UUID id = command.assignmentId();
+        sql.update("""
+                INSERT IGNORE INTO users(user_id,username,email,password)
+                VALUES(UUID_TO_BIN(?),'other-author','other-author@example.invalid','not-a-login')
+                """, OTHER_AUTHOR.toString());
+        login("other-author");
+        var denied = performPublish(mvc, command).andExpect(status().isNotFound()).andReturn().getResponse().getContentAsString();
+        var absent = performPublish(mvc, new Publish(UUID.randomUUID(), 1, UUID.randomUUID()))
+                .andExpect(status().isNotFound()).andReturn().getResponse().getContentAsString();
+        for (String field : List.of("type", "status", "title", "detail")) {
+            assertThat(mapper.readTree(denied).path(field)).isEqualTo(mapper.readTree(absent).path(field));
+        }
+        login("author");
+        state.memberships.remove(ORGANIZATION);
+        performPublish(mvc, command).andExpect(status().isNotFound());
+        state.memberships.add(ORGANIZATION);
+        state.sourceAvailable = false;
+        performPublish(mvc, command).andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.validationFindings[0]").value("INVALID_REFERENCE"));
+        assertThat(service.current(id)).isEmpty();
+        assertThat(count(id, "assignment_versions")).isZero();
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(1);
+
+        state.sourceAvailable = true;
+        performPublish(mvc, command).andExpect(status().isOk());
+        sql.update("DELETE FROM fixture_assignment_role_scopes WHERE scope_id=UUID_TO_BIN(?)", ORGANIZATION.toString());
+        performPublish(mvc, command).andExpect(status().isForbidden());
+        performPublish(mvc, new Publish(id, 2, UUID.randomUUID())).andExpect(status().isForbidden());
+        assertThat(count(id, "assignment_versions")).isEqualTo(1);
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(2);
+    }
+
+    @Test
+    void httpPublicationReportsReachedInsertFailureAndAllowsTheSameCommandToSucceed() throws Exception {
+        var mvc = draftMvc();
+        var command = publish(service.create(create(ORGANIZATION)));
+        UUID id = command.assignmentId();
+        var reached = new AtomicBoolean();
+        JdbcAssignmentPublicationRepository target = AopTestUtils.getUltimateTargetObject(repository);
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            assertThat(count(id, "assignment_versions")).isEqualTo(1);
+            reached.set(true);
+            throw new IllegalStateException("Synthetic insert fault");
+        }).when(target).insert(any(Captured.class));
+        performPublish(mvc, command).andExpect(status().isServiceUnavailable())
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("Synthetic insert fault"))));
+        assertThat(reached).isTrue();
+        assertThat(service.current(id)).isEmpty();
+        assertThat(service.draft(id).version()).isEqualTo(1);
+        assertThat(count(id, "assignment_versions")).isZero();
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(1);
+
+        doCallRealMethod().when(target).insert(any(Captured.class));
+        performPublish(mvc, command).andExpect(status().isOk());
+        performPublish(mvc, command).andExpect(status().isOk());
+        assertThat(count(id, "assignment_versions")).isEqualTo(1);
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(2);
+        restoredPoolIsolation();
+    }
+
+    private ResultActions performPublish(MockMvc mvc, Publish command) throws Exception {
+        return mvc.perform(post("/api/v1/assignments/{assignmentId}/publish", command.assignmentId())
+                .header("Idempotency-Key", command.commandId().toString()).contentType(MediaType.APPLICATION_JSON)
+                .content(mapper.createObjectNode().put("expectedVersion", command.expectedVersion()).toString()));
     }
 
     private static String replaceAsAuthor(MockMvc mvc, String path, String body, int status) throws Exception {

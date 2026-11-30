@@ -197,7 +197,7 @@ class AssignmentPublicationMySqlIntegrationTest {
         var command=createCommand(); var draft=service.create(command); var a=service.publish(publication(draft));
         var edit=service.save(new Save(command.assignmentId(),a.version(),UUID.randomUUID(),command.scope(),changed()));
         var publish=publication(edit); repository.fault=fault;
-        rejected(()->service.publish(publish),UNAVAILABLE);
+        rejected(()->service.publish(publish),PERSISTENCE_UNAVAILABLE);
         assertThat(repository.reached.get()).isTrue();
         assertThat(service.current(command.assignmentId()).orElseThrow().captured()).isEqualTo(a.captured());
         assertThat(service.draft(command.assignmentId())).isEqualTo(edit);
@@ -219,14 +219,26 @@ class AssignmentPublicationMySqlIntegrationTest {
         assertThat(service.current(command.assignmentId()).orElseThrow().captured()).isEqualTo(a.captured());
     }
     @Test void authenticatesAndChecksCurrentDedicatedRightsAndExactOwnership() {
-        var command=createCommand(); var draft=service.create(command);
+        var original = definition();
+        UUID sharedRevision = UUID.randomUUID();
+        sql.update("""
+                INSERT INTO quiz_revisions(id,quiz_id,owner_id,schema_version,title,created_at)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,'Shared source fixture',?)
+                """, sharedRevision.toString(), UUID.randomUUID().toString(), OTHER.toString(), Timestamp.from(TIME));
+        var shared = new Definition(sharedRevision, original.contentSchemaVersion(), original.policy(), original.audience(),
+                original.availability(), original.capacity(), original.guests());
+        verified.put(shared, Map.of(MEMBER, "Participant A"));
+        var scope = new Scope(ScopeKind.PERSONAL, null);
+        var command = new Save(UUID.randomUUID(), 0, UUID.randomUUID(), scope, shared);
+        var draft = service.create(command);
         login("other"); rejected(()->service.publish(publication(draft)),UNAVAILABLE);
         rejected(()->service.draft(command.assignmentId()),UNAVAILABLE);
-        // A valid control for that same principal, permission and source scope.
-        assertThat(service.create(createCommand()).captured().snapshot().ownerId()).isEqualTo(OTHER);
+        // The source quiz owner can publish another assignment from the same source under their own scope.
+        var own = service.create(new Save(UUID.randomUUID(), 0, UUID.randomUUID(), scope, shared));
+        assertThat(service.publish(publication(own)).captured().snapshot().ownerId()).isEqualTo(OTHER);
         login("author");
         sql.update("DELETE rp FROM role_permissions rp JOIN permissions p ON p.permission_id=rp.permission_id WHERE role_id=? AND p.permission_name='ASSIGNMENT_PUBLISH'",fixtureRole);
-        rejected(()->service.publish(publication(draft)),UNAVAILABLE);
+        rejected(()->service.publish(publication(draft)),FORBIDDEN);
         SecurityContextHolder.clearContext(); rejected(()->service.publish(publication(draft)),UNAUTHENTICATED);
         SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken.authenticated("author",null,List.of()));
         rejected(()->service.publish(publication(draft)),UNAUTHENTICATED);
@@ -278,9 +290,11 @@ class AssignmentPublicationMySqlIntegrationTest {
         for(Runnable command:List.<Runnable>of(
                 ()->service.draft(createB.assignmentId()),()->service.current(createB.assignmentId()),
                 ()->service.read(createB.assignmentId(),published.captured().snapshot().id()),
-                ()->service.create(createB),()->service.save(editB),()->service.publish(publishB),
-                ()->service.save(new Save(createB.assignmentId(),edited.version(),UUID.randomUUID(),createB.scope(),createB.definition())),
-                ()->service.publish(publication(edited)))) rejected(command,UNAVAILABLE);
+                ()->service.create(createB),()->service.save(editB),
+                ()->service.save(new Save(createB.assignmentId(),edited.version(),UUID.randomUUID(),createB.scope(),createB.definition()))))
+            rejected(command,UNAVAILABLE);
+        rejected(()->service.publish(publishB),FORBIDDEN);
+        rejected(()->service.publish(publication(edited)),FORBIDDEN);
         assertThat(assignmentState(createB.assignmentId())).isEqualTo(before);
         // School A remains a successful control for that actor and the same current role permissions.
         sourceAvailable.set(true);
@@ -401,7 +415,7 @@ class AssignmentPublicationMySqlIntegrationTest {
         repository.fault=Fault.VERSION_INSERT;
         var outer=new TransactionTemplate(manager); outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         assertThatThrownBy(()->outer.executeWithoutResult(status->{
-            rejected(()->service.publish(command),UNAVAILABLE);
+            rejected(()->service.publish(command),PERSISTENCE_UNAVAILABLE);
             assertThat(status.isRollbackOnly()).isTrue();
         })).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
         assertThat(repository.reached.get()).isTrue();
