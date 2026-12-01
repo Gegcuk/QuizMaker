@@ -2047,6 +2047,26 @@ counting physical JDBC statements: five per structured batch, three for flat-onl
 are substituted in these new tests. Run the full `./mvnw verify` gate for existing API, training,
 publication, authorization and OpenAPI compatibility before handoff.
 
+### Immutable structured forms (#554)
+
+Run these checks with JDK 17 and the existing isolated test MySQL configuration:
+
+```bash
+./mvnw test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,StructuredQuestionSelectionTest,SectionExecutionPolicyMySqlIntegrationTest,FixedFormMaterializerMySqlIntegrationTest,ParticipantFormProjectorTest
+```
+
+The suite upgrades a disposable catalog from V146 to V147 with a flat form already present.
+It uses the real policy publisher, structured selection validator, fixed-form and option-order
+writers, and question-family redaction. It checks exact saved order, the authored `MANUAL_SET`
+binding and the required size for `ALL` and both random strategies, including exclusions,
+percentage rounding and insufficient candidates. It also covers replay after reconstruction,
+conflicting and invalid inputs, rollback after reached writes, and duplicate commands in
+independent transactions. An injected connection failure at the canonical form insert verifies
+the dedicated persistence-unavailable counter. Layout reads compare the SQL statement and
+returned-row counts for forms of different sizes. The public API and Postman collection require
+no scenario changes for this internal boundary. Finish with the existing four-worker clean-verify
+gate.
+
 ### Immutable revision cases (#552)
 
 With the existing offline fake environment, JDK 17 and disposable test MySQL:

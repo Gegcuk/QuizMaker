@@ -3870,6 +3870,38 @@ one entry per violation category in a fixed order, with no bank membership or qu
 Validation runs in memory and preserves the proposed set. Existing flat `ALL` and random results
 pass without section constraints. #554 consumes the validator before writing a structured form.
 
+### Immutable structured forms (#554)
+
+The internal `StructuredFormMaterializer` takes an authorized server selection for a
+format-2 or format-3 revision and the exact section policy ID. It restores the published policy
+with the same format and hash checks as #696 and lets the #546 validator check revision binding,
+candidate membership, quotas, exclusions and atomic case membership. Before any form write,
+`MANUAL_SET` must match the exact authored set. `ALL` requires the complete eligible pool
+after exclusions. The random strategies validate the supplied size using the same effective
+pool, fixed-count bounds and percentage ceiling as #545. Section quotas and atomic cases
+constrain the composition of that size. The selector remains responsible for the random draw.
+
+The fixed form follows the selected occurrences in authored section order. Case-member order
+is captured separately because it can differ from section-member order. Empty portions of
+the source tree do not add form nodes. The captured policy still identifies the complete
+source revision.
+
+The existing fixed-form and option-order writer serializes calls by form ID. In the same
+READ_COMMITTED transaction, V147 adds the immutable policy reference, the selected sections and
+cases, and membership rows. The structure root records the outcome for exact replay. A retry
+revalidates the owner and selection and returns the same form for the same captured evidence.
+A different policy or layout under that identity conflicts. Callers joining an outer
+READ_COMMITTED transaction declare their full #598 scope first and retain ownership of commit and
+rollback. The operation counts materialization or replay only after commit. Persistence
+unavailability from the nested form writer retains the dedicated outcome counter.
+
+The stored hierarchy contains references and order only. It omits source titles, instructions,
+case stimulus, candidate-bank entries and protected answers. The internal content projection
+reuses the existing response-contract redaction for selected items. #632 and #615 own public
+representations and section-aware visibility. #659 and #660 own section lifecycle and timing.
+V147 adds no backfill to flat forms and does not make structural materialization a start path.
+After structured writes, preserve captured evidence and use an additive forward fix.
+
 ---
 
 ## Delivery

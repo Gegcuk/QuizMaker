@@ -27,7 +27,7 @@ public final class ParticipantFormProjector {
 
     public static ParticipantForm project(FixedForm form, QuizRevision revision, FormOptionOrder order,
                                          Map<UUID, ResolvedQuestionContracts> contracts) {
-        return project(form, revision, order, contracts, java.util.Set.of(), false);
+        return project(form, revision, order, contracts, java.util.Set.of(), Projection.FLAT);
     }
 
     /**
@@ -39,19 +39,30 @@ public final class ParticipantFormProjector {
                                                 Map<UUID, ResolvedQuestionContracts> contracts,
                                                 java.util.Set<UUID> mediaItems) {
         require(mediaItems != null, INVALID_INPUT);
-        return project(form, revision, order, contracts, mediaItems, false);
+        return project(form, revision, order, contracts, mediaItems, Projection.FLAT);
     }
 
     /** Shared projection and validation of the committed scenario prefix. */
     public static ParticipantForm projectBranch(FixedForm form, QuizRevision revision, FormOptionOrder order,
                                                 Map<UUID, ResolvedQuestionContracts> contracts) {
-        return project(form, revision, order, contracts, java.util.Set.of(), true);
+        return project(form, revision, order, contracts, java.util.Set.of(), Projection.BRANCH);
+    }
+
+    /** Internal materialization of selected items. Section delivery still requires its own visibility checks. */
+    public static ParticipantForm projectStructured(FixedForm form, QuizRevision revision, FormOptionOrder order,
+                                                   Map<UUID, ResolvedQuestionContracts> contracts) {
+        return project(form, revision, order, contracts, java.util.Set.of(), Projection.STRUCTURED);
     }
 
     private static ParticipantForm project(FixedForm form, QuizRevision revision, FormOptionOrder order,
-                                          Map<UUID, ResolvedQuestionContracts> contracts, java.util.Set<UUID> mediaItems, boolean branch) {
+                                          Map<UUID, ResolvedQuestionContracts> contracts, java.util.Set<UUID> mediaItems,
+                                          Projection projection) {
         require(form != null && revision != null && order != null && contracts != null, INVALID_INPUT);
-        require(branch ? revision.scenarioGraph() != null : revision.flat(), INPUT_MISMATCH);
+        require(switch (projection) {
+            case FLAT -> revision.flat();
+            case BRANCH -> revision.scenarioGraph() != null;
+            case STRUCTURED -> revision.structured();
+        }, INPUT_MISMATCH);
         require(form.quizRevisionId().equals(revision.id()) && form.id().equals(order.formId()), INPUT_MISMATCH);
         require(form.items().size() == order.items().size(), INPUT_MISMATCH);
         var sources = new HashMap<UUID, QuizRevision.Item>();
@@ -72,6 +83,8 @@ public final class ParticipantFormProjector {
         require(form.items().stream().map(FixedForm.Item::id).collect(java.util.stream.Collectors.toSet()).containsAll(mediaItems), INPUT_MISMATCH);
         return new ParticipantForm(form.id(), form.schemaVersion(), result);
     }
+
+    private enum Projection { FLAT, BRANCH, STRUCTURED }
 
     /** A new scenario item must be renderable by the text-only participant delivery boundary. */
     public static void requireBranchDelivery(QuestionRevision question, ResolvedQuestionContracts contracts,
