@@ -3806,6 +3806,30 @@ Successful resolution is counted when the final result is produced. #696 owns im
 configuration storage and voluntary section completion policy, #546 consumes the resolved
 settings for validation, and #659/#660/#711 own runtime application and conformance.
 
+### Section execution policy publication (#696)
+
+The internal `SectionExecutionPolicyService` previews and publishes rules for an existing
+immutable quiz revision. It verifies current quiz-author or moderation authority and requires the
+revision to belong to that quiz and its current authoring scope. Publication reuses the real
+section resolver and established quiz write-lock order. It stores the effective rules and the
+author's command receipt together in READ_COMMITTED. The receipt is scoped to the exact revision
+and actor. Retrying its command with the same settings returns the captured policy ID, while
+altering those settings conflicts. Independent commands can reuse identical canonical evidence
+for the same revision. There is no implicit current policy pointer.
+
+The versioned envelope covers the complete resolved policy metadata, including navigation,
+disclosure, completion, global timing and ordered effective section settings. It has its own
+canonical hash alongside the existing #553 resolution hash. Reading a captured ID verifies the
+hash, versions, revision binding, and ordered section IDs without loading questions, answers,
+or case stimulus. A consumer with an already authorized visible section can project its duration,
+incoming break and voluntary completeness requirement. Timing activation and question delivery
+remain distinct. Permanently closed sections do not block voluntary attempt submission.
+
+Existing flat revisions use the implicit flat preview path and acquire no section policy rows or
+receipts. V145 is additive. After writes, recovery preserves captured evidence and uses a forward
+fix. #554 consumes the exact policy ID for structured forms, #632 owns HTTP representations,
+and #659/#660/#711 own actual completion, timing and integrated participant evidence.
+
 ### Structured selection validation (#546)
 
 `StructuredQuestionSelection` validates a proposed set of immutable revision item occurrences
