@@ -36,8 +36,12 @@ public class QuestionContractRegistryImpl implements QuestionContractRegistry {
         var response = responses.get(binding.response());
         var scoring = scorers.get(binding.scoring());
         // Fixed outcomes only: no identifiers, answers or arbitrary version strings in labels.
-        metrics.counter("question.contract.resolutions", "outcome",
-                response == null || scoring == null ? "unsupported" : "supported").increment();
+        try {
+            metrics.counter("question.contract.resolutions", "outcome",
+                    response == null || scoring == null ? "unsupported" : "supported").increment();
+        } catch (RuntimeException ignored) {
+            // A metrics failure cannot change the contract resolution result.
+        }
         if (response == null || scoring == null) throw new ContractResolutionException(UNSUPPORTED_CONTRACT);
         return new ResolvedQuestionContracts(binding, response, scoring);
     }

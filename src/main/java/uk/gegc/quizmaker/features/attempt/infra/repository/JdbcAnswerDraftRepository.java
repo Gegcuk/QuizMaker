@@ -142,6 +142,9 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCl
             return scopes;
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
+        } catch (ContractResolutionException | IllegalArgumentException invalidEvidence) {
+            // The queries succeeded, but the stored revision, options or binding cannot be restored.
+            throw new AnswerDraftException(CORRUPT);
         }
     }
 

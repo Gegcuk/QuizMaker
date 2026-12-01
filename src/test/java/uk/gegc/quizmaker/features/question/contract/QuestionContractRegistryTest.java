@@ -111,6 +111,24 @@ class QuestionContractRegistryTest {
     }
 
     @Test
+    void meterRegistrationFailurePreservesTheResolvedContractOrTheOriginalDenial() {
+        var metrics = new SimpleMeterRegistry();
+        try {
+            var name = "question.contract.resolutions";
+            for (var outcome : List.of("supported", "unsupported")) {
+                io.micrometer.core.instrument.Gauge.builder(name, () -> 1).tag("outcome", outcome).register(metrics);
+                assertThatThrownBy(() -> metrics.counter(name, "outcome", outcome)).isInstanceOf(IllegalArgumentException.class);
+            }
+            var registry = new QuestionContractRegistryImpl(List.of(response(1)), List.of(scoring(1)), metrics);
+            assertThat(registry.resolve(binding(1, 1)).binding()).isEqualTo(binding(1, 1));
+            assertThatThrownBy(() -> registry.resolve(binding(1, 2))).isInstanceOfSatisfying(ContractResolutionException.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(UNSUPPORTED_CONTRACT));
+        } finally {
+            metrics.close();
+        }
+    }
+
+    @Test
     void exactScoreValuesRejectImpossiblePointsAndPreservePrecision() {
         var score = new ContractScore(new BigDecimal("0.12345678901234567890"), BigDecimal.ONE);
         assertThat(score.earned().toPlainString()).isEqualTo("0.12345678901234567890");

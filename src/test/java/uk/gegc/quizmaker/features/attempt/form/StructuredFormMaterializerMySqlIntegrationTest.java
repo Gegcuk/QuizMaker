@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.form;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
@@ -453,6 +454,106 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(finalized).hasSize(2);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void contractMeterFailureDoesNotBlockFinalization(boolean expiry) {
+        var fixture = sectionAttempt(2, false, expiry ? Duration.ofMinutes(10) : null, null, true);
+        var started = Clock.fixed(NOW, ZoneOffset.UTC);
+        var editor = progression(started, Optional.of((attempt, section, continuing, at) ->
+                fixture.attempt().equals(attempt) && fixture.section(0).equals(section) && !continuing && at.equals(NOW)));
+        authenticateOwner();
+        saveSectionResponses(fixture, editor, started, false);
+        var name = "question.contract.resolutions";
+        metrics.remove(metrics.get(name).tag("outcome", "supported").counter());
+        var incompatible = Gauge.builder(name, () -> 1).tag("outcome", "supported").register(metrics);
+        try {
+            assertThatThrownBy(() -> metrics.counter(name, "outcome", "supported")).isInstanceOf(IllegalArgumentException.class);
+            var deadline = NOW.plusSeconds(600);
+            var worker = progression(Clock.fixed(deadline, ZoneOffset.UTC), Optional.empty());
+            var event = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, UUID.randomUUID(), deadline);
+            var submission = fixture.submit(0, 0, true, "metric-failure");
+            java.util.function.Supplier<SectionProgressService.Result> close = expiry
+                    ? () -> worker.applyExpiry(event) : () -> editor.submit(submission);
+
+            var result = close.get();
+            var replay = close.get();
+            assertThat(result.phase()).isEqualTo(Phase.WAITING);
+            assertThat(result.replayed()).isFalse();
+            assertThat(replay.replayed()).isTrue();
+            assertThat(replay.commandId()).isEqualTo(result.commandId());
+            assertThat(acceptedRows(fixture)).isEqualTo(2);
+            assertThat(sectionRows(fixture)).isOne();
+            assertThat(sectionReceipts(fixture)).isEqualTo(expiry ? 0 : 1);
+        } finally {
+            metrics.remove(incompatible);
+        }
+    }
+
+    @Test
+    void damagedQuestionRevisionReturns500AndLeavesTheSectionOpen() throws Exception {
+        var fixture = sectionAttempt(2, false, null, null, true);
+        var clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        var editor = progression(clock, Optional.empty());
+        authenticateOwner();
+        var items = saveSectionResponses(fixture, editor, clock, false);
+        var question = fixture.revision().items().stream().filter(source -> source.id().equals(items.get(1).sourceItemId()))
+                .findFirst().orElseThrow().question();
+        assertThat(sql.update("UPDATE question_revisions SET question_text='' WHERE id=UUID_TO_BIN(?)",
+                question.id().toString())).isOne();
+
+        var mvc = MockMvcBuilders.standaloneSetup(new SectionProgressController(editor))
+                .setControllerAdvice(new SectionProgressErrorHandler()).build();
+        var request = post("/api/v2/attempts/{attemptId}/sections/{sectionId}/submit", fixture.attempt(), fixture.section(0))
+                .contentType("application/json").header("Idempotency-Key", "damaged-question-" + fixture.attempt())
+                .content("{\"expectedSectionVersion\":0,\"completionConfirmed\":true}");
+        var body = mvc.perform(request).andExpect(status().isInternalServerError())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.code").value("SECTION_CORRUPT"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(body).doesNotContain(question.id().toString(), "INVALID_CONTENT", "question_text");
+        assertThat(acceptedRows(fixture)).isZero();
+        assertThat(sectionRows(fixture)).isZero();
+        assertThat(sectionReceipts(fixture)).isZero();
+        assertThat(editor.read(fixture.attempt()).activeSectionId()).isEqualTo(fixture.section(0));
+
+        assertThat(sql.update("UPDATE question_revisions SET question_text=? WHERE id=UUID_TO_BIN(?)",
+                question.questionText(), question.id().toString())).isOne();
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false));
+        assertThat(acceptedRows(fixture)).isEqualTo(2);
+        assertThat(sectionRows(fixture)).isOne();
+        assertThat(sectionReceipts(fixture)).isOne();
+    }
+
+    @Test
+    void lostCommitAcknowledgementReplaysTheOriginalSectionReceipt() {
+        var fixture = sectionAttempt(2, false, null, null, true);
+        var clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        var editor = progression(clock, Optional.empty());
+        authenticateOwner();
+        saveSectionResponses(fixture, editor, clock, false);
+        var command = fixture.submit(0, 0, true, "lost-commit");
+        var committed = new AtomicInteger();
+        source.afterCommit = connection -> {
+            committed.incrementAndGet();
+            throw new SQLException("Synthetic response loss after commit", "08006");
+        };
+        try {
+            assertSectionFailure(SectionCommandException.Reason.UNKNOWN_OUTCOME, () -> editor.submit(command));
+        } finally {
+            source.afterCommit = null;
+        }
+        assertThat(committed.get()).isOne();
+        var saved = sql.queryForObject("SELECT BIN_TO_UUID(command_id) FROM attempt_section_step WHERE attempt_id=UUID_TO_BIN(?)",
+                String.class, fixture.attempt().toString());
+        var replay = progression(clock, Optional.empty()).submit(command);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.commandId().toString()).isEqualTo(saved);
+        assertThat(replay.sectionVersion()).isOne();
+        assertThat(acceptedRows(fixture)).isEqualTo(2);
+        assertThat(sectionRows(fixture)).isOne();
+        assertThat(sectionReceipts(fixture)).isOne();
+    }
+
     @Test
     void readsMultipleSectionsWithFixedSqlRoundTrips() {
         var small = sectionAttempt(2, false, null, null);
@@ -641,6 +742,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private static int sectionReceipts(SectionFixture fixture) {
         return sql.queryForObject("SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id=UUID_TO_BIN(?)",
+                Integer.class, fixture.attempt().toString());
+    }
+
+    private static int acceptedRows(SectionFixture fixture) {
+        return sql.queryForObject("SELECT COUNT(*) FROM attempt_accepted_response WHERE attempt_id=UUID_TO_BIN(?)",
                 Integer.class, fixture.attempt().toString());
     }
 
