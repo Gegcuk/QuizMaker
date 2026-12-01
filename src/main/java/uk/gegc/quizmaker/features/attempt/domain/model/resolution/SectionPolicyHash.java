@@ -1,10 +1,9 @@
-package uk.gegc.quizmaker.features.attempt.infra.policy;
+package uk.gegc.quizmaker.features.attempt.domain.model.resolution;
 
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonGenerator;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
-import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.GlobalPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.ResolvedSection;
 
@@ -20,12 +19,12 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyR
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.VERSION;
 
 /** Canonical v1 JSON/SHA-256 of section policy metadata. Each object's keys are written in lexical order. */
-public final class SectionPolicyHash {
+final class SectionPolicyHash {
     private static final JsonFactory JSON = new JsonFactory();
 
     private SectionPolicyHash() {}
 
-    public static String hash(UUID revisionId, int revisionVersion, GlobalPolicy global, List<ResolvedSection> sections) {
+    static String hash(UUID revisionId, int revisionVersion, GlobalPolicy global, List<ResolvedSection> sections) {
         var digest = CommandReceipt.sha256();
         try (var json = JSON.createGenerator(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
             json.writeStartObject();

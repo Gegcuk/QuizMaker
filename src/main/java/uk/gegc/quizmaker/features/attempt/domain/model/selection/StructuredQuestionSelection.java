@@ -21,19 +21,53 @@ public final class StructuredQuestionSelection {
     private StructuredQuestionSelection() {}
 
     public record Request(int version, QuizRevision revision, SectionPolicyResolution policy,
-                          List<QuestionSelection.Item> eligibleItems, List<UUID> selectedItemIds,
-                          List<SectionQuota> sectionQuotas, List<UUID> excludedItemIds) {
-        public Request {
-            eligibleItems = snapshot(eligibleItems);
-            selectedItemIds = snapshot(selectedItemIds);
-            sectionQuotas = snapshot(sectionQuotas);
-            excludedItemIds = snapshot(excludedItemIds);
-        }
-
+                          CandidatePool candidates, SelectedItems selection, Constraints constraints) {
         @Override
         public String toString() {
             return "StructuredQuestionSelection.Request[version=" + version + "]";
         }
+    }
+
+    /** The revision that produced the data, captured before composing a validation request. */
+    public record RevisionBinding(UUID revisionId, int schemaVersion) {
+        public static RevisionBinding from(QuizRevision source) {
+            return new RevisionBinding(source.id(), source.schemaVersion());
+        }
+    }
+
+    public record CandidatePool(RevisionBinding source, List<QuestionSelection.Item> items) {
+        public CandidatePool { items = snapshot(items); }
+
+        public static CandidatePool from(QuestionSelection.Input input) {
+            return new CandidatePool(new RevisionBinding(input.quizRevisionId(), input.revisionSchemaVersion()),
+                    input.eligibleItems());
+        }
+
+        @Override
+        public String toString() { return "StructuredQuestionSelection.CandidatePool"; }
+    }
+
+    public record SelectedItems(RevisionBinding source, List<UUID> itemIds) {
+        public SelectedItems { itemIds = snapshot(itemIds); }
+
+        public static SelectedItems from(QuestionSelection.Result result) {
+            var evidence = result.evidence();
+            return new SelectedItems(new RevisionBinding(evidence.quizRevisionId(), evidence.revisionSchemaVersion()),
+                    result.itemIds());
+        }
+
+        @Override
+        public String toString() { return "StructuredQuestionSelection.SelectedItems"; }
+    }
+
+    public record Constraints(RevisionBinding source, List<SectionQuota> quotas, List<UUID> excludedItemIds) {
+        public Constraints {
+            quotas = snapshot(quotas);
+            excludedItemIds = snapshot(excludedItemIds);
+        }
+
+        @Override
+        public String toString() { return "StructuredQuestionSelection.Constraints"; }
     }
 
     /** Inclusive counts of revision item occurrences. Omit the rule for a section without a quota. */
@@ -43,9 +77,11 @@ public final class StructuredQuestionSelection {
         INVALID_INPUT,
         UNSUPPORTED_VALIDATION_VERSION,
         UNSUPPORTED_REVISION_FORMAT,
-        UNSUPPORTED_POLICY_VERSION,
         POLICY_BINDING_MISMATCH,
         POLICY_PRECEDENCE_CONFLICT,
+        CANDIDATE_REVISION_MISMATCH,
+        SELECTION_REVISION_MISMATCH,
+        CONSTRAINT_REVISION_MISMATCH,
         INVALID_CANDIDATE,
         DUPLICATE_CANDIDATE,
         INELIGIBLE_ITEM,
@@ -67,8 +103,10 @@ public final class StructuredQuestionSelection {
 
     public static Result validate(Request request) {
         if (request == null || request.revision() == null || request.policy() == null
-                || request.eligibleItems() == null || request.selectedItemIds() == null
-                || request.sectionQuotas() == null || request.excludedItemIds() == null) {
+                || request.candidates() == null || request.candidates().items() == null
+                || request.selection() == null || request.selection().itemIds() == null
+                || request.constraints() == null || request.constraints().quotas() == null
+                || request.constraints().excludedItemIds() == null) {
             return new Result(List.of(INVALID_INPUT));
         }
         if (request.version() != VERSION) {
@@ -78,20 +116,23 @@ public final class StructuredQuestionSelection {
         if (!revision.flat() && !revision.structured()) {
             return new Result(List.of(UNSUPPORTED_REVISION_FORMAT));
         }
-        var policy = request.policy();
-        if (policy.version() != SectionPolicyResolution.VERSION) {
-            return new Result(List.of(UNSUPPORTED_POLICY_VERSION));
+        var violations = EnumSet.noneOf(Violation.class);
+        var target = RevisionBinding.from(revision);
+        if (!target.equals(request.candidates().source())) violations.add(CANDIDATE_REVISION_MISMATCH);
+        if (!target.equals(request.selection().source())) violations.add(SELECTION_REVISION_MISMATCH);
+        if (!target.equals(request.constraints().source())) violations.add(CONSTRAINT_REVISION_MISMATCH);
+        if (!violations.isEmpty()) {
+            return new Result(new ArrayList<>(violations));
         }
-        var bindingFailure = policyBindingFailure(revision, policy);
+        var bindingFailure = policyBindingFailure(revision, request.policy());
         if (bindingFailure != null) {
             return new Result(List.of(bindingFailure));
         }
 
-        var violations = EnumSet.noneOf(Violation.class);
         var positions = new HashMap<UUID, Integer>();
         revision.items().forEach(item -> positions.put(item.id(), item.authoredPosition()));
         var eligible = new HashSet<UUID>();
-        for (var item : request.eligibleItems()) {
+        for (var item : request.candidates().items()) {
             if (item == null || !Objects.equals(positions.get(item.id()), item.authoredPosition())) {
                 violations.add(INVALID_CANDIDATE);
             } else if (!eligible.add(item.id())) {
@@ -99,12 +140,12 @@ public final class StructuredQuestionSelection {
             }
         }
 
-        var excluded = new HashSet<>(request.excludedItemIds());
+        var excluded = new HashSet<>(request.constraints().excludedItemIds());
         if (!positions.keySet().containsAll(excluded)) {
             violations.add(INVALID_EXCLUSION);
         }
         var selected = new HashSet<UUID>();
-        for (var id : request.selectedItemIds()) {
+        for (var id : request.selection().itemIds()) {
             if (!selected.add(id)) {
                 violations.add(DUPLICATE_SELECTED_ITEM);
             }
@@ -118,7 +159,7 @@ public final class StructuredQuestionSelection {
 
         var quotas = new HashMap<UUID, SectionQuota>();
         var duplicateQuotas = new HashSet<UUID>();
-        for (var quota : request.sectionQuotas()) {
+        for (var quota : request.constraints().quotas()) {
             if (quota == null || quota.sectionId() == null || quota.minimum() < 0 || quota.maximum() < quota.minimum()) {
                 violations.add(INVALID_SECTION_QUOTA);
             } else if (quotas.putIfAbsent(quota.sectionId(), quota) != null) {
@@ -150,7 +191,6 @@ public final class StructuredQuestionSelection {
     private static Violation policyBindingFailure(QuizRevision revision, SectionPolicyResolution policy) {
         var global = policy.global();
         if (!revision.id().equals(policy.revisionId()) || revision.schemaVersion() != policy.revisionVersion()
-                || global == null || global.base() == null
                 || !revision.id().equals(global.base().content().quizRevisionId())
                 || revision.schemaVersion() != global.base().content().revisionSchemaVersion()
                 || policy.sections().size() != revision.sections().size()) {

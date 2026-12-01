@@ -2,7 +2,6 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.*;
-import uk.gegc.quizmaker.features.attempt.infra.policy.SectionPolicyHash;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -47,7 +46,6 @@ final class SectionPolicyResolver {
 
         global.validateSectionFinalization(sections);
 
-        return new SectionPolicyResolution(VERSION, revision.id(), revision.schemaVersion(), global, sections,
-                SectionPolicyHash.hash(revision.id(), revision.schemaVersion(), global, sections));
+        return SectionPolicyResolution.capture(revision.id(), revision.schemaVersion(), global, sections);
     }
 }

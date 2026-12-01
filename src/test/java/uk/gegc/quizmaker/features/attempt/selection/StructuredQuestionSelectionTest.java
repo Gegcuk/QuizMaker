@@ -12,8 +12,12 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyR
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.RandomQuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.CandidatePool;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.Constraints;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.Request;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.RevisionBinding;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.SectionQuota;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.SelectedItems;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.*;
@@ -75,13 +79,13 @@ class StructuredQuestionSelectionTest {
     void unavailableCaseMemberIsNeverInventedAndTheApplicableQuotaStillFails() {
         var eligible = candidates(revision).stream().filter(item -> !item.id().equals(CASE_SECOND)).toList();
         var selection = List.of(CASE_FIRST);
-        var request = new Request(1, revision, policy, eligible, selection, List.of(new SectionQuota(GRAMMAR, 4, 4)),
+        var request = boundRequest(revision, policy, eligible, selection, List.of(new SectionQuota(GRAMMAR, 4, 4)),
                 List.of());
 
         assertThat(validate(request).violations()).containsExactly(SECTION_QUOTA_UNDERFLOW, SPLIT_ATOMIC_CASE);
-        assertThat(validate(new Request(1, revision, policy, eligible, List.of(CASE_FIRST, CASE_SECOND),
+        assertThat(validate(boundRequest(revision, policy, eligible, List.of(CASE_FIRST, CASE_SECOND),
                 List.of(), List.of())).violations()).containsExactly(INELIGIBLE_ITEM);
-        assertThat(request.selectedItemIds()).containsExactly(CASE_FIRST);
+        assertThat(request.selection().itemIds()).containsExactly(CASE_FIRST);
     }
 
     @Test
@@ -93,38 +97,95 @@ class StructuredQuestionSelectionTest {
         var quotas = new ArrayList<>(List.of(new SectionQuota(GRAMMAR, 0, 1), new SectionQuota(READING, 0, 0),
                 new SectionQuota(GRAMMAR, 3, 3)));
         var excluded = new ArrayList<>(List.of(GRAMMAR_SINGLE, FOREIGN));
-        var initial = new Request(1, revision, policy, eligible, selected, quotas, excluded);
+        var initial = boundRequest(revision, policy, eligible, selected, quotas, excluded);
         var result = validate(initial);
 
         assertThat(result.violations()).containsExactly(INVALID_CANDIDATE, DUPLICATE_CANDIDATE, INELIGIBLE_ITEM,
                 DUPLICATE_SELECTED_ITEM, INVALID_EXCLUSION, EXCLUDED_ITEM, INVALID_SECTION_QUOTA,
                 SECTION_QUOTA_OVERFLOW, SPLIT_ATOMIC_CASE);
-        assertThat(eligible).containsExactlyElementsOf(initial.eligibleItems());
-        assertThat(selected).containsExactlyElementsOf(initial.selectedItemIds());
-        assertThat(quotas).containsExactlyElementsOf(initial.sectionQuotas());
-        assertThat(excluded).containsExactlyElementsOf(initial.excludedItemIds());
+        assertThat(eligible).containsExactlyElementsOf(initial.candidates().items());
+        assertThat(selected).containsExactlyElementsOf(initial.selection().itemIds());
+        assertThat(quotas).containsExactlyElementsOf(initial.constraints().quotas());
+        assertThat(excluded).containsExactlyElementsOf(initial.constraints().excludedItemIds());
         assertThatThrownBy(() -> result.violations().clear()).isInstanceOf(UnsupportedOperationException.class);
 
         Collections.reverse(eligible);
         Collections.reverse(selected);
         Collections.reverse(quotas);
         Collections.reverse(excluded);
-        assertThat(validate(new Request(1, revision, policy, eligible, selected, quotas, excluded))).isEqualTo(result);
+        assertThat(validate(boundRequest(revision, policy, eligible, selected, quotas, excluded))).isEqualTo(result);
         assertThat(validate(initial)).isEqualTo(result);
         assertThat(request(List.of(CASE_FIRST), List.of(), List.of()).toString())
                 .doesNotContain(CASE_FIRST.toString(), revision.title());
     }
 
     @Test
-    void constraintEvidenceCannotBeReusedForAnotherRevisionWithIdenticalSectionAndItemIds() {
+    void sectionPolicyCannotBeReusedForAnotherRevisionWithIdenticalSectionAndItemIds() {
         var other = structured(id(2), 3);
         var otherPolicy = policyFor(other);
         assertThat(other.sections()).isEqualTo(revision.sections());
 
-        assertThat(validate(new Request(1, other, policy, candidates(other), List.of(CASE_FIRST, CASE_SECOND),
+        assertThat(validate(boundRequest(other, policy, candidates(other), List.of(CASE_FIRST, CASE_SECOND),
                 List.of(), List.of())).violations()).containsExactly(POLICY_BINDING_MISMATCH);
-        assertThat(validate(new Request(1, other, otherPolicy, candidates(other), List.of(CASE_FIRST, CASE_SECOND),
+        assertThat(validate(boundRequest(other, otherPolicy, candidates(other), List.of(CASE_FIRST, CASE_SECOND),
                 List.of(), List.of())).valid()).isTrue();
+    }
+
+    @Test
+    void rejectsStaleStructuredCandidatesSelectionAndQuotasEvenWhenMembershipAndPositionsMatch() {
+        var updated = structured(id(2), 3);
+        var updatedPolicy = policyFor(updated);
+        var oldSource = RevisionBinding.from(revision);
+        var updatedSource = RevisionBinding.from(updated);
+        var oldCandidates = new CandidatePool(oldSource, candidates(revision));
+        var updatedCandidates = new CandidatePool(updatedSource, candidates(updated));
+        var oldSelection = new SelectedItems(oldSource, List.of(GRAMMAR_SINGLE));
+        var updatedSelection = new SelectedItems(updatedSource, List.of(GRAMMAR_SINGLE));
+        var oldConstraints = new Constraints(oldSource, List.of(new SectionQuota(GRAMMAR, 1, 1)), List.of());
+        var updatedConstraints = new Constraints(updatedSource, List.of(new SectionQuota(GRAMMAR, 2, 2)), List.of());
+
+        assertThat(updated.sections()).isEqualTo(revision.sections());
+        assertThat(updatedCandidates.items()).isEqualTo(oldCandidates.items());
+        assertThat(updated.items().get(2).question().id()).isNotEqualTo(revision.items().get(2).question().id());
+        assertThat(validate(new Request(1, revision, policy, oldCandidates, oldSelection, oldConstraints)).valid()).isTrue();
+        assertThat(validate(new Request(1, updated, updatedPolicy, updatedCandidates, updatedSelection, updatedConstraints))
+                .violations()).containsExactly(SECTION_QUOTA_UNDERFLOW);
+        assertThat(validate(new Request(1, updated, updatedPolicy, oldCandidates, updatedSelection, oldConstraints))
+                .violations()).containsExactly(CANDIDATE_REVISION_MISMATCH, CONSTRAINT_REVISION_MISMATCH);
+        assertThat(validate(new Request(1, updated, updatedPolicy, updatedCandidates, updatedSelection, oldConstraints))
+                .violations()).containsExactly(CONSTRAINT_REVISION_MISMATCH);
+        assertThat(validate(new Request(1, updated, updatedPolicy, updatedCandidates, oldSelection, updatedConstraints))
+                .violations()).containsExactly(SELECTION_REVISION_MISMATCH);
+        var twoQuestions = new SelectedItems(updatedSource, List.of(CASE_FIRST, CASE_SECOND));
+        assertThat(validate(new Request(1, updated, updatedPolicy, updatedCandidates, twoQuestions, updatedConstraints))
+                .valid()).isTrue();
+    }
+
+    @Test
+    void rejectsActualFlatSelectionFromAnotherRevisionEvenWhenItsIdsAreEligibleInBoth() {
+        var original = flat(structured(id(3), 3));
+        var updated = flat(structured(id(4), 3));
+        var originalPolicy = policyFor(original);
+        var updatedPolicy = policyFor(updated);
+        var configuration = QuestionSelection.Configuration.manualSet(List.of(GRAMMAR_SINGLE));
+        var originalInput = QuestionSelection.Input.fromRevision(originalPolicy.global().base().content(), original,
+                configuration, List.of());
+        var updatedInput = QuestionSelection.Input.fromRevision(updatedPolicy.global().base().content(), updated,
+                configuration, List.of());
+        var selector = QuestionSelectionFixtures.legacyService();
+        var originalSelection = SelectedItems.from(selector.select(originalInput));
+        var updatedSelection = SelectedItems.from(selector.select(updatedInput));
+        var updatedCandidates = CandidatePool.from(updatedInput);
+        var constraints = new Constraints(RevisionBinding.from(updated), List.of(), List.of());
+
+        assertThat(originalSelection.itemIds()).isEqualTo(updatedSelection.itemIds());
+        assertThat(original.items().get(2).question().id()).isNotEqualTo(updated.items().get(2).question().id());
+        assertThat(validate(new Request(1, updated, updatedPolicy, updatedCandidates, originalSelection, constraints))
+                .violations()).containsExactly(SELECTION_REVISION_MISMATCH);
+        assertThat(validate(new Request(1, updated, updatedPolicy, CandidatePool.from(originalInput), updatedSelection,
+                constraints)).violations()).containsExactly(CANDIDATE_REVISION_MISMATCH);
+        assertThat(validate(new Request(1, updated, updatedPolicy, updatedCandidates, updatedSelection, constraints))
+                .valid()).isTrue();
     }
 
     @Test
@@ -133,10 +194,10 @@ class StructuredQuestionSelectionTest {
         Collections.reverse(reversed);
         var otherGlobal = policyFor(structured(id(2), 3)).global();
 
-        assertThat(withPolicy(evidence(1, policy.global(), reversed))).containsExactly(POLICY_BINDING_MISMATCH);
-        assertThat(withPolicy(evidence(1, policy.global(), List.of(policy.sections().get(0)))))
+        assertThat(withPolicy(capturePolicy(policy.global(), reversed))).containsExactly(POLICY_BINDING_MISMATCH);
+        assertThat(withPolicy(capturePolicy(policy.global(), List.of(policy.sections().get(0)))))
                 .containsExactly(POLICY_BINDING_MISMATCH);
-        assertThat(withPolicy(evidence(1, otherGlobal, policy.sections()))).containsExactly(POLICY_BINDING_MISMATCH);
+        assertThat(withPolicy(capturePolicy(otherGlobal, policy.sections()))).containsExactly(POLICY_BINDING_MISMATCH);
     }
 
     @Test
@@ -152,22 +213,22 @@ class StructuredQuestionSelectionTest {
         var forbiddenTimers = new GlobalPolicy(policy.global().base(), false, DEFAULT_DURATION, MAXIMUM_BREAK,
                 TimeoutScope.CLOSE_SECTION);
 
-        assertThat(withPolicy(evidence(1, policy.global(), List.of(grammar, mislabeled))))
+        assertThat(withPolicy(capturePolicy(policy.global(), List.of(grammar, mislabeled))))
                 .containsExactly(POLICY_PRECEDENCE_CONFLICT);
-        assertThat(withPolicy(evidence(1, policy.global(), List.of(grammar, exceedsCeiling))))
+        assertThat(withPolicy(capturePolicy(policy.global(), List.of(grammar, exceedsCeiling))))
                 .containsExactly(POLICY_PRECEDENCE_CONFLICT);
-        assertThat(withPolicy(evidence(1, policy.global(), List.of(firstWithBreak, reading))))
+        assertThat(withPolicy(capturePolicy(policy.global(), List.of(firstWithBreak, reading))))
                 .containsExactly(POLICY_PRECEDENCE_CONFLICT);
-        assertThat(withPolicy(evidence(1, forbiddenTimers, policy.sections())))
+        assertThat(withPolicy(capturePolicy(forbiddenTimers, policy.sections())))
                 .containsExactly(POLICY_PRECEDENCE_CONFLICT);
         assertThat(withPolicy(policy)).isEmpty();
     }
 
     @Test
-    void unknownValidationAndPolicyVersionsAndUnsupportedRevisionFormatFailClosed() {
-        assertThat(validate(new Request(2, revision, policy, candidates(revision), List.of(), List.of(), List.of()))
+    void unknownValidationVersionAndUnsupportedRevisionFormatFailClosed() {
+        var valid = request(List.of(), List.of(), List.of());
+        assertThat(validate(new Request(2, revision, policy, valid.candidates(), valid.selection(), valid.constraints()))
                 .violations()).containsExactly(UNSUPPORTED_VALIDATION_VERSION);
-        assertThat(withPolicy(evidence(2, policy.global(), policy.sections()))).containsExactly(UNSUPPORTED_POLICY_VERSION);
 
         var item = revision.items().get(0);
         var start = new ScenarioGraph.Node(id(71), 0, ScenarioGraph.NodeType.ITEM, item.id());
@@ -176,14 +237,14 @@ class StructuredQuestionSelectionTest {
         var graph = new ScenarioGraph(1, start.id(), List.of(start, end), List.of(edge));
         var scenario = new QuizRevision(id(70), revision.quizId(), revision.ownerId(), QuizRevision.SCENARIO_FORMAT,
                 "Branching exam", null, CREATED, List.of(item), List.of(), List.of(), graph);
-        assertThat(validate(new Request(1, scenario, policy, candidates(scenario), List.of(), List.of(), List.of()))
+        assertThat(validate(boundRequest(scenario, policy, candidates(scenario), List.of(), List.of(), List.of()))
                 .violations()).containsExactly(UNSUPPORTED_REVISION_FORMAT);
     }
 
     @Test
     void malformedConstraintMetadataAndCandidatePositionsFailClosed() {
         var incorrectPosition = List.of(new QuestionSelection.Item(GRAMMAR_SINGLE, 97));
-        assertThat(validate(new Request(1, revision, policy, incorrectPosition, List.of(GRAMMAR_SINGLE),
+        assertThat(validate(boundRequest(revision, policy, incorrectPosition, List.of(GRAMMAR_SINGLE),
                 List.of(new SectionQuota(GRAMMAR, 2, 1), new SectionQuota(FOREIGN, 0, 1)),
                 List.of(FOREIGN))).violations())
                 .containsExactly(INVALID_CANDIDATE, INELIGIBLE_ITEM, INVALID_EXCLUSION, INVALID_SECTION_QUOTA);
@@ -193,7 +254,7 @@ class StructuredQuestionSelectionTest {
     @Test
     void sectionOnlyRevisionUsesItsOwnQuotasWithoutInferringCaseMembership() {
         var sectioned = structured(id(2), 2);
-        var request = new Request(1, sectioned, policyFor(sectioned), candidates(sectioned), List.of(CASE_FIRST),
+        var request = boundRequest(sectioned, policyFor(sectioned), candidates(sectioned), List.of(CASE_FIRST),
                 List.of(new SectionQuota(GRAMMAR, 1, 1)), List.of());
 
         assertThat(validate(request).valid()).isTrue();
@@ -201,8 +262,7 @@ class StructuredQuestionSelectionTest {
 
     @Test
     void implicitFlatAcceptsUnchangedAllAndRandomResultsFromTheRealSelectors() {
-        var flat = new QuizRevision(id(2), revision.quizId(), revision.ownerId(), 1, revision.title(), null,
-                CREATED, revision.items());
+        var flat = flat(revision);
         var flatPolicy = policyFor(flat);
         var allInput = QuestionSelection.Input.fromRevision(flatPolicy.global().base().content(), flat,
                 QuestionSelection.Configuration.all(), List.of());
@@ -211,26 +271,35 @@ class StructuredQuestionSelectionTest {
         var all = QuestionSelectionFixtures.legacyService().select(allInput);
         var random = RandomQuestionSelection.select(randomInput, new QuestionSelection.SeedMaterial(1, new byte[32]));
 
-        for (var selection : List.of(all, random)) {
-            assertThat(validate(new Request(1, flat, flatPolicy, allInput.eligibleItems(), selection.itemIds(),
-                    List.of(), List.of())).valid()).isTrue();
-        }
+        var constraints = new Constraints(RevisionBinding.from(flat), List.of(), List.of());
+        assertThat(validate(new Request(1, flat, flatPolicy, CandidatePool.from(allInput), SelectedItems.from(all),
+                constraints)).valid()).isTrue();
+        assertThat(validate(new Request(1, flat, flatPolicy, CandidatePool.from(randomInput), SelectedItems.from(random),
+                constraints)).valid()).isTrue();
         assertThat(all.itemIds()).containsExactly(CASE_FIRST, CASE_SECOND, GRAMMAR_SINGLE, READING_FIRST, READING_SECOND);
         assertThat(RandomQuestionSelection.select(randomInput, new QuestionSelection.SeedMaterial(1, new byte[32])))
                 .isEqualTo(random);
     }
 
     private Request request(List<UUID> selected, List<SectionQuota> quotas, List<UUID> excluded) {
-        return new Request(1, revision, policy, candidates(revision), selected, quotas, excluded);
+        return boundRequest(revision, policy, candidates(revision), selected, quotas, excluded);
     }
 
     private List<StructuredQuestionSelection.Violation> withPolicy(SectionPolicyResolution evidence) {
-        return validate(new Request(1, revision, evidence, candidates(revision), List.of(CASE_FIRST, CASE_SECOND),
+        return validate(boundRequest(revision, evidence, candidates(revision), List.of(CASE_FIRST, CASE_SECOND),
                 List.of(), List.of())).violations();
     }
 
-    private SectionPolicyResolution evidence(int version, GlobalPolicy global, List<ResolvedSection> sections) {
-        return new SectionPolicyResolution(version, revision.id(), revision.schemaVersion(), global, sections, policy.hash());
+    private SectionPolicyResolution capturePolicy(GlobalPolicy global, List<ResolvedSection> sections) {
+        return SectionPolicyResolution.capture(revision.id(), revision.schemaVersion(), global, sections);
+    }
+
+    private static Request boundRequest(QuizRevision target, SectionPolicyResolution policy,
+                                        List<QuestionSelection.Item> eligible, List<UUID> selected,
+                                        List<SectionQuota> quotas, List<UUID> excluded) {
+        var source = RevisionBinding.from(target);
+        return new Request(1, target, policy, new CandidatePool(source, eligible), new SelectedItems(source, selected),
+                new Constraints(source, quotas, excluded));
     }
 
     private SectionPolicyResolution policyFor(QuizRevision target) {
@@ -249,7 +318,8 @@ class StructuredQuestionSelectionTest {
     }
 
     private static QuizRevision structured(UUID revisionId, int format) {
-        var question = new QuestionRevision(id(51), id(52), 1, QuestionType.MCQ_SINGLE, Difficulty.EASY,
+        var question = new QuestionRevision(id(100 + revisionId.getLeastSignificantBits()), id(52), 1,
+                QuestionType.MCQ_SINGLE, Difficulty.EASY,
                 "Which option describes an action?", "{\"options\":[{\"id\":\"a\",\"text\":\"run\",\"correct\":true},"
                 + "{\"id\":\"b\",\"text\":\"blue\",\"correct\":false}]}", null, null, null, null, CREATED,
                 List.of(new QuestionRevision.Option(id(53), "a", 0), new QuestionRevision.Option(id(54), "b", 1)));
@@ -263,6 +333,11 @@ class StructuredQuestionSelectionTest {
                 new RevisionCaseBlock(id(62), 1, READING, 0, id(63), false, List.of(READING_FIRST, READING_SECOND)))
                 : List.<RevisionCaseBlock>of();
         return new QuizRevision(revisionId, id(50), id(55), format, "Language exam", null, CREATED, items, sections, cases);
+    }
+
+    private static QuizRevision flat(QuizRevision source) {
+        return new QuizRevision(source.id(), source.quizId(), source.ownerId(), 1, source.title(), null, CREATED,
+                source.items());
     }
 
     private static UUID id(long value) {

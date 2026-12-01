@@ -18,18 +18,59 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.Section
 import static uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming.isRepresentableDuration;
 
 /** Versioned section policy evidence for an immutable quiz revision. */
-public record SectionPolicyResolution(int version, UUID revisionId, int revisionVersion, GlobalPolicy global,
-                                      List<ResolvedSection> sections, String hash) {
+public final class SectionPolicyResolution {
     public static final int VERSION = 1;
 
-    public SectionPolicyResolution {
-        sections = List.copyOf(sections);
+    private final UUID revisionId;
+    private final int revisionVersion;
+    private final GlobalPolicy global;
+    private final List<ResolvedSection> sections;
+    private final String hash;
+
+    private SectionPolicyResolution(UUID revisionId, int revisionVersion, GlobalPolicy global,
+                                    List<ResolvedSection> sections) {
+        require(revisionId != null && global != null && global.base() != null && global.timeoutScope() != null
+                && sections != null, INVALID_INPUT);
+        var captured = new ArrayList<>(sections);
+        for (var section : captured) {
+            require(section != null && section.sectionId() != null && section.provenance() != null, INVALID_INPUT);
+            var sources = section.provenance();
+            require(sources.duration() != null && sources.breakBeforeSection() != null
+                    && sources.requireAllAnswers() != null, INVALID_INPUT);
+        }
+        this.revisionId = revisionId;
+        this.revisionVersion = revisionVersion;
+        this.global = global;
+        this.sections = List.copyOf(captured);
+        this.hash = SectionPolicyHash.hash(revisionId, revisionVersion, global, this.sections);
     }
+
+    /** Capture freshly resolved metadata and derive its canonical hash. */
+    public static SectionPolicyResolution capture(UUID revisionId, int revisionVersion, GlobalPolicy global,
+                                                  List<ResolvedSection> sections) {
+        return new SectionPolicyResolution(revisionId, revisionVersion, global, sections);
+    }
+
+    /** Restore recorded metadata only when its version and recorded hash agree with the values. */
+    public static SectionPolicyResolution restore(int version, UUID revisionId, int revisionVersion, GlobalPolicy global,
+                                                  List<ResolvedSection> sections, String recordedHash) {
+        require(version == VERSION, UNSUPPORTED_SECTION_POLICY_VERSION);
+        require(recordedHash != null, SECTION_POLICY_HASH_MISMATCH);
+        var result = capture(revisionId, revisionVersion, global, sections);
+        require(result.hash.equals(recordedHash), SECTION_POLICY_HASH_MISMATCH);
+        return result;
+    }
+
+    public int version() { return VERSION; }
+    public UUID revisionId() { return revisionId; }
+    public int revisionVersion() { return revisionVersion; }
+    public GlobalPolicy global() { return global; }
+    public List<ResolvedSection> sections() { return sections; }
+    public String hash() { return hash; }
 
     /** Check policy values and provenance after the caller has verified the revision and section binding. */
     public boolean hasConsistentPrecedence() {
         try {
-            require(global != null && global.base() != null && global.timeoutScope() != null, INVALID_INPUT);
             global.validateSectionDefaults();
             for (int index = 0; index < sections.size(); index++) {
                 if (!sections.get(index).matchesPrecedence(global, index != 0)) return false;
@@ -42,8 +83,18 @@ public record SectionPolicyResolution(int version, UUID revisionId, int revision
     }
 
     @Override
+    public boolean equals(Object other) {
+        return other instanceof SectionPolicyResolution resolution && revisionId.equals(resolution.revisionId)
+                && revisionVersion == resolution.revisionVersion && global.equals(resolution.global)
+                && sections.equals(resolution.sections);
+    }
+
+    @Override
+    public int hashCode() { return Objects.hash(revisionId, revisionVersion, global, sections); }
+
+    @Override
     public String toString() {
-        return "SectionPolicyResolution[version=" + version + ",sectionCount=" + sections.size() + "]";
+        return "SectionPolicyResolution[version=" + VERSION + ",sectionCount=" + sections.size() + "]";
     }
 
     /**
@@ -141,7 +192,6 @@ public record SectionPolicyResolution(int version, UUID revisionId, int revision
 
         /** Replay only the local values named by provenance through the original precedence rules. */
         private boolean matchesPrecedence(GlobalPolicy global, boolean hasPredecessor) {
-            if (provenance == null) return false;
             var localDuration = provenance.duration() == SECTION_OVERRIDE ? duration : null;
             BreakOverride localBreak = null;
             if (provenance.breakBeforeSection() == SECTION_OVERRIDE) {

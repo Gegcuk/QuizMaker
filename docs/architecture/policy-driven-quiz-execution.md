@@ -3796,6 +3796,8 @@ The v1 section hash covers the immutable revision identity, relevant global timi
 completion values and effective section values with their sources in authored order. The
 encoder streams the canonical JSON directly into SHA-256. The same metadata has the same
 canonical hash and does not depend on the command receipt encoder's JSON tree limits.
+Fresh resolution derives the hash from those values. Restoring recorded evidence requires the
+supported version and a recorded hash matching the canonical bytes of the restored values.
 The hash includes no question, case stimulus, or document payload. The existing flat policy
 serialization and hashes are preserved.
 Resolution performs no I/O. `attempt.section.policy.resolutions` records contract version,
@@ -3808,9 +3810,13 @@ settings for validation, and #659/#660/#711 own runtime application and conforma
 
 `StructuredQuestionSelection` validates a proposed set of immutable revision item occurrences
 for an already authorized revision. The caller supplies the eligible candidates, selected IDs,
-explicit inclusive count limits per section and excluded item IDs. A section with no supplied
-quota has no count constraint. The validator checks candidate identity and authored position,
-selected membership, duplicates, exclusions and quota counts. It accepts an atomic case only
+explicit inclusive count limits per section and excluded item IDs. Candidates, the selection
+and the combined quota/exclusion rules each retain their source revision ID and schema version.
+The #544 adapters take these bindings from the original input and result evidence. The validator
+rejects mismatched bindings before checking membership or counts, even when IDs and positions
+match across revisions. A section with no supplied quota has no count constraint. The validator
+checks candidate identity and authored position, selected membership, duplicates, exclusions and
+quota counts. It accepts an atomic case only
 with all or none of its members selected. Non-atomic cases keep ordinary item selection semantics.
 
 The validator requires a supported revision and the matching #553 resolution, including the
