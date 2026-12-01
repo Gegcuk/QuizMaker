@@ -7,13 +7,25 @@ import org.junit.jupiter.params.provider.ValueSource;
 import uk.gegc.quizmaker.features.attempt.application.AttemptPolicyResolver;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPolicyResolverImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPresetServiceImpl;
+import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.CaseMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.ContentPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.FormMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SectionMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
+import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException.Reason;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException;
+import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
@@ -23,10 +35,13 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionStructure;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -42,6 +57,9 @@ class SectionPolicyResolverTest {
     private static final Duration FIVE_MINUTES = Duration.ofMinutes(5);
     private static final Duration TEN_MINUTES = Duration.ofMinutes(10);
     private static final Duration FIFTEEN_MINUTES = Duration.ofMinutes(15);
+    private static final TimingPolicy OVERALL_TIMING =
+            new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(30), OUTER_DEADLINE);
+    private static final TimingPolicy NO_OVERALL_TIMER = new TimingPolicy(TimingMode.NONE);
 
     private final SimpleMeterRegistry metrics = new SimpleMeterRegistry();
     private final AttemptPolicyResolver resolver = new AttemptPolicyResolverImpl(new AttemptPresetServiceImpl(), metrics);
@@ -88,10 +106,9 @@ class SectionPolicyResolverTest {
     @Test
     void inheritsSettingsForSectionedRevisionsAndKeepsFlatResolutionIntact() {
         var flatPolicy = resolver.resolve(PolicyResolutionFixtures.request());
-        var global = new GlobalPolicy(flatPolicy.policy().timing(), false, null, null, CLOSE_SECTION,
-                flatPolicy.policy().submission().requireAllAnswers());
         var sectionOnly = new QuizRevision(id(2), revision.quizId(), revision.ownerId(), 2, revision.title(), null,
                 CREATED, revision.items(), revision.sections());
+        var global = new GlobalPolicy(baseFor(sectionOnly, NO_OVERALL_TIMER, false), false, null, null, CLOSE_SECTION);
         var inherited = resolver.resolveSections(new Request(1, sectionOnly, sectionOnly.id(), global, List.of()));
         assertThat(inherited.sections()).extracting(ResolvedSection::sectionId)
                 .containsExactly(section(0), section(1), section(2));
@@ -105,11 +122,12 @@ class SectionPolicyResolverTest {
         var flat = new QuizRevision(flatPolicy.policy().content().quizRevisionId(), revision.quizId(), revision.ownerId(),
                 1, revision.title(), null, CREATED, revision.items());
         var implicitId = RevisionStructure.from(flat).sections().get(0).id();
-        var result = resolver.resolveSections(new Request(1, flat, flat.id(), global, List.of()));
-        assertThat(result.global()).isEqualTo(global);
+        var flatGlobal = new GlobalPolicy(flatPolicy.policy(), false, null, null, CLOSE_SECTION);
+        var result = resolver.resolveSections(new Request(1, flat, flat.id(), flatGlobal, List.of()));
+        assertThat(result.global()).isEqualTo(flatGlobal);
         assertThat(result.sections()).isEmpty();
         assertThat(resolver.resolve(PolicyResolutionFixtures.request())).isEqualTo(flatPolicy);
-        rejected(new Request(1, flat, flat.id(), global, List.of(completeness(implicitId, true))), FORBIDDEN_OVERRIDE);
+        rejected(new Request(1, flat, flat.id(), flatGlobal, List.of(completeness(implicitId, true))), FORBIDDEN_OVERRIDE);
     }
 
     @Test
@@ -130,17 +148,17 @@ class SectionPolicyResolverTest {
 
     @Test
     void requiresSectionTimerAuthorityAndKeepsUntimedTransitionsFreeOfTimedBreaks() {
-        var overallUntimed = resolver.resolve(PolicyResolutionFixtures.request()).policy().timing();
-        var mixed = new GlobalPolicy(overallUntimed, true, null, FIVE_MINUTES, CLOSE_SECTION, false);
+        var mixed = new GlobalPolicy(baseFor(revision, NO_OVERALL_TIMER, false), true, null,
+                FIVE_MINUTES, CLOSE_SECTION);
         var result = resolve(mixed, new SectionOverride(section(1), TEN_MINUTES, null, null));
-        assertThat(result.global().overallTiming()).isEqualTo(overallUntimed);
+        assertThat(result.global().overallTiming()).isEqualTo(NO_OVERALL_TIMER);
         assertThat(result.sections().get(0).duration()).isNull();
         assertThat(result.sections().get(1).maximumBreakBeforeSection()).isEqualTo(FIVE_MINUTES);
         assertThat(result.sections().get(2).maximumBreakBeforeSection()).isNull();
         rejected(request(mixed, limitBreak(section(2), Duration.ofMinutes(1))), FORBIDDEN_OVERRIDE);
 
-        var noSectionTimer = new GlobalPolicy(global(false, null, CLOSE_SECTION).overallTiming(), false,
-                null, null, CLOSE_SECTION, false);
+        var noSectionTimer = new GlobalPolicy(baseFor(revision, OVERALL_TIMING, false), false,
+                null, null, CLOSE_SECTION);
         rejected(request(noSectionTimer, new SectionOverride(section(1), TEN_MINUTES, null, null)), FORBIDDEN_OVERRIDE);
         assertThat(resolve(noSectionTimer, completeness(section(1), true)).sections().get(1)
                 .requireAllAnswersForSectionSubmission()).isTrue();
@@ -158,7 +176,7 @@ class SectionPolicyResolverTest {
         var result = resolve(global, new SectionOverride(section(1), minimum, new LimitBreak(minimum), null));
         assertThat(result.sections().get(1).duration()).isEqualTo(minimum);
         assertThat(result.sections().get(1).maximumBreakBeforeSection()).isEqualTo(minimum);
-        var contradictory = new GlobalPolicy(global.overallTiming(), false, null, FIVE_MINUTES, CLOSE_SECTION, false);
+        var contradictory = new GlobalPolicy(global.base(), false, null, FIVE_MINUTES, CLOSE_SECTION);
         rejected(request(contradictory), INVALID_INPUT);
     }
 
@@ -179,6 +197,103 @@ class SectionPolicyResolverTest {
                 .tag("outcome", "failure").tag("reason", "SECTION_REVISION_MISMATCH").counter().count()).isEqualTo(1);
         assertThat(metrics.get("attempt.section.policy.resolutions").tag("version", "1")
                 .tag("outcome", "success").tag("reason", "none").counter().count()).isEqualTo(1);
+    }
+
+    @Test
+    void rejectsTimingAndCompletenessComposedForAnotherRevision() {
+        var flat = new QuizRevision(id(99), revision.quizId(), revision.ownerId(), 1, revision.title(), null,
+                CREATED, revision.items());
+        var fourMinutes = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(4), null);
+        var foreign = new GlobalPolicy(baseFor(flat, fourMinutes, true), true, FIFTEEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION);
+        assertThat(foreign.overallTiming()).isEqualTo(fourMinutes);
+        assertThat(foreign.requireAllAnswers()).isTrue();
+        rejected(request(foreign, completeness(section(1), false)), SECTION_REVISION_MISMATCH);
+
+        var sameRevision = global(true, FIVE_MINUTES, CLOSE_SECTION);
+        var resolved = resolve(sameRevision, completeness(section(1), false));
+        assertThat(resolved.global().base().content().quizRevisionId()).isEqualTo(resolved.revisionId());
+        assertThat(resolved.global().base().content().revisionSchemaVersion()).isEqualTo(resolved.revisionVersion());
+        assertThat(resolved.global().overallTiming()).isEqualTo(OVERALL_TIMING);
+        assertThat(resolved.global().requireAllAnswers()).isTrue();
+        assertThat(resolved.sections().get(1).requireAllAnswersForSectionSubmission()).isFalse();
+    }
+
+    @Test
+    void sectionBaseIsUsableForResolutionButNotForRuntimeCommandsOrSnapshots() {
+        var base = baseFor(revision, NO_OVERALL_TIMER, false);
+        assertThat(base.content()).isEqualTo(new ContentPolicy(revision.id(), 3, FormMode.PRECOMPUTED,
+                SectionMode.EXPLICIT, CaseMode.REVISION_BOUND));
+        var preset = BuiltInPracticePreset.REFERENCE;
+        var normalRequest = new PolicyResolutionRequest(1, 1, "SHA-256", preset, base.content(), List.of());
+        assertThatThrownBy(() -> resolver.resolve(normalRequest))
+                .isInstanceOfSatisfying(PolicyResolutionException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(UNSUPPORTED_SECTION_STRUCTURE));
+        var format = new CanonicalPolicyFormat();
+        assertThatThrownBy(() -> format.encode(preset, base, Map.of()))
+                .isInstanceOfSatisfying(PolicyResolutionException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(CANONICALIZATION_FAILED));
+        var legacy = resolver.resolve(PolicyResolutionFixtures.request());
+        var sectionJson = legacy.canonicalJson()
+                .replace("\"revisionSchemaVersion\":1", "\"revisionSchemaVersion\":3")
+                .replace("\"sections\":\"IMPLICIT_FLAT\"", "\"sections\":\"EXPLICIT\"")
+                .replace("\"cases\":\"NOT_CONFIGURED\"", "\"cases\":\"REVISION_BOUND\"");
+        var sectionHash = HexFormat.of().formatHex(CommandReceipt.sha256().digest(sectionJson.getBytes(StandardCharsets.UTF_8)));
+        assertThatThrownBy(() -> format.decode(sectionJson, sectionHash))
+                .isInstanceOfSatisfying(PolicySnapshotException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(PolicySnapshotException.Reason.UNSUPPORTED_VERSION));
+        var created = new AttemptLifecycle.State(1, AttemptLifecycle.Execution.CREATED,
+                AttemptLifecycle.AnswerCollection.NOT_STARTED);
+        var sectionContext = new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, base, created, 0, null, null);
+        var flatContext = new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, legacy.policy(), created, 0, null, null);
+        var start = new AttemptCommands.Command(1, AttemptCommands.Type.START);
+        var metadata = new AttemptCommands.Metadata(0, id(80), AttemptLifecycle.CommandIdentity.FRESH);
+        assertThat(AttemptCommands.evaluate(start, sectionContext, metadata).reason())
+                .isEqualTo(AttemptCommands.Reason.POLICY_FACTS_MISMATCH);
+        assertThat(AttemptCommands.evaluate(start, flatContext, metadata).reason()).isEqualTo(AttemptCommands.Reason.ALLOWED);
+    }
+
+    @Test
+    void rejectsDurationsThatCannotProduceASupportedDeadline() {
+        var base = baseFor(revision, OVERALL_TIMING, false);
+        var maximum = Duration.between(Instant.parse("1000-01-01T00:00:00Z"),
+                Instant.parse("9999-12-31T23:59:59.999999Z"));
+        var atLimit = new GlobalPolicy(base, true, maximum, maximum, CLOSE_SECTION);
+        var result = resolve(atLimit, new SectionOverride(section(1), maximum, new LimitBreak(maximum), null));
+        assertThat(result.sections().get(1).duration()).isEqualTo(maximum);
+        assertThat(result.sections().get(1).maximumBreakBeforeSection()).isEqualTo(maximum);
+
+        for (var invalid : List.of(maximum.plusNanos(1_000), Duration.ofSeconds(Long.MAX_VALUE))) {
+            rejected(request(new GlobalPolicy(base, true, invalid, FIVE_MINUTES, CLOSE_SECTION)), INVALID_SECTION_DURATION);
+            rejected(request(new GlobalPolicy(base, true, FIFTEEN_MINUTES, invalid, CLOSE_SECTION)), INVALID_BREAK_DURATION);
+            rejected(request(atLimit, new SectionOverride(section(1), invalid, null, null)), INVALID_SECTION_DURATION);
+            rejected(request(atLimit, limitBreak(section(1), invalid)), INVALID_BREAK_DURATION);
+        }
+    }
+
+    @Test
+    void streamsCanonicalHashesForLargeRevisionsWithAndWithoutBreaks() {
+        int count = 8_000;
+        var question = revision.items().get(0).question();
+        var items = new ArrayList<QuizRevision.Item>(count);
+        var sections = new ArrayList<RevisionSection>(count);
+        for (int position = 0; position < count; position++) {
+            var item = new QuizRevision.Item(id(10_000 + position), position, question);
+            items.add(item);
+            sections.add(new RevisionSection(id(20_000 + position), 1, position, "Section", null, List.of(item.id())));
+        }
+        var large = new QuizRevision(id(3), revision.quizId(), revision.ownerId(), 2, "Large exam", null, CREATED, items, sections);
+        var base = baseFor(large, NO_OVERALL_TIMER, false);
+        var noBreak = new GlobalPolicy(base, true, TEN_MINUTES, null, CLOSE_SECTION);
+        var withBreak = new GlobalPolicy(base, true, TEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION);
+        var breakRequest = new Request(1, large, large.id(), withBreak, List.of());
+        var without = resolver.resolveSections(new Request(1, large, large.id(), noBreak, List.of()));
+        var with = resolver.resolveSections(breakRequest);
+        assertThat(without.sections()).hasSize(count);
+        assertThat(with.sections()).hasSize(count);
+        assertThat(with.sections().get(0).maximumBreakBeforeSection()).isNull();
+        assertThat(with.sections().get(count - 1).maximumBreakBeforeSection()).isEqualTo(FIVE_MINUTES);
+        assertThat(with.hash()).matches("[0-9a-f]{64}").isNotEqualTo(without.hash());
+        assertThat(resolver.resolveSections(breakRequest).hash()).isEqualTo(with.hash());
     }
 
     @Test
@@ -207,13 +322,15 @@ class SectionPolicyResolverTest {
         assertThat(result.sections()).extracting(ResolvedSection::sectionId)
                 .containsExactly(section(0), section(1), section(2));
         var otherRevision = revision(id(100));
+        var otherGlobal = new GlobalPolicy(baseFor(otherRevision, OVERALL_TIMING, false), true,
+                FIFTEEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION);
         assertThat(result.hash()).isEqualTo("7b3184635fb6f72e59f415a6ee72c4926dd98adb226a3690a6ab79b92be5d6c4")
                 .isNotEqualTo(
-                resolver.resolveSections(new Request(1, otherRevision, otherRevision.id(), global, List.of(a, b))).hash());
+                resolver.resolveSections(new Request(1, otherRevision, otherRevision.id(), otherGlobal, List.of(a, b))).hash());
         assertThat(result.hash()).isNotEqualTo(resolve(global, a, limitBreak(section(1), Duration.ofMinutes(3))).hash());
-        var laterDeadline = new GlobalPolicy(
-                new TimingPolicy(TimingMode.TOTAL_ATTEMPT, global.overallTiming().duration(), OUTER_DEADLINE.plusSeconds(1)),
-                true, FIFTEEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION, false);
+        var laterTiming = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, OVERALL_TIMING.duration(), OUTER_DEADLINE.plusSeconds(1));
+        var laterDeadline = new GlobalPolicy(baseFor(revision, laterTiming, false), true,
+                FIFTEEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION);
         assertThat(result.hash()).isNotEqualTo(resolve(laterDeadline, a, b).hash());
         var inherited = resolve(global);
         var explicit = resolve(global, completeness(section(0), false));
@@ -223,7 +340,11 @@ class SectionPolicyResolverTest {
     }
 
     private GlobalPolicy global(boolean requireAll, Duration maximumBreak, TimeoutScope scope) {
-        var timing = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(30), OUTER_DEADLINE);
+        return new GlobalPolicy(baseFor(revision, OVERALL_TIMING, requireAll), true,
+                FIFTEEN_MINUTES, maximumBreak, scope);
+    }
+
+    private ResolvedAttemptPolicy baseFor(QuizRevision target, TimingPolicy timing, boolean requireAll) {
         var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(), Set.of(),
                 Set.of(timing), Set.of(true));
         var choices = new ArrayList<Choice>();
@@ -232,10 +353,14 @@ class SectionPolicyResolverTest {
             choices.add(new DraftsChoice(true));
             choices.add(new EditableResponsesChoice(true));
         }
-        var policy = resolver.resolve(PolicyResolutionFixtures.request(
-                new SourceOverrides(OverrideSource.AUTHOR, 1, allowed, choices))).policy();
-        return new GlobalPolicy(policy.timing(), true, FIFTEEN_MINUTES, maximumBreak, scope,
-                policy.submission().requireAllAnswers());
+        var overrides = List.of(new SourceOverrides(OverrideSource.AUTHOR, 1, allowed, choices));
+        var preset = BuiltInPracticePreset.REFERENCE;
+        if (target.flat()) {
+            var content = new ContentPolicy(target.id(), target.schemaVersion(), FormMode.PRECOMPUTED,
+                    SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
+            return resolver.resolve(new PolicyResolutionRequest(1, 1, "SHA-256", preset, content, overrides)).policy();
+        }
+        return resolver.resolveSectionBase(target, preset, overrides);
     }
 
     private SectionPolicyResolution resolve(GlobalPolicy global, SectionOverride... overrides) {

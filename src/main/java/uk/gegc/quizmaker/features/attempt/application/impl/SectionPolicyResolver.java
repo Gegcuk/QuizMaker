@@ -1,24 +1,18 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
-import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
-import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.*;
-import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
+import uk.gegc.quizmaker.features.attempt.infra.policy.SectionPolicyHash;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.UUID;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException.require;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.Source.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.VERSION;
+import static uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming.isRepresentableDuration;
 
 final class SectionPolicyResolver {
     private SectionPolicyResolver() {}
@@ -29,9 +23,12 @@ final class SectionPolicyResolver {
         var revision = request.revision();
         var global = request.global();
         require(revision != null && request.configuredRevisionId() != null && global != null
-                && global.overallTiming() != null && global.timeoutScope() != null, INVALID_INPUT);
+                && global.base() != null && global.timeoutScope() != null, INVALID_INPUT);
         require(revision.id().equals(request.configuredRevisionId()), SECTION_REVISION_MISMATCH);
         require(revision.flat() || revision.structured(), UNSUPPORTED_SECTION_STRUCTURE);
+        var baseContent = global.base().content();
+        require(revision.id().equals(baseContent.quizRevisionId())
+                && revision.schemaVersion() == baseContent.revisionSchemaVersion(), SECTION_REVISION_MISMATCH);
         validateGlobal(global);
 
         var overrides = new HashMap<UUID, SectionOverride>();
@@ -51,17 +48,17 @@ final class SectionPolicyResolver {
         require(overrides.isEmpty(), UNKNOWN_SECTION);
 
         return new SectionPolicyResolution(VERSION, revision.id(), revision.schemaVersion(), global, sections,
-                hash(revision.id(), revision.schemaVersion(), global, sections));
+                SectionPolicyHash.hash(revision.id(), revision.schemaVersion(), global, sections));
     }
 
     private static void validateGlobal(GlobalPolicy global) {
         require(global.sectionTimersAllowed()
                 || global.sectionDuration() == null && global.maximumBreak() == null, INVALID_INPUT);
         if (global.sectionDuration() != null) {
-            require(positiveMicros(global.sectionDuration()), INVALID_SECTION_DURATION);
+            require(isRepresentableDuration(global.sectionDuration()), INVALID_SECTION_DURATION);
         }
         if (global.maximumBreak() != null) {
-            require(positiveMicros(global.maximumBreak()), INVALID_BREAK_DURATION);
+            require(isRepresentableDuration(global.maximumBreak()), INVALID_BREAK_DURATION);
         }
     }
 
@@ -70,7 +67,7 @@ final class SectionPolicyResolver {
         var localDuration = override == null ? null : override.duration();
         if (localDuration != null) {
             require(global.sectionTimersAllowed(), FORBIDDEN_OVERRIDE);
-            require(positiveMicros(localDuration), INVALID_SECTION_DURATION);
+            require(isRepresentableDuration(localDuration), INVALID_SECTION_DURATION);
         }
         var duration = localDuration == null ? global.sectionDuration() : localDuration;
         boolean canHaveBreak = hasPredecessor && duration != null;
@@ -80,7 +77,7 @@ final class SectionPolicyResolver {
         if (localBreak != null) {
             require(canHaveBreak, FORBIDDEN_OVERRIDE);
             if (localBreak instanceof LimitBreak limit) {
-                require(positiveMicros(limit.maximum()), INVALID_BREAK_DURATION);
+                require(isRepresentableDuration(limit.maximum()), INVALID_BREAK_DURATION);
                 require(maximumBreak != null && limit.maximum().compareTo(maximumBreak) <= 0, FORBIDDEN_OVERRIDE);
                 maximumBreak = limit.maximum();
             } else {
@@ -94,60 +91,5 @@ final class SectionPolicyResolver {
                 localCompleteness == null ? GLOBAL_POLICY : SECTION_OVERRIDE);
         return new ResolvedSection(sectionId, duration, maximumBreak,
                 localCompleteness == null ? global.requireAllAnswers() : localCompleteness, provenance);
-    }
-
-    private static boolean positiveMicros(Duration duration) {
-        return duration != null && !duration.isNegative() && !duration.isZero() && duration.getNano() % 1_000 == 0;
-    }
-
-    /** Versioned reference-only evidence. Never serialize or hash revision content. */
-    private static String hash(UUID revisionId, int revisionVersion, GlobalPolicy global, List<ResolvedSection> sections) {
-        var evidence = JsonNodeFactory.instance.objectNode()
-                .put("kind", "section-policy-resolution")
-                .put("version", VERSION)
-                .put("revisionId", revisionId.toString())
-                .put("revisionVersion", revisionVersion);
-        var base = evidence.putObject("global")
-                .put("sectionTimersAllowed", global.sectionTimersAllowed())
-                .put("timeoutScope", global.timeoutScope().name())
-                .put("requireAllAnswers", global.requireAllAnswers());
-        addDuration(base, "sectionDuration", global.sectionDuration());
-        addDuration(base, "maximumBreak", global.maximumBreak());
-        addOverallTiming(base.putObject("overallTiming"), global.overallTiming());
-        var effective = evidence.putArray("sections");
-        for (var section : sections) {
-            var value = effective.addObject()
-                    .put("sectionId", section.sectionId().toString())
-                    .put("requireAllAnswers", section.requireAllAnswersForSectionSubmission());
-            addDuration(value, "duration", section.duration());
-            addDuration(value, "maximumBreakBeforeSection", section.maximumBreakBeforeSection());
-            value.putObject("provenance")
-                    .put("duration", section.provenance().duration().name())
-                    .put("breakBeforeSection", section.provenance().breakBeforeSection().name())
-                    .put("requireAllAnswers", section.provenance().requireAllAnswers().name());
-        }
-        try {
-            return CanonicalCommandInput.fingerprint(VERSION, evidence).digest();
-        } catch (ReceiptException failure) {
-            throw new PolicyResolutionException(CANONICALIZATION_FAILED);
-        }
-    }
-
-    private static void addOverallTiming(ObjectNode node, TimingPolicy timing) {
-        node.put("mode", timing.mode().name());
-        addDuration(node, "duration", timing.duration());
-        if (timing.overallDeadline() == null) {
-            node.putNull("deadline");
-        } else {
-            node.put("deadline", timing.overallDeadline().toString());
-        }
-    }
-
-    private static void addDuration(ObjectNode node, String field, Duration duration) {
-        if (duration == null) {
-            node.putNull(field);
-        } else {
-            node.putObject(field).put("seconds", duration.getSeconds()).put("nanos", duration.getNano());
-        }
     }
 }

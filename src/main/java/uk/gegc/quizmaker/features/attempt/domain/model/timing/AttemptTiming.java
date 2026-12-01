@@ -16,6 +16,7 @@ public record AttemptTiming(int version, UUID attemptId, UUID policySnapshotId, 
     public static final int VERSION = 1;
     private static final Instant MIN = Instant.parse("1000-01-01T00:00:00Z");
     private static final Instant MAX = Instant.parse("9999-12-31T23:59:59.999999Z");
+    private static final Duration MAX_REPRESENTABLE_DURATION = Duration.between(MIN, MAX);
     public enum Decision { BEFORE_START, OPEN, EXPIRED }
 
     public AttemptTiming {
@@ -66,6 +67,12 @@ public record AttemptTiming(int version, UUID attemptId, UUID policySnapshotId, 
     }
     public static boolean isRepresentableTime(Instant value) {
         return value != null && !value.isBefore(MIN) && !value.isAfter(MAX) && value.getNano() % 1_000 == 0;
+    }
+
+    /** Whether any supported start instant can have this positive duration and a supported deadline. */
+    public static boolean isRepresentableDuration(Duration value) {
+        return value != null && !value.isNegative() && !value.isZero() && value.getNano() % 1_000 == 0
+                && value.compareTo(MAX_REPRESENTABLE_DURATION) <= 0;
     }
     @Override public String toString() { return "AttemptTiming[version=" + version + "]"; }
 }

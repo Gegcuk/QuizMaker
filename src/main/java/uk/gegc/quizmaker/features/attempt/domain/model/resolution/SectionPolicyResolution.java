@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.domain.model.resolution;
 
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
@@ -45,12 +46,15 @@ public record SectionPolicyResolution(int version, UUID revisionId, int revision
     }
 
     /**
-     * Resolved global values used by section policy. Overall timing comes from the existing attempt
-     * policy, and the section timer permission is independent of an overall timer.
+     * The resolved base carries the revision identity together with timing and completeness.
+     * Section timer permission is independent of an overall timer.
      * A null default duration means no inherited section clock. A null break maximum prohibits breaks.
      */
-    public record GlobalPolicy(TimingPolicy overallTiming, boolean sectionTimersAllowed, Duration sectionDuration,
-                               Duration maximumBreak, TimeoutScope timeoutScope, boolean requireAllAnswers) {}
+    public record GlobalPolicy(ResolvedAttemptPolicy base, boolean sectionTimersAllowed, Duration sectionDuration,
+                               Duration maximumBreak, TimeoutScope timeoutScope) {
+        public TimingPolicy overallTiming() { return base.timing(); }
+        public boolean requireAllAnswers() { return base.submission().requireAllAnswers(); }
+    }
 
     public enum TimeoutScope { CLOSE_SECTION, END_ATTEMPT }
 

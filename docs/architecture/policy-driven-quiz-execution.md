@@ -3763,11 +3763,13 @@ Global resolved policy
 ### Section override resolution (#553)
 
 The [approved v1 rules](./decision-register.md#section-policy-overrides-v1) limit the
-section input to duration, incoming break and voluntary section completeness. The internal
-`AttemptPolicyResolver.resolveSections` takes the established overall timing and completeness
-values plus the resolved global section settings. The caller establishes current authority
-before resolution and supplies the configuration's revision ID and the already loaded immutable
-`QuizRevision`. A different revision ID fails even if it reuses the same section IDs.
+section input to duration, incoming break and voluntary section completeness. For sectioned
+content, `AttemptPolicyResolver.resolveSectionBase` composes the existing policy rules against
+the loaded immutable revision. The result is usable for resolution only. The attempt snapshot
+codec and participant commands reject explicit section content. `resolveSections` validates the
+base policy's revision ID and format as well as the configuration's revision ID against the
+loaded revision. Reusing section IDs across revisions does not transfer policy values. The
+caller establishes current authority before resolution.
 Formats 2 and 3 use their authored section order and existing case membership constraints.
 The implicit flat format preserves the global values and has no explicit override targets.
 
@@ -3778,11 +3780,15 @@ have no timed break. A local completeness override applies to voluntary section 
 including an explicit false. The attempt-wide requirement, timeout outcome and overall time
 limits remain in the global output for downstream consumers. The resolver rejects unknown
 versions and sections, duplicate overrides, invalid durations and forbidden combinations.
+Section and break durations must fit a positive microsecond-precision interval within the
+existing supported timestamp range. Runtime owners still validate the actual start and deadline.
 
-The v1 section hash covers the immutable revision identity, resolved global inputs and
-effective section values with their sources in authored order. It uses the existing
-canonical JSON/SHA-256 encoding of bounded metadata. It includes no question, case stimulus,
-or document payload. The existing flat policy serialization and hashes are preserved.
+The v1 section hash covers the immutable revision identity, relevant global timing and
+completion values and effective section values with their sources in authored order. The
+encoder streams the canonical JSON directly into SHA-256. The same metadata has the same
+canonical hash and does not depend on the command receipt encoder's JSON tree limits.
+The hash includes no question, case stimulus, or document payload. The existing flat policy
+serialization and hashes are preserved.
 Resolution performs no I/O. `attempt.section.policy.resolutions` records contract version,
 outcome and bounded reason. #696 owns immutable configuration storage, #546 consumes the
 resolved settings for validation, and #659/#660/#711 own runtime application and conformance.

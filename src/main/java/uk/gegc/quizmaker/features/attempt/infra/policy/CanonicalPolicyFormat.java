@@ -83,7 +83,8 @@ public final class CanonicalPolicyFormat {
                 throw new PolicySnapshotException(UNSUPPORTED_HASH_ALGORITHM);
             }
             Envelope envelope = reader.treeToValue(root, Envelope.class);
-            if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset())) {
+            if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset())
+                    || envelope.policy().content().sections() != ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT) {
                 throw new PolicySnapshotException(UNSUPPORTED_VERSION);
             }
             var defaults = defaultProvenance(envelope.policy());
@@ -162,6 +163,7 @@ public final class CanonicalPolicyFormat {
     public PolicyResolution encode(PresetReference preset, ResolvedAttemptPolicy policy,
                                    Map<String, ValueSource> overriddenSources) {
         if (preset == null || policy == null || overriddenSources == null
+                || policy.content().sections() != ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT
                 || overriddenSources.entrySet().stream().anyMatch(e -> e.getKey() == null || e.getValue() == null)) {
             throw new PolicyResolutionException(CANONICALIZATION_FAILED);
         }

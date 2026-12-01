@@ -5,16 +5,19 @@
 With JDK 17, start with:
 
 ```sh
-./mvnw -o test -Dtest=SectionPolicyResolverTest,AttemptPolicyResolverTest,CanonicalPolicyFormatTest,QuizRevisionSectionsTest,QuizRevisionCasesTest
+./mvnw -o test -Dtest=SectionPolicyResolverTest,AttemptPolicyResolverTest,CanonicalPolicyFormatTest,PolicyResolutionBoundaryTest,AttemptCommandsTest,ResolvedAttemptPolicyTest,PolicyValidationTest,QuizRevisionSectionsTest,QuizRevisionCasesTest
 ```
 
 Use the actual policy resolver and immutable revisions with ordered sections and an atomic
 case. Cover inherited values, both section completeness overrides, shortening and disabling
-a permitted break, and the unchanged overall time and timeout outcome. Include rejection
-for first-section/untimed breaks, a longer or globally forbidden break, sub-microsecond
-durations, duplicate or unknown sections, and another revision reusing its section IDs.
-Compare canonical hashes for reordered overrides, changed values and explicit provenance.
-Keep existing flat policy golden vectors and the implicit-flat compatibility control.
+a permitted break, and the unchanged overall time and timeout outcome. Check matching
+global policy and configuration revision bindings, and reject cross-revision timing and
+completeness. Exercise the runtime snapshot/command denials for a section-policy base.
+Include rejection for first-section/untimed breaks, a longer or globally forbidden break,
+sub-microsecond and unrepresentable durations, duplicate or unknown sections, and another
+revision reusing its section IDs. Run 8,000 sections both with and without breaks.
+Compare the frozen v1 hash and existing flat golden vectors, including order invariance,
+explicit provenance and the implicit-flat compatibility control.
 
 Finish with the four-worker clean-verify gate. The resolver has no database reads or writes,
 so there is no new relationship loading to measure. No new Postman scenario is needed for

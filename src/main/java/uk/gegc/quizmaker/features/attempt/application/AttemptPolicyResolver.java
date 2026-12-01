@@ -1,8 +1,14 @@
 package uk.gegc.quizmaker.features.attempt.application;
 
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.SourceOverrides;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+
+import java.util.List;
 
 /**
  * Pure, dark v1 resolution: no repositories, document content, clocks, random IDs or writes.
@@ -11,6 +17,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyR
  */
 public interface AttemptPolicyResolver {
     PolicyResolution resolve(PolicyResolutionRequest request);
+
+    /** Compose global values against an authorized sectioned revision for section resolution. */
+    ResolvedAttemptPolicy resolveSectionBase(QuizRevision revision, PresetReference preset, List<SourceOverrides> overrides);
 
     /** Resolve scoped section settings for a caller that has already established revision authority. */
     SectionPolicyResolution resolveSections(SectionPolicyResolution.Request request);

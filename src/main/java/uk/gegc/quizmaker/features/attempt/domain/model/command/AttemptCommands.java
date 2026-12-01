@@ -123,6 +123,8 @@ public final class AttemptCommands {
         // No protected existence, state version or item facts are inspected before this gate.
         if (context.access() != Access.VERIFIED) return decision(Reason.ACCESS_DENIED);
         if (context.policy() == null || context.state() == null) return decision(Reason.MISSING_CONTEXT);
+        if (context.policy().content().sections() != ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT)
+            return decision(Reason.POLICY_FACTS_MISMATCH);
         if (context.stateVersion() < 0) return decision(Reason.INVALID_INPUT);
         return null;
     }
@@ -187,11 +189,8 @@ public final class AttemptCommands {
             return lifecycle(context, Event.SUBMIT, AttemptLifecycle.Context.fresh());
         }
         var facts = context.completion();
-        boolean scopesMatchPolicy = switch (context.policy().content().sections()) {
-            // Closed-section exceptions in #527 cannot waive completeness in a flat form.
-            case IMPLICIT_FLAT -> facts.items().stream()
-                    .allMatch(item -> item.scope() == CompletionFacts.Scope.APPLICABLE);
-        };
+        // Closed-section exceptions in #527 cannot waive completeness in a flat form.
+        boolean scopesMatchPolicy = facts.items().stream().allMatch(item -> item.scope() == CompletionFacts.Scope.APPLICABLE);
         var finalization = context.policy().answerChange().mode() == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION
                 ? CompletionFacts.FinalizationMode.EDIT_UNTIL_ATTEMPT_SUBMISSION : CompletionFacts.FinalizationMode.LOCK_ON_ACCEPTANCE;
         if (facts.finalization() != finalization
