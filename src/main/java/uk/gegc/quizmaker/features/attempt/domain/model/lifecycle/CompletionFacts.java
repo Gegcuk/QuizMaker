@@ -16,7 +16,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.Lifecycl
  */
 public record CompletionFacts(int version, FinalizationMode finalization, boolean requireAllAnswers,
                               boolean completionConfirmed, List<Item> items) {
-    public enum FinalizationMode { LOCK_ON_ACCEPTANCE, EDIT_UNTIL_ATTEMPT_SUBMISSION }
+    public enum FinalizationMode { LOCK_ON_ACCEPTANCE, EDIT_UNTIL_ATTEMPT_SUBMISSION, EDIT_UNTIL_SECTION_SUBMISSION }
     public enum ResponseState { EMPTY, DRAFT, EDITABLE, PENDING_CONFIRMATION, ACCEPTED }
     public enum Scope { APPLICABLE, PERMANENTLY_CLOSED }
 
@@ -28,7 +28,7 @@ public record CompletionFacts(int version, FinalizationMode finalization, boolea
             require(item != null && identities.add(item.formItemId()), CONTRADICTORY_FACTS);
             // A closed scope cannot retain an ordinary response still requiring finalization.
             require(item.response() != ResponseState.EDITABLE
-                    || finalization == FinalizationMode.EDIT_UNTIL_ATTEMPT_SUBMISSION
+                    || finalization != FinalizationMode.LOCK_ON_ACCEPTANCE
                     && item.scope() == Scope.APPLICABLE, CONTRADICTORY_FACTS);
         }
         items = List.copyOf(items);
@@ -59,6 +59,13 @@ public record CompletionFacts(int version, FinalizationMode finalization, boolea
 
     Plan plan() {
         return plan(false);
+    }
+
+    /** A confirmed voluntary close over the applicable items of one section only. */
+    public Plan sectionPlan(boolean expired) {
+        require(finalization != FinalizationMode.EDIT_UNTIL_ATTEMPT_SUBMISSION
+                && items.stream().allMatch(item -> item.scope() == Scope.APPLICABLE), CONTRADICTORY_FACTS);
+        return plan(expired);
     }
 
     /** System expiry is a distinct cause; it never changes the captured require-all policy. */

@@ -16,6 +16,7 @@ public interface AnswerDraftRepository {
     Optional<AnswerDraft> read(Reference reference);
     /** Current explicit responses only, while the caller holds the attempt lock. */
     List<AnswerDraft> explicitResponses(UUID attemptId);
+    List<AnswerDraft> explicitSectionResponses(UUID attemptId, UUID formId, UUID sectionId);
     Map<UUID, Long> draftVersions(UUID attemptId);
     boolean accepted(Reference reference);
     void insert(AnswerDraft draft);

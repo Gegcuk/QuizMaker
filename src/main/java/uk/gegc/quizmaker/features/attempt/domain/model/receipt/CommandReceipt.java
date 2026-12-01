@@ -24,6 +24,10 @@ public final class CommandReceipt {
 
     private CommandReceipt() { }
 
+    /** Write operations that own receipts, independent of any public allowed-actions enum. */
+    public enum Operation { START, NAVIGATE_TO_ITEM, SUBMIT_ANSWER, SUBMIT_ATTEMPT, SAVE_DRAFT, DELETE_DRAFT,
+        SUBMIT_SECTION, CONTINUE_SECTION }
+
     /** Internal bound for the future Idempotency-Key transport; exact, case-sensitive, never trimmed. */
     public record Key(String digest) {
         public Key { require(hex(digest), INVALID_INPUT); }
@@ -43,15 +47,20 @@ public final class CommandReceipt {
     /**
      * User is server-resolved. Its key namespace spans operations/contexts, so reusing a key for
      * another target/context/operation conflicts. Different users have independent namespaces.
-     * START targets an immutable revision; other operations target their attempt or form item.
+     * A command targets its canonical revision, attempt, form item or section.
      */
-    public record Request(int version, UUID userId, UUID contextId, AttemptCommands.Type operation,
+    public record Request(int version, UUID userId, UUID contextId, Operation operation,
                           UUID targetId, long expectedVersion, Key key, Fingerprint input) {
+        public Request(int version, UUID userId, UUID contextId, AttemptCommands.Type type, UUID targetId,
+                       long expectedVersion, Key key, Fingerprint input) {
+            this(version, userId, contextId, type == null || type == AttemptCommands.Type.VIEW_ATTEMPT
+                    ? null : Operation.valueOf(type.name()), targetId, expectedVersion, key, input);
+        }
+
         public Request {
             require(version == VERSION, UNSUPPORTED_VERSION);
             require(userId != null && contextId != null && targetId != null && operation != null
-                    && operation != AttemptCommands.Type.VIEW_ATTEMPT && expectedVersion >= 0
-                    && key != null && input != null, INVALID_INPUT);
+                    && expectedVersion >= 0 && key != null && input != null, INVALID_INPUT);
         }
         @Override public String toString() { return "ReceiptRequest[version=" + version + ",operation=" + operation + "]"; }
     }

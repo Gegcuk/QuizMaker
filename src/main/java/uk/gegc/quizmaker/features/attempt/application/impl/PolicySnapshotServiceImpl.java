@@ -38,12 +38,21 @@ public class PolicySnapshotServiceImpl implements PolicySnapshotService {
 
     @Override
     public PolicySnapshot createOrReplay(UUID revisionOwnerId, PolicySnapshot snapshot) {
+        return createOrReplay(revisionOwnerId, snapshot, false);
+    }
+
+    @Override
+    public PolicySnapshot createOrReplaySection(UUID revisionOwnerId, PolicySnapshot snapshot) {
+        return createOrReplay(revisionOwnerId, snapshot, true);
+    }
+
+    private PolicySnapshot createOrReplay(UUID revisionOwnerId, PolicySnapshot snapshot, boolean section) {
         return execute("persist_or_replay", write, () -> {
             if (snapshot == null) throw new PolicySnapshotException(INVALID_INPUT);
-            var verified = format.verify(snapshot.resolution());
+            var verified = section ? format.verifySection(snapshot.resolution()) : format.verify(snapshot.resolution());
             var row = new StoredSnapshot(snapshot.id(), PolicySnapshot.SCHEMA_VERSION, verified.policy().content().quizRevisionId(),
                     verified.resolverVersion(), verified.canonicalVersion(), verified.hashAlgorithm(), verified.canonicalJson(), verified.hash());
-            var stored = verify(repository.createOrReplay(revisionOwnerId, row, verified.policy().content().revisionSchemaVersion()));
+            var stored = verify(repository.createOrReplay(revisionOwnerId, row, verified.policy().content().revisionSchemaVersion()), section);
             if (!stored.equals(snapshot)) throw new PolicySnapshotException(SNAPSHOT_CONFLICT);
             return stored;
         });
@@ -57,21 +66,30 @@ public class PolicySnapshotServiceImpl implements PolicySnapshotService {
             return PolicySnapshotRead.Legacy.NO_SNAPSHOT;
         }
         return execute("read", read, () -> verify(repository.findById(revisionOwnerId,
-                ((PolicySnapshotReference.Stored) reference).id()).orElseThrow(() -> new PolicySnapshotException(SNAPSHOT_UNAVAILABLE))));
+                ((PolicySnapshotReference.Stored) reference).id()).orElseThrow(() -> new PolicySnapshotException(SNAPSHOT_UNAVAILABLE)), false));
     }
 
     @Override
     public PolicySnapshot readCurrent(UUID revisionOwnerId, UUID snapshotId) {
-        return execute("read", read, () -> verify(repository.findByIdForShare(revisionOwnerId, snapshotId)
-                .orElseThrow(() -> new PolicySnapshotException(SNAPSHOT_UNAVAILABLE))));
+        return readCurrent(revisionOwnerId, snapshotId, false);
     }
 
-    private PolicySnapshot verify(StoredSnapshot row) {
+    @Override
+    public PolicySnapshot readCurrentSection(UUID revisionOwnerId, UUID snapshotId) {
+        return readCurrent(revisionOwnerId, snapshotId, true);
+    }
+
+    private PolicySnapshot readCurrent(UUID revisionOwnerId, UUID snapshotId, boolean section) {
+        return execute("read", read, () -> verify(repository.findByIdForShare(revisionOwnerId, snapshotId)
+                .orElseThrow(() -> new PolicySnapshotException(SNAPSHOT_UNAVAILABLE)), section));
+    }
+
+    private PolicySnapshot verify(StoredSnapshot row, boolean section) {
         if (row.schemaVersion() != PolicySnapshot.SCHEMA_VERSION || row.resolverVersion() != 1 || row.canonicalVersion() != 1) {
             throw new PolicySnapshotException(UNSUPPORTED_VERSION);
         }
         if (!"SHA-256".equals(row.hashAlgorithm())) throw new PolicySnapshotException(UNSUPPORTED_HASH_ALGORITHM);
-        var value = format.decode(row.canonicalJson(), row.hash());
+        var value = section ? format.decodeSection(row.canonicalJson(), row.hash()) : format.decode(row.canonicalJson(), row.hash());
         if (!value.policy().content().quizRevisionId().equals(row.quizRevisionId())) throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
         return new PolicySnapshot(row.id(), value);
     }

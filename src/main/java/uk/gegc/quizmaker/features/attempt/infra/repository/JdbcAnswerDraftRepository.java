@@ -102,6 +102,22 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCl
         }
     }
 
+    @Override public List<AnswerDraft> explicitSectionResponses(UUID attemptId, UUID formId, UUID sectionId) {
+        transaction();
+        try {
+            return jdbc.query("""
+                    SELECT d.* FROM attempt_form_section_item m
+                    JOIN attempt_form_item i ON i.form_id=m.form_id AND i.source_item_id=m.source_item_id
+                    JOIN attempt_answer_draft d ON d.form_id=i.form_id AND d.form_item_id=i.id
+                    WHERE m.form_id=UUID_TO_BIN(:form) AND m.section_id=UUID_TO_BIN(:section)
+                      AND d.attempt_id=UUID_TO_BIN(:attempt) AND CAST(d.response_intent AS BINARY) <> 'DRAFT'
+                    """, Map.of("attempt", attemptId.toString(), "form", formId.toString(), "section", sectionId.toString()),
+                    (row, index) -> draft(row));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     @Override public Map<UUID, Long> draftVersions(UUID attemptId) {
         transaction();
         return jdbc.query("""

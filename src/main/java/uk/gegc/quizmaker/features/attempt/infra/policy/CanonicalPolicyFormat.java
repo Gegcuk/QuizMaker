@@ -61,13 +61,29 @@ public final class CanonicalPolicyFormat {
 
     /** Verify captured evidence without resolving presets or reading any mutable input. */
     public PolicyResolution verify(PolicyResolution value) {
+        return verify(value, ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT);
+    }
+
+    public PolicyResolution verifySection(PolicyResolution value) {
+        return verify(value, ResolvedAttemptPolicy.SectionMode.EXPLICIT);
+    }
+
+    private PolicyResolution verify(PolicyResolution value, ResolvedAttemptPolicy.SectionMode sections) {
         if (value == null) throw new PolicySnapshotException(INVALID_INPUT);
-        PolicyResolution decoded = decode(value.canonicalJson(), value.hash());
+        PolicyResolution decoded = decode(value.canonicalJson(), value.hash(), sections);
         if (!decoded.equals(value)) throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
         return decoded;
     }
 
     public PolicyResolution decode(String json, String hash) {
+        return decode(json, hash, ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT);
+    }
+
+    public PolicyResolution decodeSection(String json, String hash) {
+        return decode(json, hash, ResolvedAttemptPolicy.SectionMode.EXPLICIT);
+    }
+
+    private PolicyResolution decode(String json, String hash, ResolvedAttemptPolicy.SectionMode sections) {
         if (json == null || hash == null || !hash.matches("[0-9a-f]{64}")) {
             throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
         }
@@ -83,8 +99,7 @@ public final class CanonicalPolicyFormat {
                 throw new PolicySnapshotException(UNSUPPORTED_HASH_ALGORITHM);
             }
             Envelope envelope = reader.treeToValue(root, Envelope.class);
-            if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset())
-                    || envelope.policy().content().sections() != ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT) {
+            if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset()) || envelope.policy().content().sections() != sections) {
                 throw new PolicySnapshotException(UNSUPPORTED_VERSION);
             }
             var defaults = defaultProvenance(envelope.policy());
@@ -113,7 +128,8 @@ public final class CanonicalPolicyFormat {
                     .filter(e -> e.getKey().startsWith("navigation."))
                     .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
                 throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            boolean editable = envelope.policy().answerChange().mode() == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
+            var finalization = envelope.policy().answerChange().mode();
+            boolean editable = finalization != ResolvedAttemptPolicy.AnswerChangeMode.LOCK_ON_ACCEPTANCE;
             var author = new ValueSource(AUTHOR, 1);
             if (editable && (!author.equals(provenance.get("answerChange.mode"))
                     || !author.equals(provenance.get("submission.requireAllAnswers"))))
@@ -129,14 +145,15 @@ public final class CanonicalPolicyFormat {
                 var expected = defaults.get(field);
                 // Earlier editable snapshots used PRESET for these four platform-derived leaves.
                 // Preserve their canonical bytes, hash, and replay identity when reading them.
-                boolean historicalDisclosure = editable && field.startsWith("disclosure.rules[")
+                boolean historicalDisclosure = finalization == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION
+                        && field.startsWith("disclosure.rules[")
                         && expected.source() == PLATFORM_SAFETY && new ValueSource(PRESET, 1).equals(source);
                 if (source == null || !(source.equals(expected) || historicalDisclosure || authorOnly && source.equals(author)
                         || selectable && (source.source() == AUTHOR || source.source() == PARTICIPANT))) {
                     throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
                 }
             }
-            PolicyResolution reconstructed = encode(envelope.preset(), envelope.policy(), provenance);
+            PolicyResolution reconstructed = encode(envelope.preset(), envelope.policy(), provenance, sections);
             // Exact canonical representation as well as semantic validity: no dropped fields,
             // coercion, duplicate keys, normalized array changes or whitespace substitutions.
             if (!json.equals(reconstructed.canonicalJson()) || !MessageDigest.isEqual(
@@ -162,8 +179,18 @@ public final class CanonicalPolicyFormat {
 
     public PolicyResolution encode(PresetReference preset, ResolvedAttemptPolicy policy,
                                    Map<String, ValueSource> overriddenSources) {
+        return encode(preset, policy, overriddenSources, ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT);
+    }
+
+    public PolicyResolution encodeSection(PresetReference preset, ResolvedAttemptPolicy policy,
+                                          Map<String, ValueSource> overriddenSources) {
+        return encode(preset, policy, overriddenSources, ResolvedAttemptPolicy.SectionMode.EXPLICIT);
+    }
+
+    private PolicyResolution encode(PresetReference preset, ResolvedAttemptPolicy policy,
+                                    Map<String, ValueSource> overriddenSources, ResolvedAttemptPolicy.SectionMode sections) {
         if (preset == null || policy == null || overriddenSources == null
-                || policy.content().sections() != ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT
+                || policy.content().sections() != sections
                 || overriddenSources.entrySet().stream().anyMatch(e -> e.getKey() == null || e.getValue() == null)) {
             throw new PolicyResolutionException(CANONICALIZATION_FAILED);
         }
@@ -188,7 +215,7 @@ public final class CanonicalPolicyFormat {
     private Map<String, ValueSource> defaultProvenance(ResolvedAttemptPolicy policy) {
         var provenance = new TreeMap<String, ValueSource>();
         collect(mapper.valueToTree(policy), "", provenance);
-        if (policy.answerChange().mode() == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION) {
+        if (policy.answerChange().mode() != ResolvedAttemptPolicy.AnswerChangeMode.LOCK_ON_ACCEPTANCE) {
             var rules = policy.disclosure().rules();
             for (int i = 0; i < rules.size(); i++) {
                 switch (rules.get(i).category()) {

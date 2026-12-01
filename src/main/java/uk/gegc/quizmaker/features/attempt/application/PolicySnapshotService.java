@@ -26,4 +26,9 @@ public interface PolicySnapshotService {
      * Joins the caller transaction and retains shared locks until that transaction ends.
      */
     PolicySnapshot readCurrent(UUID revisionOwnerId, UUID snapshotId);
+
+    /** Explicit section admission only. The normal attempt snapshot path continues to require a flat policy. */
+    PolicySnapshot createOrReplaySection(UUID revisionOwnerId, PolicySnapshot snapshot);
+
+    PolicySnapshot readCurrentSection(UUID revisionOwnerId, UUID snapshotId);
 }

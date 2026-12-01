@@ -32,7 +32,7 @@ public class JdbcPolicySnapshotRepository implements PolicySnapshotRepository {
 
     @Override
     public StoredSnapshot createOrReplay(UUID revisionOwnerId, StoredSnapshot value, int revisionFormat) {
-        if (revisionFormat != 1 && revisionFormat != 4) throw new PolicySnapshotException(SNAPSHOT_UNAVAILABLE);
+        if (revisionFormat < 1 || revisionFormat > 4) throw new PolicySnapshotException(SNAPSHOT_UNAVAILABLE);
         if (revisionOwnerId == null) throw new PolicySnapshotException(SNAPSHOT_UNAVAILABLE);
         var parameters = parameters(revisionOwnerId, value.id())
                 .addValue("revisionFormat", revisionFormat).addValue("revision", bytes(value.quizRevisionId())).addValue("schema", value.schemaVersion())
