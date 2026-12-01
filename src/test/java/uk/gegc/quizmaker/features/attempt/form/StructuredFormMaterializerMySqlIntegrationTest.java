@@ -27,7 +27,13 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
+import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.AllowedChoices;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.OverrideSource;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.SelectionChoice;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.SourceOverrides;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
@@ -230,6 +236,65 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(materializer.materialize(OWNER, valid).content().items()).hasSize(3);
     }
 
+    @Test
+    void manualSelectionMustMatchThePublishedAuthorsExactSet() {
+        var revision = save(revision(2, false));
+        UUID authored = revision.items().get(0).id();
+        UUID other = revision.items().get(1).id();
+        var selection = SelectionPolicy.from(QuestionSelection.Configuration.manualSet(List.of(authored)));
+        var grant = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(selection));
+        var override = new SourceOverrides(OverrideSource.AUTHOR, 1, grant, List.of(new SelectionChoice(selection)));
+        UUID policy = publish(revision, SectionExecutionPolicy.CompletionMode.SUBMIT_SECTION, List.of(override));
+
+        for (var items : List.of(List.of(other), List.of(authored, other), List.<UUID>of())) {
+            var mismatched = command(revision, policy, items);
+            source.beforeSql = (statement, connection) ->
+                    assertThat(statement.stripLeading()).doesNotStartWith("INSERT INTO attempt_form");
+            assertThatThrownBy(() -> materializer.materialize(OWNER, mismatched))
+                    .isInstanceOfSatisfying(FormMaterializationException.class,
+                            error -> assertThat(error.reason()).isEqualTo(INPUT_MISMATCH));
+            assertCounts(mismatched.form().id(), 0, 0, 0, 0, 0, 0, 0);
+            assertThat(materializer.find(OWNER, mismatched.form().id())).isEmpty();
+        }
+        source.reset();
+
+        var exact = command(revision, policy, List.of(authored));
+        var saved = materializer.materialize(OWNER, exact);
+        assertThat(saved.layout().policyId()).isEqualTo(policy);
+        assertThat(saved.layout().members()).extracting(StructuredFormLayout.Membership::sourceItemId)
+                .containsExactly(authored);
+        var restarted = service(questionContracts());
+        assertThat(restarted.find(OWNER, exact.form().id())).contains(saved.layout());
+        assertThat(restarted.materialize(OWNER, exact)).isEqualTo(saved);
+    }
+
+    @Test
+    void canonicalWriterConnectionFailureIsCountedAsPersistenceUnavailable() {
+        var revision = save(revision(2, true));
+        var command = fullCommand(revision);
+        var reached = new AtomicInteger();
+        source.beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_form (")) {
+                reached.incrementAndGet();
+                throw new SQLException("Synthetic connection failure before form insert", "08006");
+            }
+        };
+        try {
+            assertThatThrownBy(() -> materializer.materialize(OWNER, command))
+                    .isInstanceOfSatisfying(OptionOrderException.class,
+                            error -> assertThat(error.reason()).isEqualTo(OptionOrderException.Reason.PERSISTENCE_UNAVAILABLE));
+        } finally {
+            source.reset();
+        }
+        assertThat(reached).hasValue(1);
+        assertCounts(command.form().id(), 0, 0, 0, 0, 0, 0, 0);
+        assertThat(materializer.find(OWNER, command.form().id())).isEmpty();
+        assertThat(metrics.find("quizmaker.attempt.form.structure").tag("outcome", "rejected").counter()).isNull();
+        assertThat(metrics.get("quizmaker.attempt.form.structure")
+                .tag("outcome", "persistence_unavailable").counter().count()).isEqualTo(1);
+        assertThat(materializer.materialize(OWNER, command).layout().formId()).isEqualTo(command.form().id());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void rollsBackAfterReachedWritesAndRetries(boolean afterAllInserts) {
@@ -399,7 +464,12 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private UUID publish(QuizRevision revision, SectionExecutionPolicy.CompletionMode completion) {
-        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of());
+        return publish(revision, completion, List.of());
+    }
+
+    private UUID publish(QuizRevision revision, SectionExecutionPolicy.CompletionMode completion,
+                         List<SourceOverrides> overrides) {
+        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, overrides);
         var settings = new SectionExecutionPolicyService.Settings(SectionExecutionPolicy.VERSION,
                 new SectionPolicyResolution.GlobalPolicy(base, false, null, null, CLOSE_SECTION), completion, List.of());
         var publisher = new SectionExecutionPolicyServiceImpl(proxy(new JdbcQuizPublicationRepository(named)), revisions,

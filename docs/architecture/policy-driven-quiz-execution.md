@@ -3875,8 +3875,10 @@ pass without section constraints. #554 consumes the validator before writing a s
 The internal `StructuredFormMaterializer` takes an authorized server selection for a
 format-2 or format-3 revision and the exact section policy ID. It restores the published policy
 with the same format and hash checks as #696 and lets the #546 validator check revision binding,
-candidate membership, quotas, exclusions and atomic case membership. The fixed form must follow
-the selected occurrences in authored section order. Case-member order is captured separately
+candidate membership, quotas, exclusions and atomic case membership. For a published
+`MANUAL_SET` policy the selected IDs must also match the exact authored set before any form
+write. The fixed form must follow the selected occurrences in authored section order.
+Case-member order is captured separately
 because it can differ from section-member order. Empty portions of the source tree do not add
 form nodes. The captured policy still identifies the complete source revision.
 
@@ -3886,7 +3888,8 @@ cases, and membership rows. The structure root records the outcome for exact rep
 revalidates the owner and selection and returns the same form for the same captured evidence.
 A different policy or layout under that identity conflicts. Callers joining an outer
 READ_COMMITTED transaction declare their full #598 scope first and retain ownership of commit and
-rollback. The operation counts materialization or replay only after commit.
+rollback. The operation counts materialization or replay only after commit. Persistence
+unavailability from the nested form writer retains the dedicated outcome counter.
 
 The stored hierarchy contains references and order only. It omits source titles, instructions,
 case stimulus, candidate-bank entries and protected answers. The internal content projection

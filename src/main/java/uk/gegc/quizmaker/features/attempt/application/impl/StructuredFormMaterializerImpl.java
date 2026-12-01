@@ -12,9 +12,12 @@ import uk.gegc.quizmaker.features.attempt.application.FormOptionOrderService;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantFormProjector;
 import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.AuthoredQuestionOrder;
+import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection;
@@ -74,17 +77,11 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
                 }
             });
         } catch (DataAccessException | TransactionException failure) {
-            record("persistence_unavailable");
-            throw persistenceFailure(failure);
-        } catch (FormMaterializationException failure) {
-            record(switch (failure.reason()) {
-                case INVALID_MATERIAL -> "redaction_failure";
-                case PERSISTENCE_UNAVAILABLE -> "persistence_unavailable";
-                default -> "rejected";
-            });
-            throw failure;
+            var safeFailure = persistenceFailure(failure);
+            record(failureOutcome(safeFailure));
+            throw safeFailure;
         } catch (RuntimeException failure) {
-            record(failure instanceof DatabaseConflictException conflict ? conflict.outcome() : "rejected");
+            record(failureOutcome(failure));
             throw failure;
         }
     }
@@ -113,6 +110,9 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
                 command.constraints()));
         require(validation.valid(), INPUT_MISMATCH);
         var selected = new HashSet<>(command.selection().itemIds());
+        var selectionPolicy = base.questionSelection();
+        require(selectionPolicy.mode() != SelectionMode.MANUAL_SET
+                || selected.equals(Set.copyOf(selectionPolicy.manualItemIds())), INPUT_MISMATCH);
         require(selected.size() == command.form().items().size()
                 && command.form().items().stream().allMatch(item -> selected.contains(item.sourceItemId())), INPUT_MISMATCH);
         var layout = StructuredFormLayout.capture(command.form(), revision, command.policyId());
@@ -155,6 +155,26 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
     private static RuntimeException persistenceFailure(RuntimeException failure) {
         var conflict = DatabaseConflictException.from(failure);
         return conflict.isPresent() ? conflict.get() : new FormMaterializationException(PERSISTENCE_UNAVAILABLE);
+    }
+
+    private static String failureOutcome(RuntimeException failure) {
+        if (failure instanceof DatabaseConflictException conflict) return conflict.outcome();
+        if (failure instanceof FormMaterializationException material) {
+            return switch (material.reason()) {
+                case INVALID_MATERIAL -> "redaction_failure";
+                case PERSISTENCE_UNAVAILABLE -> "persistence_unavailable";
+                default -> "rejected";
+            };
+        }
+        if ((failure instanceof OptionOrderException order
+                && order.reason() == OptionOrderException.Reason.PERSISTENCE_UNAVAILABLE)
+                || (failure instanceof FixedFormException form
+                && form.reason() == FixedFormException.Reason.PERSISTENCE_UNAVAILABLE)
+                || (failure instanceof ContractResolutionException contract
+                && contract.reason() == ContractResolutionException.Reason.PERSISTENCE_UNAVAILABLE)) {
+            return "persistence_unavailable";
+        }
+        return "rejected";
     }
 
     private void record(String outcome) {
