@@ -61,6 +61,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.CLOSE_SECTION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.ClockActivation.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.CompletionMode.*;
@@ -237,6 +238,35 @@ class SectionExecutionPolicyMySqlIntegrationTest {
                 .isEqualTo(GROUPING_ONLY);
     }
 
+    @Test
+    void editingUntilSectionSubmissionSurvivesPublicationReadAndExactReplay() {
+        var settings = editableSubmission(resolver, structured);
+        var command = command(structured, settings);
+        var preview = service.preview(command.quizId(), command.revisionId(), settings);
+        assertThat(preview.completionMode()).isEqualTo(SUBMIT_SECTION);
+        assertThat(preview.resolution().global().base().answerChange().mode()).isEqualTo(EDIT_UNTIL_SECTION_SUBMISSION);
+        assertThat(count(POLICIES, structured.id())).isZero();
+        var published = service.publish(command);
+        assertThat(published.policy()).isEqualTo(preview);
+
+        var restarted = newService(new JdbcSectionExecutionPolicyRepository(named), transactions);
+        var read = restarted.read(command.quizId(), command.revisionId(), published.id());
+        assertThat(read).isEqualTo(published);
+        assertThat(read.policy().visibleSection(structured.sections().get(0).id())
+                .requireAllAnswersForVoluntarySubmission()).isFalse();
+        assertThat(read.policy().visibleSection(structured.sections().get(1).id())
+                .requireAllAnswersForVoluntarySubmission()).isTrue();
+        var replay = restarted.publish(command);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.id()).isEqualTo(published.id());
+        assertThat(replay.policy()).isEqualTo(read.policy());
+
+        var different = settings(resolver, structured, null, null, CLOSE_SECTION);
+        rejected(() -> restarted.publish(new Command(command.quizId(), command.revisionId(), command.commandId(), different)),
+                COMMAND_CONFLICT);
+        assertThat(count(POLICIES, structured.id())).isEqualTo(1);
+        assertThat(count(RECEIPTS, structured.id())).isEqualTo(1);
+    }
     @Test
     void migrationLeavesExistingFlatRevisionOnTheImplicitPathWithoutInventingEvidence() {
         login(existingFlat.ownerId());

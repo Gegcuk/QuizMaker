@@ -3819,10 +3819,16 @@ for the same revision. There is no implicit current policy pointer.
 
 The v2 storage envelope records the voluntary completion boundary. `GROUPING_ONLY` is compatible
 with editing until final attempt submission and has no section submission requirement.
-`SUBMIT_SECTION` applies the section completeness rules and rejects an attempt-finalization
-editing promise during publication and restore. The authoritative timeout rules are independent
-of this voluntary boundary. Preliminary v1 evidence has no explicit boundary. It is retained
-as written and rejected as unsupported when read. No boundary is inferred for those records.
+`SUBMIT_SECTION` applies the section completeness rules. Its author can explicitly select
+`EDIT_UNTIL_SECTION_SUBMISSION` for structured content, with the existing draft and navigation
+requirements for editable responses. Publication and restore reject this answer mode with
+`GROUPING_ONLY` and reject an attempt-finalization editing promise with `SUBMIT_SECTION`.
+Protected feedback retains the existing editable-response release timing. The new answer mode
+is a stored policy value, with command execution owned by #659. It uses the same v2 representation
+as other answer modes, so previously stored v2 policies and receipts keep their exact bytes and
+identities. The authoritative timeout rules are independent of the voluntary boundary.
+Preliminary v1 evidence has no explicit boundary. It is retained as written and rejected as
+unsupported when read. No boundary is inferred for those records.
 
 The versioned envelope covers the complete resolved policy metadata, including navigation,
 disclosure, the voluntary completion boundary, global timing and ordered effective section

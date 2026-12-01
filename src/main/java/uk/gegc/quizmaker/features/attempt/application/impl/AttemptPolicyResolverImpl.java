@@ -123,7 +123,7 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
         var answerOrder = base.answerOrdering();
         var hints = base.hints();
         var submission = base.submission();
-        Boolean editableRequireAll = null;
+        EditableResponsesChoice editableResponses = null;
         var navigation = base.navigation();
         var delivery = base.delivery();
         var selection = base.questionSelection();
@@ -187,7 +187,7 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
                 } else if (choice instanceof EditableResponsesChoice editable) {
                     check(sourceType == OverrideSource.AUTHOR
                             && source.allowed().editableCompleteness().contains(editable.requireAllAnswers()), FORBIDDEN_OVERRIDE);
-                    editableRequireAll = editable.requireAllAnswers();
+                    editableResponses = editable;
                     provenance.put("answerChange.mode", origin);
                     provenance.put("submission.requireAllAnswers", origin);
                 } else if (choice instanceof DraftsChoice draft) {
@@ -201,9 +201,9 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
         }
         var answerChange = base.answerChange();
         var disclosure = base.disclosure();
-        if (editableRequireAll != null) {
-            answerChange = new AnswerChangePolicy(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
-            submission = new SubmissionPolicy(submission.draftsEnabled(), false, editableRequireAll,
+        if (editableResponses != null) {
+            answerChange = new AnswerChangePolicy(editableResponses.mode());
+            submission = new SubmissionPolicy(submission.draftsEnabled(), false, editableResponses.requireAllAnswers(),
                     submission.completionConfirmationRequired(), submission.mode(), submission.retries(),
                     submission.finalSubmitPayload(), submission.unanswered());
             disclosure = new DisclosurePolicy(disclosure.rules().stream().map(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE

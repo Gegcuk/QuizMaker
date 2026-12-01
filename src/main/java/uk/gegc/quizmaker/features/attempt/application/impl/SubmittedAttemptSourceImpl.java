@@ -56,6 +56,7 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         boolean supportedAnswers = switch (p.answerChange().mode()) {
             case LOCK_ON_ACCEPTANCE -> true;
             case EDIT_UNTIL_FINALIZATION -> p.content().formMode() == FormMode.PRECOMPUTED;
+            case EDIT_UNTIL_SECTION_SUBMISSION -> false;
         };
         check(p.grading().mode()==GradingMode.BINARY && p.grading().units()==ScoreUnits.EXACT_POINTS_WITH_INTEGER_BASIS_POINTS
                 && supportedAnswers, UNSUPPORTED);

@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
+import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.Source.SECTION_OVERRIDE;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.require;
@@ -34,7 +35,7 @@ public record SectionExecutionPolicy(SectionPolicyResolution resolution, Complet
         if (completionMode == CompletionMode.SUBMIT_SECTION) {
             require(explicit && base.answerChange().mode() != EDIT_UNTIL_FINALIZATION, INVALID_POLICY);
         } else {
-            require(resolution.sections().stream()
+            require(base.answerChange().mode() != EDIT_UNTIL_SECTION_SUBMISSION && resolution.sections().stream()
                     .noneMatch(section -> section.provenance().requireAllAnswers() == SECTION_OVERRIDE), INVALID_POLICY);
         }
     }

@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.domain.model.resolution;
 
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerOrder;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.ContentPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.HintMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationPolicy;
@@ -87,7 +88,16 @@ public record PolicyResolutionRequest(
         @Override public Setting setting() { return Setting.TIMING; }
     }
 
-    public record EditableResponsesChoice(boolean requireAllAnswers) implements Choice {
+    public record EditableResponsesChoice(boolean requireAllAnswers, AnswerChangeMode mode) implements Choice {
+        public EditableResponsesChoice(boolean requireAllAnswers) {
+            this(requireAllAnswers, AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
+        }
+
+        public EditableResponsesChoice {
+            require(mode == AnswerChangeMode.EDIT_UNTIL_FINALIZATION
+                    || mode == AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION, INVALID_INPUT);
+        }
+
         @Override public Setting setting() { return Setting.EDITABLE_RESPONSES; }
     }
 

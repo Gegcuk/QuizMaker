@@ -8,9 +8,11 @@ import uk.gegc.quizmaker.features.attempt.application.AttemptPolicyResolver;
 import uk.gegc.quizmaker.features.attempt.application.SectionExecutionPolicyService.Settings;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPolicyResolverImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPresetServiceImpl;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.*;
@@ -35,6 +37,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.ClockActivation.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.CompletionMode.*;
@@ -131,6 +134,41 @@ class SectionExecutionPolicyTest {
     }
 
     @Test
+    void sectionEditablePolicyRetainsItsBoundaryAndProtectedDisclosureOnRestore() {
+        var editable = editableSubmission(resolver, revision);
+        var saved = roundTrip(editable);
+        var base = saved.resolution().global().base();
+        assertThat(base.answerChange().mode()).isEqualTo(EDIT_UNTIL_SECTION_SUBMISSION);
+        assertThat(base.submission().draftsEnabled()).isTrue();
+        assertThat(base.disclosure().rules()).noneMatch(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE);
+        assertThat(base.disclosure().releaseOf(DisclosureCategory.CORRECT_ANSWER)).isEqualTo(ReleaseMoment.AFTER_COMPLETION);
+        assertThat(saved.completionMode()).isEqualTo(SUBMIT_SECTION);
+        assertThat(saved.visibleSection(revision.sections().get(0).id()).requireAllAnswersForVoluntarySubmission()).isFalse();
+        assertThat(saved.visibleSection(revision.sections().get(1).id()).requireAllAnswersForVoluntarySubmission()).isTrue();
+
+        rejected(() -> resolve(new Settings(VERSION, editable.global(), GROUPING_ONLY, List.of())), INVALID_POLICY);
+        String corrupt = format.encode(saved).canonical().replace("\"SUBMIT_SECTION\"", "\"GROUPING_ONLY\"");
+        rejected(() -> format.decode(VERSION, corrupt, digest(corrupt)), CORRUPT_POLICY);
+    }
+
+    @Test
+    void sectionEditingRequiresStructuredContentAndAnExplicitAuthorChoice() {
+        var flat = revision(UUID.randomUUID(), UUID.randomUUID(), 0, false);
+        var flatContent = new ContentPolicy(flat.id(), 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
+        var author = editableChoices(OverrideSource.AUTHOR, EDIT_UNTIL_SECTION_SUBMISSION);
+        var request = new PolicyResolutionRequest(1, 1, "SHA-256", BuiltInPracticePreset.REFERENCE,
+                flatContent, List.of(author));
+        assertThatThrownBy(() -> resolver.resolve(request)).isInstanceOfSatisfying(PolicyValidationException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(PolicyValidationException.Reason.UNSUPPORTED_CAPABILITY));
+
+        var participant = new SourceOverrides(OverrideSource.PARTICIPANT, 1, author.allowed(),
+                List.of(new EditableResponsesChoice(true, EDIT_UNTIL_SECTION_SUBMISSION)));
+        assertThatThrownBy(() -> resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE,
+                List.of(author, participant))).isInstanceOfSatisfying(PolicyResolutionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(PolicyResolutionException.Reason.FORBIDDEN_OVERRIDE));
+    }
+
+    @Test
     void digestBindsNavigationAndRejectsMalformedAndUnknownEvidence() {
         var ordinary = settings(resolver, revision, TEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION);
         var first = roundTrip(ordinary);
@@ -195,12 +233,22 @@ class SectionExecutionPolicyTest {
     }
 
     static Settings editableGrouping(AttemptPolicyResolver resolver, QuizRevision revision) {
-        var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(),
-                Set.of(), Set.of(), Set.of(true));
-        var authored = new SourceOverrides(OverrideSource.AUTHOR, 1, allowed,
-                List.of(new DraftsChoice(true), new EditableResponsesChoice(true)));
+        var authored = editableChoices(OverrideSource.AUTHOR, AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
         var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(authored));
         return new Settings(VERSION, new GlobalPolicy(base, false, null, null, CLOSE_SECTION), GROUPING_ONLY, List.of());
+    }
+
+    static Settings editableSubmission(AttemptPolicyResolver resolver, QuizRevision revision) {
+        var authored = editableChoices(OverrideSource.AUTHOR, EDIT_UNTIL_SECTION_SUBMISSION);
+        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(authored));
+        var grammar = new SectionOverride(revision.sections().get(0).id(), null, null, false);
+        return new Settings(VERSION, new GlobalPolicy(base, false, null, null, CLOSE_SECTION), SUBMIT_SECTION, List.of(grammar));
+    }
+
+    private static SourceOverrides editableChoices(OverrideSource source, AnswerChangeMode mode) {
+        var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(),
+                Set.of(), Set.of(), Set.of(true));
+        return new SourceOverrides(source, 1, allowed, List.of(new DraftsChoice(true), new EditableResponsesChoice(true, mode)));
     }
 
     static Settings settings(AttemptPolicyResolver resolver, QuizRevision revision, Duration duration,
