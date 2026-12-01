@@ -19,6 +19,9 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import uk.gegc.quizmaker.features.attempt.api.SectionProgressController;
+import uk.gegc.quizmaker.features.attempt.api.SectionProgressErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.SectionExecutionPolicyService;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
 import uk.gegc.quizmaker.features.attempt.application.SectionClockAuthority;
@@ -93,6 +96,8 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException.Reason.INPUT_MISMATCH;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException.Reason.PERSISTENCE_UNAVAILABLE;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.CLOSE_SECTION;
@@ -350,6 +355,105 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     @Test
+    void onlyAnUncommittedExpiryDependsOnTheReceivingNodesClock() {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var deadline = NOW.plusSeconds(600);
+        var event = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, UUID.randomUUID(), deadline);
+        var slower = progression(Clock.fixed(deadline.minusMillis(50), ZoneOffset.UTC), Optional.empty());
+        assertSectionFailure(SectionCommandException.Reason.INACTIVE, () -> slower.applyExpiry(event));
+        assertThat(sectionRows(fixture)).isZero();
+
+        var onTime = progression(Clock.fixed(deadline, ZoneOffset.UTC), Optional.empty());
+        var first = onTime.applyExpiry(event);
+        var replay = slower.applyExpiry(event);
+        assertThat(first.replayed()).isFalse();
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.commandId()).isEqualTo(first.commandId());
+        assertThat(replay.sectionVersion()).isEqualTo(first.sectionVersion());
+        assertThat(replay.clockHandoff()).isEqualTo(first.clockHandoff());
+        var changed = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, event.eventId(), deadline.plusSeconds(1));
+        assertSectionFailure(SectionCommandException.Reason.CONFLICT, () -> slower.applyExpiry(changed));
+        assertThat(sectionRows(fixture)).isEqualTo(1);
+    }
+
+    @Test
+    void temporarySnapshotReadFailureReturns503AndRetrySucceeds() throws Exception {
+        var fixture = sectionAttempt(2, false, null, null);
+        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC), Optional.empty());
+        var mvc = MockMvcBuilders.standaloneSetup(new SectionProgressController(service))
+                .setControllerAdvice(new SectionProgressErrorHandler()).build();
+        var request = post("/api/v2/attempts/{attemptId}/sections/{sectionId}/submit", fixture.attempt(), fixture.section(0))
+                .contentType("application/json").header("Idempotency-Key", "snapshot-failure-" + fixture.attempt())
+                .content("{\"expectedSectionVersion\":0,\"completionConfirmed\":true}");
+        authenticateOwner();
+        var reachedSnapshot = new AtomicInteger();
+        source.beforeSql = (statement, connection) -> {
+            if (statement.contains("SELECT s.* FROM attempt_policy_snapshot s")) {
+                reachedSnapshot.incrementAndGet();
+                throw new SQLException("Synthetic connection loss during read", "08006");
+            }
+        };
+        try {
+            var body = mvc.perform(request).andExpect(status().isServiceUnavailable())
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(jsonPath("$.code").value("SECTION_UNAVAILABLE"))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(body).doesNotContain("08006", "Synthetic connection loss", "attempt_policy_snapshot");
+        } finally {
+            source.beforeSql = null;
+        }
+        assertThat(reachedSnapshot.get()).isOne();
+        assertThat(sectionRows(fixture)).isZero();
+        assertThat(sectionReceipts(fixture)).isZero();
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false));
+        assertThat(sectionRows(fixture)).isOne();
+        assertThat(sectionReceipts(fixture)).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void corruptSavedResponseBlocksClosureAndLeavesAllAnswersUnaccepted(boolean expiry) {
+        var fixture = sectionAttempt(2, false, expiry ? Duration.ofMinutes(10) : null, null, true);
+        var started = Clock.fixed(NOW, ZoneOffset.UTC);
+        var editor = progression(started, Optional.of((attempt, section, continuing, receivedAt) -> true));
+        authenticateOwner();
+        var items = saveSectionResponses(fixture, editor, started, false);
+        var item = items.get(1);
+        assertThat(sql.update("""
+                UPDATE attempt_answer_draft SET normalized_response='{}'
+                WHERE attempt_id=UUID_TO_BIN(?) AND form_item_id=UUID_TO_BIN(?) AND response_intent='EDITABLE'
+                """, fixture.attempt().toString(), item.formItemId().toString())).isOne();
+        var deadline = NOW.plusSeconds(600);
+        var system = progression(Clock.fixed(deadline, ZoneOffset.UTC), Optional.empty());
+        var due = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, UUID.randomUUID(), deadline);
+        var submission = fixture.submit(0, 0, true, "corrupt-response");
+        java.util.function.Supplier<SectionProgressService.Result> close = expiry
+                ? () -> system.applyExpiry(due) : () -> editor.submit(submission);
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, close::get);
+        var accepted = rc().execute(status -> new JdbcAcceptedResponseRepository(named).references(fixture.attempt()));
+        assertThat(accepted).isEmpty();
+        assertThat(sectionRows(fixture)).isZero();
+        assertThat(sectionReceipts(fixture)).isZero();
+        assertThat(editor.read(fixture.attempt()).activeSectionId()).isEqualTo(fixture.section(0));
+        var question = fixture.revision().items().stream().filter(source -> source.id().equals(item.sourceItemId()))
+                .findFirst().orElseThrow().question();
+        var ref = new AnswerDraft.Reference(fixture.attempt(), fixture.layout().formId(), item.formItemId(),
+                question.id(), BaselineQuestionContracts.binding(question).response());
+        var store = new AnswerDraftStoreImpl(new JdbcAnswerDraftRepository(named), lifecycle(started), questionRegistry(), manager, started, metrics);
+        rc().executeWithoutResult(status -> store.saveExplicit(OWNER, ref, 1, firstOption(question), AnswerDraft.Intent.EDITABLE));
+
+        source.selects.clear();
+        var result = close.get();
+        assertThat(result.replayed()).isFalse();
+        assertThat(result.phase()).isEqualTo(Phase.WAITING);
+        assertThat(source.selects.stream().filter(query -> query.contains("JOIN question_revision_contract_bindings b ON b.question_revision_id=q.id")))
+                .hasSize(1);
+        assertThat(source.selects.stream().filter(query -> query.contains("SELECT DISTINCT d.question_revision_id"))).hasSize(1);
+        var finalized = rc().execute(status -> new JdbcAcceptedResponseRepository(named).references(fixture.attempt()));
+        assertThat(finalized).hasSize(2);
+    }
+
+    @Test
     void readsMultipleSectionsWithFixedSqlRoundTrips() {
         var small = sectionAttempt(2, false, null, null);
         var large = sectionAttempt(5, false, null, null);
@@ -376,27 +480,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         authenticateOwner();
         assertSectionFailure(SectionCommandException.Reason.INACTIVE, () -> noClock.submit(fixture.submit(0, 0, true, "clock")));
 
-        var registry = new QuestionContractRegistryImpl(List.of(new FamilyResponseContractV1(QuestionType.MCQ_SINGLE)),
-                List.of(new FamilyScoringContractV1(QuestionType.MCQ_SINGLE)), metrics);
-        var store = new AnswerDraftStoreImpl(new JdbcAnswerDraftRepository(named), lifecycle(clock), registry, manager, clock, metrics);
-        var inSection = fixture.layout().members().stream().filter(item -> item.sectionId().equals(fixture.section(0))).toList();
-        rc().executeWithoutResult(status -> {
-            var state = lifecycle(clock).lock(fixture.attempt());
-            var response = (AttemptLifecycle.Advance) AttemptLifecycle.evaluate(state.state(),
-                    AttemptLifecycle.Event.RESPONSE_RECORDED, AttemptLifecycle.Context.fresh());
-            lifecycle(clock).save(fixture.attempt(), state.rowVersion(), response.state());
-            for (int index = 0; index < inSection.size(); index++) {
-                var item = inSection.get(index);
-                service.requireWritableItem(fixture.attempt(), item.formItemId());
-                var question = fixture.revision().items().stream().filter(source -> source.id().equals(item.sourceItemId()))
-                        .findFirst().orElseThrow().question();
-                var ref = new AnswerDraft.Reference(fixture.attempt(), fixture.layout().formId(), item.formItemId(),
-                        question.id(), BaselineQuestionContracts.binding(question).response());
-                var payload = new ObjectMapper().createObjectNode().put("selectedOptionId", question.options().get(0).sourceKey()).toString();
-                store.saveExplicit(OWNER, ref, 0, payload,
-                        index == 0 ? AnswerDraft.Intent.EDITABLE : AnswerDraft.Intent.PENDING_CONFIRMATION);
-            }
-        });
+        var inSection = saveSectionResponses(fixture, service, clock, true);
         var submission = fixture.submit(0, 0, true, "clock");
         rc().executeWithoutResult(transaction -> {
             service.submit(submission);
@@ -418,6 +502,34 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(persisted).extracting(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.Reference::formItemId)
                 .containsExactly(inSection.get(0).formItemId());
         assertThat(noClock.submit(submission).clockHandoff()).isEqualTo(outcome.clockHandoff());
+    }
+
+    private List<StructuredFormLayout.Membership> saveSectionResponses(SectionFixture fixture, SectionProgressService service,
+                                                                      Clock clock, boolean pendingSecond) {
+        var lifecycle = lifecycle(clock);
+        var store = new AnswerDraftStoreImpl(new JdbcAnswerDraftRepository(named), lifecycle, questionRegistry(), manager, clock, metrics);
+        var items = fixture.layout().members().stream().filter(item -> item.sectionId().equals(fixture.section(0))).toList();
+        rc().executeWithoutResult(status -> {
+            var state = lifecycle.lock(fixture.attempt());
+            var response = (AttemptLifecycle.Advance) AttemptLifecycle.evaluate(state.state(),
+                    AttemptLifecycle.Event.RESPONSE_RECORDED, AttemptLifecycle.Context.fresh());
+            lifecycle.save(fixture.attempt(), state.rowVersion(), response.state());
+            for (int index = 0; index < items.size(); index++) {
+                var item = items.get(index);
+                service.requireWritableItem(fixture.attempt(), item.formItemId());
+                var question = fixture.revision().items().stream().filter(source -> source.id().equals(item.sourceItemId()))
+                        .findFirst().orElseThrow().question();
+                var ref = new AnswerDraft.Reference(fixture.attempt(), fixture.layout().formId(), item.formItemId(),
+                        question.id(), BaselineQuestionContracts.binding(question).response());
+                store.saveExplicit(OWNER, ref, 0, firstOption(question),
+                        index == 1 && pendingSecond ? AnswerDraft.Intent.PENDING_CONFIRMATION : AnswerDraft.Intent.EDITABLE);
+            }
+        });
+        return items;
+    }
+
+    private static String firstOption(uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision question) {
+        return new ObjectMapper().createObjectNode().put("selectedOptionId", question.options().get(0).sourceKey()).toString();
     }
 
     private SectionFixture sectionAttempt(int count, boolean requireAll, Duration duration, Duration maxBreak) {
@@ -494,7 +606,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var drafts = new JdbcAnswerDraftRepository(named);
         return new SectionProgressServiceImpl(identity, access, accessRepo, new JdbcAttemptExpiryRepository(named), lifecycle(clock),
                 proxy(new JdbcStructuredFormRepository(named)), proxy(new JdbcSectionExecutionPolicyRepository(named)), snapshots(),
-                proxy(new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics)), clocks, answers, drafts,
+                proxy(new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics)), clocks, answers, drafts, questionRegistry(),
                 proxy(new AcceptedSubmissionResponseFinalizer(answers, drafts, clock)), proxy(new JdbcSectionProgressRepository(named)),
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics), manager, clock, metrics);
     }
@@ -524,6 +636,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private static int sectionRows(SectionFixture fixture) {
         return sql.queryForObject("SELECT COUNT(*) FROM attempt_section_step WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, fixture.attempt().toString());
+    }
+
+    private static int sectionReceipts(SectionFixture fixture) {
+        return sql.queryForObject("SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id=UUID_TO_BIN(?)",
                 Integer.class, fixture.attempt().toString());
     }
 
@@ -962,9 +1079,12 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private QuestionRevisionContractService questionContracts() {
-        var registry = new QuestionContractRegistryImpl(List.of(new FamilyResponseContractV1(QuestionType.MCQ_SINGLE)),
+        return new QuestionRevisionContractServiceImpl(proxy(new JdbcQuestionContractBindingRepository(named)), questionRegistry(), manager);
+    }
+
+    private QuestionContractRegistryImpl questionRegistry() {
+        return new QuestionContractRegistryImpl(List.of(new FamilyResponseContractV1(QuestionType.MCQ_SINGLE)),
                 List.of(new FamilyScoringContractV1(QuestionType.MCQ_SINGLE)), metrics);
-        return new QuestionRevisionContractServiceImpl(proxy(new JdbcQuestionContractBindingRepository(named)), registry, manager);
     }
 
     private FormOptionOrderServiceImpl orderService(QuestionRevisionContractService contractService) {

@@ -14,6 +14,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AnswerDraftRepository;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException.Reason.CORRUPT;
@@ -44,16 +46,19 @@ final class EditableResponseEvidence {
                     || !ref.responseContract().equals(contract.response().version())
                     || draft.status() != AnswerDraft.Status.PRESENT || draft.intent() == AnswerDraft.Intent.DRAFT)
                 throw new AnswerDraftException(CORRUPT);
-            ObjectNode participantValue;
-            try {
-                participantValue = draft.normalizedResponse() == null ? null
-                        : StableResponseNormalizer.restore(question, contract, JSON.readTree(draft.normalizedResponse()));
-            } catch (java.io.IOException | RuntimeException invalid) {
-                throw new AnswerDraftException(CORRUPT);
-            }
+            var participantValue = restore(draft, question, contract);
             if (result.put(ref.formItemId(), new Item(draft, question.type(), participantValue)) != null)
                 throw new AnswerDraftException(CORRUPT);
         }
         return result;
+    }
+
+    static ObjectNode restore(AnswerDraft draft, QuestionRevision question, ResolvedQuestionContracts contract) {
+        try {
+            return draft.normalizedResponse() == null ? null
+                    : StableResponseNormalizer.restore(question, contract, JSON.readTree(draft.normalizedResponse()));
+        } catch (java.io.IOException | RuntimeException invalid) {
+            throw new AnswerDraftException(CORRUPT);
+        }
     }
 }

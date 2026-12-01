@@ -13,6 +13,7 @@ import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.Opera
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft;
+import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.CompletionFacts;
@@ -33,6 +34,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTimingExcep
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.policy.SectionExecutionPolicyFormat;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
+import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -57,6 +59,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     private final Optional<SectionClockAuthority> clocks;
     private final AcceptedResponseRepository answers;
     private final AnswerDraftRepository drafts;
+    private final QuestionContractRegistry contracts;
     private final SubmissionResponseFinalizer finalizer;
     private final SectionProgressRepository progress;
     private final CommandReceiptService receipts;
@@ -70,7 +73,8 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             AttemptAccessRepository bindings, AttemptExpiryRepository expiry, AttemptLifecycleService lifecycle,
             StructuredFormRepository forms, SectionExecutionPolicyRepository policies, PolicySnapshotService snapshots,
             AttemptTimingService timing, Optional<SectionClockAuthority> clocks, AcceptedResponseRepository answers,
-            AnswerDraftRepository drafts, SubmissionResponseFinalizer finalizer, SectionProgressRepository progress,
+            AnswerDraftRepository drafts, QuestionContractRegistry contracts, SubmissionResponseFinalizer finalizer,
+            SectionProgressRepository progress,
             CommandReceiptService receipts, PlatformTransactionManager manager, Clock clock, MeterRegistry metrics) {
         this.identity = identity;
         this.access = access;
@@ -84,6 +88,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         this.clocks = clocks;
         this.answers = answers;
         this.drafts = drafts;
+        this.contracts = contracts;
         this.finalizer = finalizer;
         this.progress = progress;
         this.receipts = receipts;
@@ -187,7 +192,6 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         require(event != null && event.attemptId() != null && event.sectionId() != null && event.eventId() != null
                 && event.expectedVersion() >= 0 && AttemptTiming.isRepresentableTime(event.deadline()), INVALID_INPUT);
         var observedAt = now();
-        require(!event.deadline().isAfter(observedAt), INACTIVE);
         return inTransaction(write, () -> {
             var attempt = event.attemptId();
             var subject = expiry.lockSubject(attempt).orElseThrow(() -> new SectionCommandException(NOT_FOUND));
@@ -204,6 +208,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
                         && saved.sectionId().equals(event.sectionId()) && saved.effectiveAt().equals(event.deadline()), CONFLICT);
                 return result(evidence, saved, true);
             }
+            require(!event.deadline().isAfter(observedAt), INACTIVE);
             var previous = progress.latest(attempt);
             var state = current(evidence, previous);
             require(state.version() == event.expectedVersion(), STALE);
@@ -255,7 +260,9 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         var provisional = new HashMap<UUID, AnswerDraft>();
         for (var draft : drafts.explicitSectionResponses(attempt, form, section)) {
             var id = draft.reference().formItemId();
-            require(editable && !accepted.contains(id) && provisional.put(id, draft) == null, CORRUPT);
+            require(editable && draft.status() == AnswerDraft.Status.PRESENT
+                    && draft.reference().attemptId().equals(attempt) && draft.reference().formId().equals(form)
+                    && !accepted.contains(id) && provisional.put(id, draft) == null, CORRUPT);
         }
         require(accepted.isEmpty() && provisional.isEmpty() || evidence.access().lifecycle().state().answers()
                 == AttemptLifecycle.AnswerCollection.IN_PROGRESS, CORRUPT);
@@ -282,7 +289,19 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         var completion = new CompletionFacts(1, mode, evidence.policy().visibleSection(section)
                 .requireAllAnswersForVoluntarySubmission(), confirmed, items);
         var plan = completion.sectionPlan(expired);
+        if (!toFinalize.isEmpty()) validateEditableResponses(attempt, form, section, toFinalize);
         finalizer.finalizeResponses(new SubmissionResponseFinalizer.Prepared(completion, toFinalize), plan, effectiveAt);
+    }
+
+    private void validateEditableResponses(UUID attempt, UUID form, UUID section, Map<UUID, AnswerDraft> toFinalize) {
+        var scopes = drafts.editableSectionScopes(attempt, form, section);
+        require(scopes.keySet().equals(toFinalize.keySet()), CORRUPT);
+        toFinalize.forEach((id, draft) -> {
+            var scope = scopes.get(id);
+            require(scope.question().id().equals(draft.reference().questionRevisionId())
+                    && scope.binding().response().equals(draft.reference().responseContract()), CORRUPT);
+            EditableResponseEvidence.restore(draft, scope.question(), contracts.resolve(scope.binding()));
+        });
     }
 
     private Evidence evidence(Access granted) {
@@ -375,13 +394,15 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             case CONFIRMATION_REQUIRED -> CONFIRMATION_REQUIRED;
             default -> CORRUPT;
         });
+        if (failure instanceof AnswerDraftException invalid && invalid.reason() == AnswerDraftException.Reason.CORRUPT)
+            return new SectionCommandException(CORRUPT);
         if (failure instanceof SectionExecutionPolicyException policy) return new SectionCommandException(
                 policy.reason() == SectionExecutionPolicyException.Reason.UNSUPPORTED_VERSION ? UNSUPPORTED : CORRUPT);
         if (failure instanceof ReceiptException receipt && receipt.reason() == ReceiptException.Reason.CORRUPT_RECEIPT)
             return new SectionCommandException(CORRUPT);
         if (failure instanceof PolicySnapshotException snapshot) return new SectionCommandException(switch (snapshot.reason()) {
             case UNSUPPORTED_VERSION, UNSUPPORTED_HASH_ALGORITHM -> UNSUPPORTED;
-            case SNAPSHOT_UNAVAILABLE -> UNAVAILABLE;
+            case SNAPSHOT_UNAVAILABLE, PERSISTENCE_UNAVAILABLE -> UNAVAILABLE;
             default -> CORRUPT;
         });
         if (failure instanceof AttemptTimingException timing) return new SectionCommandException(
