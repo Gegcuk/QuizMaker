@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import uk.gegc.quizmaker.features.attempt.application.AttemptPolicyResolver;
 import uk.gegc.quizmaker.features.attempt.application.SectionExecutionPolicyService.Settings;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPolicyResolverImpl;
@@ -168,6 +170,23 @@ class SectionExecutionPolicyTest {
                 failure -> assertThat(failure.reason()).isEqualTo(PolicyResolutionException.Reason.FORBIDDEN_OVERRIDE));
     }
 
+    @ParameterizedTest
+    @EnumSource(value = AnswerChangeMode.class, names = {"EDIT_UNTIL_FINALIZATION", "EDIT_UNTIL_SECTION_SUBMISSION"})
+    void authorGrantAllowsOnlyTheExactEditingBoundaryEvenWithTheSameCompleteness(AnswerChangeMode allowedMode) {
+        var granted = editableChoices(OverrideSource.AUTHOR, allowedMode);
+        var authorized = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(granted));
+        assertThat(authorized.answerChange().mode()).isEqualTo(allowedMode);
+        assertThat(authorized.submission().requireAllAnswers()).isTrue();
+
+        var otherMode = allowedMode == EDIT_UNTIL_SECTION_SUBMISSION
+                ? AnswerChangeMode.EDIT_UNTIL_FINALIZATION : EDIT_UNTIL_SECTION_SUBMISSION;
+        var ungranted = new SourceOverrides(OverrideSource.AUTHOR, 1, granted.allowed(),
+                List.of(new DraftsChoice(true), new EditableResponsesChoice(true, otherMode)));
+        assertThatThrownBy(() -> resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE,
+                List.of(ungranted))).isInstanceOfSatisfying(PolicyResolutionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(PolicyResolutionException.Reason.FORBIDDEN_OVERRIDE));
+    }
+
     @Test
     void digestBindsNavigationAndRejectsMalformedAndUnknownEvidence() {
         var ordinary = settings(resolver, revision, TEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION);
@@ -246,9 +265,10 @@ class SectionExecutionPolicyTest {
     }
 
     private static SourceOverrides editableChoices(OverrideSource source, AnswerChangeMode mode) {
+        var choice = new EditableResponsesChoice(true, mode);
         var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(),
-                Set.of(), Set.of(), Set.of(true));
-        return new SourceOverrides(source, 1, allowed, List.of(new DraftsChoice(true), new EditableResponsesChoice(true, mode)));
+                Set.of(), Set.of(), Set.of(choice));
+        return new SourceOverrides(source, 1, allowed, List.of(new DraftsChoice(true), choice));
     }
 
     static Settings settings(AttemptPolicyResolver resolver, QuizRevision revision, Duration duration,

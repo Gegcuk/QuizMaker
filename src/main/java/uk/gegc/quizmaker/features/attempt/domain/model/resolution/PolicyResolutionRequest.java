@@ -101,8 +101,11 @@ public record PolicyResolutionRequest(
         @Override public Setting setting() { return Setting.EDITABLE_RESPONSES; }
     }
 
-    /** Exact allowed values, not an implicit permission to enable every supported value. */
-    public record AllowedChoices(Set<AnswerOrder> answerOrders, Set<HintMode> hintModes, Set<Boolean> drafts, Set<NavigationPolicy> navigation, Set<DeliveryMode> delivery, Set<SelectionPolicy> selection, Set<AttemptLimitPolicy> attemptLimits, Set<TimingPolicy> timing, Set<Boolean> editableCompleteness) {
+    /** Editing grants bind the finalization mode and completeness requirement as one value. */
+    public record AllowedChoices(Set<AnswerOrder> answerOrders, Set<HintMode> hintModes, Set<Boolean> drafts,
+                                 Set<NavigationPolicy> navigation, Set<DeliveryMode> delivery,
+                                 Set<SelectionPolicy> selection, Set<AttemptLimitPolicy> attemptLimits,
+                                 Set<TimingPolicy> timing, Set<EditableResponsesChoice> editableResponses) {
         public AllowedChoices(Set<AnswerOrder> answerOrders, Set<HintMode> hintModes, Set<Boolean> drafts,
                               Set<NavigationPolicy> navigation, Set<DeliveryMode> delivery, Set<SelectionPolicy> selection,
                               Set<AttemptLimitPolicy> attemptLimits, Set<TimingPolicy> timing) {
@@ -127,9 +130,13 @@ public record PolicyResolutionRequest(
             this(answerOrders, hintModes, Set.of(), Set.of());
         }
         public AllowedChoices {
-            require(answerOrders != null && hintModes != null && drafts != null && navigation != null && delivery != null && selection != null && attemptLimits != null && timing != null && editableCompleteness != null, INVALID_INPUT);
+            require(answerOrders != null && hintModes != null && drafts != null && navigation != null && delivery != null
+                    && selection != null && attemptLimits != null && timing != null && editableResponses != null, INVALID_INPUT);
             require(answerOrders.stream().allMatch(v -> v != null) && hintModes.stream().allMatch(v -> v != null)
-                    && drafts.stream().allMatch(v -> v != null) && navigation.stream().allMatch(v -> v != null) && delivery.stream().allMatch(v -> v != null) && selection.stream().allMatch(v -> v != null) && attemptLimits.stream().allMatch(v -> v != null) && timing.stream().allMatch(v -> v != null) && editableCompleteness.stream().allMatch(v -> v != null), INVALID_INPUT);
+                    && drafts.stream().allMatch(v -> v != null) && navigation.stream().allMatch(v -> v != null)
+                    && delivery.stream().allMatch(v -> v != null) && selection.stream().allMatch(v -> v != null)
+                    && attemptLimits.stream().allMatch(v -> v != null) && timing.stream().allMatch(v -> v != null)
+                    && editableResponses.stream().allMatch(v -> v != null), INVALID_INPUT);
             answerOrders = Set.copyOf(answerOrders);
             hintModes = Set.copyOf(hintModes);
             drafts = Set.copyOf(drafts);
@@ -138,7 +145,7 @@ public record PolicyResolutionRequest(
             selection = Set.copyOf(selection);
             attemptLimits = Set.copyOf(attemptLimits);
             timing = Set.copyOf(timing);
-            editableCompleteness = Set.copyOf(editableCompleteness);
+            editableResponses = Set.copyOf(editableResponses);
         }
     }
 

@@ -3821,8 +3821,10 @@ The v2 storage envelope records the voluntary completion boundary. `GROUPING_ONL
 with editing until final attempt submission and has no section submission requirement.
 `SUBMIT_SECTION` applies the section completeness rules. Its author can explicitly select
 `EDIT_UNTIL_SECTION_SUBMISSION` for structured content, with the existing draft and navigation
-requirements for editable responses. Publication and restore reject this answer mode with
-`GROUPING_ONLY` and reject an attempt-finalization editing promise with `SUBMIT_SECTION`.
+requirements for editable responses. The resolver requires the exact pair of answer editing
+mode and `requireAllAnswers` in the server-established author grant. Publication and restore
+reject this answer mode with `GROUPING_ONLY` and reject an attempt-finalization editing promise
+with `SUBMIT_SECTION`.
 Protected feedback retains the existing editable-response release timing. The new answer mode
 is a stored policy value, with command execution owned by #659. It uses the same v2 representation
 as other answer modes, so previously stored v2 policies and receipts keep their exact bytes and

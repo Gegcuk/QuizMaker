@@ -334,10 +334,11 @@ class SectionPolicyResolverTest {
         assertThatThrownBy(() -> resolver.resolveSectionBase(null, preset, List.of()))
                 .isInstanceOfSatisfying(PolicyResolutionException.class,
                         failure -> assertThat(failure.reason()).isEqualTo(INVALID_INPUT));
+        var editable = new EditableResponsesChoice(false);
         var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(),
-                Set.of(), Set.of(false));
+                Set.of(), Set.of(editable));
         var editableWithoutDrafts = new SourceOverrides(OverrideSource.AUTHOR, 1, allowed,
-                List.of(new EditableResponsesChoice(false)));
+                List.of(editable));
         assertThatThrownBy(() -> resolver.resolveSectionBase(revision, preset, List.of(editableWithoutDrafts)))
                 .isInstanceOfSatisfying(PolicyValidationException.class, failure ->
                         assertThat(failure.reason()).isEqualTo(PolicyValidationException.Reason.UNSUPPORTED_CAPABILITY));
@@ -483,13 +484,14 @@ class SectionPolicyResolverTest {
     }
 
     private ResolvedAttemptPolicy baseFor(QuizRevision target, TimingPolicy timing, boolean editable, boolean requireAll) {
+        var editing = new EditableResponsesChoice(requireAll);
         var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(), Set.of(),
-                Set.of(timing), Set.of(requireAll));
+                Set.of(timing), Set.of(editing));
         var choices = new ArrayList<Choice>();
         choices.add(new TimingChoice(timing));
         if (editable) {
             choices.add(new DraftsChoice(true));
-            choices.add(new EditableResponsesChoice(requireAll));
+            choices.add(editing);
         }
         var overrides = List.of(new SourceOverrides(OverrideSource.AUTHOR, 1, allowed, choices));
         var preset = BuiltInPracticePreset.REFERENCE;

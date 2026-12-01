@@ -186,7 +186,7 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
                     }
                 } else if (choice instanceof EditableResponsesChoice editable) {
                     check(sourceType == OverrideSource.AUTHOR
-                            && source.allowed().editableCompleteness().contains(editable.requireAllAnswers()), FORBIDDEN_OVERRIDE);
+                            && source.allowed().editableResponses().contains(editable), FORBIDDEN_OVERRIDE);
                     editableResponses = editable;
                     provenance.put("answerChange.mode", origin);
                     provenance.put("submission.requireAllAnswers", origin);

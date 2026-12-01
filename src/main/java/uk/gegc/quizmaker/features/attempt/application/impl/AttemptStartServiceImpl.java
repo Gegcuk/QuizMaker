@@ -314,7 +314,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         // lockAccess already proved current owner/full-editor authority. No participant grant is accepted.
         var authorChoices = new ArrayList<Choice>();
         if (command.draftsEnabled()) authorChoices.add(new DraftsChoice(true));
-        if (command.editable() != null) authorChoices.add(new EditableResponsesChoice(command.editable().requireAllAnswers()));
+        var editable = command.editable() == null ? null : new EditableResponsesChoice(command.editable().requireAllAnswers());
+        if (editable != null) authorChoices.add(editable);
         boolean configuredNavigation = !command.navigation().equals(new NavigationPolicy(NavigationMode.FREE));
         if (configuredNavigation) authorChoices.add(new NavigationChoice(command.navigation()));
         boolean configuredDelivery = command.delivery() != DeliveryMode.ALL_AT_ONCE;
@@ -332,7 +333,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         configuredSelection ? Set.of(SelectionPolicy.from(command.selection())) : Set.of(),
                         configuredLimit ? Set.of(command.attemptLimit()) : Set.of(),
                         configuredTiming ? Set.of(command.timing()) : Set.of(),
-                        command.editable() == null ? Set.of() : Set.of(command.editable().requireAllAnswers())), authorChoices));
+                        editable == null ? Set.of() : Set.of(editable)), authorChoices));
         var allowanceScope = new RetakeEligibility.Scope(
                 subject.userId(), RetakeEligibility.ContextKind.PUBLICATION,
                 revision.id(), command.publicationVersion());
