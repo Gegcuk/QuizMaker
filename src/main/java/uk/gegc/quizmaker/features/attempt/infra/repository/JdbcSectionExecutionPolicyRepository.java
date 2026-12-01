@@ -8,6 +8,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -33,7 +34,8 @@ public class JdbcSectionExecutionPolicyRepository implements SectionExecutionPol
 
     @Override
     public Optional<RevisionLayout> revision(UUID quizId, UUID revisionId, UUID revisionOwnerId) {
-        var params = revision(revisionId).addValue("quiz", quizId.toString()).addValue("owner", revisionOwnerId.toString());
+        var params = revision(revisionId).addValue("quiz", PrivateSqlText.of(quizId.toString()))
+                .addValue("owner", PrivateSqlText.of(revisionOwnerId.toString()));
         return safe(() -> jdbc.query("""
                 SELECT schema_version, section_count FROM quiz_revisions
                 WHERE id = UUID_TO_BIN(:revision) AND quiz_id = UUID_TO_BIN(:quiz) AND owner_id = UUID_TO_BIN(:owner)
@@ -62,12 +64,13 @@ public class JdbcSectionExecutionPolicyRepository implements SectionExecutionPol
 
     @Override
     public Optional<Stored> find(UUID revisionId, UUID policyId) {
-        return stored(" AND id = UUID_TO_BIN(:id)", revision(revisionId).addValue("id", policyId.toString()));
+        return stored(" AND id = UUID_TO_BIN(:id)",
+                revision(revisionId).addValue("id", PrivateSqlText.of(policyId.toString())));
     }
 
     @Override
     public Optional<Stored> findByHash(UUID revisionId, String hash) {
-        return stored(" AND policy_hash = :hash", revision(revisionId).addValue("hash", hash));
+        return stored(" AND policy_hash = :hash", revision(revisionId).addValue("hash", PrivateSqlText.of(hash)));
     }
 
     private Optional<Stored> stored(String condition, MapSqlParameterSource params) {
@@ -79,8 +82,9 @@ public class JdbcSectionExecutionPolicyRepository implements SectionExecutionPol
 
     @Override
     public void insert(UUID revisionId, Stored policy) {
-        var params = revision(revisionId).addValue("id", policy.id().toString()).addValue("version", policy.version())
-                .addValue("canonical", policy.canonical()).addValue("hash", policy.hash())
+        var params = revision(revisionId).addValue("id", PrivateSqlText.of(policy.id().toString()))
+                .addValue("version", policy.version()).addValue("canonical", PrivateSqlText.of(policy.canonical()))
+                .addValue("hash", PrivateSqlText.of(policy.hash()))
                 .addValue("publishedAt", LocalDateTime.ofInstant(policy.publishedAt(), ZoneOffset.UTC));
         safe(() -> jdbc.update("""
                 INSERT INTO section_execution_policies (revision_id, id, policy_version, canonical_policy, policy_hash, published_at)
@@ -90,8 +94,9 @@ public class JdbcSectionExecutionPolicyRepository implements SectionExecutionPol
 
     @Override
     public void record(UUID revisionId, UUID actorId, UUID commandId, Receipt receipt, Instant recordedAt) {
-        var params = receiptParams(revisionId, actorId, commandId).addValue("policy", receipt.policyId().toString())
-                .addValue("requestHash", receipt.requestHash())
+        var params = receiptParams(revisionId, actorId, commandId)
+                .addValue("policy", PrivateSqlText.of(receipt.policyId().toString()))
+                .addValue("requestHash", PrivateSqlText.of(receipt.requestHash()))
                 .addValue("recordedAt", LocalDateTime.ofInstant(recordedAt, ZoneOffset.UTC));
         safe(() -> jdbc.update("""
                 INSERT INTO section_execution_policy_receipts (revision_id, actor_id, command_id, policy_id, request_hash, recorded_at)
@@ -101,11 +106,12 @@ public class JdbcSectionExecutionPolicyRepository implements SectionExecutionPol
     }
 
     private static MapSqlParameterSource receiptParams(UUID revisionId, UUID actorId, UUID commandId) {
-        return revision(revisionId).addValue("actor", actorId.toString()).addValue("command", commandId.toString());
+        return revision(revisionId).addValue("actor", PrivateSqlText.of(actorId.toString()))
+                .addValue("command", PrivateSqlText.of(commandId.toString()));
     }
 
     private static MapSqlParameterSource revision(UUID revisionId) {
-        return new MapSqlParameterSource("revision", revisionId.toString());
+        return new MapSqlParameterSource("revision", PrivateSqlText.of(revisionId.toString()));
     }
 
     private static <T> T safe(Supplier<T> action) {

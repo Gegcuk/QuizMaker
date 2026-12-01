@@ -1,15 +1,22 @@
 package uk.gegc.quizmaker.features.attempt.section;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.AbstractDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -30,6 +37,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyR
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.LimitBreak;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.SectionOverride;
 import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository;
+import uk.gegc.quizmaker.features.attempt.infra.policy.SectionExecutionPolicyFormat;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcSectionExecutionPolicyRepository;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
@@ -38,6 +46,8 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPublicationRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizRevisionRepository;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -47,11 +57,14 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.CLOSE_SECTION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.ClockActivation.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.CompletionMode.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.VERSION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.section.SectionExecutionPolicyTest.*;
 
@@ -67,6 +80,9 @@ class SectionExecutionPolicyMySqlIntegrationTest {
     private static DataSourceTransactionManager transactions;
     private static QuizRevisionRepository revisions;
     private static QuizRevision existingFlat;
+    private static Command beforeDeleteGuard;
+    private static UUID beforeDeleteGuardPolicy;
+    private static UUID preliminaryPolicy;
     private static long role;
     private static boolean created;
 
@@ -102,7 +118,31 @@ class SectionExecutionPolicyMySqlIntegrationTest {
         existingFlat = revision(quiz(owner), owner, 0, false);
         revisions.insert(existingFlat);
         flyway.target("145").load().migrate();
-        flyway.target("145").load().migrate();
+        var structured = revision(quiz(owner), owner, 2, true);
+        revisions.insert(structured);
+        var resolver = resolver();
+        beforeDeleteGuard = command(structured, settings(resolver, structured, TEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION));
+        var meters = new SimpleMeterRegistry();
+        try {
+            login(owner);
+            var seeder = buildService(new JdbcSectionExecutionPolicyRepository(named), transactions, resolver, meters);
+            beforeDeleteGuardPolicy = seeder.publish(beforeDeleteGuard).id();
+            var current = new SectionExecutionPolicyFormat().encode(seeder.preview(
+                    structured.quizId(), structured.id(), beforeDeleteGuard.settings()));
+            String preliminary = current.canonical().replace("\"completionMode\":\"SUBMIT_SECTION\",", "")
+                    .replace("\"version\":2", "\"version\":1");
+            preliminaryPolicy = UUID.randomUUID();
+            sql.update("""
+                    INSERT INTO section_execution_policies
+                        (revision_id, id, policy_version, canonical_policy, policy_hash, published_at)
+                    VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), 1, ?, SHA2(?, 256), NOW(6))
+                    """, structured.id().toString(), preliminaryPolicy.toString(), preliminary, preliminary);
+        } finally {
+            SecurityContextHolder.clearContext();
+            meters.close();
+        }
+        flyway.target("146").load().migrate();
+        flyway.target("146").load().migrate();
     }
 
     @AfterAll
@@ -133,7 +173,7 @@ class SectionExecutionPolicyMySqlIntegrationTest {
         var first = service.publish(command);
         assertThat(first.policy()).isEqualTo(preview);
         UUID vocabulary = structured.sections().get(1).id();
-        var laterSettings = new Settings(1, command.settings().global(),
+        var laterSettings = new Settings(VERSION, command.settings().global(), SUBMIT_SECTION,
                 List.of(new SectionOverride(vocabulary, null, new DisableBreak(), null)));
         var later = service.publish(command(structured, laterSettings));
         assertThat(later.id()).isNotEqualTo(first.id());
@@ -166,20 +206,35 @@ class SectionExecutionPolicyMySqlIntegrationTest {
     @Test
     void rejectsUnknownVersionWrongRevisionAndUnsafeBreakBeforeWritingAnyRows() {
         var timed = timed(structured);
-        var unknown = new Settings(2, timed.global(), List.of());
+        var unknown = new Settings(VERSION + 1, timed.global(), SUBMIT_SECTION, List.of());
         var foreign = revision(quiz(owner), owner, 2, false);
         revisions.insert(foreign);
         rejected(() -> service.publish(command(structured, unknown)), UNSUPPORTED_VERSION);
         rejected(() -> service.publish(command(structured, timed(foreign))), INVALID_POLICY);
         var first = structured.sections().get(0).id();
-        var unsafe = new Settings(1, timed.global(), List.of(new SectionOverride(first, null, new LimitBreak(FIVE_MINUTES), null)));
+        var unsafe = new Settings(VERSION, timed.global(), SUBMIT_SECTION,
+                List.of(new SectionOverride(first, null, new LimitBreak(FIVE_MINUTES), null)));
         rejected(() -> service.publish(command(structured, unsafe)), INVALID_POLICY);
         var duplicate = new SectionOverride(structured.sections().get(1).id(), TEN_MINUTES, null, null);
-        rejected(() -> service.publish(command(structured, new Settings(1, timed.global(), List.of(duplicate, duplicate)))),
+        rejected(() -> service.publish(command(structured,
+                        new Settings(VERSION, timed.global(), SUBMIT_SECTION, List.of(duplicate, duplicate)))),
                 INVALID_POLICY);
         assertThat(count(POLICIES, structured.id())).isZero();
         assertThat(count(RECEIPTS, structured.id())).isZero();
         assertThat(service.publish(command(structured, timed)).replayed()).isFalse();
+    }
+
+    @Test
+    void publicationRejectsAttemptEditingWithIntermediateSubmissionAndStoresExplicitGrouping() {
+        var grouping = editableGrouping(resolver, structured);
+        var voluntaryRule = new SectionOverride(structured.sections().get(0).id(), null, null, false);
+        rejected(() -> service.publish(command(structured,
+                new Settings(VERSION, grouping.global(), SUBMIT_SECTION, List.of(voluntaryRule)))), INVALID_POLICY);
+        assertThat(count(POLICIES, structured.id())).isZero();
+        assertThat(count(RECEIPTS, structured.id())).isZero();
+        var published = service.publish(command(structured, grouping));
+        assertThat(service.read(structured.quizId(), structured.id(), published.id()).policy().completionMode())
+                .isEqualTo(GROUPING_ONLY);
     }
 
     @Test
@@ -252,17 +307,30 @@ class SectionExecutionPolicyMySqlIntegrationTest {
             assertThat(service.publish(command).replayed()).isFalse();
             assertThat(count(POLICIES, structured.id())).isEqualTo(1);
             assertThat(count(RECEIPTS, structured.id())).isEqualTo(1);
+            assertThat(publishCount("success")).isZero();
+            assertThat(publishCount("rolled_back")).isZero();
             tx.setRollbackOnly();
         });
         assertThat(count(POLICIES, structured.id())).isZero();
         assertThat(count(RECEIPTS, structured.id())).isZero();
+        assertThat(publishCount("success")).isZero();
+        assertThat(publishCount("rolled_back")).isEqualTo(1);
         var rr = new TransactionTemplate(transactions);
         rr.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         assertThatThrownBy(() -> rr.executeWithoutResult(tx -> service.publish(command)))
                 .isInstanceOfSatisfying(AttemptTransactionException.class, failure ->
                         assertThat(failure.reason()).isEqualTo(AttemptTransactionException.Reason.INCOMPATIBLE_ISOLATION));
         assertThat(count(POLICIES, structured.id())).isZero();
-        assertThat(service.publish(command).replayed()).isFalse();
+        outer.executeWithoutResult(tx -> {
+            assertThat(service.publish(command).replayed()).isFalse();
+            assertThat(publishCount("success")).isZero();
+        });
+        assertThat(publishCount("success")).isEqualTo(1);
+        outer.executeWithoutResult(tx -> {
+            assertThat(service.publish(command).replayed()).isTrue();
+            assertThat(publishCount("replayed")).isZero();
+        });
+        assertThat(publishCount("replayed")).isEqualTo(1);
         assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("REPEATABLE-READ");
     }
 
@@ -327,6 +395,8 @@ class SectionExecutionPolicyMySqlIntegrationTest {
         };
         var publishing = newService(new JdbcSectionExecutionPolicyRepository(named), disconnected);
         rejected(() -> publishing.publish(command), UNKNOWN_OUTCOME);
+        assertThat(publishCount("unknown_outcome")).isEqualTo(1);
+        assertThat(publishCount("success")).isZero();
         UUID durableId = UUID.fromString(sql.queryForObject("SELECT BIN_TO_UUID(id) FROM " + POLICIES
                 + " WHERE revision_id=UUID_TO_BIN(?)", String.class, structured.id().toString()));
         var restarted = newService(new JdbcSectionExecutionPolicyRepository(named), transactions);
@@ -334,6 +404,64 @@ class SectionExecutionPolicyMySqlIntegrationTest {
         assertThat(replay.replayed()).isTrue();
         assertThat(replay.id()).isEqualTo(durableId);
         assertThat(count(RECEIPTS, structured.id())).isEqualTo(1);
+    }
+
+    @Test
+    void connectionFailureBeforeCallbackIsUnavailableAndTheSameCommandCanBePublished() {
+        var opens = new AtomicInteger();
+        var disconnected = new DataSourceTransactionManager(new AbstractDataSource() {
+            @Override public Connection getConnection() throws SQLException {
+                opens.incrementAndGet();
+                throw new SQLException("fixture connection unavailable");
+            }
+
+            @Override public Connection getConnection(String username, String password) throws SQLException {
+                return getConnection();
+            }
+        });
+        var command = command(structured, timed(structured));
+        var unavailable = newService(new JdbcSectionExecutionPolicyRepository(named), disconnected);
+        rejected(() -> unavailable.publish(command), UNAVAILABLE);
+        assertThat(opens).hasValue(1);
+        assertThat(publishCount("unavailable")).isEqualTo(1);
+        assertThat(publishCount("unknown_outcome")).isZero();
+        assertThat(count(POLICIES, structured.id())).isZero();
+        assertThat(count(RECEIPTS, structured.id())).isZero();
+        assertThat(service.publish(command).replayed()).isFalse();
+    }
+
+    @Test
+    void jdbcTraceRedactsTheActualPublicationAndReplayParameters() {
+        var command = command(structured, timed(structured));
+        String principal = owner + "@example.invalid";
+        SecurityContextHolder.getContext().setAuthentication(
+                UsernamePasswordAuthenticationToken.authenticated(principal, null, List.of()));
+        var logger = (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class);
+        var events = new ListAppender<ILoggingEvent>();
+        var oldLevel = logger.getLevel();
+        boolean oldAdditive = logger.isAdditive();
+        events.start();
+        logger.addAppender(events);
+        logger.setLevel(Level.TRACE);
+        logger.setAdditive(false);
+        Publication saved;
+        try {
+            saved = service.publish(command);
+            assertThat(service.publish(command).id()).isEqualTo(saved.id());
+            assertThat(service.read(command.quizId(), command.revisionId(), saved.id())).isEqualTo(saved);
+        } finally {
+            logger.detachAppender(events);
+            logger.setLevel(oldLevel);
+            logger.setAdditive(oldAdditive);
+            events.stop();
+        }
+        var format = new SectionExecutionPolicyFormat();
+        var encoded = format.encode(saved.policy());
+        var messages = String.join("\n", events.list.stream().map(ILoggingEvent::getFormattedMessage).toList());
+        assertThat(messages).contains("[private SQL text]").doesNotContain(encoded.canonical(), encoded.hash(),
+                format.commandHash(command.revisionId(), command.settings()), principal,
+                owner.toString(), command.quizId().toString(), command.revisionId().toString(),
+                command.commandId().toString(), structured.sections().get(0).id().toString(), saved.id().toString());
     }
 
     @Test
@@ -362,6 +490,35 @@ class SectionExecutionPolicyMySqlIntegrationTest {
         assertThat(service.read(structured.quizId(), structured.id(), saved.id())).isEqualTo(saved);
     }
 
+    @Test
+    void deleteGuardProtectsPreExistingPolicyAndItsExactReceiptAfterUpgrade() {
+        UUID savedOwner = UUID.fromString(sql.queryForObject("""
+                SELECT BIN_TO_UUID(owner_id) FROM quiz_revisions WHERE id=UUID_TO_BIN(?)
+                """, String.class, beforeDeleteGuard.revisionId().toString()));
+        login(savedOwner);
+        var original = service.read(beforeDeleteGuard.quizId(), beforeDeleteGuard.revisionId(), beforeDeleteGuardPolicy);
+        assertThatThrownBy(() -> sql.update("""
+                DELETE FROM section_execution_policy_receipts
+                WHERE revision_id=UUID_TO_BIN(?) AND actor_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
+                """, beforeDeleteGuard.revisionId().toString(), savedOwner.toString(), beforeDeleteGuard.commandId().toString()))
+                .hasRootCauseMessage("Section execution policy receipt is immutable");
+        assertThatThrownBy(() -> sql.update("""
+                DELETE FROM section_execution_policies WHERE revision_id=UUID_TO_BIN(?) AND id=UUID_TO_BIN(?)
+                """, beforeDeleteGuard.revisionId().toString(), beforeDeleteGuardPolicy.toString()))
+                .hasRootCauseMessage("Section execution policy is immutable");
+        var changed = new Settings(VERSION, beforeDeleteGuard.settings().global(), GROUPING_ONLY, List.of());
+        rejected(() -> service.publish(new Command(beforeDeleteGuard.quizId(), beforeDeleteGuard.revisionId(),
+                beforeDeleteGuard.commandId(), changed)), COMMAND_CONFLICT);
+        assertThat(service.publish(beforeDeleteGuard).id()).isEqualTo(original.id());
+        assertThat(service.read(beforeDeleteGuard.quizId(), beforeDeleteGuard.revisionId(), original.id())).isEqualTo(original);
+        rejected(() -> service.read(beforeDeleteGuard.quizId(), beforeDeleteGuard.revisionId(), preliminaryPolicy),
+                UNSUPPORTED_VERSION);
+        assertThat(count(POLICIES, beforeDeleteGuard.revisionId())).isEqualTo(2);
+        assertThat(count(RECEIPTS, beforeDeleteGuard.revisionId())).isEqualTo(1);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE version='146' AND success=1",
+                Integer.class)).isEqualTo(1);
+    }
+
     private int selectsForRead(QuizRevision revision, Publication expected) {
         return AttemptTransactions.readCommitted(transactions).execute(tx -> {
             int before = sessionSelects();
@@ -383,9 +540,20 @@ class SectionExecutionPolicyMySqlIntegrationTest {
     }
 
     private SectionExecutionPolicyService newService(JdbcSectionExecutionPolicyRepository repo, PlatformTransactionManager manager) {
+        return buildService(repo, manager, resolver, metrics);
+    }
+
+    private static SectionExecutionPolicyService buildService(JdbcSectionExecutionPolicyRepository repo,
+            PlatformTransactionManager manager, AttemptPolicyResolver resolver, SimpleMeterRegistry metrics) {
         return new SectionExecutionPolicyServiceImpl(proxy(QuizPublicationRepository.class, new JdbcQuizPublicationRepository(named)),
                 revisions, proxy(SectionExecutionPolicyRepository.class, repo), resolver, Clock.fixed(NOW, ZoneOffset.UTC),
                 metrics, manager);
+    }
+
+    private double publishCount(String outcome) {
+        var counter = metrics.find("attempt.section.policy.publications")
+                .tags("operation", "publish", "version", Integer.toString(VERSION), "outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
     }
 
     private static <T> T proxy(Class<T> type, T target) {

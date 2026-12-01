@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -35,7 +36,8 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
         return safe(() -> {
             UUID id;
             try { id = UUID.fromString(principal); } catch (IllegalArgumentException failure) { id = null; }
-            var parameters = new MapSqlParameterSource("principal", principal).addValue("id", id == null ? null : id.toString());
+            var parameters = new MapSqlParameterSource("principal", PrivateSqlText.of(principal))
+                    .addValue("id", id == null ? null : PrivateSqlText.of(id.toString()));
             var users = sql.query("""
                     SELECT BIN_TO_UUID(user_id) id FROM users
                     WHERE (username=:principal OR email=:principal OR user_id=UUID_TO_BIN(:id))
@@ -48,7 +50,7 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
                     JOIN role_permissions rp ON rp.role_id=ur.role_id
                     JOIN permissions p ON p.permission_id=rp.permission_id
                     WHERE ur.user_id=UUID_TO_BIN(:id) FOR SHARE
-                    """, Map.of("id", users.get(0).toString()), (rs, row) -> rs.getString(1));
+                    """, Map.of("id", PrivateSqlText.of(users.get(0).toString())), (rs, row) -> rs.getString(1));
             return Optional.of(new Actor(users.get(0), new HashSet<>(names)));
         });
     }
@@ -58,7 +60,8 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
                 SELECT BIN_TO_UUID(quiz_id) id, BIN_TO_UUID(creator_id) owner_id, title, description,
                        visibility, estimated_time_min FROM quizzes
                 WHERE quiz_id=UUID_TO_BIN(:quiz) AND is_deleted=FALSE
-                """ + (exclusive ? " FOR UPDATE" : " FOR SHARE"), ids(quizId), (rs, row) ->
+                """ + (exclusive ? " FOR UPDATE" : " FOR SHARE"),
+                Map.of("quiz", PrivateSqlText.of(quizId.toString())), (rs, row) ->
                 new Draft(uuid(rs, "id"), uuid(rs, "owner_id"), rs.getString("title"),
                         rs.getString("description"), rs.getString("visibility"), rs.getInt("estimated_time_min")))
                 .stream().findFirst());

@@ -10,24 +10,33 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 
+import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
+import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.Source.SECTION_OVERRIDE;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.require;
 
 /**
- * Captured policy, independent of attempt state. V1 separates clock activation from delivery
+ * Captured policy, independent of attempt state. Clock activation is separate from delivery
  * and permanently locks a submitted section. State, clocks and release checks belong to consumers.
  */
-public record SectionExecutionPolicy(SectionPolicyResolution resolution) {
-    public static final int VERSION = 1;
+public record SectionExecutionPolicy(SectionPolicyResolution resolution, CompletionMode completionMode) {
+    public static final int VERSION = 2;
 
     public SectionExecutionPolicy {
-        require(resolution != null && resolution.hasConsistentPrecedence(), INVALID_POLICY);
-        var content = resolution.global().base().content();
+        require(completionMode != null && resolution != null && resolution.hasConsistentPrecedence(), INVALID_POLICY);
+        var base = resolution.global().base();
+        var content = base.content();
         require(content.quizRevisionId().equals(resolution.revisionId())
                 && content.revisionSchemaVersion() == resolution.revisionVersion(), INVALID_POLICY);
         boolean explicit = content.sections() == SectionMode.EXPLICIT;
         require(explicit ? !resolution.sections().isEmpty() : resolution.sections().isEmpty(), INVALID_POLICY);
         require(new HashSet<>(sectionIds(resolution)).size() == resolution.sections().size(), INVALID_POLICY);
+        if (completionMode == CompletionMode.SUBMIT_SECTION) {
+            require(explicit && base.answerChange().mode() != EDIT_UNTIL_FINALIZATION, INVALID_POLICY);
+        } else {
+            require(resolution.sections().stream()
+                    .noneMatch(section -> section.provenance().requireAllAnswers() == SECTION_OVERRIDE), INVALID_POLICY);
+        }
     }
 
     public boolean implicitFlat() {
@@ -59,7 +68,8 @@ public record SectionExecutionPolicy(SectionPolicyResolution resolution) {
         require(authorizedSectionId != null, INVALID_INPUT);
         return resolution.sections().stream().filter(section -> authorizedSectionId.equals(section.sectionId()))
                 .map(section -> new VisibleSection(section.sectionId(), section.duration(),
-                        section.maximumBreakBeforeSection(), section.requireAllAnswersForSectionSubmission()))
+                        section.maximumBreakBeforeSection(), completionMode == CompletionMode.SUBMIT_SECTION
+                                && section.requireAllAnswersForSectionSubmission()))
                 .findFirst().orElseThrow(() -> new SectionExecutionPolicyException(NOT_FOUND));
     }
 
@@ -73,4 +83,7 @@ public record SectionExecutionPolicy(SectionPolicyResolution resolution) {
     }
 
     public enum ClockActivation { PARTICIPANT_DRIVEN_UNTIMED, AT_PREVIOUS_CLOSURE, BOUNDED_BREAK }
+
+    /** Voluntary finalization only. Authoritative expiry follows the separately captured timing rules. */
+    public enum CompletionMode { GROUPING_ONLY, SUBMIT_SECTION }
 }

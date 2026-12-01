@@ -5,6 +5,8 @@ import org.springframework.security.authentication.AuthenticationTrustResolverIm
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.AttemptPolicyResolver;
 import uk.gegc.quizmaker.features.attempt.application.SectionExecutionPolicyService;
@@ -136,7 +138,7 @@ public final class SectionExecutionPolicyServiceImpl implements SectionExecution
         var request = new SectionPolicyResolution.Request(SectionPolicyResolution.VERSION, revision, revisionId,
                 settings.global(), settings.overrides());
         try {
-            return new SectionExecutionPolicy(resolver.resolveSections(request));
+            return new SectionExecutionPolicy(resolver.resolveSections(request), settings.completionMode());
         } catch (PolicyResolutionException invalid) {
             throw new SectionExecutionPolicyException(INVALID_POLICY);
         }
@@ -154,11 +156,16 @@ public final class SectionExecutionPolicyServiceImpl implements SectionExecution
 
     private <T> T run(String operation, TransactionTemplate tx, Supplier<T> action) {
         AttemptTransactions.requireCompatible(tx.getTransactionManager(), !tx.isReadOnly());
-        class Callback { SectionExecutionPolicyException failure; }
+        boolean joinedWrite = !tx.isReadOnly() && TransactionSynchronizationManager.isActualTransactionActive();
+        class Callback {
+            boolean entered;
+            SectionExecutionPolicyException failure;
+        }
         var callback = new Callback();
         String outcome = "unavailable";
         try {
             T result = tx.execute(status -> {
+                callback.entered = true;
                 try {
                     return action.get();
                 } catch (RuntimeException failure) {
@@ -169,20 +176,49 @@ public final class SectionExecutionPolicyServiceImpl implements SectionExecution
                 }
             });
             outcome = result instanceof Publication publication && publication.replayed() ? "replayed" : "success";
+            if (joinedWrite) {
+                recordJoinedOutcome(operation, outcome);
+                outcome = null;
+            }
             return result;
         } catch (RuntimeException failure) {
             AttemptTransactionException.preserve(failure);
             var safe = failure == callback.failure ? callback.failure
-                    : new SectionExecutionPolicyException(tx.isReadOnly() ? UNAVAILABLE : UNKNOWN_OUTCOME);
+                    : new SectionExecutionPolicyException(!tx.isReadOnly() && callback.entered ? UNKNOWN_OUTCOME : UNAVAILABLE);
             outcome = safe.reason().name().toLowerCase(Locale.ROOT);
             throw safe;
         } finally {
-            try {
-                metrics.counter("attempt.section.policy.publications", "operation", operation,
-                        "version", Integer.toString(VERSION), "outcome", outcome).increment();
-            } catch (RuntimeException ignored) {
-                // Telemetry does not change the operation result.
+            if (outcome != null) recordOutcome(operation, outcome);
+        }
+    }
+
+    private void recordJoinedOutcome(String operation, String committedOutcome) {
+        try {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCompletion(int status) {
+                        recordOutcome(operation, switch (status) {
+                            case STATUS_COMMITTED -> committedOutcome;
+                            case STATUS_ROLLED_BACK -> "rolled_back";
+                            default -> "unknown_outcome";
+                        });
+                    }
+                });
+                return;
             }
+        } catch (RuntimeException ignored) {
+            // A missed synchronization cannot change the command outcome.
+        }
+        recordOutcome(operation, "unknown_outcome");
+    }
+
+    private void recordOutcome(String operation, String outcome) {
+        try {
+            metrics.counter("attempt.section.policy.publications", "operation", operation,
+                    "version", Integer.toString(VERSION), "outcome", outcome).increment();
+        } catch (RuntimeException ignored) {
+            // Telemetry does not change the operation result.
         }
     }
 

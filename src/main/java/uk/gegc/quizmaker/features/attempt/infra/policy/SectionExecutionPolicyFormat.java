@@ -16,6 +16,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyR
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.ResolvedSection;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.SectionOverride;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.CompletionMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
 
 import java.nio.charset.StandardCharsets;
@@ -29,7 +30,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExe
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.require;
 
-/** Section publication v1 hashes the complete policy metadata. The #553 resolution hash is separate. */
+/** Section publication hashes the complete policy metadata. The #553 resolution hash is separate. */
 public final class SectionExecutionPolicyFormat {
     private final JsonMapper json = JsonMapper.builder()
             .addModule(new JavaTimeModule())
@@ -49,13 +50,13 @@ public final class SectionExecutionPolicyFormat {
         require(settings.version() == VERSION, UNSUPPORTED_VERSION);
         var overrides = settings.overrides().stream().map(CommandOverride::from)
                 .sorted(Comparator.comparing(CommandOverride::sectionId)).toList();
-        return digest(write(new CommandInput(settings.version(), revisionId, settings.global(), overrides)));
+        return digest(write(new CommandInput(settings.version(), revisionId, settings.global(), settings.completionMode(), overrides)));
     }
 
     public Encoded encode(SectionExecutionPolicy policy) {
         var resolution = policy.resolution();
         var envelope = new Envelope(VERSION, resolution.version(), resolution.revisionId(),
-                resolution.revisionVersion(), resolution.global(), resolution.sections());
+                resolution.revisionVersion(), resolution.global(), policy.completionMode(), resolution.sections());
         String canonical = write(envelope);
         return new Encoded(canonical, digest(canonical));
     }
@@ -70,7 +71,7 @@ public final class SectionExecutionPolicyFormat {
                     UNSUPPORTED_VERSION);
             var resolution = SectionPolicyResolution.capture(envelope.revisionId(), envelope.revisionVersion(),
                     envelope.global(), envelope.sections());
-            var policy = new SectionExecutionPolicy(resolution);
+            var policy = new SectionExecutionPolicy(resolution, envelope.completionMode());
             require(canonical.equals(write(envelope)), CORRUPT_POLICY);
             return policy;
         } catch (SectionExecutionPolicyException rejected) {
@@ -98,9 +99,10 @@ public final class SectionExecutionPolicyFormat {
     }
 
     private record Envelope(int version, int resolutionVersion, UUID revisionId, int revisionVersion,
-                            GlobalPolicy global, List<ResolvedSection> sections) {}
+                            GlobalPolicy global, CompletionMode completionMode, List<ResolvedSection> sections) {}
 
-    private record CommandInput(int version, UUID revisionId, GlobalPolicy global, List<CommandOverride> overrides) {}
+    private record CommandInput(int version, UUID revisionId, GlobalPolicy global,
+                                CompletionMode completionMode, List<CommandOverride> overrides) {}
 
     private record CommandOverride(UUID sectionId, Duration duration, boolean disableBreak, Duration breakLimit,
                                    Boolean requireAllAnswers) {

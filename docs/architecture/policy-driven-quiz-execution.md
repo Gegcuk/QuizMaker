@@ -3817,17 +3817,29 @@ and actor. Retrying its command with the same settings returns the captured poli
 altering those settings conflicts. Independent commands can reuse identical canonical evidence
 for the same revision. There is no implicit current policy pointer.
 
+The v2 storage envelope records the voluntary completion boundary. `GROUPING_ONLY` is compatible
+with editing until final attempt submission and has no section submission requirement.
+`SUBMIT_SECTION` applies the section completeness rules and rejects an attempt-finalization
+editing promise during publication and restore. The authoritative timeout rules are independent
+of this voluntary boundary. Preliminary v1 evidence has no explicit boundary. It is retained
+as written and rejected as unsupported when read. No boundary is inferred for those records.
+
 The versioned envelope covers the complete resolved policy metadata, including navigation,
-disclosure, completion, global timing and ordered effective section settings. It has its own
-canonical hash alongside the existing #553 resolution hash. Reading a captured ID verifies the
-hash, versions, revision binding, and ordered section IDs without loading questions, answers,
+disclosure, the voluntary completion boundary, global timing and ordered effective section
+settings. It has its own canonical hash alongside the existing #553 resolution hash.
+Reading a captured ID verifies the hash, versions, revision binding, and ordered section IDs
+without loading questions, answers,
 or case stimulus. A consumer with an already authorized visible section can project its duration,
 incoming break and voluntary completeness requirement. Timing activation and question delivery
 remain distinct. Permanently closed sections do not block voluntary attempt submission.
 
 Existing flat revisions use the implicit flat preview path and acquire no section policy rows or
-receipts. V145 is additive. After writes, recovery preserves captured evidence and uses a forward
-fix. #554 consumes the exact policy ID for structured forms, #632 owns HTTP representations,
+receipts. V146 adds delete guards to the V145 policy and receipt tables. After writes, recovery
+preserves captured evidence and uses a forward fix. The publication metric reports a joined
+write as successful or replayed only after commit. A failure before transaction work is
+unavailable. Loss of a commit acknowledgement still requires an exact retry to resolve the
+outcome. JDBC parameter trace redacts the stored policy and its private identifiers.
+#554 consumes the exact policy ID for structured forms, #632 owns HTTP representations,
 and #659/#660/#711 own actual completion, timing and integrated participant evidence.
 
 ### Structured selection validation (#546)

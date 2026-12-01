@@ -37,6 +37,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.ClockActivation.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.CompletionMode.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.VERSION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException.Reason.*;
 
 class SectionExecutionPolicyTest {
@@ -69,7 +71,7 @@ class SectionExecutionPolicyTest {
         assertThat(withBreak.clockActivationAfterClosure()).isEqualTo(BOUNDED_BREAK);
         assertThat(withBreak.maximumIncomingBreak()).isEqualTo(FIVE_MINUTES);
         assertThat(withBreak.duration()).isEqualTo(TEN_MINUTES);
-        var immediate = new Settings(1, timed.global(),
+        var immediate = new Settings(VERSION, timed.global(), SUBMIT_SECTION,
                 List.of(new SectionOverride(vocabulary, PRECISE_DURATION, new DisableBreak(), null)));
         var withoutBreak = roundTrip(immediate).visibleSection(vocabulary);
         assertThat(withoutBreak.clockActivationAfterClosure()).isEqualTo(AT_PREVIOUS_CLOSURE);
@@ -88,24 +90,44 @@ class SectionExecutionPolicyTest {
     }
 
     @Test
-    void sectionCompletenessCanBeDisabledLocallyAndPermanentClosureOnlyExemptsAttemptCompleteness() {
+    void attemptFinalizationRequiresGroupingAndCannotBeCombinedWithExplicitSectionSubmission() {
         // SECTIONS-06
         UUID grammar = revision.sections().get(0).id();
         UUID vocabulary = revision.sections().get(1).id();
-        var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(),
-                Set.of(), Set.of(), Set.of(true));
-        var authored = new SourceOverrides(OverrideSource.AUTHOR, 1, allowed,
-                List.of(new DraftsChoice(true), new EditableResponsesChoice(true)));
-        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(authored));
-        var settings = new Settings(1, new GlobalPolicy(base, false, null, null, CLOSE_SECTION),
-                List.of(new SectionOverride(grammar, null, null, false)));
-        var restored = roundTrip(settings);
+        var global = editableGrouping(resolver, revision).global();
+        var restored = roundTrip(new Settings(VERSION, global, GROUPING_ONLY, List.of()));
+        assertThat(restored.completionMode()).isEqualTo(GROUPING_ONLY);
         assertThat(restored.visibleSection(grammar).requireAllAnswersForVoluntarySubmission()).isFalse();
-        assertThat(restored.visibleSection(vocabulary).requireAllAnswersForVoluntarySubmission()).isTrue();
+        assertThat(restored.visibleSection(vocabulary).requireAllAnswersForVoluntarySubmission()).isFalse();
         assertThat(restored.requiresAnswersForAttemptSubmission(false)).isTrue();
         assertThat(restored.requiresAnswersForAttemptSubmission(true)).isFalse();
         assertThat(restored.resolution().global().base().disclosure().releaseOf(DisclosureCategory.CORRECT_ANSWER))
                 .isEqualTo(ReleaseMoment.AFTER_COMPLETION);
+        assertThat(restored.resolution().global().base().answerChange().mode()).isEqualTo(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
+
+        var explicitCompleteness = List.of(new SectionOverride(grammar, null, null, false));
+        rejected(() -> resolve(new Settings(VERSION, global, SUBMIT_SECTION, List.of())), INVALID_POLICY);
+        rejected(() -> resolve(new Settings(VERSION, global, SUBMIT_SECTION, explicitCompleteness)), INVALID_POLICY);
+        rejected(() -> resolve(new Settings(VERSION, global, GROUPING_ONLY, explicitCompleteness)), INVALID_POLICY);
+
+        String invalidStored = format.encode(restored).canonical().replace("\"GROUPING_ONLY\"", "\"SUBMIT_SECTION\"");
+        rejected(() -> format.decode(VERSION, invalidStored, digest(invalidStored)), CORRUPT_POLICY);
+    }
+
+    @Test
+    void sectionSubmissionRetainsTheExplicitCompletenessOverridesAndHashesItsBoundary() {
+        UUID grammar = revision.sections().get(0).id();
+        UUID vocabulary = revision.sections().get(1).id();
+        var ordinary = settings(resolver, revision, null, null, CLOSE_SECTION);
+        var submitted = roundTrip(new Settings(VERSION, ordinary.global(), SUBMIT_SECTION,
+                List.of(new SectionOverride(grammar, null, null, true),
+                        new SectionOverride(vocabulary, null, null, false))));
+        assertThat(submitted.completionMode()).isEqualTo(SUBMIT_SECTION);
+        assertThat(submitted.visibleSection(grammar).requireAllAnswersForVoluntarySubmission()).isTrue();
+        assertThat(submitted.visibleSection(vocabulary).requireAllAnswersForVoluntarySubmission()).isFalse();
+        var grouping = new Settings(VERSION, ordinary.global(), GROUPING_ONLY, List.of());
+        assertThat(format.commandHash(revision.id(), grouping)).isNotEqualTo(format.commandHash(revision.id(), ordinary));
+        assertThat(format.encode(roundTrip(grouping)).hash()).isNotEqualTo(format.encode(roundTrip(ordinary)).hash());
     }
 
     @Test
@@ -116,18 +138,23 @@ class SectionExecutionPolicyTest {
         var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(navigation));
         var authored = new SourceOverrides(OverrideSource.AUTHOR, 1, allowed, List.of(new NavigationChoice(navigation)));
         var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(authored));
-        var second = roundTrip(new Settings(1, new GlobalPolicy(base, true, TEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION), List.of()));
+        var second = roundTrip(new Settings(VERSION,
+                new GlobalPolicy(base, true, TEN_MINUTES, FIVE_MINUTES, CLOSE_SECTION), SUBMIT_SECTION, List.of()));
         assertThat(first.resolution().hash()).isEqualTo(second.resolution().hash());
         var encoded = format.encode(first);
         assertThat(format.encode(second).hash()).isNotEqualTo(encoded.hash());
         assertThat(second.resolution().global().base().navigation()).isEqualTo(navigation);
-        rejected(() -> format.decode(2, encoded.canonical(), encoded.hash()), UNSUPPORTED_VERSION);
+        rejected(() -> format.decode(VERSION + 1, encoded.canonical(), encoded.hash()), UNSUPPORTED_VERSION);
+        String preliminary = encoded.canonical().replace("\"completionMode\":\"SUBMIT_SECTION\",", "")
+                .replace("\"version\":2", "\"version\":1");
+        rejected(() -> format.decode(1, preliminary, digest(preliminary)), UNSUPPORTED_VERSION);
         String future = encoded.canonical().replace("\"resolutionVersion\":1", "\"resolutionVersion\":2");
         assertThat(future).isNotEqualTo(encoded.canonical());
-        rejected(() -> format.decode(1, future, digest(future)), UNSUPPORTED_VERSION);
+        rejected(() -> format.decode(VERSION, future, digest(future)), UNSUPPORTED_VERSION);
         String duplicate = encoded.canonical().replace("\"resolutionVersion\":1", "\"resolutionVersion\":1,\"resolutionVersion\":1");
-        rejected(() -> format.decode(1, duplicate, digest(duplicate)), CORRUPT_POLICY);
-        rejected(() -> format.decode(1, encoded.canonical() + " ", encoded.hash()), CORRUPT_POLICY);
+        rejected(() -> format.decode(VERSION, duplicate, digest(duplicate)), CORRUPT_POLICY);
+        rejected(() -> format.decode(VERSION, preliminary, digest(preliminary)), CORRUPT_POLICY);
+        rejected(() -> format.decode(VERSION, encoded.canonical() + " ", encoded.hash()), CORRUPT_POLICY);
     }
 
     @Test
@@ -135,18 +162,23 @@ class SectionExecutionPolicyTest {
         var flat = revision(UUID.randomUUID(), UUID.randomUUID(), 0, false);
         var settings = settings(resolver, flat, null, null, CLOSE_SECTION);
         var resolution = resolver.resolveSections(new Request(1, flat, flat.id(), settings.global(), List.of()));
-        var policy = new SectionExecutionPolicy(resolution);
+        var policy = new SectionExecutionPolicy(resolution, GROUPING_ONLY);
         assertThat(policy.implicitFlat()).isTrue();
         assertThat(policy.orderedSectionIds()).isEmpty();
         assertThat(policy.resolution().global().base()).isEqualTo(settings.global().base());
         rejected(() -> policy.visibleSection(UUID.randomUUID()), NOT_FOUND);
     }
 
-    private SectionExecutionPolicy roundTrip(Settings settings) {
+    private SectionExecutionPolicy resolve(Settings settings) {
         var resolution = resolver.resolveSections(new Request(1, revision, revision.id(), settings.global(), settings.overrides()));
-        var encoded = format.encode(new SectionExecutionPolicy(resolution));
-        var restored = new SectionExecutionPolicyFormat().decode(1, encoded.canonical(), encoded.hash());
-        assertThat(restored.resolution()).isEqualTo(resolution);
+        return new SectionExecutionPolicy(resolution, settings.completionMode());
+    }
+
+    private SectionExecutionPolicy roundTrip(Settings settings) {
+        var policy = resolve(settings);
+        var encoded = format.encode(policy);
+        var restored = new SectionExecutionPolicyFormat().decode(VERSION, encoded.canonical(), encoded.hash());
+        assertThat(restored).isEqualTo(policy);
         assertThat(format.encode(restored)).isEqualTo(encoded);
         return restored;
     }
@@ -162,6 +194,15 @@ class SectionExecutionPolicyTest {
         return new AttemptPolicyResolverImpl(new AttemptPresetServiceImpl(), new SimpleMeterRegistry());
     }
 
+    static Settings editableGrouping(AttemptPolicyResolver resolver, QuizRevision revision) {
+        var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(),
+                Set.of(), Set.of(), Set.of(true));
+        var authored = new SourceOverrides(OverrideSource.AUTHOR, 1, allowed,
+                List.of(new DraftsChoice(true), new EditableResponsesChoice(true)));
+        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(authored));
+        return new Settings(VERSION, new GlobalPolicy(base, false, null, null, CLOSE_SECTION), GROUPING_ONLY, List.of());
+    }
+
     static Settings settings(AttemptPolicyResolver resolver, QuizRevision revision, Duration duration,
                              Duration maximumBreak, TimeoutScope scope) {
         var preset = BuiltInPracticePreset.REFERENCE;
@@ -169,7 +210,8 @@ class SectionExecutionPolicyTest {
                 ? resolver.resolve(new PolicyResolutionRequest(1, 1, "SHA-256", preset, new ContentPolicy(
                         revision.id(), 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED), List.of())).policy()
                 : resolver.resolveSectionBase(revision, preset, List.of());
-        return new Settings(1, new GlobalPolicy(base, duration != null, duration, maximumBreak, scope), List.of());
+        return new Settings(VERSION, new GlobalPolicy(base, duration != null, duration, maximumBreak, scope),
+                revision.flat() ? GROUPING_ONLY : SUBMIT_SECTION, List.of());
     }
 
     static QuizRevision revision(UUID quiz, UUID owner, int sectionCount, boolean withCase) {

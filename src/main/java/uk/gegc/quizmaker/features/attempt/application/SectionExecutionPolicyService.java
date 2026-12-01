@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.application;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.GlobalPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.SectionOverride;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.CompletionMode;
 
 import java.time.Instant;
 import java.util.List;
@@ -22,9 +23,9 @@ public interface SectionExecutionPolicyService {
     Publication read(UUID quizId, UUID revisionId, UUID policyId);
 
     /** The global base is a server-resolved policy for this exact revision. */
-    record Settings(int version, GlobalPolicy global, List<SectionOverride> overrides) {
+    record Settings(int version, GlobalPolicy global, CompletionMode completionMode, List<SectionOverride> overrides) {
         public Settings {
-            require(global != null && global.base() != null && global.timeoutScope() != null
+            require(global != null && global.base() != null && global.timeoutScope() != null && completionMode != null
                     && overrides != null && overrides.stream().allMatch(Objects::nonNull), INVALID_INPUT);
             overrides = List.copyOf(overrides);
         }
