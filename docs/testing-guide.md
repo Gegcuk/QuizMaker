@@ -1,5 +1,26 @@
 # QuizMaker Testing Guide
 
+## Section override resolution (#553)
+
+With JDK 17, start with:
+
+```sh
+./mvnw -o test -Dtest=SectionPolicyResolverTest,AttemptPolicyResolverTest,CanonicalPolicyFormatTest,QuizRevisionSectionsTest,QuizRevisionCasesTest
+```
+
+Use the actual policy resolver and immutable revisions with ordered sections and an atomic
+case. Cover inherited values, both section completeness overrides, shortening and disabling
+a permitted break, and the unchanged overall time and timeout outcome. Include rejection
+for first-section/untimed breaks, a longer or globally forbidden break, sub-microsecond
+durations, duplicate or unknown sections, and another revision reusing its section IDs.
+Compare canonical hashes for reordered overrides, changed values and explicit provenance.
+Keep existing flat policy golden vectors and the implicit-flat compatibility control.
+
+Finish with the four-worker clean-verify gate. The resolver has no database reads or writes,
+so there is no new relationship loading to measure. No new Postman scenario is needed for
+this internal operation. The section timing and submission runtime are verified separately
+by their owning issues.
+
 ## Captured practice language (#95)
 
 With JDK 17 and disposable offline MySQL, start with:

@@ -13,6 +13,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResoluti
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 
 import java.util.EnumMap;
@@ -51,6 +52,27 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
         } catch (PresetResolutionException ex) {
             count("failure", ex.reason().name());
             throw ex;
+        }
+    }
+
+    @Override
+    public SectionPolicyResolution resolveSections(SectionPolicyResolution.Request request) {
+        try {
+            var result = SectionPolicyResolver.resolve(request);
+            countSectionResolution("success", "none");
+            return result;
+        } catch (PolicyResolutionException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        }
+    }
+
+    private void countSectionResolution(String outcome, String reason) {
+        try {
+            metrics.counter("attempt.section.policy.resolutions", "version", Integer.toString(SectionPolicyResolution.VERSION),
+                    "outcome", outcome, "reason", reason).increment();
+        } catch (RuntimeException ignored) {
+            // Telemetry cannot affect resolution or its rejection reason.
         }
     }
 
