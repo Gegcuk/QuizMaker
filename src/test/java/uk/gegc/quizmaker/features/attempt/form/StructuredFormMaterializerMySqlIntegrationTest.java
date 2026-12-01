@@ -6,6 +6,8 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.dao.DataAccessException;
@@ -67,6 +69,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException.Reason.INPUT_MISMATCH;
@@ -150,7 +153,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var nonAtomic = revision.caseBlocks().get(1);
         var sectionOrder = List.of(firstSection.itemIds().get(1), atomic.itemIds().get(1), atomic.itemIds().get(0),
                 nonAtomic.itemIds().get(0));
-        var command = command(revision, policy, sectionOrder);
+        var excluded = revision.items().stream().map(QuizRevision.Item::id)
+                .filter(itemId -> !sectionOrder.contains(itemId)).toList();
+        var selection = command(revision, policy, sectionOrder);
+        var command = new Command(selection.form(), policy, selection.candidates(), selection.selection(),
+                new Constraints(selection.selection().source(), List.of(), excluded));
         var expected = materializer.materialize(OWNER, command);
         assertThat(expected.layout().sections()).extracting(StructuredFormLayout.Section::sourceId)
                 .containsExactly(firstSection.id(), atomic.sectionId(), nonAtomic.sectionId());
@@ -200,13 +207,14 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     @Test
     void selectedCaseConstraintsAndRevisionBindingRejectBeforeAnyFormInsert() {
         var revision = save(revision(2, true));
-        UUID policy = publish(revision, SectionExecutionPolicy.CompletionMode.SUBMIT_SECTION);
+        UUID policy = publish(revision, QuestionSelection.Configuration.randomCount(3));
         var atomic = revision.caseBlocks().get(0);
-        var first = revision.sections().get(0).itemIds().get(0);
+        var ordinary = revision.sections().get(0).itemIds();
+        var first = ordinary.get(0);
         var selected = List.of(first, atomic.itemIds().get(1), atomic.itemIds().get(0));
         var valid = command(revision, policy, selected);
         var binding = valid.selection().source();
-        var split = command(revision, policy, selected.subList(0, 2));
+        var split = command(revision, policy, List.of(first, ordinary.get(1), atomic.itemIds().get(1)));
         var wrongOrder = command(revision, policy, List.of(selected.get(2), selected.get(1), selected.get(0)));
         var duplicate = new Command(valid.form(), policy, valid.candidates(),
                 new SelectedItems(binding, List.of(first, first)), valid.constraints());
@@ -241,22 +249,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var revision = save(revision(2, false));
         UUID authored = revision.items().get(0).id();
         UUID other = revision.items().get(1).id();
-        var selection = SelectionPolicy.from(QuestionSelection.Configuration.manualSet(List.of(authored)));
-        var grant = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(selection));
-        var override = new SourceOverrides(OverrideSource.AUTHOR, 1, grant, List.of(new SelectionChoice(selection)));
-        UUID policy = publish(revision, SectionExecutionPolicy.CompletionMode.SUBMIT_SECTION, List.of(override));
+        UUID policy = publish(revision, QuestionSelection.Configuration.manualSet(List.of(authored)));
 
         for (var items : List.of(List.of(other), List.of(authored, other), List.<UUID>of())) {
-            var mismatched = command(revision, policy, items);
-            source.beforeSql = (statement, connection) ->
-                    assertThat(statement.stripLeading()).doesNotStartWith("INSERT INTO attempt_form");
-            assertThatThrownBy(() -> materializer.materialize(OWNER, mismatched))
-                    .isInstanceOfSatisfying(FormMaterializationException.class,
-                            error -> assertThat(error.reason()).isEqualTo(INPUT_MISMATCH));
-            assertCounts(mismatched.form().id(), 0, 0, 0, 0, 0, 0, 0);
-            assertThat(materializer.find(OWNER, mismatched.form().id())).isEmpty();
+            assertSelectionRejectedBeforeWrite(command(revision, policy, items));
         }
-        source.reset();
 
         var exact = command(revision, policy, List.of(authored));
         var saved = materializer.materialize(OWNER, exact);
@@ -266,6 +263,63 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var restarted = service(questionContracts());
         assertThat(restarted.find(OWNER, exact.form().id())).contains(saved.layout());
         assertThat(restarted.materialize(OWNER, exact)).isEqualTo(saved);
+    }
+
+    @ParameterizedTest
+    @MethodSource("publishedSelectionSizes")
+    void publishedStrategyRequiresItsSelectionSize(QuestionSelection.Configuration configuration,
+                                                    int expectedCount, List<Integer> invalidCounts) {
+        var revision = save(revision(2, false));
+        UUID policy = publish(revision, configuration);
+        var candidates = revision.items().stream().map(QuizRevision.Item::id).toList();
+        for (int invalidCount : invalidCounts) {
+            assertSelectionRejectedBeforeWrite(command(revision, policy, candidates.subList(0, invalidCount)));
+        }
+
+        var expected = candidates.subList(0, expectedCount);
+        var command = command(revision, policy, expected);
+        var saved = materializer.materialize(OWNER, command);
+        var restarted = service(questionContracts());
+        assertThat(restarted.find(OWNER, command.form().id())).contains(saved.layout());
+        assertThat(saved.layout().policyId()).isEqualTo(policy);
+        assertThat(saved.layout().members()).extracting(StructuredFormLayout.Membership::sourceItemId)
+                .containsExactlyElementsOf(expected);
+        assertThat(restarted.materialize(OWNER, command)).isEqualTo(saved);
+    }
+
+    private static Stream<Arguments> publishedSelectionSizes() {
+        return Stream.of(
+                Arguments.of(QuestionSelection.Configuration.all(), 4, List.of(1)),
+                Arguments.of(QuestionSelection.Configuration.randomCount(2), 2, List.of(1, 3)),
+                Arguments.of(QuestionSelection.Configuration.randomPercentage(5_000), 2, List.of(1, 3)));
+    }
+
+    @Test
+    void countsEligibleCandidatesAfterExclusionsAndRoundsPercentageUp() {
+        var revision = save(revision(3, false));
+        var items = revision.items().stream().map(QuizRevision.Item::id).toList();
+        var binding = RevisionBinding.from(revision);
+        var candidates = new CandidatePool(binding, revision.items().subList(0, 5).stream()
+                .map(item -> new QuestionSelection.Item(item.id(), item.authoredPosition())).toList());
+        // The last excluded item is outside the candidate pool. The effective pool has three items.
+        var constraints = new Constraints(binding, List.of(), List.of(items.get(0), items.get(1), items.get(5)));
+        var eligible = items.subList(2, 5);
+        UUID percentage = publish(revision, QuestionSelection.Configuration.randomPercentage(5_000));
+        for (int invalidCount : List.of(1, 3)) {
+            assertSelectionRejectedBeforeWrite(command(revision, percentage, eligible.subList(0, invalidCount),
+                    candidates, constraints));
+        }
+        var two = command(revision, percentage, eligible.subList(0, 2), candidates, constraints);
+        assertThat(materializer.materialize(OWNER, two).layout().members()).hasSize(2);
+
+        UUID count = publish(revision, QuestionSelection.Configuration.randomCount(4));
+        assertSelectionRejectedBeforeWrite(command(revision, count, eligible, candidates, constraints));
+
+        UUID all = publish(revision, QuestionSelection.Configuration.all());
+        assertSelectionRejectedBeforeWrite(command(revision, all, eligible.subList(0, 2), candidates, constraints));
+        var three = command(revision, all, eligible, candidates, constraints);
+        assertThat(materializer.materialize(OWNER, three).layout().members())
+                .extracting(StructuredFormLayout.Membership::sourceItemId).containsExactlyElementsOf(eligible);
     }
 
     @Test
@@ -420,9 +474,29 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private static Command command(QuizRevision revision, UUID policy, List<UUID> items) {
         var binding = RevisionBinding.from(revision);
-        return new Command(form(revision, items), policy, new CandidatePool(binding, revision.items().stream()
-                .map(item -> new QuestionSelection.Item(item.id(), item.authoredPosition())).toList()),
-                new SelectedItems(binding, items), new Constraints(binding, List.of(), List.of()));
+        var candidates = new CandidatePool(binding, revision.items().stream()
+                .map(item -> new QuestionSelection.Item(item.id(), item.authoredPosition())).toList());
+        return command(revision, policy, items, candidates, new Constraints(binding, List.of(), List.of()));
+    }
+
+    private static Command command(QuizRevision revision, UUID policy, List<UUID> items, CandidatePool candidates,
+                                   Constraints constraints) {
+        return new Command(form(revision, items), policy, candidates,
+                new SelectedItems(RevisionBinding.from(revision), items), constraints);
+    }
+
+    private void assertSelectionRejectedBeforeWrite(Command command) {
+        source.beforeSql = (statement, connection) ->
+                assertThat(statement.stripLeading()).doesNotStartWith("INSERT INTO attempt_form");
+        try {
+            assertThatThrownBy(() -> materializer.materialize(OWNER, command))
+                    .isInstanceOfSatisfying(FormMaterializationException.class,
+                            error -> assertThat(error.reason()).isEqualTo(INPUT_MISMATCH));
+        } finally {
+            source.beforeSql = null;
+        }
+        assertCounts(command.form().id(), 0, 0, 0, 0, 0, 0, 0);
+        assertThat(materializer.find(OWNER, command.form().id())).isEmpty();
     }
 
     private static FixedForm form(QuizRevision revision, List<UUID> items) {
@@ -465,6 +539,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private UUID publish(QuizRevision revision, SectionExecutionPolicy.CompletionMode completion) {
         return publish(revision, completion, List.of());
+    }
+
+    private UUID publish(QuizRevision revision, QuestionSelection.Configuration configuration) {
+        var selection = SelectionPolicy.from(configuration);
+        var grant = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(selection));
+        var override = new SourceOverrides(OverrideSource.AUTHOR, 1, grant, List.of(new SelectionChoice(selection)));
+        return publish(revision, SectionExecutionPolicy.CompletionMode.SUBMIT_SECTION, List.of(override));
     }
 
     private UUID publish(QuizRevision revision, SectionExecutionPolicy.CompletionMode completion,

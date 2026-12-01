@@ -12,6 +12,7 @@ import java.util.UUID;
 
 /** Internal sectioned counterpart to FixedFormMaterializer. The caller supplies trusted owner scope. */
 public interface StructuredFormMaterializer {
+    /** The server supplies the complete candidate pool and its explicit exclusions for the same revision. */
     record Command(FixedForm form, UUID policyId, CandidatePool candidates, SelectedItems selection,
                    Constraints constraints) {}
 

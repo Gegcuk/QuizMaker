@@ -18,8 +18,10 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.AuthoredQuestionOrder;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.StructuredFormRepository;
@@ -110,9 +112,7 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
                 command.constraints()));
         require(validation.valid(), INPUT_MISMATCH);
         var selected = new HashSet<>(command.selection().itemIds());
-        var selectionPolicy = base.questionSelection();
-        require(selectionPolicy.mode() != SelectionMode.MANUAL_SET
-                || selected.equals(Set.copyOf(selectionPolicy.manualItemIds())), INPUT_MISMATCH);
+        requireSelectionMatchesPolicy(base.questionSelection(), command, selected);
         require(selected.size() == command.form().items().size()
                 && command.form().items().stream().allMatch(item -> selected.contains(item.sourceItemId())), INPUT_MISMATCH);
         var layout = StructuredFormLayout.capture(command.form(), revision, command.policyId());
@@ -129,6 +129,25 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
             }
         });
         return new Materialized(layout, safe);
+    }
+
+    private static void requireSelectionMatchesPolicy(SelectionPolicy policy, Command command, Set<UUID> selected) {
+        if (policy.mode() == SelectionMode.MANUAL_SET) {
+            require(selected.equals(Set.copyOf(policy.manualItemIds())), INPUT_MISMATCH);
+            return;
+        }
+
+        // Structured validation has already established unique, revision-bound candidates and valid exclusions.
+        var excluded = new HashSet<>(command.constraints().excludedItemIds());
+        int eligibleCount = 0;
+        for (var candidate : command.candidates().items()) {
+            if (!excluded.contains(candidate.id())) eligibleCount++;
+        }
+        try {
+            require(selected.size() == policy.configuration().selectionSize(eligibleCount), INPUT_MISMATCH);
+        } catch (QuestionSelectionException failure) {
+            throw new FormMaterializationException(INPUT_MISMATCH);
+        }
     }
 
     private SectionPolicyResolution capturedResolution(UUID revisionId, UUID policyId) {

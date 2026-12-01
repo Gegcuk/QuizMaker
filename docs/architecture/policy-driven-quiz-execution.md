@@ -3875,12 +3875,16 @@ pass without section constraints. #554 consumes the validator before writing a s
 The internal `StructuredFormMaterializer` takes an authorized server selection for a
 format-2 or format-3 revision and the exact section policy ID. It restores the published policy
 with the same format and hash checks as #696 and lets the #546 validator check revision binding,
-candidate membership, quotas, exclusions and atomic case membership. For a published
-`MANUAL_SET` policy the selected IDs must also match the exact authored set before any form
-write. The fixed form must follow the selected occurrences in authored section order.
-Case-member order is captured separately
-because it can differ from section-member order. Empty portions of the source tree do not add
-form nodes. The captured policy still identifies the complete source revision.
+candidate membership, quotas, exclusions and atomic case membership. Before any form write,
+`MANUAL_SET` must match the exact authored set. `ALL` requires the complete eligible pool
+after exclusions. The random strategies validate the supplied size using the same effective
+pool, fixed-count bounds and percentage ceiling as #545. Section quotas and atomic cases
+constrain the composition of that size. The selector remains responsible for the random draw.
+
+The fixed form follows the selected occurrences in authored section order. Case-member order
+is captured separately because it can differ from section-member order. Empty portions of
+the source tree do not add form nodes. The captured policy still identifies the complete
+source revision.
 
 The existing fixed-form and option-order writer serializes calls by form ID. In the same
 READ_COMMITTED transaction, V147 adds the immutable policy reference, the selected sections and
