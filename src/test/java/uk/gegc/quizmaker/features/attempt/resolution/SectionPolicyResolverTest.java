@@ -411,6 +411,34 @@ class SectionPolicyResolverTest {
     }
 
     @Test
+    void restoresOnlyTheCanonicalHashForTheExactCapturedSectionTimer() {
+        var global = global(false, FIVE_MINUTES, CLOSE_SECTION);
+        var eightMinutes = resolve(global, new SectionOverride(section(1), Duration.ofMinutes(8), null, null));
+        var twelveMinutes = resolve(global, new SectionOverride(section(1), Duration.ofMinutes(12), null, null));
+
+        assertThat(eightMinutes.sections().get(1).duration()).isEqualTo(Duration.ofMinutes(8));
+        assertThat(twelveMinutes.sections().get(1).duration()).isEqualTo(Duration.ofMinutes(12));
+        assertThat(eightMinutes.hash()).isNotEqualTo(twelveMinutes.hash());
+        for (var captured : List.of(eightMinutes, twelveMinutes)) {
+            assertThat(SectionPolicyResolution.restore(captured.version(), captured.revisionId(), captured.revisionVersion(),
+                    captured.global(), captured.sections(), captured.hash())).isEqualTo(captured);
+        }
+
+        assertThatThrownBy(() -> SectionPolicyResolution.restore(twelveMinutes.version(), twelveMinutes.revisionId(),
+                twelveMinutes.revisionVersion(), twelveMinutes.global(), twelveMinutes.sections(), eightMinutes.hash()))
+                .isInstanceOfSatisfying(PolicyResolutionException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(SECTION_POLICY_HASH_MISMATCH));
+        assertThatThrownBy(() -> SectionPolicyResolution.restore(twelveMinutes.version(), twelveMinutes.revisionId(),
+                twelveMinutes.revisionVersion(), twelveMinutes.global(), twelveMinutes.sections(), null))
+                .isInstanceOfSatisfying(PolicyResolutionException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(SECTION_POLICY_HASH_MISMATCH));
+        assertThatThrownBy(() -> SectionPolicyResolution.restore(2, twelveMinutes.revisionId(),
+                twelveMinutes.revisionVersion(), twelveMinutes.global(), twelveMinutes.sections(), twelveMinutes.hash()))
+                .isInstanceOfSatisfying(PolicyResolutionException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(UNSUPPORTED_SECTION_POLICY_VERSION));
+    }
+
+    @Test
     void hashesCanonicalEvidenceByRevisionPolicyAndProvenanceInAuthoredOrder() {
         var global = global(false, FIVE_MINUTES, CLOSE_SECTION);
         var a = completeness(section(0), true);

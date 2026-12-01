@@ -3796,6 +3796,8 @@ The v1 section hash covers the immutable revision identity, relevant global timi
 completion values and effective section values with their sources in authored order. The
 encoder streams the canonical JSON directly into SHA-256. The same metadata has the same
 canonical hash and does not depend on the command receipt encoder's JSON tree limits.
+Fresh resolution derives the hash from those values. Restoring recorded evidence requires the
+supported version and a recorded hash matching the canonical bytes of the restored values.
 The hash includes no question, case stimulus, or document payload. The existing flat policy
 serialization and hashes are preserved.
 Resolution performs no I/O. `attempt.section.policy.resolutions` records contract version,
@@ -3803,6 +3805,26 @@ outcome and bounded reason. Both base preparation and final resolution report re
 Successful resolution is counted when the final result is produced. #696 owns immutable
 configuration storage and voluntary section completion policy, #546 consumes the resolved
 settings for validation, and #659/#660/#711 own runtime application and conformance.
+
+### Structured selection validation (#546)
+
+`StructuredQuestionSelection` validates a proposed set of immutable revision item occurrences
+for an already authorized revision. The caller supplies the eligible candidates, selected IDs,
+explicit inclusive count limits per section and excluded item IDs. Candidates, the selection
+and the combined quota/exclusion rules each retain their source revision ID and schema version.
+The #544 adapters take these bindings from the original input and result evidence. The validator
+rejects mismatched bindings before checking membership or counts, even when IDs and positions
+match across revisions. A section with no supplied quota has no count constraint. The validator
+checks candidate identity and authored position, selected membership, duplicates, exclusions and
+quota counts. It accepts an atomic case only
+with all or none of its members selected. Non-atomic cases keep ordinary item selection semantics.
+
+The validator requires a supported revision and the matching #553 resolution, including the
+global revision binding and the exact authored section order. It checks effective values against
+their declared sources using the same precedence rules as the resolver. Failure returns at most
+one entry per violation category in a fixed order, with no bank membership or question content.
+Validation runs in memory and preserves the proposed set. Existing flat `ALL` and random results
+pass without section constraints. #554 consumes the validator before writing a structured form.
 
 ---
 
