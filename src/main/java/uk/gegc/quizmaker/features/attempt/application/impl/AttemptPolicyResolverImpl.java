@@ -7,18 +7,22 @@ import uk.gegc.quizmaker.features.attempt.application.AttemptPresetService;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution.ValueSource;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException.Reason.*;
@@ -33,6 +37,29 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
     public AttemptPolicyResolverImpl(AttemptPresetService presets, MeterRegistry metrics) {
         this.presets = Objects.requireNonNull(presets);
         this.metrics = Objects.requireNonNull(metrics);
+    }
+
+    @Override
+    public ResolvedAttemptPolicy resolveSectionBase(QuizRevision revision, PresetReference preset,
+                                                    List<SourceOverrides> overrides) {
+        try {
+            check(revision != null, INVALID_INPUT);
+            check(revision.structured(), UNSUPPORTED_SECTION_STRUCTURE);
+            var caseMode = revision.schemaVersion() == 3 ? CaseMode.REVISION_BOUND : CaseMode.NOT_CONFIGURED;
+            var content = new ContentPolicy(revision.id(), revision.schemaVersion(), FormMode.PRECOMPUTED,
+                    SectionMode.EXPLICIT, caseMode);
+            return compose(new PolicyResolutionRequest(RESOLVER_VERSION, CANONICAL_VERSION, HASH_ALGORITHM,
+                    preset, content, overrides)).policy();
+        } catch (PolicyResolutionException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        } catch (PolicyValidationException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        } catch (PresetResolutionException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        }
     }
 
     @Override
@@ -54,8 +81,35 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
         }
     }
 
+    @Override
+    public SectionPolicyResolution resolveSections(SectionPolicyResolution.Request request) {
+        try {
+            var result = SectionPolicyResolver.resolve(request);
+            countSectionResolution("success", "none");
+            return result;
+        } catch (PolicyResolutionException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        }
+    }
+
+    private void countSectionResolution(String outcome, String reason) {
+        try {
+            metrics.counter("attempt.section.policy.resolutions", "version", Integer.toString(SectionPolicyResolution.VERSION),
+                    "outcome", outcome, "reason", reason).increment();
+        } catch (RuntimeException ignored) {
+            // Telemetry cannot affect resolution or its rejection reason.
+        }
+    }
+
     private PolicyResolution resolveValue(PolicyResolutionRequest request) {
         check(request != null, INVALID_INPUT);
+        check(request.content().sections() == SectionMode.IMPLICIT_FLAT, UNSUPPORTED_SECTION_STRUCTURE);
+        var composed = compose(request);
+        return format.encode(request.preset(), composed.policy(), composed.provenance());
+    }
+
+    private ComposedPolicy compose(PolicyResolutionRequest request) {
         check(request.resolverVersion() == RESOLVER_VERSION, UNSUPPORTED_RESOLVER_VERSION);
         check(request.canonicalVersion() == CANONICAL_VERSION, UNSUPPORTED_CANONICAL_VERSION);
         check(HASH_ALGORITHM.equals(request.hashAlgorithm()), UNSUPPORTED_HASH_ALGORITHM);
@@ -160,8 +214,10 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
                 base.questionOrdering(), answerOrder, delivery, navigation, submission,
                 answerChange, disclosure, hints, timing, base.pause(), attempts,
                 base.access(), base.grading(), base.review(), base.results(), base.accessibility(), base.integrity());
-        return format.encode(request.preset(), effective, provenance);
+        return new ComposedPolicy(effective, provenance);
     }
+
+    private record ComposedPolicy(ResolvedAttemptPolicy policy, Map<String, ValueSource> provenance) {}
 
     private static void check(boolean valid, PolicyResolutionException.Reason reason) {
         if (!valid) throw new PolicyResolutionException(reason);

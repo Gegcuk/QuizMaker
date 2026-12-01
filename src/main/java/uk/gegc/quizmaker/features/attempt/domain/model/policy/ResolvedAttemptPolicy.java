@@ -90,7 +90,11 @@ public record ResolvedAttemptPolicy(
                                 SectionMode sections, CaseMode cases) {
         public ContentPolicy {
             present(quizRevisionId, formMode, sections, cases);
-            require(formMode == FormMode.PROGRESSIVE ? revisionSchemaVersion == 4 : revisionSchemaVersion == 1, UNSUPPORTED_CONTENT_VERSION);
+            boolean supported = sections == SectionMode.EXPLICIT
+                    ? formMode == FormMode.PRECOMPUTED && (revisionSchemaVersion == 2 && cases == CaseMode.NOT_CONFIGURED
+                            || revisionSchemaVersion == 3 && cases == CaseMode.REVISION_BOUND)
+                    : cases == CaseMode.NOT_CONFIGURED && revisionSchemaVersion == (formMode == FormMode.PROGRESSIVE ? 4 : 1);
+            require(supported, UNSUPPORTED_CONTENT_VERSION);
         }
     }
 
@@ -243,8 +247,8 @@ public record ResolvedAttemptPolicy(
 
     // Only the selected v1 vocabulary is declared, rather than the future strategy catalogue.
     public enum FormMode { PRECOMPUTED, PROGRESSIVE }
-    public enum SectionMode { IMPLICIT_FLAT }
-    public enum CaseMode { NOT_CONFIGURED }
+    public enum SectionMode { IMPLICIT_FLAT, EXPLICIT }
+    public enum CaseMode { NOT_CONFIGURED, REVISION_BOUND }
     public enum SelectionMode { ALL, MANUAL_SET, RANDOM_COUNT, RANDOM_PERCENTAGE }
     public enum QuestionOrder { AUTHORED }
     public enum AnswerOrder { AUTHORED, SHUFFLED_PER_ATTEMPT }

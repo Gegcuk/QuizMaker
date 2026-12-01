@@ -1,5 +1,35 @@
 # QuizMaker Testing Guide
 
+## Section override resolution (#553)
+
+With JDK 17, start with:
+
+```sh
+./mvnw -o test -Dtest=SectionPolicyResolverTest,AttemptPolicyResolverTest,CanonicalPolicyFormatTest,PolicyResolutionBoundaryTest,AttemptCommandsTest,ResolvedAttemptPolicyTest,PolicyValidationTest,PolicySnapshotTest,AttemptTimingTest,QuizRevisionSectionsTest,QuizRevisionCasesTest
+```
+
+Use the actual policy resolver and immutable revisions with ordered sections and an atomic
+case. Cover inherited values, both section completeness overrides, shortening and disabling
+a permitted break, and the unchanged overall time and timeout outcome. Check matching
+global policy and configuration revision bindings, and reject cross-revision timing and
+completeness. Exercise the runtime snapshot/command denials for a section-policy base.
+Include rejection for first-section/untimed breaks, a longer or globally forbidden break,
+sub-microsecond and unrepresentable durations, duplicate or unknown sections, and another
+revision reusing its section IDs. Run 8,000 sections both with and without breaks.
+Compare the frozen v1 hash and existing flat golden vectors, including order invariance,
+explicit provenance and the implicit-flat compatibility control.
+Use inherited and per-section timers to test rejection of edit-until-attempt-finalization
+when a section may close independently. Against a ten-minute attempt duration, reject
+five-minute section timers and accept equal or longer timers. With only an absolute
+deadline, check rejection when there is no guaranteed duration bound. Include untimed
+grouping, whole-attempt expiry and a single section as positive controls. Assert one
+rejection count per base error and one success count after the final resolution.
+
+Finish with the four-worker clean-verify gate. The resolver has no database reads or writes,
+so there is no new relationship loading to measure. No new Postman scenario is needed for
+this internal operation. The section timing and submission runtime are verified separately
+by their owning issues.
+
 ## Captured practice language (#95)
 
 With JDK 17 and disposable offline MySQL, start with:

@@ -703,6 +703,26 @@ The owner's numbered scenarios are combinations of independent dimensions, not f
 
 **Consumers:** #689/#659/#660 section lifecycle/timing, #674 outer-deadline precedence, policy schema/resolution, safe content delivery and #608/#609 conformance. Verify explicit start within a permitted break, deadline-based auto-start without question delivery, immediate clock start with prohibited breaks after voluntary closure and expiry, rejected submission without advancement, default/custom permitted-break duration, delayed workers, no implicit question delivery or clock reset, duplicate closure/start races, and requests after section/outer expiry. Preserve untimed practice and existing-policy behavior.
 
+<a id="section-policy-overrides-v1"></a>
+## Section override fields and precedence (#553) — DECIDED
+
+On 1 December 2026 the repository owner confirmed 1A, 2A and 3C for #553.
+
+- An authorized section can specify a positive duration when the governing policy permits
+  section timers. Absent values inherit. The overall time limit and external deadlines keep
+  precedence. Durations preserve microsecond precision.
+- The override for a break belongs to the section the participant is entering. It can turn
+  off an allowed break or cap it at a positive duration within the global maximum. It cannot
+  enable a globally prohibited break. With no break, the previously approved immediate
+  clock activation rule applies. The first section has no incoming break.
+- The timeout outcome remains shared across the attempt. Voluntary section submission can
+  explicitly require every answer or permit omissions with the established confirmation,
+  irrespective of the inherited requirement. The attempt-wide submission requirement stays
+  in force, including the established exemption for permanently closed sections. Expiry
+  never waits for missing answers.
+- Navigation, disclosure, and answer finalization remain governed by their existing policies.
+  A section override applies to the section as a whole and cannot change its case membership.
+
 <a id="legacy-compatibility-and-retained-fallback"></a>
 ## Preserve legacy compatibility, existing data and the legacy execution path — DECIDED, implementation preparation remains
 

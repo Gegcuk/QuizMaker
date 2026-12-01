@@ -3760,6 +3760,50 @@ Global resolved policy
         constrained by immutable question/case rules
 ```
 
+### Section override resolution (#553)
+
+The [approved v1 rules](./decision-register.md#section-policy-overrides-v1) limit the
+section input to duration, incoming break and voluntary section completeness. For sectioned
+content, `AttemptPolicyResolver.resolveSectionBase` composes the existing policy rules against
+the loaded immutable revision. The result is usable for resolution only. The attempt snapshot
+codec and participant commands reject explicit section content. `resolveSections` validates the
+base policy's revision ID and format as well as the configuration's revision ID against the
+loaded revision. Reusing section IDs across revisions does not transfer policy values. The
+caller establishes current authority before resolution.
+Formats 2 and 3 use their authored section order and existing case membership constraints.
+The implicit flat format preserves the global values and has no explicit override targets.
+
+Each effective section field identifies its source. A missing override inherits. Section
+timers need explicit policy authority. A positive maximum limits an otherwise allowed break,
+and an explicit disable leaves no break. The first section and an untimed incoming transition
+have no timed break. A local completeness override applies to voluntary section submission,
+including an explicit false. The attempt-wide requirement, timeout outcome and overall time
+limits remain in the global output for downstream consumers. The resolver rejects unknown
+versions and sections, duplicate overrides, invalid durations and forbidden combinations.
+Section and break durations must fit a positive microsecond-precision interval within the
+existing supported timestamp range. Runtime owners still validate the actual start and deadline.
+
+Before hashing, the resolver rejects editing until attempt finalization when an effective
+section timer can permanently close one section while another section remains. The check
+uses the inherited or overridden duration of each section. If a section duration equals
+or exceeds the overall attempt duration, the attempt deadline wins because the section
+clock starts at or after the attempt starts. An absolute deadline alone supplies no such
+guarantee before the actual start is known. Untimed section grouping and timeouts that
+end the attempt keep the attempt finalization boundary.
+The position of a section cannot establish that it will be the last unclosed section.
+
+The v1 section hash covers the immutable revision identity, relevant global timing and
+completion values and effective section values with their sources in authored order. The
+encoder streams the canonical JSON directly into SHA-256. The same metadata has the same
+canonical hash and does not depend on the command receipt encoder's JSON tree limits.
+The hash includes no question, case stimulus, or document payload. The existing flat policy
+serialization and hashes are preserved.
+Resolution performs no I/O. `attempt.section.policy.resolutions` records contract version,
+outcome and bounded reason. Both base preparation and final resolution report rejections.
+Successful resolution is counted when the final result is produced. #696 owns immutable
+configuration storage and voluntary section completion policy, #546 consumes the resolved
+settings for validation, and #659/#660/#711 own runtime application and conformance.
+
 ---
 
 ## Delivery
