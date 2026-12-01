@@ -11,6 +11,7 @@ public interface AttemptAccessRepository {
     Optional<Evidence> lockUngradedEvidence(UUID attemptId, UUID trustedUserId);
 
     Optional<Evidence> lockBranchEvidence(UUID attemptId, UUID trustedUserId);
+    Optional<Evidence> lockSectionEvidence(UUID attemptId, UUID trustedUserId);
 
     record Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
                     UUID policySnapshotId, LifecycleState lifecycle) {

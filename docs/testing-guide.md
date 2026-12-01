@@ -1,5 +1,25 @@
 # QuizMaker Testing Guide
 
+## Section submission and continuation (#659)
+
+Run the contract and persistence checks on JDK 17 with disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=SectionProgressOpenApiTest,StructuredFormMaterializerMySqlIntegrationTest,SectionExecutionPolicyMySqlIntegrationTest,SectionPolicyResolverTest,CommandReceiptTest,CanonicalPolicyFormatTest
+```
+
+The MySQL fixture composes real immutable revisions, captured policies, forms, subject
+bindings, lifecycle, section transitions and command receipts. It exercises closure,
+reconnect, continuation, authorization on replay, completeness, rollback after a
+stored transition, and duplicate expiry. The progress query check uses two and five
+sections and compares SQL statement counts. The MVC suite verifies the disabled
+default, discovery, named schemas, authorization boundary, private response shape and
+malformed requests.
+
+Finish with the standard four-worker clean verification. Public sectioned start,
+delivery and clock activation remain gated. A fixture that can establish an internal
+sectioned attempt for Java tests does not establish a runnable public Postman workflow.
+
 ## Section override resolution (#553)
 
 With JDK 17, start with:

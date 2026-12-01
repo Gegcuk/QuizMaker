@@ -3902,6 +3902,38 @@ representations and section-aware visibility. #659 and #660 own section lifecycl
 V147 adds no backfill to flat forms and does not make structural materialization a start path.
 After structured writes, preserve captured evidence and use an additive forward fix.
 
+### Section submission and continuation (#659)
+
+The section command service uses the authenticated attempt binding, the exact structured
+form and its published section policy. It verifies that the explicit section snapshot
+has the same base policy. The ordinary flat snapshot and command paths continue to
+accept their existing formats. A governed section form starts with the first selected
+section active at section version zero. V148 records each later transition against
+that attempt and its captured form. The sequence survives receipt expiration and
+requires no backfill.
+
+Submission checks the captured completeness rule and explicit confirmation, finalizes
+eligible ordinary responses, and permanently closes the section in one READ_COMMITTED
+transaction. Pending proposals remain unanswered. The same lock and transaction protect
+the saved section transition and the command receipt. Exact replay checks current access
+and returns its original transition. A distinct stale command conflicts. Continuation
+selects the next section from the saved order. Waiting and opening are separate from
+question delivery.
+
+Reading progress requires ATTEMPT_READ. Both command writes and their replays require
+ATTEMPT_CREATE and the current bound participant and quiz authority. Progress shows
+only the active section identity and currently permitted actions. Section commands do
+not return question content or response payloads. They are disabled by default under
+`quizmaker.attempts.section-commands-enabled`.
+
+The section clock owner supplies a verified due fact and a stable event identity.
+Section-only expiry uses the captured effective deadline and can close an undelivered
+section. The saved closure determines the next clock handoff, including an explicitly
+untimed continuation, a bounded incoming break or activation at closure. Last-section
+expiry and the whole-attempt rule produce one durable terminal handoff identity.
+Section clocks, terminal composition, content delivery, backtracking and public
+activation retain the separate #660, #615, #616 and #711 delivery gates.
+
 ---
 
 ## Delivery

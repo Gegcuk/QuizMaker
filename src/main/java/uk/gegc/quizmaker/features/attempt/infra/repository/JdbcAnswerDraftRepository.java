@@ -28,6 +28,16 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftE
 
 @Repository
 public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCleanupRepository {
+    private static final String SECTION_DRAFTS = """
+            FROM attempt_form_section_item m
+            JOIN attempt_form_item i ON i.form_id=m.form_id AND i.source_item_id=m.source_item_id
+            JOIN attempt_answer_draft d ON d.form_id=i.form_id AND d.form_item_id=i.id
+            """;
+    private static final String SECTION_FILTER = """
+            WHERE m.form_id=UUID_TO_BIN(:form) AND m.section_id=UUID_TO_BIN(:section)
+              AND d.attempt_id=UUID_TO_BIN(:attempt)
+            """;
+    private static final String EDITABLE_SECTION = SECTION_FILTER + "AND CAST(d.response_intent AS BINARY) = 'EDITABLE'\n";
     private final NamedParameterJdbcTemplate jdbc;
     public JdbcAnswerDraftRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
@@ -58,24 +68,14 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCl
                   AND i.id=UUID_TO_BIN(:item) AND q.id=UUID_TO_BIN(:question)
                   AND t.schema_version=1 AND f.schema_version=1
                   AND b.response_contract_id=:contract AND b.response_contract_version=:contractVersion FOR SHARE
-                """, parameters(ref), (r, n) -> {
-            var binding = new QuestionContractBinding(uuid(r, "id"),
-                    new ContractVersion(r.getString("response_contract_id"), r.getInt("response_contract_version")),
-                    new ContractVersion(r.getString("scoring_contract_id"), r.getInt("scoring_contract_version")));
-            require(binding.fingerprint().equals(r.getString("binding_hash")), CORRUPT);
-            return new Scope(question(r, List.of()), binding);
-        });
+                """, parameters(ref), (row, index) -> scope(row));
         require(scopes.size() == 1, NOT_FOUND);
         var scope = scopes.get(0);
         var options = jdbc.query("""
                 SELECT * FROM question_option_revisions WHERE question_revision_id=UUID_TO_BIN(:question)
                 ORDER BY authored_position FOR SHARE
-                """, parameters(ref), (r, n) -> new QuestionRevision.Option(uuid(r, "id"),
-                r.getString("source_key"), r.getInt("authored_position")));
-        var q = scope.question();
-        return new Scope(new QuestionRevision(q.id(), q.questionId(), q.schemaVersion(), q.type(), q.difficulty(),
-                q.questionText(), q.content(), q.hint(), q.explanation(), q.attachmentUrl(), q.attachmentAssetId(),
-                q.createdAt(), options), scope.binding());
+                """, parameters(ref), (row, index) -> option(row));
+        return withOptions(scope, options);
     }
 
     @Override public Optional<AnswerDraft> read(Reference ref) {
@@ -100,6 +100,75 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCl
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
+    }
+
+    @Override public List<AnswerDraft> explicitSectionResponses(UUID attemptId, UUID formId, UUID sectionId) {
+        transaction();
+        try {
+            return jdbc.query("SELECT d.* " + SECTION_DRAFTS + SECTION_FILTER + "AND CAST(d.response_intent AS BINARY) <> 'DRAFT'",
+                    sectionParameters(attemptId, formId, sectionId), (row, index) -> draft(row));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    @Override public Map<UUID, Scope> editableSectionScopes(UUID attemptId, UUID formId, UUID sectionId) {
+        transaction();
+        var params = sectionParameters(attemptId, formId, sectionId);
+        var scopes = new HashMap<UUID, Scope>();
+        var options = new HashMap<UUID, List<QuestionRevision.Option>>();
+        try {
+            // The v2 caller holds the attempt lock. Foreign keys tie each draft to the captured
+            // form item and question contract. Read immutable evidence in bulk without per-item locks.
+            jdbc.query("""
+                    SELECT d.form_item_id,q.*,b.response_contract_id,b.response_contract_version,
+                           b.scoring_contract_id,b.scoring_contract_version,b.binding_hash
+                    """ + SECTION_DRAFTS + """
+                    JOIN question_revisions q ON q.id=d.question_revision_id
+                    JOIN question_revision_contract_bindings b ON b.question_revision_id=q.id
+                    """ + EDITABLE_SECTION, params, row -> {
+                require(scopes.put(uuid(row, "form_item_id"), scope(row)) == null, CORRUPT);
+            });
+            jdbc.query("""
+                    SELECT o.* FROM question_option_revisions o
+                    JOIN (
+                        SELECT DISTINCT d.question_revision_id
+                    """ + SECTION_DRAFTS + EDITABLE_SECTION + """
+                    ) used ON used.question_revision_id=o.question_revision_id
+                    """, params, row -> {
+                options.computeIfAbsent(uuid(row, "question_revision_id"), key -> new ArrayList<>()).add(option(row));
+            });
+            scopes.replaceAll((id, scope) -> withOptions(scope, options.getOrDefault(scope.question().id(), List.of())));
+            return scopes;
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        } catch (ContractResolutionException | IllegalArgumentException invalidEvidence) {
+            // The queries succeeded, but the stored revision, options or binding cannot be restored.
+            throw new AnswerDraftException(CORRUPT);
+        }
+    }
+
+    private static Map<String, String> sectionParameters(UUID attemptId, UUID formId, UUID sectionId) {
+        return Map.of("attempt", attemptId.toString(), "form", formId.toString(), "section", sectionId.toString());
+    }
+
+    private static Scope scope(ResultSet row) throws SQLException {
+        var binding = new QuestionContractBinding(uuid(row, "id"),
+                new ContractVersion(row.getString("response_contract_id"), row.getInt("response_contract_version")),
+                new ContractVersion(row.getString("scoring_contract_id"), row.getInt("scoring_contract_version")));
+        require(binding.fingerprint().equals(row.getString("binding_hash")), CORRUPT);
+        return new Scope(question(row, List.of()), binding);
+    }
+
+    private static QuestionRevision.Option option(ResultSet row) throws SQLException {
+        return new QuestionRevision.Option(uuid(row, "id"), row.getString("source_key"), row.getInt("authored_position"));
+    }
+
+    private static Scope withOptions(Scope scope, List<QuestionRevision.Option> options) {
+        var q = scope.question();
+        return new Scope(new QuestionRevision(q.id(), q.questionId(), q.schemaVersion(), q.type(), q.difficulty(),
+                q.questionText(), q.content(), q.hint(), q.explanation(), q.attachmentUrl(), q.attachmentAssetId(),
+                q.createdAt(), options), scope.binding());
     }
 
     @Override public Map<UUID, Long> draftVersions(UUID attemptId) {

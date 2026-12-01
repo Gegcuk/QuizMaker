@@ -53,6 +53,10 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
         return requireAccess(attemptId, operation, attempts::lockBranchEvidence);
     }
 
+    @Override public Access requireSectionAccess(UUID attemptId, Operation operation) {
+        return requireAccess(attemptId, operation, attempts::lockSectionEvidence);
+    }
+
     private interface EvidenceLookup {
         java.util.Optional<AttemptAccessRepository.Evidence> read(UUID attemptId, UUID subject);
     }

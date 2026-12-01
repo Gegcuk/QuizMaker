@@ -5,7 +5,6 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.*;
@@ -94,7 +93,7 @@ public class JdbcCommandReceiptRepository implements CommandReceiptRepository {
         require(row.getInt("schema_version") == 1, UNSUPPORTED_VERSION);
         try {
             var request = new Request(1, uuid(row, "user_id"), uuid(row, "context_id"),
-                    AttemptCommands.parseType(1, row.getString("operation")), uuid(row, "target_id"),
+                    Operation.valueOf(row.getString("operation")), uuid(row, "target_id"),
                     row.getLong("expected_version"), new Key(row.getString("key_hash")), new Fingerprint(row.getString("input_hash")));
             String status = row.getString("status");
             require("COMMITTED".equals(status) || "IN_PROGRESS".equals(status), CORRUPT_RECEIPT);

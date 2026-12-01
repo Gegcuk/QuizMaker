@@ -27,23 +27,28 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
+    private enum FormKind { FLAT, BRANCH, SECTION }
     private final NamedParameterJdbcTemplate jdbc;
 
     public JdbcAttemptAccessRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
     @Override public Optional<Evidence> lockEvidence(UUID attemptId, UUID trustedUserId) {
-        return lockEvidence(attemptId, trustedUserId, Kind.GRADED, false);
+        return lockEvidence(attemptId, trustedUserId, Kind.GRADED, FormKind.FLAT);
     }
 
     @Override public Optional<Evidence> lockUngradedEvidence(UUID attemptId, UUID trustedUserId) {
-        return lockEvidence(attemptId, trustedUserId, Kind.UNGRADED, false);
+        return lockEvidence(attemptId, trustedUserId, Kind.UNGRADED, FormKind.FLAT);
     }
 
     @Override public Optional<Evidence> lockBranchEvidence(UUID attemptId, UUID trustedUserId) {
-        return lockEvidence(attemptId, trustedUserId, Kind.GRADED, true);
+        return lockEvidence(attemptId, trustedUserId, Kind.GRADED, FormKind.BRANCH);
     }
 
-    private Optional<Evidence> lockEvidence(UUID attemptId, UUID trustedUserId, Kind activityKind, boolean branch) {
+    @Override public Optional<Evidence> lockSectionEvidence(UUID attemptId, UUID trustedUserId) {
+        return lockEvidence(attemptId, trustedUserId, Kind.GRADED, FormKind.SECTION);
+    }
+
+    private Optional<Evidence> lockEvidence(UUID attemptId, UUID trustedUserId, Kind activityKind, FormKind formKind) {
         try {
             var parameters = Map.of("attempt", attemptId.toString(), "user", trustedUserId.toString(),
                     "kind", activityKind.name());
@@ -79,10 +84,17 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                       AND CAST(p.hash_algorithm AS BINARY)='SHA-256' AND %s
                       AND l.lifecycle_version=1 AND l.row_version>=1 AND l.started_at IS NOT NULL
                     FOR SHARE
-                    """.formatted(branch ? """
+                    """.formatted(switch (formKind) {
+                case FLAT -> "r.schema_version=1";
+                case BRANCH -> """
                         r.schema_version=4 AND EXISTS (SELECT 1 FROM attempt_branch_path bp
                           WHERE bp.attempt_id=l.attempt_id AND bp.form_id=f.id AND bp.quiz_revision_id=r.id AND bp.policy_snapshot_id=p.id)
-                        """ : "r.schema_version=1"), parameters, (row, index) -> {
+                        """;
+                case SECTION -> """
+                        r.schema_version IN (2,3) AND EXISTS (SELECT 1 FROM attempt_form_structure fs
+                          WHERE fs.form_id=f.id AND fs.revision_id=r.id)
+                        """;
+            }), parameters, (row, index) -> {
                 try {
                     var state = new AttemptLifecycle.State(row.getInt("lifecycle_version"),
                             AttemptLifecycle.Execution.valueOf(row.getString("execution_state")),

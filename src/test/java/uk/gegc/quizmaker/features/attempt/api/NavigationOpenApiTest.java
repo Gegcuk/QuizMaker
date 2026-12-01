@@ -161,7 +161,7 @@ class NavigationOpenApiTest {
         assertThat(summary.path("groups").findValuesAsText("specUrl")).contains("/v3/api-docs/attempts-v2");
     }
     /** The response's schema keywords, including exclusive unions and a recursive-schema guard. */
-    private static boolean matchesFormSchema(JsonNode spec, JsonNode schema, JsonNode value, int depth) {
+    static boolean matchesFormSchema(JsonNode spec, JsonNode schema, JsonNode value, int depth) {
         if (depth > 20 || schema.isMissingNode() || value.isNull()) return false;
         if (schema.has("$ref")) return matchesFormSchema(spec, spec.at(schema.path("$ref").asText().substring(1)), value, depth + 1);
         for (var part : schema.path("allOf")) if (!matchesFormSchema(spec, part, value, depth + 1)) return false;

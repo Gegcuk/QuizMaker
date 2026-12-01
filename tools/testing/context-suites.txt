@@ -74,6 +74,7 @@ uk/gegc/quizmaker/features/attempt/api/ParticipantAttemptViewActivationTest.java
 uk/gegc/quizmaker/features/attempt/api/ParticipantAttemptViewOpenApiContractTest.java
 uk/gegc/quizmaker/features/attempt/api/ResponseAcceptanceActivationTest.java
 uk/gegc/quizmaker/features/attempt/api/ResponseAcceptanceOpenApiTest.java
+uk/gegc/quizmaker/features/attempt/api/SectionProgressOpenApiTest.java
 uk/gegc/quizmaker/features/attempt/application/impl/LegacyAnswerMembershipMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/application/impl/LegacyAttemptTimeoutMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/compatibility/LegacyAnswerUniquenessMySqlIntegrationTest.java

@@ -79,6 +79,7 @@
     "uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenApiContractTest",
     "uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceActivationTest",
     "uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceOpenApiTest",
+    "uk.gegc.quizmaker.features.attempt.api.SectionProgressOpenApiTest",
     "uk.gegc.quizmaker.features.attempt.application.impl.LegacyAnswerMembershipMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.application.impl.LegacyAttemptTimeoutMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.compatibility.LegacyCompatibilityHttpIntegrationTest",
