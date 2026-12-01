@@ -20,7 +20,8 @@ public record SectionProgress(long version, int closedCount, Phase phase) {
         int count = step.progress().closedCount();
         var phase = step.progress().phase();
         int affected = switch (step.transition()) {
-            case OPENED, TERMINAL_DUE -> count;
+            case OPENED -> count;
+            case TERMINAL_DUE -> Math.min(count, orderedSections.size() - 1);
             case SUBMITTED, EXPIRED -> count - 1;
         };
         require(count >= 0 && count <= orderedSections.size() && affected >= 0
@@ -57,7 +58,7 @@ public record SectionProgress(long version, int closedCount, Phase phase) {
     }
 
     public SectionProgress terminalDue() {
-        require(phase == Phase.ACTIVE || phase == Phase.WAITING, INACTIVE);
+        require(phase == Phase.ACTIVE || phase == Phase.WAITING || phase == Phase.COMPLETE, INACTIVE);
         return new SectionProgress(version + 1, closedCount, Phase.TERMINAL_REQUIRED);
     }
 

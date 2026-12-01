@@ -8,7 +8,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 public interface AttemptExpiryService {
     Result expire(UUID attemptId);
     Batch runBatch(int limit, Cursor after);
-    enum Outcome { EXPIRED, REPLAYED, ALREADY_TERMINAL, NOT_DUE, BUSY }
+    enum Outcome { EXPIRED, SECTION_CLOSED, SECTION_TERMINAL_REQUIRED, REPLAYED, ALREADY_TERMINAL, NOT_DUE, BUSY }
     record Result(Outcome outcome, CommandReceipt.Acknowledgement acknowledgement) { }
     /** Keyset cursor is transient scheduling metadata, never a lease or command identity. */
     record Cursor(Instant deadline, UUID attemptId) {

@@ -3,18 +3,28 @@ package uk.gegc.quizmaker.features.attempt.application;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.ClockActivation;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
 
 public interface SectionProgressService {
+    /** A fresh structured start calls this after writing its binding, within the same writable RC transaction. */
+    void initializeTiming(UUID attemptId);
+
     View read(UUID attemptId);
     Result submit(Submission command);
     Result continueSection(Continuation command);
 
     /** Internal only. The clock owner supplies the authoritative deadline and stable event identity. */
     Result applyExpiry(Due event);
+
+    /** The existing expiry worker calls this with trusted section binding and the attempt write lock held. */
+    Optional<Result> expireDue(AttemptAccessService.Access captured, Instant observedAt);
+
+    /** Authorized timing gate for a future delivery caller before projecting any items. */
+    DeliveryEligibility checkDeliveryTiming(UUID attemptId);
 
     /** Internal item gate. The caller holds the attempt write lock through any later mutation. */
     void requireWritableItem(UUID attemptId, UUID formItemId);
@@ -23,7 +33,12 @@ public interface SectionProgressService {
     record Submission(UUID attemptId, UUID sectionId, long expectedVersion, boolean completionConfirmed, Key key) {}
     record Continuation(UUID attemptId, long expectedVersion, Key key) {}
     record Due(UUID attemptId, UUID sectionId, long expectedVersion, UUID eventId, Instant deadline) {}
-    record View(UUID attemptId, long sectionVersion, Phase phase, UUID activeSectionId, List<Action> allowedActions) {
+    enum ClockStatus { SCHEDULED, BREAK, RUNNING, EXPIRED }
+    record TimingView(ClockStatus status, Instant serverTime, Instant startsAt, Instant effectiveDeadline,
+                      Instant breakEndsAt) {}
+    record DeliveryEligibility(boolean permitted, UUID clockEventId) {}
+    record View(UUID attemptId, long sectionVersion, Phase phase, UUID activeSectionId, List<Action> allowedActions,
+                TimingView sectionTiming) {
         public View { allowedActions = List.copyOf(allowedActions); }
     }
     record ClockHandoff(UUID sectionId, Instant previousEffectiveClosure, ClockActivation activation,

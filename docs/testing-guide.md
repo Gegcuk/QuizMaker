@@ -1,5 +1,30 @@
 # QuizMaker Testing Guide
 
+## Authoritative section timers (#660)
+
+Use JDK 17 with the existing disposable MySQL and offline provider configuration.
+
+```sh
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,SectionProgressOpenApiTest,AttemptExpirySchedulerTest,AttemptExpiryContractTest,AttemptTimingTest
+```
+
+The structured fixture writes real policy, form, participant, lifecycle and clock
+evidence. It exercises the shared worker, section closure and the timing gate before
+a future delivery request. The tests cover an on-time control, a late first request,
+scheduled and explicit break starts, overall deadline precedence, last-section handoff,
+restart, duplicate processing, a held participant write and rollback after a real
+transition write. OpenAPI tests cover the named optional timing object, its examples,
+authorization and discovery. Finish with the existing four-worker clean verification.
+Read checks compare the total statement count for two and five sections with both
+timed and untimed policies. The clock adds an indexed JDBC point lookup. The shared
+structured form read still scales in rows with membership size.
+
+The terminal handoff is verified as a saved section transition and stable request ID.
+The complete terminal command, content delivery and public section start require
+the separate #711 conformance proof. The current local API has no section start
+for a standalone Postman run. The generated MySQL fixture exercises the internal
+composition without providing a public start flow.
+
 ## Section submission and continuation (#659)
 
 Run the contract and persistence checks on JDK 17 with disposable MySQL.

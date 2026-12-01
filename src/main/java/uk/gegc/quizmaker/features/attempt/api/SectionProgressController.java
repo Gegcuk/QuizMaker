@@ -22,6 +22,7 @@ import uk.gegc.quizmaker.features.attempt.application.SectionProgressService.Act
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -68,18 +69,27 @@ public class SectionProgressController {
     @Operation(operationId = "readAttemptSectionProgress", summary = "Read saved section progress",
             description = "Requires ATTEMPT_READ, the bound participant and current quiz access. Actions are advisory. "
                     + "The active section ID is absent while waiting or when all sections are closed. "
+                    + "For an applicable section clock, sectionTiming shows UTC instants, including the earlier "
+                    + "of the section and overall deadlines. The clock can run while delivery waits for a request. "
+                    + "EXPIRED describes time, even when the expiry transition has not committed yet. "
                     + "No question content, future section IDs or delivery cursor are included. Disabled by default.",
             security = @SecurityRequirement(name = "bearerAuth"))
     @ApiResponse(responseCode = "200", description = "Current section progress", content = @Content(
             schema = @Schema(implementation = SectionProgressResponse.class),
-            examples = @ExampleObject(value = """
+            examples = {@ExampleObject(name = "Untimed continuation", value = """
                     {"attemptId":"00000000-0000-0000-0000-000000000001","sectionVersion":1,
                      "phase":"WAITING","allowedActions":["CONTINUE_SECTION"]}
-                    """)))
+                    """), @ExampleObject(name = "Running clock before delivery", value = """
+                    {"attemptId":"00000000-0000-0000-0000-000000000001","sectionVersion":1,
+                     "phase":"WAITING","allowedActions":["CONTINUE_SECTION"],
+                     "sectionTiming":{"status":"RUNNING","serverTime":"2026-11-20T12:03:00Z",
+                     "startsAt":"2026-11-20T12:00:00Z","effectiveDeadline":"2026-11-20T12:10:00Z"}}
+                    """)}))
     public ResponseEntity<SectionProgressResponse> progress(@PathVariable UUID attemptId) {
         var view = service.read(attemptId);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new SectionProgressResponse(
-                view.attemptId(), view.sectionVersion(), view.phase(), view.activeSectionId(), view.allowedActions()));
+                view.attemptId(), view.sectionVersion(), view.phase(), view.activeSectionId(), view.allowedActions(),
+                SectionTimingResponse.from(view.sectionTiming())));
     }
 
     @PostMapping(value = "/{sectionId}/submit", consumes = "application/json", produces = "application/json")
@@ -126,7 +136,24 @@ public class SectionProgressController {
     @Schema(name = "SectionProgressResponse")
     public record SectionProgressResponse(UUID attemptId, long sectionVersion, Phase phase,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-            UUID activeSectionId, List<Action> allowedActions) {}
+            UUID activeSectionId, List<Action> allowedActions,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            @Schema(requiredMode = Schema.RequiredMode.NOT_REQUIRED) SectionTimingResponse sectionTiming) {}
+
+    @Schema(name = "SectionTimingResponse", description = "Participant-safe section clock. All instants are UTC.")
+    public record SectionTimingResponse(
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) SectionProgressService.ClockStatus status,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) Instant serverTime,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) Instant startsAt,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) Instant effectiveDeadline,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            @Schema(requiredMode = Schema.RequiredMode.NOT_REQUIRED, description = "Present during a permitted break.")
+            Instant breakEndsAt) {
+        static SectionTimingResponse from(SectionProgressService.TimingView clock) {
+            return clock == null ? null : new SectionTimingResponse(clock.status(), clock.serverTime(), clock.startsAt(),
+                    clock.effectiveDeadline(), clock.breakEndsAt());
+        }
+    }
 
     @Schema(name = "SectionCommandAcknowledgement")
     public record SectionCommandAcknowledgement(UUID attemptId, UUID sectionId, long sectionVersion,

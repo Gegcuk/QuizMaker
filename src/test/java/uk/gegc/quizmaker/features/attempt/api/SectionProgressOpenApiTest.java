@@ -27,6 +27,7 @@ import uk.gegc.quizmaker.shared.config.OpenApiConfig;
 import uk.gegc.quizmaker.shared.config.OpenApiGroupConfig;
 import uk.gegc.quizmaker.shared.config.SecurityConfig;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -78,10 +79,11 @@ class SectionProgressOpenApiTest {
     @Test @WithMockUser
     void readAndExactReplayExposeOnlyAuthorizedSectionMetadata() throws Exception {
         when(sections.read(ATTEMPT)).thenReturn(new SectionProgressService.View(ATTEMPT, 1, Phase.WAITING, null,
-                List.of(SectionProgressService.Action.CONTINUE_SECTION)));
+                List.of(SectionProgressService.Action.CONTINUE_SECTION), null));
         mvc.perform(get(PATH + "/progress", ATTEMPT)).andExpect(status().isOk())
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.activeSectionId").doesNotExist())
+                .andExpect(jsonPath("$.sectionTiming").doesNotExist())
                 .andExpect(jsonPath("$.allowedActions[0]").value("CONTINUE_SECTION"));
         var command = UUID.randomUUID();
         when(sections.submit(any())).thenReturn(new SectionProgressService.Result(ATTEMPT, SECTION, 1, Phase.WAITING,
@@ -94,6 +96,23 @@ class SectionProgressOpenApiTest {
                 .andExpect(jsonPath("$.replayed").value(true))
                 .andExpect(jsonPath("$.clockHandoff").doesNotExist())
                 .andExpect(jsonPath("$.items").doesNotExist());
+    }
+
+    @Test @WithMockUser
+    void waitingProgressShowsOnlyServerSafeTiming() throws Exception {
+        var start = Instant.parse("2026-11-20T12:05:00Z");
+        var server = start.minusSeconds(60);
+        var deadline = start.plusSeconds(600);
+        var clock = new SectionProgressService.TimingView(SectionProgressService.ClockStatus.BREAK, server, start, deadline, start);
+        when(sections.read(ATTEMPT)).thenReturn(new SectionProgressService.View(ATTEMPT, 1, Phase.WAITING, null,
+                List.of(SectionProgressService.Action.CONTINUE_SECTION), clock));
+        var response = mvc.perform(get(PATH + "/progress", ATTEMPT)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.activeSectionId").doesNotExist())
+                .andExpect(jsonPath("$.items").doesNotExist()).andReturn().getResponse();
+        var data = json.readTree(response.getContentAsString()).path("sectionTiming");
+        assertThat(data).isEqualTo(json.createObjectNode().put("status", "BREAK").put("serverTime", server.toString())
+                .put("startsAt", start.toString()).put("effectiveDeadline", deadline.toString()).put("breakEndsAt", start.toString()));
     }
 
     @Test @WithMockUser
@@ -125,6 +144,10 @@ class SectionProgressOpenApiTest {
     void groupAndFullSpecExposeNamedContracts() throws Exception {
         for (String url : List.of("/v3/api-docs", "/v3/api-docs/attempts-v2")) {
             var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            assertThat(spec.at("/components/schemas/SectionProgressResponse/properties/sectionTiming/$ref").asText())
+                    .isEqualTo("#/components/schemas/SectionTimingResponse");
+            assertThat(spec.at("/components/schemas/SectionTimingResponse/properties/effectiveDeadline/format").asText())
+                    .isEqualTo("date-time");
             for (String path : List.of("/progress", "/{sectionId}/submit", "/continue")) {
                 boolean read = path.equals("/progress");
                 var operation = spec.path("paths").path(PATH + path).path(read ? "get" : "post");
@@ -152,7 +175,14 @@ class SectionProgressOpenApiTest {
 
     private static void assertExample(com.fasterxml.jackson.databind.JsonNode spec, com.fasterxml.jackson.databind.JsonNode content) {
         var example = content.path("example");
-        if (example.isMissingNode()) example = content.path("examples").elements().next().path("value");
-        assertThat(NavigationOpenApiTest.matchesFormSchema(spec, content.path("schema"), example, 0)).isTrue();
+        if (!example.isMissingNode()) {
+            assertThat(NavigationOpenApiTest.matchesFormSchema(spec, content.path("schema"), example, 0)).isTrue();
+        } else {
+            var examples = content.path("examples");
+            assertThat(examples.isEmpty()).isFalse();
+            for (var named : examples) {
+                assertThat(NavigationOpenApiTest.matchesFormSchema(spec, content.path("schema"), named.path("value"), 0)).isTrue();
+            }
+        }
     }
 }

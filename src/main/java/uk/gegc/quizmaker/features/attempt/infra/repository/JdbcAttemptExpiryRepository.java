@@ -19,11 +19,21 @@ public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
     }
     @Override public List<Cursor> due(Instant now, int limit, Cursor after) {
         transaction();
-        String keyset = after == null ? "" : " AND (effective_deadline>:afterTime OR (effective_deadline=:afterTime AND attempt_id>UUID_TO_BIN(:afterId)))";
+        String keyset = " AND (%1$s>:afterTime OR (%1$s=:afterTime AND attempt_id>UUID_TO_BIN(:afterId)))";
+        String overallAfter = after == null ? "" : keyset.formatted("effective_deadline");
+        String sectionAfter = after == null ? "" : keyset.formatted("deadline");
         var p = new MapSqlParameterSource("now", Timestamp.from(now)).addValue("limit", limit);
         if (after != null) p.addValue("afterTime", Timestamp.from(after.deadline())).addValue("afterId", after.attemptId().toString());
-        return jdbc.query("SELECT BIN_TO_UUID(attempt_id) aid,effective_deadline FROM attempt_expiry_work FORCE INDEX(ix_expiry_due)"
-                + " WHERE effective_deadline<=:now" + keyset + " ORDER BY effective_deadline,attempt_id LIMIT :limit", p,
+        // Each index supplies a bounded page. Equal deadlines for the same attempt need only one claim.
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(attempt_id) aid, effective_deadline FROM (
+                    (SELECT attempt_id, effective_deadline FROM attempt_expiry_work FORCE INDEX(ix_expiry_due)
+                     WHERE effective_deadline<=:now %s ORDER BY effective_deadline, attempt_id LIMIT :limit)
+                    UNION DISTINCT
+                    (SELECT attempt_id, deadline AS effective_deadline FROM attempt_section_timing FORCE INDEX(ix_section_timing_due)
+                     WHERE is_open=TRUE AND deadline<=:now %s ORDER BY deadline, attempt_id LIMIT :limit)
+                ) candidates ORDER BY effective_deadline, attempt_id LIMIT :limit
+                """.formatted(overallAfter, sectionAfter), p,
                 (r,n) -> new Cursor(r.getObject("effective_deadline", LocalDateTime.class).toInstant(ZoneOffset.UTC), UUID.fromString(r.getString("aid"))));
     }
     @Override public Optional<UUID> lockSubject(UUID attemptId) {
