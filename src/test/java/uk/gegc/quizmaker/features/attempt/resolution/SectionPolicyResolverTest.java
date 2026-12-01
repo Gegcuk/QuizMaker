@@ -110,9 +110,9 @@ class SectionPolicyResolverTest {
 
     @Test
     void rejectsAnEffectiveTimerThatCanCloseASectionBeforeAttemptFinalization() {
-        var exam = new QuizRevision(id(4), revision.quizId(), revision.ownerId(), 2, revision.title(), null,
-                CREATED, revision.items().subList(0, 3), revision.sections().subList(0, 2));
-        var base = baseFor(exam, OVERALL_TIMING, true, false);
+        var exam = twoSectionExam();
+        var overall = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, TEN_MINUTES, null);
+        var base = baseFor(exam, overall, true, false);
         assertThat(base.answerChange().mode()).isEqualTo(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
         assertThat(base.submission().requireAllAnswers()).isFalse();
 
@@ -123,6 +123,35 @@ class SectionPolicyResolverTest {
         }
         var inherited = new GlobalPolicy(base, true, FIVE_MINUTES, null, CLOSE_SECTION);
         rejected(new Request(1, exam, exam.id(), inherited, List.of()), INCOMPATIBLE_SECTION_FINALIZATION);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {10, 15})
+    void acceptsExplicitAndInheritedTimersWhenTheAttemptLimitWins(int sectionMinutes) {
+        var exam = twoSectionExam();
+        var overall = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, TEN_MINUTES, null);
+        var base = baseFor(exam, overall, true, false);
+        var sectionDuration = Duration.ofMinutes(sectionMinutes);
+        var local = new GlobalPolicy(base, true, null, null, CLOSE_SECTION);
+        var timed = new SectionOverride(exam.sections().get(0).id(), sectionDuration, null, null);
+        var explicit = resolver.resolveSections(new Request(1, exam, exam.id(), local, List.of(timed)));
+        assertThat(explicit.global().overallTiming()).isEqualTo(overall);
+        assertThat(explicit.sections().get(0).duration()).isEqualTo(sectionDuration);
+
+        var inherited = new GlobalPolicy(base, true, sectionDuration, null, CLOSE_SECTION);
+        var result = resolver.resolveSections(new Request(1, exam, exam.id(), inherited, List.of()));
+        assertThat(result.global().overallTiming()).isEqualTo(overall);
+        assertThat(result.sections()).extracting(ResolvedSection::duration)
+                .containsExactly(sectionDuration, sectionDuration);
+    }
+
+    @Test
+    void absoluteDeadlineAloneCannotGuaranteeAttemptExpiryBeforeASectionTimer() {
+        var exam = twoSectionExam();
+        var overall = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, null, OUTER_DEADLINE);
+        var base = baseFor(exam, overall, true, false);
+        var global = new GlobalPolicy(base, true, FIFTEEN_MINUTES, null, CLOSE_SECTION);
+        rejected(new Request(1, exam, exam.id(), global, List.of()), INCOMPATIBLE_SECTION_FINALIZATION);
     }
 
     @Test
@@ -409,6 +438,11 @@ class SectionPolicyResolverTest {
         assertThat(inherited.sections().get(0).requireAllAnswersForSectionSubmission()).isFalse();
         assertThat(explicit.sections().get(0).requireAllAnswersForSectionSubmission()).isFalse();
         assertThat(inherited.hash()).isNotEqualTo(explicit.hash());
+    }
+
+    private QuizRevision twoSectionExam() {
+        return new QuizRevision(id(4), revision.quizId(), revision.ownerId(), 2, revision.title(), null,
+                CREATED, revision.items().subList(0, 3), revision.sections().subList(0, 2));
     }
 
     private GlobalPolicy global(boolean requireAll, Duration maximumBreak, TimeoutScope scope) {

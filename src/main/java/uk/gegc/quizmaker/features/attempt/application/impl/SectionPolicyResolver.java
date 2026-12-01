@@ -6,6 +6,7 @@ import uk.gegc.quizmaker.features.attempt.infra.policy.SectionPolicyHash;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Objects;
 import java.util.UUID;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
@@ -51,8 +52,12 @@ final class SectionPolicyResolver {
 
         if (global.base().answerChange().mode() == EDIT_UNTIL_FINALIZATION
                 && global.timeoutScope() == CLOSE_SECTION && sections.size() > 1) {
-            // An authored position cannot establish that a timed section is the last one still open.
-            require(sections.stream().noneMatch(section -> section.duration() != null), INCOMPATIBLE_SECTION_FINALIZATION);
+            // A section starts no earlier than the attempt. At equal deadlines, attempt expiry wins.
+            // An absolute deadline alone gives no duration bound without the actual start.
+            var attemptDuration = global.overallTiming().duration();
+            require(sections.stream().map(ResolvedSection::duration).filter(Objects::nonNull)
+                    .noneMatch(duration -> attemptDuration == null || duration.compareTo(attemptDuration) < 0),
+                    INCOMPATIBLE_SECTION_FINALIZATION);
         }
 
         return new SectionPolicyResolution(VERSION, revision.id(), revision.schemaVersion(), global, sections,

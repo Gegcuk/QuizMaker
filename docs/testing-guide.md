@@ -19,9 +19,11 @@ revision reusing its section IDs. Run 8,000 sections both with and without break
 Compare the frozen v1 hash and existing flat golden vectors, including order invariance,
 explicit provenance and the implicit-flat compatibility control.
 Use inherited and per-section timers to test rejection of edit-until-attempt-finalization
-when a section may close independently. Include untimed grouping, whole-attempt expiry
-and a single section as positive controls. Assert one rejection count per base error and
-one success count after the final resolution.
+when a section may close independently. Against a ten-minute attempt duration, reject
+five-minute section timers and accept equal or longer timers. With only an absolute
+deadline, check rejection when there is no guaranteed duration bound. Include untimed
+grouping, whole-attempt expiry and a single section as positive controls. Assert one
+rejection count per base error and one success count after the final resolution.
 
 Finish with the four-worker clean-verify gate. The resolver has no database reads or writes,
 so there is no new relationship loading to measure. No new Postman scenario is needed for

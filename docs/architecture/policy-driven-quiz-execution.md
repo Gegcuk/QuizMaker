@@ -3784,8 +3784,12 @@ Section and break durations must fit a positive microsecond-precision interval w
 existing supported timestamp range. Runtime owners still validate the actual start and deadline.
 
 Before hashing, the resolver rejects editing until attempt finalization when an effective
-section timer can permanently close one section while another section remains. Untimed
-section grouping and timeouts that end the attempt keep that finalization boundary.
+section timer can permanently close one section while another section remains. The check
+uses the inherited or overridden duration of each section. If a section duration equals
+or exceeds the overall attempt duration, the attempt deadline wins because the section
+clock starts at or after the attempt starts. An absolute deadline alone supplies no such
+guarantee before the actual start is known. Untimed section grouping and timeouts that
+end the attempt keep the attempt finalization boundary.
 The position of a section cannot establish that it will be the last unclosed section.
 
 The v1 section hash covers the immutable revision identity, relevant global timing and
