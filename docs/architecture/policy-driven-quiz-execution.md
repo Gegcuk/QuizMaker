@@ -3804,6 +3804,22 @@ Successful resolution is counted when the final result is produced. #696 owns im
 configuration storage and voluntary section completion policy, #546 consumes the resolved
 settings for validation, and #659/#660/#711 own runtime application and conformance.
 
+### Structured selection validation (#546)
+
+`StructuredQuestionSelection` validates a proposed set of immutable revision item occurrences
+for an already authorized revision. The caller supplies the eligible candidates, selected IDs,
+explicit inclusive count limits per section and excluded item IDs. A section with no supplied
+quota has no count constraint. The validator checks candidate identity and authored position,
+selected membership, duplicates, exclusions and quota counts. It accepts an atomic case only
+with all or none of its members selected. Non-atomic cases keep ordinary item selection semantics.
+
+The validator requires a supported revision and the matching #553 resolution, including the
+global revision binding and the exact authored section order. It checks effective values against
+their declared sources using the same precedence rules as the resolver. Failure returns at most
+one entry per violation category in a fixed order, with no bank membership or question content.
+Validation runs in memory and preserves the proposed set. Existing flat `ALL` and random results
+pass without section constraints. #554 consumes the validator before writing a structured form.
+
 ---
 
 ## Delivery
