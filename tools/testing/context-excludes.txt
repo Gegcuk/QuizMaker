@@ -191,6 +191,8 @@ uk/gegc/quizmaker/features/attempt/response/ResponseAcceptanceMySqlIntegrationTe
 uk/gegc/quizmaker/features/attempt/response/ResponseAcceptanceMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/retake/RetakeEligibilityServiceTest.java
 uk/gegc/quizmaker/features/attempt/retake/RetakeEligibilityServiceTest$*.java
+uk/gegc/quizmaker/features/attempt/section/SectionExecutionPolicyMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/attempt/section/SectionExecutionPolicyMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/selection/HmacSelectionSeedSourceTest.java
 uk/gegc/quizmaker/features/attempt/selection/HmacSelectionSeedSourceTest$*.java
 uk/gegc/quizmaker/features/attempt/selection/QuestionSelectionBoundaryTest.java

@@ -65,9 +65,9 @@ class AttemptPolicyResolverTest {
 
     @Test
     void editableResponsesRequireAuthorAuthorityAndDelayProtectedFeedback() {
-        var granted = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(),
-                Set.of(), Set.of(), Set.of(), Set.of(true));
         var choice = new EditableResponsesChoice(true);
+        var granted = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(),
+                Set.of(), Set.of(), Set.of(), Set.of(choice));
         var author = new SourceOverrides(OverrideSource.AUTHOR, 1, granted, List.of(new DraftsChoice(true), choice));
         var enabled = resolver.resolve(request(author));
         assertThat(enabled.policy().answerChange().mode()).isEqualTo(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);

@@ -264,6 +264,7 @@
     "uk.gegc.quizmaker.features.attempt.form.FormOptionOrderMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.lifecycle.AttemptLifecycleMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.receipt.CommandReceiptMySqlIntegrationTest",
+    "uk.gegc.quizmaker.features.attempt.section.SectionExecutionPolicyMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.snapshot.PolicySnapshotMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.subject.AttemptSubjectMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.subject.AttemptSubjectSchemaMySqlIntegrationTest",

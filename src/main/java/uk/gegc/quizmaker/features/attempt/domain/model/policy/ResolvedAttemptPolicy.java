@@ -53,7 +53,9 @@ public record ResolvedAttemptPolicy(
                 .anyMatch(rule -> rule.when() == ReleaseMoment.AFTER_ACCEPTANCE);
         require(answerChange.mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE || !feedbackAfterAcceptance,
                 INVALID_COMBINATION);
-        boolean editable = answerChange.mode() == AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
+        boolean editable = answerChange.mode() != AnswerChangeMode.LOCK_ON_ACCEPTANCE;
+        if (answerChange.mode() == AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION)
+            require(content.sections() == SectionMode.EXPLICIT, UNSUPPORTED_CAPABILITY);
         if (editable) require(content.formMode() == FormMode.PRECOMPUTED
                 && delivery.mode() == DeliveryMode.ALL_AT_ONCE && navigation.mode() == NavigationMode.FREE
                 && submission.draftsEnabled(), UNSUPPORTED_CAPABILITY);
@@ -258,7 +260,7 @@ public record ResolvedAttemptPolicy(
     public enum RetrySemantics { IDENTICAL_REPLAY_CHANGED_CONFLICT }
     public enum FinalSubmitPayload { NONE }
     public enum UnansweredPolicy { NO_CREDIT_WITHOUT_ACCEPTANCE }
-    public enum AnswerChangeMode { LOCK_ON_ACCEPTANCE, EDIT_UNTIL_FINALIZATION }
+    public enum AnswerChangeMode { LOCK_ON_ACCEPTANCE, EDIT_UNTIL_FINALIZATION, EDIT_UNTIL_SECTION_SUBMISSION }
     public enum DisclosureCategory {
         CORRECTNESS, QUESTION_SCORE, CORRECT_ANSWER, EXPLANATION, TOTAL_SCORE, RUBRIC, GRADER_COMMENTS, COHORT_STATISTICS
     }
