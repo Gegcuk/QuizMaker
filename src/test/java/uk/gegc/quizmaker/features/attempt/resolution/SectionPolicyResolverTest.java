@@ -9,7 +9,9 @@ import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPolicyResolver
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPresetServiceImpl;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.CaseMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.ContentPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.FormMode;
@@ -17,6 +19,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException.Reason;
@@ -68,7 +72,8 @@ class SectionPolicyResolverTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void appliesAllApprovedOverridesAndPreservesGlobalTimingCaseMembershipAndAttemptCompleteness(boolean requireAll) {
-        var global = global(requireAll, FIVE_MINUTES, CLOSE_SECTION);
+        var timeoutScope = requireAll ? END_ATTEMPT : CLOSE_SECTION;
+        var global = global(requireAll, FIVE_MINUTES, timeoutScope);
         var caseBlock = revision.caseBlocks().get(0);
         var vocabulary = revision.sections().get(1);
         assertThat(caseBlock.atomic()).isTrue();
@@ -80,7 +85,7 @@ class SectionPolicyResolverTest {
         assertThat(result.global()).isEqualTo(global);
         assertThat(result.global().overallTiming()).isEqualTo(
                 new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(30), OUTER_DEADLINE));
-        assertThat(result.global().timeoutScope()).isEqualTo(CLOSE_SECTION);
+        assertThat(result.global().timeoutScope()).isEqualTo(timeoutScope);
         assertThat(result.global().requireAllAnswers()).isEqualTo(requireAll);
         assertThat(result.sections()).containsExactly(
                 new ResolvedSection(section(0), FIFTEEN_MINUTES, null, requireAll,
@@ -101,6 +106,44 @@ class SectionPolicyResolverTest {
         assertThat(result.global().timeoutScope()).isEqualTo(END_ATTEMPT);
         assertThat(result.sections().get(1).duration()).isEqualTo(TEN_MINUTES);
         assertThat(result.sections().get(1).requireAllAnswersForSectionSubmission()).isTrue();
+    }
+
+    @Test
+    void rejectsAnEffectiveTimerThatCanCloseASectionBeforeAttemptFinalization() {
+        var exam = new QuizRevision(id(4), revision.quizId(), revision.ownerId(), 2, revision.title(), null,
+                CREATED, revision.items().subList(0, 3), revision.sections().subList(0, 2));
+        var base = baseFor(exam, OVERALL_TIMING, true, false);
+        assertThat(base.answerChange().mode()).isEqualTo(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
+        assertThat(base.submission().requireAllAnswers()).isFalse();
+
+        var local = new GlobalPolicy(base, true, null, null, CLOSE_SECTION);
+        for (var section : exam.sections()) {
+            var timed = new SectionOverride(section.id(), FIVE_MINUTES, null, null);
+            rejected(new Request(1, exam, exam.id(), local, List.of(timed)), INCOMPATIBLE_SECTION_FINALIZATION);
+        }
+        var inherited = new GlobalPolicy(base, true, FIVE_MINUTES, null, CLOSE_SECTION);
+        rejected(new Request(1, exam, exam.id(), inherited, List.of()), INCOMPATIBLE_SECTION_FINALIZATION);
+    }
+
+    @Test
+    void keepsEditingUntilAttemptFinalizationForGroupingAndTerminalTimeouts() {
+        var base = baseFor(revision, OVERALL_TIMING, true);
+        var grouping = new GlobalPolicy(base, true, null, null, CLOSE_SECTION);
+        var grouped = resolve(grouping);
+        assertThat(grouped.global().base().answerChange().mode()).isEqualTo(AnswerChangeMode.EDIT_UNTIL_FINALIZATION);
+        assertThat(grouped.global().overallTiming()).isEqualTo(OVERALL_TIMING);
+        assertThat(grouped.sections()).allSatisfy(section -> assertThat(section.duration()).isNull());
+
+        var endingAttempt = new GlobalPolicy(base, true, null, null, END_ATTEMPT);
+        var timed = new SectionOverride(section(0), FIVE_MINUTES, null, null);
+        assertThat(resolve(endingAttempt, timed).sections().get(0).duration()).isEqualTo(FIVE_MINUTES);
+
+        var single = new QuizRevision(id(5), revision.quizId(), revision.ownerId(), 2, revision.title(), null,
+                CREATED, revision.items().subList(0, 1), revision.sections().subList(0, 1));
+        var lastUnclosed = new GlobalPolicy(baseFor(single, OVERALL_TIMING, true), true, FIVE_MINUTES, null, CLOSE_SECTION);
+        var oneSection = resolver.resolveSections(new Request(1, single, single.id(), lastUnclosed, List.of()));
+        assertThat(oneSection.sections()).hasSize(1);
+        assertThat(oneSection.sections().get(0).duration()).isEqualTo(FIVE_MINUTES);
     }
 
     @Test
@@ -209,7 +252,7 @@ class SectionPolicyResolverTest {
         assertThat(foreign.requireAllAnswers()).isTrue();
         rejected(request(foreign, completeness(section(1), false)), SECTION_REVISION_MISMATCH);
 
-        var sameRevision = global(true, FIVE_MINUTES, CLOSE_SECTION);
+        var sameRevision = global(true, FIVE_MINUTES, END_ATTEMPT);
         var resolved = resolve(sameRevision, completeness(section(1), false));
         assertThat(resolved.global().base().content().quizRevisionId()).isEqualTo(resolved.revisionId());
         assertThat(resolved.global().base().content().revisionSchemaVersion()).isEqualTo(resolved.revisionVersion());
@@ -250,6 +293,35 @@ class SectionPolicyResolverTest {
         assertThat(AttemptCommands.evaluate(start, sectionContext, metadata).reason())
                 .isEqualTo(AttemptCommands.Reason.POLICY_FACTS_MISMATCH);
         assertThat(AttemptCommands.evaluate(start, flatContext, metadata).reason()).isEqualTo(AttemptCommands.Reason.ALLOWED);
+    }
+
+    @Test
+    void countsBaseFailuresByReasonAndSuccessOnlyAfterCompletingResolution() {
+        var preset = BuiltInPracticePreset.REFERENCE;
+        var unsupported = new PresetReference(preset.id(), preset.version() + 1);
+        assertThatThrownBy(() -> resolver.resolveSectionBase(revision, unsupported, List.of()))
+                .isInstanceOfSatisfying(PresetResolutionException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(PresetResolutionException.Reason.UNSUPPORTED_PRESET));
+        assertThatThrownBy(() -> resolver.resolveSectionBase(null, preset, List.of()))
+                .isInstanceOfSatisfying(PolicyResolutionException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(INVALID_INPUT));
+        var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(),
+                Set.of(), Set.of(false));
+        var editableWithoutDrafts = new SourceOverrides(OverrideSource.AUTHOR, 1, allowed,
+                List.of(new EditableResponsesChoice(false)));
+        assertThatThrownBy(() -> resolver.resolveSectionBase(revision, preset, List.of(editableWithoutDrafts)))
+                .isInstanceOfSatisfying(PolicyValidationException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(PolicyValidationException.Reason.UNSUPPORTED_CAPABILITY));
+        for (String reason : List.of("UNSUPPORTED_PRESET", "INVALID_INPUT", "UNSUPPORTED_CAPABILITY")) {
+            assertThat(metrics.get("attempt.section.policy.resolutions").tag("version", "1")
+                    .tag("outcome", "failure").tag("reason", reason).counter().count()).isEqualTo(1);
+        }
+
+        var base = resolver.resolveSectionBase(revision, preset, List.of());
+        assertThat(metrics.find("attempt.section.policy.resolutions").tag("outcome", "success").counter()).isNull();
+        resolve(new GlobalPolicy(base, false, null, null, CLOSE_SECTION));
+        assertThat(metrics.get("attempt.section.policy.resolutions").tag("version", "1")
+                .tag("outcome", "success").tag("reason", "none").counter().count()).isEqualTo(1);
     }
 
     @Test
@@ -345,13 +417,17 @@ class SectionPolicyResolverTest {
     }
 
     private ResolvedAttemptPolicy baseFor(QuizRevision target, TimingPolicy timing, boolean requireAll) {
+        return baseFor(target, timing, requireAll, requireAll);
+    }
+
+    private ResolvedAttemptPolicy baseFor(QuizRevision target, TimingPolicy timing, boolean editable, boolean requireAll) {
         var allowed = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(), Set.of(),
-                Set.of(timing), Set.of(true));
+                Set.of(timing), Set.of(requireAll));
         var choices = new ArrayList<Choice>();
         choices.add(new TimingChoice(timing));
-        if (requireAll) {
+        if (editable) {
             choices.add(new DraftsChoice(true));
-            choices.add(new EditableResponsesChoice(true));
+            choices.add(new EditableResponsesChoice(requireAll));
         }
         var overrides = List.of(new SourceOverrides(OverrideSource.AUTHOR, 1, allowed, choices));
         var preset = BuiltInPracticePreset.REFERENCE;

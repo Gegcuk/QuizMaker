@@ -8,9 +8,11 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.UUID;
 
+import static uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionException.require;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.Source.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.CLOSE_SECTION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.VERSION;
 import static uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming.isRepresentableDuration;
 
@@ -46,6 +48,12 @@ final class SectionPolicyResolver {
             sections.add(resolveSection(section.id(), global, overrides.remove(section.id()), !sections.isEmpty()));
         }
         require(overrides.isEmpty(), UNKNOWN_SECTION);
+
+        if (global.base().answerChange().mode() == EDIT_UNTIL_FINALIZATION
+                && global.timeoutScope() == CLOSE_SECTION && sections.size() > 1) {
+            // An authored position cannot establish that a timed section is the last one still open.
+            require(sections.stream().noneMatch(section -> section.duration() != null), INCOMPATIBLE_SECTION_FINALIZATION);
+        }
 
         return new SectionPolicyResolution(VERSION, revision.id(), revision.schemaVersion(), global, sections,
                 SectionPolicyHash.hash(revision.id(), revision.schemaVersion(), global, sections));

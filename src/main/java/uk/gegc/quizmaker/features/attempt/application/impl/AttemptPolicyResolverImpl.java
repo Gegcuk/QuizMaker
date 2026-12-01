@@ -42,13 +42,24 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
     @Override
     public ResolvedAttemptPolicy resolveSectionBase(QuizRevision revision, PresetReference preset,
                                                     List<SourceOverrides> overrides) {
-        check(revision != null, INVALID_INPUT);
-        check(revision.structured(), UNSUPPORTED_SECTION_STRUCTURE);
-        var caseMode = revision.schemaVersion() == 3 ? CaseMode.REVISION_BOUND : CaseMode.NOT_CONFIGURED;
-        var content = new ContentPolicy(revision.id(), revision.schemaVersion(), FormMode.PRECOMPUTED,
-                SectionMode.EXPLICIT, caseMode);
-        return compose(new PolicyResolutionRequest(RESOLVER_VERSION, CANONICAL_VERSION, HASH_ALGORITHM,
-                preset, content, overrides)).policy();
+        try {
+            check(revision != null, INVALID_INPUT);
+            check(revision.structured(), UNSUPPORTED_SECTION_STRUCTURE);
+            var caseMode = revision.schemaVersion() == 3 ? CaseMode.REVISION_BOUND : CaseMode.NOT_CONFIGURED;
+            var content = new ContentPolicy(revision.id(), revision.schemaVersion(), FormMode.PRECOMPUTED,
+                    SectionMode.EXPLICIT, caseMode);
+            return compose(new PolicyResolutionRequest(RESOLVER_VERSION, CANONICAL_VERSION, HASH_ALGORITHM,
+                    preset, content, overrides)).policy();
+        } catch (PolicyResolutionException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        } catch (PolicyValidationException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        } catch (PresetResolutionException failure) {
+            countSectionResolution("failure", failure.reason().name());
+            throw failure;
+        }
     }
 
     @Override

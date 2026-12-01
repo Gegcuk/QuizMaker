@@ -3783,6 +3783,11 @@ versions and sections, duplicate overrides, invalid durations and forbidden comb
 Section and break durations must fit a positive microsecond-precision interval within the
 existing supported timestamp range. Runtime owners still validate the actual start and deadline.
 
+Before hashing, the resolver rejects editing until attempt finalization when an effective
+section timer can permanently close one section while another section remains. Untimed
+section grouping and timeouts that end the attempt keep that finalization boundary.
+The position of a section cannot establish that it will be the last unclosed section.
+
 The v1 section hash covers the immutable revision identity, relevant global timing and
 completion values and effective section values with their sources in authored order. The
 encoder streams the canonical JSON directly into SHA-256. The same metadata has the same
@@ -3790,8 +3795,10 @@ canonical hash and does not depend on the command receipt encoder's JSON tree li
 The hash includes no question, case stimulus, or document payload. The existing flat policy
 serialization and hashes are preserved.
 Resolution performs no I/O. `attempt.section.policy.resolutions` records contract version,
-outcome and bounded reason. #696 owns immutable configuration storage, #546 consumes the
-resolved settings for validation, and #659/#660/#711 own runtime application and conformance.
+outcome and bounded reason. Both base preparation and final resolution report rejections.
+Successful resolution is counted when the final result is produced. #696 owns immutable
+configuration storage and voluntary section completion policy, #546 consumes the resolved
+settings for validation, and #659/#660/#711 own runtime application and conformance.
 
 ---
 
