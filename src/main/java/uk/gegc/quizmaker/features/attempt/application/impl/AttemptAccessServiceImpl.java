@@ -57,11 +57,19 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
         return requireAccess(attemptId, operation, attempts::lockSectionEvidence);
     }
 
+    @Override public NavigationAccess requireNavigationAccess(UUID attemptId) {
+        return authorizeAccess(attemptId, Operation.VIEW, attempts::lockNavigationEvidence);
+    }
+
     private interface EvidenceLookup {
         java.util.Optional<AttemptAccessRepository.Evidence> read(UUID attemptId, UUID subject);
     }
 
     private Access requireAccess(UUID attemptId, Operation operation, EvidenceLookup lookup) {
+        return authorizeAccess(attemptId, operation, lookup).attempt();
+    }
+
+    private NavigationAccess authorizeAccess(UUID attemptId, Operation operation, EvidenceLookup lookup) {
         Timer.Sample timer = null;
         try { timer = Timer.start(metrics); } catch (RuntimeException ignored) { /* best effort */ }
         String outcome = "unavailable";
@@ -87,7 +95,7 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
         }
     }
 
-    private Access authorize(UUID attemptId, Operation operation, EvidenceLookup lookup) {
+    private NavigationAccess authorize(UUID attemptId, Operation operation, EvidenceLookup lookup) {
         var subject = subjects.resolveCurrent(attemptId);
         var evidence = lookup.read(attemptId, subject.userId()).orElseThrow(() -> new AttemptAccessException(DENIED));
         var required = switch (operation) {
@@ -96,9 +104,10 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
         };
         var resource = quizzes.lockParticipantAccess(subject.userId(), evidence.quizId(), required);
         if (!resource.ownerId().equals(evidence.contentOwnerId())) throw new AttemptAccessException(DENIED);
-        return new Access(attemptId, operation, evidence.quizId(), evidence.revisionId(), evidence.formId(),
+        var granted = new Access(attemptId, operation, evidence.quizId(), evidence.revisionId(), evidence.formId(),
                 evidence.policySnapshotId(), evidence.lifecycle().rowVersion(), resource.ownerId(), evidence.lifecycle(),
                 resource.canCreateAttempt());
+        return new NavigationAccess(granted, evidence.sectioned());
     }
 
     private static AttemptAccessException translate(RuntimeException failure) {

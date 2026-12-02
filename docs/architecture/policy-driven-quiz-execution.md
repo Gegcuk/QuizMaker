@@ -3978,6 +3978,32 @@ transition before returning a denial. Content delivery belongs to #615. Terminal
 completion and public section start require the real composition in #711. Enabled
 pauses require #602.
 
+### Section-aware navigation (#616)
+
+The gated v2 navigation commands resolve a graded flat or sectioned attempt through the
+existing current participant and quiz authority. For a sectioned attempt they use the
+captured form and navigation policy, the committed section journal and the saved time
+window. The per-attempt lifecycle lock serializes a move against section close and
+continuation. Navigation never changes the section journal or response state.
+
+An explicit item target must already have delivery evidence. An active-section target
+follows the captured FREE or SEQUENTIAL rules. A closed-section target requires both
+an accepted response and explicitly enabled accepted-item revisit. A pending proposal
+or unanswered question in a closed section cannot be revisited. Future, undelivered,
+unauthorized and unknown explicit targets share the same 404 response. A successful
+closed-section acknowledgement contains only the target metadata and `VIEW_ATTEMPT`.
+The active cursor stays in place. Navigation does not return questions, answers or
+protected feedback.
+
+The existing ONE_AT_A_TIME next command advances within the eligible active section
+from its already delivered current item. It never initializes a subsequent section's
+delivery. A cursor move, its trace and its receipt commit together. An exact retry
+rechecks current READ authority and returns the original acknowledgement. Stale
+versions and conflicting reuse keep the existing 409 contract. The persistence path
+uses the current cursor, receipt and trace tables without a migration or backfill.
+The first section-item delivery and participant content are owned by #615, with
+integrated start and public activation owned by #711.
+
 ---
 
 ## Delivery

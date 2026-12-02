@@ -21,10 +21,14 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import uk.gegc.quizmaker.features.attempt.api.NavigationController;
+import uk.gegc.quizmaker.features.attempt.api.NavigationErrorHandler;
 import uk.gegc.quizmaker.features.attempt.api.SectionProgressController;
 import uk.gegc.quizmaker.features.attempt.api.SectionProgressErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptTerminalSubmission;
+import uk.gegc.quizmaker.features.attempt.application.AttemptReadFactsService;
+import uk.gegc.quizmaker.features.attempt.application.NavigationService;
 import uk.gegc.quizmaker.features.attempt.application.SectionExecutionPolicyService;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
 import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer;
@@ -37,9 +41,15 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
+import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor;
+import uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationRules;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft;
@@ -50,6 +60,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResoluti
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.SelectionChoice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.EditableResponsesChoice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.DraftsChoice;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.DeliveryChoice;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.NavigationChoice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.TimingChoice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.SourceOverrides;
@@ -67,6 +79,7 @@ import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.*;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
@@ -172,6 +185,321 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         source.reset();
         contracts = questionContracts();
         materializer = service(contracts);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void sectionNavigationReadsOnlyDeliveredAcceptedAnswersFromClosedSections(boolean allowRevisit) throws Exception {
+        var clock = at(NOW);
+        var policy = new NavigationPolicy(NavigationMode.FREE, new NavigationRules(1, false, allowRevisit));
+        var fixture = sectionAttempt(3, false, null, null, true, CLOSE_SECTION, null, policy, null);
+        var sections = progression(clock);
+        var navigation = navigator(clock);
+        var accepted = fixture.item(0);
+        var pending = fixture.item(0, 1);
+        var active = fixture.item(1);
+        var future = fixture.item(2);
+        authenticateOwner();
+        recordSectionDelivery(fixture, accepted, null);
+        recordSectionDelivery(fixture, pending, null);
+
+        assertThat(navigation.navigate(navigate(fixture, pending, null, "before-close")).formItemId()).isEqualTo(pending);
+        saveSectionResponses(fixture, sections, clock, true);
+        sections.submit(fixture.submit(0, 0, true, "close"));
+        sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1, navigationKey(fixture, "open")));
+        recordSectionDelivery(fixture, active, null);
+        assertThat(navigation.navigate(navigate(fixture, active, null, "active")).formItemId()).isEqualTo(active);
+
+        var mvc = MockMvcBuilders.standaloneSetup(new NavigationController(navigator(clock)))
+                .setControllerAdvice(new NavigationErrorHandler()).build();
+        var deniedCount = navigationRows(fixture);
+        var unknown = UUID.randomUUID();
+        for (var target : List.of(pending, fixture.item(1, 1), future, unknown)) {
+            var body = mvc.perform(navigationRequest(fixture, target, "hidden-" + target))
+                    .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NAVIGATION_NOT_FOUND"))
+                    .andExpect(header().string("Cache-Control", "no-store")).andReturn().getResponse().getContentAsString();
+            assertThat(body).doesNotContain(target.toString(), "Author-only", "correctAnswer");
+        }
+        assertThat(navigationRows(fixture)).isEqualTo(deniedCount);
+        var readback = navigate(fixture, accepted, null, "readback");
+        if (allowRevisit) {
+            mvc.perform(navigationRequest(fixture, accepted, "readback")).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.formItemId").value(accepted.toString()))
+                    .andExpect(jsonPath("$.allowedActions[0]").value("VIEW_ATTEMPT"))
+                    .andExpect(jsonPath("$.allowedActions.length()").value(1))
+                    .andExpect(jsonPath("$.navigation").doesNotExist()).andExpect(jsonPath("$.items").doesNotExist());
+            assertThat(navigator(clock).navigate(readback).replayed()).isTrue();
+            assertThat(navigationRows(fixture)).isEqualTo(deniedCount + 1);
+        } else {
+            mvc.perform(navigationRequest(fixture, accepted, "readback")).andExpect(status().isNotFound());
+            assertThat(navigationRows(fixture)).isEqualTo(deniedCount);
+        }
+        rc().executeWithoutResult(tx -> {
+            assertSectionFailure(SectionCommandException.Reason.NOT_FOUND,
+                    () -> sections.requireWritableItem(fixture.attempt(), accepted, NOW));
+            tx.setRollbackOnly();
+        });
+        assertThat(sections.read(fixture.attempt()).activeSectionId()).isEqualTo(fixture.section(1));
+        assertThat(acceptedRows(fixture)).isOne();
+        var outsider = UUID.randomUUID();
+        sql.update("INSERT INTO users(user_id,username,email,password) VALUES(UUID_TO_BIN(?),?,?,?)",
+                outsider.toString(), outsider.toString(), outsider + "@example.invalid", "fixture");
+        sql.update("""
+                INSERT INTO user_roles(user_id,role_id)
+                SELECT UUID_TO_BIN(?),role_id FROM roles WHERE role_name='FORM_STRUCTURE_TEST'
+                """, outsider.toString());
+        authenticate(outsider);
+        assertNavigationFailure(NavigationException.Reason.NOT_FOUND, () -> navigator(clock).navigate(readback));
+        SecurityContextHolder.clearContext();
+        assertNavigationFailure(NavigationException.Reason.UNAUTHENTICATED, () -> navigator(clock).navigate(readback));
+    }
+
+    @Test
+    void sectionNavigationSharesCursorVersionAndRollsBackReachedWrites() throws Exception {
+        var clock = at(NOW);
+        var policy = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, false, true));
+        var fixture = sectionAttempt(2, false, null, null, false, CLOSE_SECTION, null, policy, DeliveryMode.ONE_AT_A_TIME);
+        authenticateOwner();
+        var first = fixture.item(0);
+        var second = fixture.item(0, 1);
+        recordSectionDelivery(fixture, first, new Cursor(fixture.layout().formId(), first, 1));
+        var sections = progression(clock);
+        var navigation = navigator(clock);
+        assertNavigationFailure(NavigationException.Reason.ANSWER_REQUIRED,
+                () -> navigation.next(new NavigationService.NextCommand(fixture.attempt(), stateVersion(fixture), 1,
+                        navigationKey(fixture, "answer-required"))));
+        recordAcceptedResponse(fixture, first, sections, clock);
+        var command = new NavigationService.NextCommand(fixture.attempt(), stateVersion(fixture), 1, navigationKey(fixture, "first"));
+        var competitor = new NavigationService.NextCommand(fixture.attempt(), command.expectedStateVersion(), 1,
+                navigationKey(fixture, "other"));
+        assertNavigationFailure(NavigationException.Reason.NOT_FOUND,
+                () -> navigation.navigate(navigate(fixture, second, 1L, "undelivered")));
+
+        rc().executeWithoutResult(tx -> {
+            assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("READ-COMMITTED");
+            assertThat(navigation.next(command).formItemId()).isEqualTo(second);
+            assertThat(delivered(fixture, second)).isTrue();
+            tx.setRollbackOnly();
+        });
+        assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("REPEATABLE-READ");
+        assertThat(cursor(fixture).currentFormItemId()).isEqualTo(first);
+        assertThat(delivered(fixture, second)).isFalse();
+        assertThat(sectionReceipts(fixture)).isZero();
+
+        var reached = new AtomicInteger();
+        source.beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_navigation_result")) {
+                reached.incrementAndGet();
+                throw new SQLException("Synthetic navigation result failure", "08006");
+            }
+        };
+        try {
+            assertNavigationFailure(NavigationException.Reason.UNAVAILABLE, () -> navigation.next(command));
+        } finally {
+            source.beforeSql = null;
+        }
+        assertThat(reached.get()).isOne();
+        assertThat(navigationRows(fixture)).isZero();
+        assertThat(sectionReceipts(fixture)).isZero();
+        assertThat(cursor(fixture)).isEqualTo(new Cursor(fixture.layout().formId(), first, 1));
+        assertThat(delivered(fixture, second)).isFalse();
+
+        var atResultInsert = new CountDownLatch(1);
+        var competingAtLock = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var competingThread = new AtomicReference<Thread>();
+        source.beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_navigation_result")) {
+                atResultInsert.countDown();
+                awaitNavigationGate(release);
+            }
+            if (Thread.currentThread() == competingThread.get() && statement.contains("FROM attempt_lifecycle_state")
+                    && statement.contains("FOR UPDATE")) {
+                competingAtLock.countDown();
+            }
+        };
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var winner = workers.submit(() -> {
+                authenticateOwner();
+                return navigator(clock).next(command);
+            });
+            assertThat(atResultInsert.await(30, TimeUnit.SECONDS)).isTrue();
+            var loser = workers.submit(() -> {
+                competingThread.set(Thread.currentThread());
+                authenticateOwner();
+                assertNavigationFailure(NavigationException.Reason.STALE, () -> navigator(clock).next(competitor));
+            });
+            assertThat(competingAtLock.await(30, TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+            assertThat(winner.get(30, TimeUnit.SECONDS).formItemId()).isEqualTo(second);
+            loser.get(30, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+            source.beforeSql = null;
+        }
+
+        assertThat(navigator(clock).next(command).replayed()).isTrue();
+        assertThat(navigationRows(fixture)).isOne();
+        assertThat(sectionReceipts(fixture)).isOne();
+        assertThat(cursor(fixture)).isEqualTo(new Cursor(fixture.layout().formId(), second, 2));
+        assertThat(delivered(fixture, second)).isTrue();
+        var nextSectionFirst = fixture.item(1);
+        assertNavigationFailure(NavigationException.Reason.TRANSITION_DENIED,
+                () -> navigation.next(new NavigationService.NextCommand(fixture.attempt(), command.expectedStateVersion(), 2,
+                        navigationKey(fixture, "past-end"))));
+        sections.submit(fixture.submit(0, 0, true, "close"));
+        sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1, navigationKey(fixture, "open")));
+        assertNavigationFailure(NavigationException.Reason.TRANSITION_DENIED,
+                () -> navigation.next(new NavigationService.NextCommand(fixture.attempt(), command.expectedStateVersion(), 2,
+                        navigationKey(fixture, "without-first-delivery"))));
+        assertThat(delivered(fixture, nextSectionFirst)).isFalse();
+        assertThat(navigationRows(fixture)).isOne();
+        var position = new Cursor(fixture.layout().formId(), nextSectionFirst, 3);
+        recordSectionDelivery(fixture, nextSectionFirst, position);
+        var readback = navigate(fixture, first, 3L, "closed-readback");
+        var result = navigation.navigate(readback);
+        assertThat(result.formItemId()).isEqualTo(first);
+        assertThat(result.cursor()).isNull();
+        assertThat(cursor(fixture)).isEqualTo(position);
+        assertThat(navigator(clock).navigate(readback).replayed()).isTrue();
+        assertThat(acceptedRows(fixture)).isOne();
+    }
+
+    @Test
+    void sectionNavigationReadsBatchedMetadataAcrossFormSizes() {
+        var clock = at(NOW);
+        var policy = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, true, true));
+        var selects = new ArrayList<Integer>();
+        var rows = new ArrayList<Long>();
+        for (int count : List.of(2, 6)) {
+            var fixture = sectionAttempt(count, false, null, null, false, CLOSE_SECTION, null, policy, DeliveryMode.ONE_AT_A_TIME);
+            authenticateOwner();
+            var target = fixture.item(0);
+            recordSectionDelivery(fixture, target, new Cursor(fixture.layout().formId(), target, 1));
+            var command = navigate(fixture, target, 1L, "metadata");
+            source.reset();
+            source.measureRows = true;
+            try {
+                assertThat(navigator(clock).navigate(command).formItemId()).isEqualTo(target);
+            } finally {
+                source.measureRows = false;
+            }
+            selects.add(source.selects.size());
+            rows.add(source.returnedRows.get());
+            assertThat(source.selects).noneMatch(statement -> statement.contains("normalized_response")
+                    || statement.contains("question_content") || statement.contains("question_revision_payload"));
+            assertThat(source.selects.stream().filter(statement -> statement.contains("JOIN attempt_accepted_response r")))
+                    .hasSize(1);
+            assertThat(source.selects.stream().filter(statement -> statement.contains("FROM attempt_form_section_item m")
+                    && statement.contains("ORDER BY m.ordinal_slot"))).hasSize(1);
+        }
+        assertThat(selects.get(1)).isEqualTo(selects.get(0));
+        // Four additional sections contribute their four identity rows and eight item-membership rows.
+        assertThat(rows.get(1) - rows.get(0)).isEqualTo(12);
+        System.out.printf("SECTION_NAVIGATION_METADATA sections=2,6 selects=%s returned_rows=%s%n", selects, rows);
+    }
+
+    private void recordAcceptedResponse(SectionFixture fixture, UUID target, SectionProgressService sections, Clock clock) {
+        // A valid response-state fixture for navigation. This does not stand in for a structured answer API.
+        var member = fixture.layout().members().stream().filter(item -> item.formItemId().equals(target)).findFirst().orElseThrow();
+        var question = fixture.revision().items().stream().filter(item -> item.id().equals(member.sourceItemId()))
+                .findFirst().orElseThrow().question();
+        var lifecycle = lifecycle(clock);
+        rc().executeWithoutResult(tx -> {
+            var state = lifecycle.lock(fixture.attempt());
+            sections.requireWritableItem(fixture.attempt(), target, clock.instant());
+            new JdbcAcceptedResponseRepository(named).insert(new AcceptedResponseRepository.Value(
+                    UUID.randomUUID(), fixture.attempt(), fixture.layout().formId(), target, question.id(),
+                    BaselineQuestionContracts.binding(question).response(), firstOption(question), UUID.randomUUID(), clock.instant()));
+            var response = (AttemptLifecycle.Advance) AttemptLifecycle.evaluate(state.state(),
+                    AttemptLifecycle.Event.RESPONSE_RECORDED, AttemptLifecycle.Context.fresh());
+            lifecycle.save(fixture.attempt(), state.rowVersion(), response.state());
+        });
+    }
+
+    private static void awaitNavigationGate(CountDownLatch gate) throws SQLException {
+        try {
+            if (!gate.await(30, TimeUnit.SECONDS)) throw new SQLException("Navigation gate timeout");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new SQLException("Navigation gate interrupted", interrupted);
+        }
+    }
+
+    private NavigationService navigator(Clock clock) {
+        var resolver = identity(metrics);
+        return new NavigationServiceImpl(resolver, participantAccess(resolver, proxy(new JdbcAttemptAccessRepository(named))),
+                mock(AttemptReadFactsService.class), progression(clock), lifecycle(clock), new JdbcAcceptedResponseRepository(named),
+                proxy(new JdbcNavigationRepository(named)),
+                new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics),
+                new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics),
+                manager, metrics, clock);
+    }
+
+    private void recordSectionDelivery(SectionFixture fixture, UUID item, Cursor initial) {
+        // A delivery prerequisite fixture, not proof of the #615 HTTP writer.
+        rc().executeWithoutResult(tx -> {
+            var binding = sql.queryForObject("""
+                    SELECT BIN_TO_UUID(policy_snapshot_id) FROM attempt_trace_stream WHERE attempt_id=UUID_TO_BIN(?)
+                    """, String.class, fixture.attempt().toString());
+            var scope = new ExecutionTrace.Scope(fixture.attempt(), UUID.fromString(binding), fixture.layout().formId());
+            new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, at(NOW), metrics)
+                    .append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.QUESTION_DELIVERED,
+                            ExecutionTrace.Actor.PARTICIPANT,
+                            new ExecutionTrace.Data(UUID.randomUUID(), item, null, null, ExecutionTrace.ReasonCode.DELIVERED)));
+            if (initial != null) {
+                var repository = new JdbcNavigationRepository(named);
+                var previous = repository.read(fixture.attempt());
+                if (previous.isEmpty()) {
+                    repository.initialize(fixture.attempt(), initial);
+                } else {
+                    assertThat(previous.get().version() + 1).isEqualTo(initial.version());
+                    assertThat(repository.move(fixture.attempt(), previous.get().version(), item)).isTrue();
+                }
+            }
+        });
+    }
+
+    private static NavigationService.Command navigate(SectionFixture fixture, UUID target, Long version, String key) {
+        return new NavigationService.Command(fixture.attempt(), target, stateVersion(fixture), version, navigationKey(fixture, key));
+    }
+
+    private static Key navigationKey(SectionFixture fixture, String key) {
+        return Key.from(key + "-" + fixture.attempt());
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder navigationRequest(
+            SectionFixture fixture, UUID target, String key) {
+        var json = new ObjectMapper().createObjectNode().put("formItemId", target.toString())
+                .put("expectedStateVersion", stateVersion(fixture));
+        return post("/api/v2/attempts/{attemptId}/navigation", fixture.attempt())
+                .contentType("application/json").header("Idempotency-Key", key + "-" + fixture.attempt()).content(json.toString());
+    }
+
+    private static long stateVersion(SectionFixture fixture) {
+        return sql.queryForObject("SELECT row_version FROM attempt_lifecycle_state WHERE attempt_id=UUID_TO_BIN(?)",
+                Long.class, fixture.attempt().toString());
+    }
+
+    private static int navigationRows(SectionFixture fixture) {
+        return sql.queryForObject("SELECT COUNT(*) FROM attempt_navigation_result WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, fixture.attempt().toString());
+    }
+
+    private static Cursor cursor(SectionFixture fixture) {
+        return rc().execute(tx -> new JdbcNavigationRepository(named).read(fixture.attempt()).orElseThrow());
+    }
+
+    private static boolean delivered(SectionFixture fixture, UUID item) {
+        return rc().execute(tx -> new JdbcNavigationRepository(named).wasDelivered(fixture.attempt(), fixture.layout().formId(), item));
+    }
+
+    private static void assertNavigationFailure(NavigationException.Reason reason, Runnable action) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(NavigationException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason)).hasNoCause();
     }
 
     @AfterEach
@@ -1055,14 +1383,23 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private SectionFixture sectionAttempt(int count, boolean requireAll, Duration duration, Duration maxBreak, boolean editable,
                                           SectionPolicyResolution.TimeoutScope timeoutScope, Duration overallDuration) {
+        return sectionAttempt(count, requireAll, duration, maxBreak, editable, timeoutScope, overallDuration, null, null);
+    }
+
+    private SectionFixture sectionAttempt(int count, boolean requireAll, Duration duration, Duration maxBreak, boolean editable,
+            SectionPolicyResolution.TimeoutScope timeoutScope, Duration overallDuration, NavigationPolicy navigation,
+            DeliveryMode delivery) {
         var revision = save(revision(count, false));
         var editing = new EditableResponsesChoice(false, AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION);
         var overall = overallDuration == null ? null : new TimingPolicy(TimingMode.TOTAL_ATTEMPT, overallDuration, null);
-        var grants = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(), Set.of(),
+        var grants = new AllowedChoices(Set.of(), Set.of(), Set.of(true),
+                navigation == null ? Set.of() : Set.of(navigation), delivery == null ? Set.of() : Set.of(delivery), Set.of(), Set.of(),
                 overall == null ? Set.of() : Set.of(overall), Set.of(editing));
         var choices = new ArrayList<Choice>();
         if (editable) choices.addAll(List.of(new DraftsChoice(true), editing));
         if (overall != null) choices.add(new TimingChoice(overall));
+        if (navigation != null) choices.add(new NavigationChoice(navigation));
+        if (delivery != null) choices.add(new DeliveryChoice(delivery));
         var override = new SourceOverrides(OverrideSource.AUTHOR, 1, grants, choices);
         var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, choices.isEmpty() ? List.of() : List.of(override));
         var global = new SectionPolicyResolution.GlobalPolicy(base, duration != null, duration, maxBreak, timeoutScope);
@@ -1098,6 +1435,10 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                         "submission.draftsEnabled", author));
                 if (overall != null) provenance.putAll(Map.of("timing.mode", author, "timing.durationSeconds", author,
                         "timing.durationNanos", author));
+                if (navigation != null) provenance.putAll(Map.of("navigation.mode", author,
+                        "navigation.rules.version", author, "navigation.rules.allowSkipAndReturn", author,
+                        "navigation.rules.allowAcceptedRevisit", author));
+                if (delivery != null) provenance.put("delivery.mode", author);
                 var snapshot = snapshots().createOrReplaySection(OWNER, new PolicySnapshot(UUID.randomUUID(),
                         new CanonicalPolicyFormat().encodeSection(BuiltInPracticePreset.REFERENCE, base, provenance)));
                 new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics).capture(snapshot, started);
@@ -1134,7 +1475,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 .toInstant(ZoneOffset.UTC)), fixture.attempt().toString(), fixture.section(index).toString());
     }
 
-    private SectionProgressService progression(Clock clock) {
+    private static AuthenticatedSubjectResolverImpl identity(SimpleMeterRegistry metrics) {
         var users = new AuthenticatedUserLookup() {
             @Override public Optional<UUID> findActiveUserId(String username) { return lockActiveUserId(username); }
             @Override public Optional<UUID> lockActiveUserId(String username) {
@@ -1144,10 +1485,18 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                         """, Map.of("username", username), (row, index) -> UUID.fromString(row.getString(1))).stream().findFirst();
             }
         };
-        var identity = new AuthenticatedSubjectResolverImpl(users, metrics);
-        AttemptAccessRepository accessRepo = proxy(new JdbcAttemptAccessRepository(named));
+        return new AuthenticatedSubjectResolverImpl(users, metrics);
+    }
+
+    private AttemptAccessServiceImpl participantAccess(AuthenticatedSubjectResolverImpl identity, AttemptAccessRepository accessRepo) {
         QuizPracticeSourceService quizzes = proxy(new QuizPracticeSourceServiceImpl(new JdbcQuizPracticeSourceRepository(named), revisions));
-        var access = new AttemptAccessServiceImpl(identity, accessRepo, quizzes, manager, metrics);
+        return new AttemptAccessServiceImpl(identity, accessRepo, quizzes, manager, metrics);
+    }
+
+    private SectionProgressService progression(Clock clock) {
+        var identity = identity(metrics);
+        AttemptAccessRepository accessRepo = proxy(new JdbcAttemptAccessRepository(named));
+        var access = participantAccess(identity, accessRepo);
         var answers = new JdbcAcceptedResponseRepository(named);
         var drafts = new JdbcAnswerDraftRepository(named);
         return new SectionProgressServiceImpl(identity, access, accessRepo, new JdbcAttemptExpiryRepository(named), lifecycle(clock),
@@ -1203,8 +1552,9 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private record SectionFixture(UUID attempt, StructuredFormLayout layout, QuizRevision revision) {
         UUID section(int index) { return layout.sections().get(index).sourceId(); }
-        UUID item(int index) { return layout.members().stream().filter(item -> item.sectionId().equals(section(index)))
-                .findFirst().orElseThrow().formItemId(); }
+        UUID item(int index) { return item(index, 0); }
+        UUID item(int index, int position) { return layout.members().stream()
+                .filter(item -> item.sectionId().equals(section(index))).skip(position).findFirst().orElseThrow().formItemId(); }
         SectionProgressService.Submission submit(int section, long version, boolean confirmed, String key) {
             return new SectionProgressService.Submission(attempt, section(section), version, confirmed, Key.from(key + "-" + attempt));
         }

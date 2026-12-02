@@ -8,6 +8,8 @@ public interface NavigationRepository {
     void initialize(UUID attemptId, Cursor cursor);
     Optional<Cursor> read(UUID attemptId);
     boolean move(UUID attemptId, long expectedVersion, UUID target);
+    boolean wasDelivered(UUID attemptId, UUID formId, UUID itemId);
+    Set<UUID> acceptedInSection(UUID attemptId, UUID formId, UUID revisionId, UUID sectionId);
     void record(Result result);
     Optional<Result> result(UUID commandId);
 

@@ -27,7 +27,11 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
-    private enum FormKind { FLAT, BRANCH, SECTION }
+    private static final String SECTION_FORM = """
+            r.schema_version IN (2,3) AND EXISTS (SELECT 1 FROM attempt_form_structure fs
+              WHERE fs.form_id=f.id AND fs.revision_id=r.id)
+            """;
+    private enum FormKind { FLAT, BRANCH, SECTION, NAVIGATION }
     private final NamedParameterJdbcTemplate jdbc;
 
     public JdbcAttemptAccessRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -46,6 +50,10 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
 
     @Override public Optional<Evidence> lockSectionEvidence(UUID attemptId, UUID trustedUserId) {
         return lockEvidence(attemptId, trustedUserId, Kind.GRADED, FormKind.SECTION);
+    }
+
+    @Override public Optional<Evidence> lockNavigationEvidence(UUID attemptId, UUID trustedUserId) {
+        return lockEvidence(attemptId, trustedUserId, Kind.GRADED, FormKind.NAVIGATION);
     }
 
     private Optional<Evidence> lockEvidence(UUID attemptId, UUID trustedUserId, Kind activityKind, FormKind formKind) {
@@ -71,7 +79,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
             return jdbc.query("""
                     SELECT BIN_TO_UUID(r.quiz_id) quiz_id, BIN_TO_UUID(r.owner_id) owner_id,
                       BIN_TO_UUID(r.id) revision_id, BIN_TO_UUID(f.id) form_id,
-                      BIN_TO_UUID(p.id) policy_id, l.*
+                      BIN_TO_UUID(p.id) policy_id, r.schema_version AS revision_version, l.*
                     FROM attempt_lifecycle_state l FORCE INDEX (PRIMARY)
                     JOIN attempt_trace_stream s ON s.attempt_id=l.attempt_id
                     JOIN attempt_form f ON f.id=s.form_id
@@ -90,10 +98,8 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                         r.schema_version=4 AND EXISTS (SELECT 1 FROM attempt_branch_path bp
                           WHERE bp.attempt_id=l.attempt_id AND bp.form_id=f.id AND bp.quiz_revision_id=r.id AND bp.policy_snapshot_id=p.id)
                         """;
-                case SECTION -> """
-                        r.schema_version IN (2,3) AND EXISTS (SELECT 1 FROM attempt_form_structure fs
-                          WHERE fs.form_id=f.id AND fs.revision_id=r.id)
-                        """;
+                case SECTION -> SECTION_FORM;
+                case NAVIGATION -> "(r.schema_version=1 OR (" + SECTION_FORM + "))";
             }), parameters, (row, index) -> {
                 try {
                     var state = new AttemptLifecycle.State(row.getInt("lifecycle_version"),
@@ -102,7 +108,10 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                     var lifecycle = new LifecycleState(attemptId, row.getLong("row_version"), state,
                             time(row, "created_at"), time(row, "updated_at"), time(row, "started_at"), time(row, "submitted_at"));
                     return new Evidence(id(row, "quiz_id"), id(row, "owner_id"), id(row, "revision_id"),
-                            id(row, "form_id"), id(row, "policy_id"), lifecycle);
+                            id(row, "form_id"), id(row, "policy_id"), lifecycle, switch (row.getInt("revision_version")) {
+                                case 2, 3 -> true;
+                                default -> false;
+                            });
                 } catch (RuntimeException invalidEvidence) { throw new AttemptAccessException(DENIED); }
             }).stream().findFirst();
         } catch (DataAccessException failure) {

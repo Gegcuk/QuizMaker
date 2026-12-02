@@ -5,6 +5,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.ClockActivation;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
@@ -26,6 +29,9 @@ public interface SectionProgressService {
     /** Authorized timing gate for a future delivery caller before projecting any items. */
     DeliveryEligibility checkDeliveryTiming(UUID attemptId);
 
+    /** Internal metadata only, for a caller holding the attempt write lock and current READ authority. */
+    NavigationState navigationState(AttemptAccessService.Access captured, Instant receivedAt);
+
     /**
      * Internal item gate. Use the server time captured at command entry, before waiting for locks.
      * The caller holds the attempt write lock through any later mutation.
@@ -40,6 +46,8 @@ public interface SectionProgressService {
     record TimingView(ClockStatus status, Instant serverTime, Instant startsAt, Instant effectiveDeadline,
                       Instant breakEndsAt) {}
     record DeliveryEligibility(boolean permitted, UUID clockEventId) {}
+    record NavigationState(StructuredFormLayout layout, NavigationPolicy policy, DeliveryMode delivery,
+                           int closedCount, UUID activeSectionId, boolean attemptOpen, boolean activeSectionOpen) {}
     record View(UUID attemptId, long sectionVersion, Phase phase, UUID activeSectionId, List<Action> allowedActions,
                 TimingView sectionTiming) {
         public View { allowedActions = List.copyOf(allowedActions); }

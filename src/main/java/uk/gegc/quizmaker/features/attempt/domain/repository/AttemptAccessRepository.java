@@ -12,9 +12,14 @@ public interface AttemptAccessRepository {
 
     Optional<Evidence> lockBranchEvidence(UUID attemptId, UUID trustedUserId);
     Optional<Evidence> lockSectionEvidence(UUID attemptId, UUID trustedUserId);
+    Optional<Evidence> lockNavigationEvidence(UUID attemptId, UUID trustedUserId);
 
     record Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
-                    UUID policySnapshotId, LifecycleState lifecycle) {
+                    UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned) {
+        public Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
+                        UUID policySnapshotId, LifecycleState lifecycle) {
+            this(quizId, contentOwnerId, revisionId, formId, policySnapshotId, lifecycle, false);
+        }
         @Override public String toString() { return "AttemptAccessEvidence"; }
     }
 }

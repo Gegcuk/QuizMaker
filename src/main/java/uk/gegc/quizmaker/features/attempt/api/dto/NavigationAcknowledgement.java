@@ -6,7 +6,7 @@ import java.util.*;
 import uk.gegc.quizmaker.features.attempt.application.NavigationService;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
-@Schema(name = "NavigateAttemptAcknowledgement", description = "Original committed metadata on identical replay, including after later navigation/completion. Contains no question or answer content.")
+@Schema(name = "NavigateAttemptAcknowledgement", description = "Original committed metadata on identical replay, including after later navigation/completion. Contains no question or answer content. A permitted view of a closed section omits navigation and returns only VIEW_ATTEMPT.")
 public record NavigationAcknowledgement(
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID attemptId,
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID formItemId,
@@ -17,7 +17,9 @@ public record NavigationAcknowledgement(
     public enum Action { VIEW_ATTEMPT, NAVIGATE_TO_ITEM }
     public NavigationAcknowledgement { allowedActions = List.copyOf(allowedActions); }
     public static NavigationAcknowledgement from(NavigationService.Result result) {
+        var actions = result.sectioned() && result.cursor() == null
+                ? List.of(Action.VIEW_ATTEMPT) : List.of(Action.VIEW_ATTEMPT, Action.NAVIGATE_TO_ITEM);
         return new NavigationAcknowledgement(result.attemptId(), result.formItemId(), result.stateVersion(), NavigationPosition.from(result.cursor()),
-                List.of(Action.VIEW_ATTEMPT, Action.NAVIGATE_TO_ITEM), result.replayed());
+                actions, result.replayed());
     }
 }

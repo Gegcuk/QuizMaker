@@ -10,10 +10,12 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.NavigationAccess;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
@@ -24,6 +26,7 @@ public class NavigationServiceImpl implements NavigationService {
     private final AuthenticatedSubjectResolver identity;
     private final AttemptAccessService access;
     private final AttemptReadFactsService facts;
+    private final SectionNavigation sectionNavigation;
     private final AttemptLifecycleService lifecycle;
     private final AcceptedResponseRepository answers;
     private final NavigationRepository navigation;
@@ -34,10 +37,12 @@ public class NavigationServiceImpl implements NavigationService {
     private final java.time.Clock clock;
 
     public NavigationServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access, AttemptReadFactsService facts,
+            SectionProgressService sections,
             AttemptLifecycleService lifecycle, AcceptedResponseRepository answers, NavigationRepository navigation,
             CommandReceiptService receipts, ExecutionTraceService trace, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock) {
         this.identity = identity; this.access = access; this.facts = facts; this.lifecycle = lifecycle; this.answers = answers;
         this.navigation = navigation; this.receipts = receipts; this.trace = trace; this.metrics = metrics; this.clock = clock;
+        this.sectionNavigation = new SectionNavigation(sections, answers, navigation, trace);
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
     }
 
@@ -66,6 +71,7 @@ public class NavigationServiceImpl implements NavigationService {
                     next ? c.attemptId() : c.formItemId(), c.expectedStateVersion(), c.key(), CanonicalCommandInput.fingerprint(1, input));
             class Invocation {
                 NavigationException failure;
+                NavigationAccess granted;
                 <T> T checked(Supplier<T> action) {
                     try { return action.get(); } catch (RuntimeException rejected) { failure = safe(rejected); throw failure; }
                 }
@@ -76,8 +82,11 @@ public class NavigationServiceImpl implements NavigationService {
                 executed = receipts.execute(request, () -> call.checked(() -> {
                     require(answers.lockOwnBinding(subject.userId(), c.attemptId()), Reason.NOT_FOUND);
                     lifecycle.lock(c.attemptId());
-                    return access.requireAccess(c.attemptId(), AttemptAccessService.Operation.VIEW);
-                }), id -> call.checked(() -> move(c, id, next, receivedAt)));
+                    call.granted = access.requireNavigationAccess(c.attemptId());
+                    return call.granted;
+                }), id -> call.checked(() -> call.granted.sectioned()
+                        ? sectionNavigation.move(c, id, next, receivedAt, call.granted.attempt())
+                        : move(c, id, next, receivedAt)));
             } catch (ReceiptException failure) {
                 if (call.failure != null && (failure.reason() == ReceiptException.Reason.ACCESS_DENIED
                         || failure.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;
@@ -90,12 +99,14 @@ public class NavigationServiceImpl implements NavigationService {
                     && (next || result.targetFormItemId().equals(c.formItemId())) && ack.attemptId().equals(c.attemptId())
                     && ack.stateVersion() == c.expectedStateVersion(), Reason.CORRUPT);
             var cursor = result.cursor();
-            require(cursor == null ? c.expectedNavigationVersion() == null
+            boolean sectioned = call.granted.sectioned();
+            require(cursor == null ? !next && (sectioned || c.expectedNavigationVersion() == null)
                     : cursor.currentFormItemId().equals(result.targetFormItemId()) && c.expectedNavigationVersion() != null
                     && ((!next && cursor.version() == c.expectedNavigationVersion()) || c.expectedNavigationVersion() < Long.MAX_VALUE
                         && cursor.version() == c.expectedNavigationVersion() + 1), Reason.CORRUPT);
             outcome = executed.replayed() ? "replayed" : "navigated";
-            return new Result(result.attemptId(), result.targetFormItemId(), ack.stateVersion(), cursor, executed.replayed());
+            return new Result(result.attemptId(), result.targetFormItemId(), ack.stateVersion(), cursor,
+                    executed.replayed(), sectioned);
         } catch (RuntimeException failure) {
             var safe = safe(failure); outcome = safe.reason().name().toLowerCase(Locale.ROOT); throw safe;
         } finally {
@@ -148,6 +159,10 @@ public class NavigationServiceImpl implements NavigationService {
     private static NavigationException safe(RuntimeException failure) {
         AttemptTransactionException.preserve(failure);
         if (failure instanceof NavigationException known) return new NavigationException(known.reason());
+        if (failure instanceof SectionCommandException section) return new NavigationException(switch (section.reason()) {
+            case INCOMPLETE, CONFIRMATION_REQUIRED -> Reason.CORRUPT;
+            default -> Reason.valueOf(section.reason().name());
+        });
         return new NavigationException(Reason.valueOf(AttemptCommandFailures.translate(failure).reason().name()));
     }
 }

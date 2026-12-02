@@ -39,6 +39,35 @@ public class JdbcNavigationRepository implements NavigationRepository {
                 WHERE attempt_id=UUID_TO_BIN(:attempt) AND row_version=:version
                 """, Map.of("attempt", attemptId.toString(), "target", target.toString(), "version", expectedVersion)) == 1;
     }
+    @Override public boolean wasDelivered(UUID attemptId, UUID formId, UUID itemId) {
+        try {
+            return !jdbc.query("""
+                    SELECT 1 FROM attempt_trace_event
+                    WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_id=UUID_TO_BIN(:form)
+                      AND item_id=UUID_TO_BIN(:item) AND event_type='QUESTION_DELIVERED'
+                    LIMIT 1
+                    """, Map.of("attempt", attemptId.toString(), "form", formId.toString(), "item", itemId.toString()),
+                    (row, index) -> true).isEmpty();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+    @Override public Set<UUID> acceptedInSection(UUID attemptId, UUID formId, UUID revisionId, UUID sectionId) {
+        try {
+            return Set.copyOf(jdbc.query("""
+                    SELECT BIN_TO_UUID(r.form_item_id) FROM attempt_form_section_item m
+                    JOIN attempt_form_item i ON i.form_id=m.form_id AND i.source_item_id=m.source_item_id
+                    JOIN attempt_accepted_response r ON r.attempt_id=UUID_TO_BIN(:attempt)
+                      AND r.form_id=i.form_id AND r.form_item_id=i.id
+                    WHERE m.form_id=UUID_TO_BIN(:form) AND m.revision_id=UUID_TO_BIN(:revision)
+                      AND m.section_id=UUID_TO_BIN(:section)
+                    """, Map.of("attempt", attemptId.toString(), "form", formId.toString(),
+                    "revision", revisionId.toString(), "section", sectionId.toString()),
+                    (row, index) -> UUID.fromString(row.getString(1))));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
     @Override public void record(Result r) {
         var c = r.cursor();
         jdbc.update("""

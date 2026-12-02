@@ -270,6 +270,26 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         });
     }
 
+    @Override public NavigationState navigationState(Access captured, Instant receivedAt) {
+        require(captured != null && captured.operation() == Operation.VIEW && receivedAt != null
+                && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
+        return inTransaction(write, () -> {
+            var evidence = evidence(captured);
+            var previous = progress.latest(captured.attemptId());
+            var state = current(evidence, previous);
+            var timer = currentTimer(evidence, previous, state);
+            var base = evidence.policy().resolution().global().base();
+            boolean attemptOpen = state.phase() != Phase.TERMINAL_REQUIRED
+                    && permitted(evidence, null, false, receivedAt);
+            var active = state.activeSection(evidence.sections());
+            boolean activeOpen = attemptOpen && active != null
+                    && previous.map(step -> !receivedAt.isBefore(step.effectiveAt())).orElse(true)
+                    && permitted(evidence, timer, false, receivedAt);
+            return new NavigationState(evidence.layout(), base.navigation(), base.delivery().mode(),
+                    state.closedCount(), active, attemptOpen, activeOpen);
+        });
+    }
+
     private Result applyDue(Evidence evidence, SectionProgress state, SectionTiming timer, Due event, Instant observedAt) {
         boolean terminalOnly = event.deadline().equals(overallDeadline(evidence)) || evidence.policy().resolution().global().timeoutScope()
                 == uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.END_ATTEMPT;
