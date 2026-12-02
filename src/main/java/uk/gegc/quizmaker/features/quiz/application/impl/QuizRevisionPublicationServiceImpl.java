@@ -4,8 +4,6 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
-import org.springframework.security.authentication.AuthenticationTrustResolverImpl;
-import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -26,6 +24,9 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import static uk.gegc.quizmaker.features.quiz.application.impl.QuizPublicationAccess.authorized;
+import static uk.gegc.quizmaker.features.quiz.application.impl.QuizPublicationAccess.principal;
+import static uk.gegc.quizmaker.features.quiz.application.impl.QuizPublicationAccess.requireQuestionSources;
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException.Reason.*;
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException.require;
 
@@ -61,7 +62,7 @@ public class QuizRevisionPublicationServiceImpl implements QuizRevisionPublicati
         return run("publish", () -> {
             String principal = principal();
             var actor = repository.actor(principal).orElseThrow(() -> new PublicationException(UNAVAILABLE));
-            var draft = authorized(actor, command.quizId(), true);
+            var draft = authorized(repository, actor, command.quizId(), true);
             String requestHash = PublicationContent.requestHash(command);
             var receipt = repository.receipt(draft.id(), actor.id(), command.commandId());
             if (receipt.isPresent()) {
@@ -72,16 +73,12 @@ public class QuizRevisionPublicationServiceImpl implements QuizRevisionPublicati
             var questions = repository.lockQuestions(draft.id());
             var byId = questions.stream().collect(Collectors.toMap(Question::id, q -> q));
             require(byId.size() == questions.size() && byId.keySet().equals(new HashSet<>(command.questionOrder())), INVALID_CONTENT);
-            var sources = questionSources.lockSources(command.questionOrder());
-            require(sources.stream().map(QuestionSourceScopeRepository.SourceScope::questionId).collect(Collectors.toSet()).equals(byId.keySet())
-                    && sources.stream().allMatch(source -> source.ownerId() != null)
-                    && (actor.elevated() || actor.permissions().contains("QUESTION_ADMIN")
-                    || sources.stream().allMatch(source -> source.ownedBy(actor.id()))), UNAVAILABLE);
+            requireQuestionSources(questionSources, actor, command.questionOrder());
             var ordered = command.questionOrder().stream().map(byId::get).toList();
             var requested = content.references(ordered);
             Map<UUID, Map<UUID, RetainedImageService.ImageReference>> retained;
             try {
-                retained = images.acquireForPublication(requested, () -> authorized(
+                retained = images.acquireForPublication(requested, () -> authorized(repository,
                         repository.actor(principal).orElseThrow(() -> new PublicationException(UNAVAILABLE)), draft.id(), true));
             } catch (PublicationException denied) { throw denied; }
             catch (RuntimeException unavailable) { throw new PublicationException(IMAGE_UNAVAILABLE); }
@@ -133,23 +130,8 @@ public class QuizRevisionPublicationServiceImpl implements QuizRevisionPublicati
     }
     private Draft authorizeRead(UUID quizId) {
         var actor = repository.actor(principal()).orElseThrow(() -> new PublicationException(UNAVAILABLE));
-        return authorized(actor, quizId, false);
+        return authorized(repository, actor, quizId, false);
     }
-    private Draft authorized(Actor actor, UUID quizId, boolean publishing) {
-        require(quizId != null, INVALID_INPUT);
-        require(actor.elevated() || actor.permissions().contains("QUIZ_UPDATE"), UNAVAILABLE);
-        var draft = repository.draft(quizId, publishing).orElseThrow(() -> new PublicationException(UNAVAILABLE));
-        require(actor.elevated() || actor.id().equals(draft.ownerId()), UNAVAILABLE);
-        require(!publishing || !"PUBLIC".equals(draft.visibility()) || actor.elevated(), UNAVAILABLE);
-        return draft;
-    }
-    private String principal() {
-        var authentication = SecurityContextHolder.getContext().getAuthentication();
-        require(authentication != null && authentication.isAuthenticated()
-                && !new AuthenticationTrustResolverImpl().isAnonymous(authentication), UNAUTHENTICATED);
-        return authentication.getName();
-    }
-
     private <T> T run(String operation, Supplier<T> action) {
         var timer = Timer.start(); String outcome = "unknown_outcome";
         class Failure { PublicationException known; }
