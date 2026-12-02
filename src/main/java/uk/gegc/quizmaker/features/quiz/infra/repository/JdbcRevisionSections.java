@@ -5,6 +5,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionIntegrityException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.nio.ByteBuffer;
 import java.sql.ResultSet;
@@ -25,8 +26,8 @@ final class JdbcRevisionSections {
         for (int slot = 0; slot < revision.sections().size(); slot++) {
             var section = revision.sections().get(slot);
             rows.add(parameters(revision.id(), section.id()).addValue("version", section.schemaVersion())
-                    .addValue("slot", slot).addValue("position", section.authoredPosition()).addValue("title", section.title())
-                    .addValue("instructions", section.instructions()).addValue("count", section.itemIds().size()));
+                    .addValue("slot", slot).addValue("position", section.authoredPosition()).addValue("title", PrivateSqlText.of(section.title()))
+                    .addValue("instructions", PrivateSqlText.of(section.instructions())).addValue("count", section.itemIds().size()));
             for (int item = 0; item < section.itemIds().size(); item++) members.add(parameters(revision.id(), section.id())
                     .addValue("item", bytes(section.itemIds().get(item))).addValue("slot", item));
         }

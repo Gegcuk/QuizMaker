@@ -1,11 +1,13 @@
 package uk.gegc.quizmaker.features.quiz.infra.repository;
 
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepository;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import java.nio.ByteBuffer;
 import java.sql.Timestamp;
@@ -39,19 +41,23 @@ public class JdbcQuestionSourceScopeRepository implements QuestionSourceScopeRep
     private List<SourceScope> sources(Collection<UUID> questionIds, String lock) {
         var ids = questionIds.stream().distinct().sorted(Comparator.comparing(UUID::toString)).toList();
         List<SourceScope> result = new ArrayList<>();
-        for (int start = 0; start < ids.size(); start += 500) {
-            var batch = ids.subList(start, Math.min(start + 500, ids.size())).stream().map(id ->
-                    ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array()).toList();
-            // Only questions and their authority rows: never acquire another quiz's lock.
-            // Current SQL also bypasses RR snapshots and stale managed JPA entities.
-            result.addAll(sql.query("""
-                    SELECT BIN_TO_UUID(q.id) question_id, BIN_TO_UUID(a.owner_id) owner_id
-                    FROM questions q
-                    LEFT JOIN question_source_authorities a ON a.question_id=q.id AND a.owner_id=q.source_owner_id
-                    WHERE q.id IN (:ids) AND q.is_deleted=FALSE
-                    ORDER BY q.id
-                    """ + lock, Map.of("ids", batch), (rs, row) -> new SourceScope(UUID.fromString(rs.getString("question_id")),
-                    uuid(rs.getString("owner_id")))));
+        try {
+            for (int start = 0; start < ids.size(); start += 500) {
+                var batch = ids.subList(start, Math.min(start + 500, ids.size())).stream().map(id ->
+                        ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array()).toList();
+                // Only questions and their authority rows: never acquire another quiz's lock.
+                // Current SQL also bypasses RR snapshots and stale managed JPA entities.
+                result.addAll(sql.query("""
+                        SELECT BIN_TO_UUID(q.id) question_id, BIN_TO_UUID(a.owner_id) owner_id
+                        FROM questions q
+                        LEFT JOIN question_source_authorities a ON a.question_id=q.id AND a.owner_id=q.source_owner_id
+                        WHERE q.id IN (:ids) AND q.is_deleted=FALSE
+                        ORDER BY q.id
+                        """ + lock, Map.of("ids", batch), (rs, row) -> new SourceScope(UUID.fromString(rs.getString("question_id")),
+                        uuid(rs.getString("owner_id")))));
+            }
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
         }
         return List.copyOf(result);
     }

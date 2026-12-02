@@ -3724,6 +3724,48 @@ diagnostics are sanitized inside the repository before transaction interception.
 `quiz.revision.case.publish` outcome counter describes boundary execution, not an enclosing
 caller's eventual commit. No full document read or digest is used for version comparisons.
 
+### Immutable published case text (#969)
+
+The internal structured publisher accepts a server-assembled format-3 quiz revision and one
+text source for every case. It applies current quiz-publication and question-source authority.
+Each case can use literal author text or ordered, nonoverlapping ranges from one normalized
+document. Document selection also requires the authenticated actor's current ownership of
+that document and the expected persisted source version. Paragraph metadata supplies offsets
+when present. Plain text supports the same half-open UTF-16 ranges. Invalid offsets, including
+a split surrogate pair, reject the publication. Ranges are joined with a blank line in the
+author's selection order. The limits are 16 ranges and 32 KiB of UTF-8 per case and 256 KiB of
+UTF-8 across the revision, including separators. The document port locks and checks scalar
+ownership/version metadata before returning selected text. MySQL projects the requested UTF-16
+segments, grouped by source and version, without transferring the complete document to Java.
+
+The writer owns one READ_COMMITTED transaction. It stores the complete revision, an immutable
+stimulus snapshot, the exact revision/case/stimulus binding and durable replay evidence. When
+different quizzes concurrently insert the same stimulus or question revision, both can commit if
+the stored text or complete question and options match. Different content conflicts and rolls
+back the affected publication. A duplicate-key collision rolls the insert batch back to a
+savepoint before comparing the shared rows. The case binding retains document provenance
+privately and survives ordinary deletion of the source. A stable revision ID identifies a
+publication. Exact replay by the original publisher requires current
+quiz-publication authority and returns the stored acknowledgement without reading the document
+again. Changed inputs conflict. The fingerprint covers bounded command inputs, including
+ordered ranges and author-entered text. Source freshness uses only the persisted version.
+A known storage failure rolls back the publication. Retry an unknown transaction outcome with
+the identical command and revision ID.
+
+V150 leaves existing case references, flat publication and participant contracts in place.
+The reader consumes a scope resolved by an authorized caller and the exact permitted case and
+stimulus IDs. It returns versioned text for all requested bindings or a bounded unavailable
+result. Existing references without a published binding remain unavailable through this reader.
+Batches project only the requested passages and omit source identifiers, range data and question
+payloads. Metrics use bounded publication/read, source-kind and outcome categories.
+
+Retain V150 after writing published evidence and repair through an additive change. Q69, Q70
+and Q90 govern exceptional display restriction, erasure and separately protected evidence.
+Any consumer exposing a passage must apply the relevant restriction and retention controls.
+#632 owns public author and section representations, #615 owns participant eligibility and
+delivery, and #711 owns conformance and activation. The publisher does not advance the flat
+publication head or expose an HTTP route.
+
 Sections deserve explicit revision and form models.
 
 ```text

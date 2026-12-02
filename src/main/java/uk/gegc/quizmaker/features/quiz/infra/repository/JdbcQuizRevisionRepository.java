@@ -152,10 +152,32 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
             else if (!existing.get(id).equals(question))
                 throw new RevisionIntegrityException(RevisionIntegrityException.Reason.IDENTITY_CONFLICT);
         });
-        batch(INSERT_QUESTION, additions.stream().map(this::questionParameters).toList());
-        insertOptions(additions);
+        if (revision.schemaVersion() == 3) {
+            insertOptions(insertSharedCaseQuestions(additions));
+        } else {
+            batch(INSERT_QUESTION, additions.stream().map(this::questionParameters).toList());
+            insertOptions(additions);
+        }
         insertRoot(revision);
         insertMembership(revision);
+    }
+
+    private List<QuestionRevision> insertSharedCaseQuestions(List<QuestionRevision> additions) {
+        var ordered = orderedQuestions(additions);
+        var inserted = new ArrayList<QuestionRevision>();
+        for (int start = 0; start < ordered.size(); start += SQL_BATCH) {
+            var batch = ordered.subList(start, Math.min(ordered.size(), start + SQL_BATCH));
+            inserted.addAll(JdbcImmutableRevisionRows.insert(jdbc, INSERT_QUESTION, batch, this::questionParameters,
+                    duplicates -> {
+                        var saved = readQuestions(duplicates.stream().map(QuestionRevision::id).toList(), true);
+                        for (var question : duplicates) {
+                            if (!question.equals(saved.get(question.id()))) {
+                                throw new RevisionIntegrityException(RevisionIntegrityException.Reason.IDENTITY_CONFLICT);
+                            }
+                        }
+                    }));
+        }
+        return inserted;
     }
 
     private static Map<UUID, QuestionRevision> questions(QuizRevision revision) {
@@ -609,20 +631,20 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     }
 
     private Map<UUID, QuestionRevision> readQuestions(List<UUID> ids) {
+        return readQuestions(ids, false);
+    }
+
+    private Map<UUID, QuestionRevision> readQuestions(List<UUID> ids, boolean current) {
         Map<UUID, QuestionRevision> result = new HashMap<>();
         for (int start = 0; start < ids.size(); start += SQL_BATCH) {
             Map<String, Object> parameters = Map.of("ids", binaryIds(ids.subList(start, Math.min(start + SQL_BATCH, ids.size()))));
-            List<QuestionRevision> questions = jdbc.query("SELECT * FROM question_revisions WHERE id IN (:ids)",
-                    parameters, (rs, row) -> question(rs));
-            Map<UUID, List<QuestionRevision.Option>> options = readOptions("o.question_revision_id IN (:ids)", parameters);
+            List<QuestionRevision> questions = jdbc.query("SELECT * FROM question_revisions WHERE id IN (:ids)"
+                            + (current ? " FOR SHARE" : ""), parameters, (rs, row) -> question(rs));
+            Map<UUID, List<QuestionRevision.Option>> options = readOptions("o.question_revision_id IN (:ids)", parameters, current);
             questions.forEach(question -> result.put(question.id(),
                     withOptions(question, options.getOrDefault(question.id(), List.of()))));
         }
         return result;
-    }
-
-    private Map<UUID, List<QuestionRevision.Option>> readOptions(String predicate, Map<String, ?> parameters) {
-        return readOptions(predicate, parameters, false);
     }
 
     private Map<UUID, List<QuestionRevision.Option>> readOptions(String predicate, Map<String, ?> parameters, boolean current) {

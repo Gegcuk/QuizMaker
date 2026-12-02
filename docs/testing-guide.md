@@ -2192,6 +2192,34 @@ it does not provide automatic production migration recovery.
 Run the complete `verify` gate using the established launcher below before handoff. The new
 MySQL suite is registered as a database companion in the existing context manifest.
 
+### Published case text (#969)
+
+With JDK 17, the offline environment and disposable MySQL, run the focused coverage before
+the four-worker clean verification gate.
+
+```bash
+./mvnw test -Dtest=QuizCaseContentTest,QuizCaseContentMySqlIntegrationTest,QuizRevisionCasesMySqlIntegrationTest
+```
+
+The case-content database companion upgrades existing flat and reference-only case revisions
+from V149 to V150 in its own catalog. It uses the real structured publisher, owner-scoped
+document selection and exact case-content reader for manual and saved-document inputs. It
+checks UTF-8 and UTF-16 boundaries, source/revision changes, access denial, replay, reached-write
+rollback and successful retry after reconstructing the reader. A source-update test observes
+the competing MySQL lock wait before letting publication complete. A separate fixture proves
+that concurrent exact requests produce one committed publication and one replay. Independent
+quizzes also reach the same first-insert boundary for a stimulus and a question revision.
+Matching content lets both quizzes commit. Different text or options leave one complete
+publication and no evidence for the conflicting one. Database trace tests verify that
+successful section writes hide titles and instructions, and that source-authority failures
+hide driver diagnostics before transaction interception.
+
+The read fixture requests two passages from each of two revisions with different total case
+counts. It asserts the physical statement count and bytes of returned passage text. A large
+document fixture checks projection of only the selected Unicode ranges. The internal contract
+has no HTTP or Postman scenario. Participant and author integration remain with the public
+contract and conformance issues.
+
 Use real input values and narrow collaborator doubles. A unit test should describe a rule in observable terms, for example:
 
 ```java
