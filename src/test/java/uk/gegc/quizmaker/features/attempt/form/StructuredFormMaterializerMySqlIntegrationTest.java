@@ -6,6 +6,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.flywaydb.core.Flyway;
@@ -103,15 +104,21 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessReposit
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.documentProcess.infra.repository.JdbcDocumentTextSelection;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
+import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.question.application.contract.v1.BaselineQuestionContracts;
 import uk.gegc.quizmaker.features.question.application.contract.v1.FamilyResponseContractV1;
 import uk.gegc.quizmaker.features.question.application.contract.v1.FamilyScoringContractV1;
+import uk.gegc.quizmaker.features.question.application.contract.v1.MatchingResponseContractV1;
+import uk.gegc.quizmaker.features.question.application.contract.v1.MatchingScoringContractV1;
+import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionContractRegistryImpl;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionRevisionContractServiceImpl;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.contract.QuestionContractBinding;
 import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionCaseBlock;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
@@ -820,6 +827,88 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         mvc.perform(get(url, fixture.attempt())).andExpect(status().isUnauthorized());
     }
 
+    @ParameterizedTest
+    @CsvSource({"FIRST,false", "FIRST,true", "NEXT,false", "NEXT,true", "WHOLE,false", "WHOLE,true"})
+    void commitsSectionDeliveryOnlyForRenderableMatchingQuestions(String operation, boolean media) throws Exception {
+        var clock = at(NOW);
+        var revision = revision(2, false);
+        var items = new ArrayList<>(revision.items());
+        int targetIndex = operation.equals("FIRST") ? 0 : 1;
+        boolean whole = operation.equals("WHOLE");
+        boolean next = operation.equals("NEXT");
+        var target = items.get(targetIndex);
+        items.set(targetIndex, new QuizRevision.Item(target.id(), target.authoredPosition(), matchingQuestion(media)));
+        var matching = new QuizRevision(revision.id(), revision.quizId(), revision.ownerId(), revision.schemaVersion(),
+                revision.title(), revision.description(), revision.createdAt(), items, revision.sections());
+        var policy = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, true, true));
+        var fixture = sectionAttempt(save(matching), false, null, null, false, CLOSE_SECTION, null, policy,
+                whole ? DeliveryMode.ALL_AT_ONCE : DeliveryMode.ONE_AT_A_TIME, ignored -> List.of());
+        authenticateOwner();
+        if (next) assertThat(navigator(clock).next(firstDelivery(fixture, 0, 0, "text-first")).formItemId()).isEqualTo(fixture.item(0));
+        var before = deliveryWrites(fixture);
+        var item = fixture.item(0, targetIndex);
+        var view = sectionDeliveryMvc(clock);
+        var url = "/api/v2/attempts/{attemptId}";
+        var savedView = sectionReader(clock).read(fixture.attempt());
+        var request = post(url + "/navigation/next", fixture.attempt())
+                .header("Idempotency-Key", "matching-delivery-" + fixture.attempt())
+                .contentType("application/json").content(next
+                        ? "{\"expectedStateVersion\":%d,\"expectedNavigationVersion\":1}".formatted(stateVersion(fixture))
+                        : "{\"expectedStateVersion\":%d,\"expectedNavigationVersion\":0,\"expectedSectionVersion\":0}"
+                                .formatted(stateVersion(fixture)));
+        var mvc = navigationMvc(clock);
+        source.reset();
+        if (media) {
+            for (int retry = 0; retry < 2; retry++) {
+                mvc.perform(request).andExpect(status().isUnprocessableEntity())
+                        .andExpect(jsonPath("$.code").value("NAVIGATION_UNSUPPORTED"));
+                assertThat(deliveryWrites(fixture)).isEqualTo(before);
+                assertThat(delivered(fixture, item)).isFalse();
+            }
+            view.perform(get(url, fixture.attempt())).andExpect(status().isOk());
+            assertThat(sectionReader(clock).read(fixture.attempt())).isEqualTo(savedView);
+        } else {
+            var anchor = whole ? fixture.item(0) : item;
+            mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.formItemId").value(anchor.toString()))
+                    .andExpect(jsonPath("$.replayed").value(false));
+            mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(true));
+            assertThat(source.selects.stream().filter(statement -> statement.contains("AND i.id IN") && statement.contains("b.binding_hash")))
+                    .singleElement().satisfies(statement -> {
+                        var selection = statement.substring(statement.indexOf("AND i.id IN"));
+                        assertThat(selection.chars().filter(value -> value == '?').count()).isEqualTo(whole ? 2 : 1);
+                    });
+            var after = deliveryWrites(fixture);
+            assertThat(after.position().currentFormItemId()).isEqualTo(anchor);
+            assertThat(after.traceEvents()).isEqualTo(before.traceEvents() + 2);
+            assertThat(after.navigationResults()).isEqualTo(before.navigationResults() + 1);
+            assertThat(after.receipts()).isEqualTo(before.receipts() + 1);
+            assertThat(delivered(fixture, anchor)).isTrue();
+            int position = whole ? targetIndex : 0;
+            view.perform(get(url, fixture.attempt())).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items[" + position + "].id").value(item.toString()))
+                    .andExpect(jsonPath("$.items[" + position + "].content.kind").value("MATCHING"));
+        }
+    }
+
+    private static QuestionRevision matchingQuestion(boolean media) {
+        var content = (ObjectNode) QuestionContracts.example(QuestionType.MATCHING, QuestionContracts.View.AUTHOR).deepCopy();
+        if (media) {
+            var option = (ObjectNode) content.path("left").get(0);
+            option.remove("text");
+            option.putObject("media").put("assetId", UUID.randomUUID().toString())
+                    .put("cdnUrl", "https://cdn.example.invalid/published.png").put("width", 640).put("height", 480)
+                    .put("mimeType", "image/png");
+        }
+        var options = new ArrayList<QuestionRevision.Option>();
+        for (var side : List.of("left", "right")) {
+            for (var option : content.path(side)) {
+                options.add(new QuestionRevision.Option(UUID.randomUUID(), side + "/" + option.path("id").asText(), options.size()));
+            }
+        }
+        return new QuestionRevision(UUID.randomUUID(), UUID.randomUUID(), 1, QuestionType.MATCHING, Difficulty.EASY,
+                "Frozen matching", content.toString(), null, null, null, null, NOW, options);
+    }
+
     @Test
     void timedFirstDeliveryChecksTheSavedDeadlineAndDoesNotWriteOnDenial() throws Exception {
         var policy = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, false, true));
@@ -1164,7 +1253,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 proxy(new JdbcNavigationRepository(named)),
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics),
                 new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics), caseContent(),
-                manager, metrics, clock);
+                revisions, questionRegistry(), manager, metrics, clock);
     }
 
     private org.springframework.test.web.servlet.MockMvc navigationMvc(Clock clock) {
@@ -2755,7 +2844,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private static List<QuestionContractBinding> bindings(QuizRevision revision) {
-        return revision.items().stream().map(item -> BaselineQuestionContracts.binding(item.question())).toList();
+        return revision.items().stream().map(item -> SupportedQuestionContracts.binding(item.question())).toList();
     }
 
     private UUID publish(QuizRevision revision, SectionExecutionPolicy.CompletionMode completion) {
@@ -2790,8 +2879,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private QuestionContractRegistryImpl questionRegistry() {
-        return new QuestionContractRegistryImpl(List.of(new FamilyResponseContractV1(QuestionType.MCQ_SINGLE)),
-                List.of(new FamilyScoringContractV1(QuestionType.MCQ_SINGLE)), metrics);
+        return new QuestionContractRegistryImpl(List.of(new FamilyResponseContractV1(QuestionType.MCQ_SINGLE), new MatchingResponseContractV1()),
+                List.of(new FamilyScoringContractV1(QuestionType.MCQ_SINGLE), new MatchingScoringContractV1()), metrics);
     }
 
     private FormOptionOrderServiceImpl orderService(QuestionRevisionContractService contractService) {

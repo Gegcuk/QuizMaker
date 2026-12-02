@@ -1,11 +1,14 @@
 package uk.gegc.quizmaker.features.quiz.domain.repository;
 
+import uk.gegc.quizmaker.features.question.domain.model.contract.QuestionContractBinding;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -20,6 +23,11 @@ public interface QuizRevisionRepository {
     ScenarioPublication publishScenario(QuizRevision revision);
 
     record ScenarioPublication(QuizRevision revision, boolean replayed) { }
+
+    /** Exact immutable items already authorized by a section-delivery caller in its RC transaction. */
+    Map<UUID, SectionQuestion> findSectionQuestions(UUID ownerId, UUID quizRevisionId, Set<UUID> sourceItemIds);
+
+    record SectionQuestion(QuestionRevision question, QuestionContractBinding binding) { }
 
     List<QuizRevision> findByIds(UUID ownerId, Collection<UUID> revisionIds);
 

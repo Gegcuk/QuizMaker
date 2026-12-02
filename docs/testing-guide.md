@@ -29,6 +29,11 @@ whole-section delivery. Compare position, trace, results, and receipts from befo
 command. Verify that an authorized readback's returned item UUID is absent from both
 the MVC request line and handler arguments. A reached route-classification fault must
 return a bounded 503 and put only sanitized diagnostics in the repository transaction log.
+Compare text and image-bearing matching questions for first delivery, advance, and
+whole-section delivery. Two identical commands against unsupported content must return
+422 with the original position, trace, and receipts. Text controls commit a single
+delivery and remain readable through participant GET. The SQL probe checks that the
+binding query is batched over just the target item or active section.
 
 Run the standard four-worker clean verification after the scoped checks. A structured
 attempt can be constructed in the MySQL fixture. The public start and complete sectioned

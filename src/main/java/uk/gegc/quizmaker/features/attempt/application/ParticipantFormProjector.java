@@ -89,7 +89,15 @@ public final class ParticipantFormProjector {
     /** A new scenario item must be renderable by the text-only participant delivery boundary. */
     public static void requireBranchDelivery(QuestionRevision question, ResolvedQuestionContracts contracts,
                                              List<UUID> optionIds) {
-        var content = projectContent(question, contracts, optionIds, false);
+        requireTextOnly(projectContent(question, contracts, optionIds, false));
+    }
+
+    /** Section delivery checks media requirements before committing a position or delivery marker. */
+    public static void requireSectionDelivery(QuestionRevision question, ResolvedQuestionContracts contracts) {
+        requireTextOnly(participantContent(question, contracts, false));
+    }
+
+    private static void requireTextOnly(ParticipantContent content) {
         boolean requiresMedia = content instanceof ParticipantContent.Hotspot
                 || (content instanceof ParticipantContent.Matching matching
                     && Stream.concat(matching.left().stream(), matching.right().stream()).anyMatch(option -> option.image() != null))
@@ -100,6 +108,18 @@ public final class ParticipantFormProjector {
 
     private static ParticipantContent projectContent(QuestionRevision question, ResolvedQuestionContracts pair,
                                                      List<UUID> optionIds, boolean separateAttachment) {
+        var content = participantContent(question, pair, separateAttachment);
+        try {
+            return orderedContent(question.type(), content, optionIds);
+        } catch (FormMaterializationException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new FormMaterializationException(INVALID_MATERIAL);
+        }
+    }
+
+    private static ParticipantContent participantContent(QuestionRevision question, ResolvedQuestionContracts pair,
+                                                         boolean separateAttachment) {
         // Media retention/generation authority belongs to the real publication/media integrations.
         boolean media = question.attachmentAssetId() != null || question.attachmentUrl() != null;
         // HOTSPOT has an explicit internal retained-image projection. Public rendering is still
@@ -114,7 +134,7 @@ public final class ParticipantFormProjector {
             if (media && !separateAttachment)
                 require(content instanceof ParticipantContent.Hotspot hotspot
                         && hotspot.imageAssetId().equals(question.attachmentAssetId()), UNSUPPORTED_MEDIA);
-            return orderedContent(question.type(), content, optionIds);
+            return content;
         } catch (ContractResolutionException failure) {
             // A bounded message does not make adapter-supplied causes/suppressed data safe.
             throw new ContractResolutionException(failure.reason());

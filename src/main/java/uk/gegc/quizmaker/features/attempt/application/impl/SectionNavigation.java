@@ -1,17 +1,19 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.Access;
 import uk.gegc.quizmaker.features.attempt.application.ExecutionTraceService;
 import uk.gegc.quizmaker.features.attempt.application.NavigationService.Command;
+import uk.gegc.quizmaker.features.attempt.application.ParticipantFormProjector;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService.NavigationState;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout.Membership;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException;
@@ -21,9 +23,12 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository;
+import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
 import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.ReadScope;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionIntegrityException;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException.require;
@@ -35,14 +40,19 @@ final class SectionNavigation {
     private final NavigationRepository navigation;
     private final ExecutionTraceService trace;
     private final QuizCaseContentReader caseContent;
+    private final QuizRevisionRepository revisions;
+    private final QuestionContractRegistry contracts;
 
     SectionNavigation(SectionProgressService sections, AcceptedResponseRepository answers,
-                      NavigationRepository navigation, ExecutionTraceService trace, QuizCaseContentReader caseContent) {
+                      NavigationRepository navigation, ExecutionTraceService trace, QuizCaseContentReader caseContent,
+                      QuizRevisionRepository revisions, QuestionContractRegistry contracts) {
         this.sections = sections;
         this.answers = answers;
         this.navigation = navigation;
         this.trace = trace;
         this.caseContent = caseContent;
+        this.revisions = revisions;
+        this.contracts = contracts;
     }
 
     CommandReceipt.Acknowledgement deliverFirst(Command command, UUID commandId, long expectedSectionVersion,
@@ -72,8 +82,8 @@ final class SectionNavigation {
         }
 
         var first = marker.firstItemId();
-        requireCaseText(granted, state.layout().members().stream().filter(member ->
-                wholeSection ? state.activeSectionId().equals(member.sectionId()) : first.equals(member.formItemId())));
+        requireDeliverable(granted, state.layout().members().stream().filter(member ->
+                wholeSection ? state.activeSectionId().equals(member.sectionId()) : first.equals(member.formItemId())).toList());
         Cursor next = null;
         if (state.policy().mode() == NavigationMode.SEQUENTIAL) {
             require(version < Long.MAX_VALUE, STALE);
@@ -136,8 +146,8 @@ final class SectionNavigation {
         }
         context.check(selected, expected);
         if (cursor != null && !cursor.currentFormItemId().equals(selected)) {
-            if (oneAtATime) requireCaseText(granted, state.layout().members().stream()
-                    .filter(member -> selected.equals(member.formItemId())));
+            if (oneAtATime) requireDeliverable(granted, state.layout().members().stream()
+                    .filter(member -> selected.equals(member.formItemId())).toList());
             require(cursor.version() < Long.MAX_VALUE && navigation.move(attemptId, cursor.version(), selected), STALE);
             cursor = new Cursor(formId, selected, cursor.version() + 1);
             if (next) {
@@ -148,8 +158,24 @@ final class SectionNavigation {
         return record(commandId, granted, scope, selected, cursor, ExecutionTrace.ReasonCode.NAVIGATED);
     }
 
-    private void requireCaseText(Access granted, Stream<StructuredFormLayout.Membership> members) {
-        var cases = members.map(StructuredFormLayout.Membership::caseId).filter(Objects::nonNull)
+    private void requireDeliverable(Access granted, List<Membership> members) {
+        require(!members.isEmpty(), CORRUPT);
+        requireCaseText(granted, members);
+        var sourceIds = members.stream().map(Membership::sourceItemId).collect(Collectors.toUnmodifiableSet());
+        try {
+            var questions = revisions.findSectionQuestions(granted.contentOwnerId(), granted.quizRevisionId(), sourceIds);
+            require(questions.keySet().equals(sourceIds), CORRUPT);
+            for (var question : questions.values()) {
+                ParticipantFormProjector.requireSectionDelivery(question.question(), contracts.resolve(question.binding()));
+            }
+        } catch (RevisionIntegrityException failure) {
+            throw new NavigationException(failure.reason() == RevisionIntegrityException.Reason.PERSISTENCE_UNAVAILABLE
+                    ? UNAVAILABLE : CORRUPT);
+        }
+    }
+
+    private void requireCaseText(Access granted, List<Membership> members) {
+        var cases = members.stream().map(Membership::caseId).filter(Objects::nonNull)
                 .collect(Collectors.toUnmodifiableSet());
         if (cases.isEmpty()) return;
         try {

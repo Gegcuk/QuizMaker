@@ -19,7 +19,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandExc
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
+import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
 import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import static uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException.*;
 
 @Service
@@ -41,10 +43,11 @@ public class NavigationServiceImpl implements NavigationService {
             SectionProgressService sections,
             AttemptLifecycleService lifecycle, AcceptedResponseRepository answers, NavigationRepository navigation,
             CommandReceiptService receipts, ExecutionTraceService trace, QuizCaseContentReader caseContent,
+            QuizRevisionRepository revisions, QuestionContractRegistry contracts,
             PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock) {
         this.identity = identity; this.access = access; this.facts = facts; this.lifecycle = lifecycle; this.answers = answers;
         this.navigation = navigation; this.receipts = receipts; this.trace = trace; this.metrics = metrics; this.clock = clock;
-        this.sectionNavigation = new SectionNavigation(sections, answers, navigation, trace, caseContent);
+        this.sectionNavigation = new SectionNavigation(sections, answers, navigation, trace, caseContent, revisions, contracts);
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
     }
 
