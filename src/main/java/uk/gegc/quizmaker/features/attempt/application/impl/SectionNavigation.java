@@ -61,7 +61,7 @@ final class SectionNavigation {
         var scope = new ExecutionTrace.Scope(attemptId, granted.policySnapshotId(), formId);
         if (closedReadback) {
             // Record the permitted read without moving or disclosing the working position.
-            return record(commandId, granted, scope, target, null);
+            return record(commandId, granted, scope, target, null, true);
         }
 
         var activeItems = state.layout().members().stream()
@@ -89,7 +89,7 @@ final class SectionNavigation {
                         ExecutionTrace.ReasonCode.DELIVERED);
             }
         }
-        return record(commandId, granted, scope, selected, cursor);
+        return record(commandId, granted, scope, selected, cursor, false);
     }
 
     private boolean authorizeTarget(NavigationState state, UUID attemptId, UUID target) {
@@ -110,9 +110,13 @@ final class SectionNavigation {
     }
 
     private CommandReceipt.Acknowledgement record(UUID commandId, Access granted,
-            ExecutionTrace.Scope scope, UUID target, Cursor cursor) {
+            ExecutionTrace.Scope scope, UUID target, Cursor cursor, boolean closedReadback) {
         navigation.record(new NavigationRepository.Result(commandId, granted.attemptId(), target, cursor));
-        append(scope, commandId, target, ExecutionTrace.Type.ITEM_NAVIGATED, ExecutionTrace.ReasonCode.NAVIGATED);
+        // Use the command ID as the immutable trace event ID so acknowledgements can retrieve
+        // the original view kind by index, without consulting the section's later state.
+        trace.append(scope, new ExecutionTrace.Event(1, commandId, ExecutionTrace.Type.ITEM_NAVIGATED,
+                ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(commandId, target, null, null,
+                closedReadback ? ExecutionTrace.ReasonCode.LOCKED : ExecutionTrace.ReasonCode.NAVIGATED)));
         return new CommandReceipt.Acknowledgement(1, granted.attemptId(), commandId, granted.stateVersion());
     }
 

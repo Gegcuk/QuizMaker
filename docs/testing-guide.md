@@ -2072,12 +2072,17 @@ The section suite uses committed form, real submit/continue commands and real na
 receipts. Its starter records the initial delivery evidence as a fixture for #615.
 Valid active navigation and permitted closed readback are positive controls for the
 hidden, undelivered, pending and forbidden cases. Check that navigation neither reopens
-the section nor alters accepted answers. An SQL failure after a cursor move and delivery
+the section nor alters accepted answers. The same effective deadline is exercised before
+and after the worker for section-only, final-section, and whole-attempt expiry. Active
+FREE acknowledgements preserve their actions on exact replay following closure.
+An SQL failure after a cursor move and delivery
 trace must leave no cursor, trace or receipt change. The race holds the winner at a real
 write and observes the second command enter the lifecycle lock before releasing it.
 One command advances and the stale competitor is rejected. Replay uses a recreated
 service and the committed acknowledgement. Flat compatibility uses the existing real
-start and navigation fixtures.
+start and navigation fixtures. Transaction TRACE diagnostics are checked for faults
+at cursor update, result insert, and post-commit result lookup. A failed lookup retains
+the commit and the same key recovers its original acknowledgement.
 
 The section path reads immutable structure metadata in batches and checks delivery and
 answer evidence directly. It does not load questions, answer payloads, JPA collections

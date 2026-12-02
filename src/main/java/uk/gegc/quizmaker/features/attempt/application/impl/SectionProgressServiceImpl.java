@@ -21,6 +21,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleExcept
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
@@ -279,8 +280,11 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             var state = current(evidence, previous);
             var timer = currentTimer(evidence, previous, state);
             var base = evidence.policy().resolution().global().base();
+            boolean terminalSectionDue = timer != null && !receivedAt.isBefore(timer.deadline())
+                    && evidence.policy().expiryOutcome(evidence.sections().size() - state.closedCount(), false)
+                        == TimeoutScope.END_ATTEMPT;
             boolean attemptOpen = state.phase() != Phase.TERMINAL_REQUIRED
-                    && permitted(evidence, null, false, receivedAt);
+                    && !terminalSectionDue && permitted(evidence, null, false, receivedAt);
             var active = state.activeSection(evidence.sections());
             boolean activeOpen = attemptOpen && active != null
                     && previous.map(step -> !receivedAt.isBefore(step.effectiveAt())).orElse(true)
@@ -292,7 +296,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
 
     private Result applyDue(Evidence evidence, SectionProgress state, SectionTiming timer, Due event, Instant observedAt) {
         boolean terminalOnly = event.deadline().equals(overallDeadline(evidence)) || evidence.policy().resolution().global().timeoutScope()
-                == uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.END_ATTEMPT;
+                == TimeoutScope.END_ATTEMPT;
         if (!terminalOnly) completeResponses(evidence, event.sectionId(), false, true, event.deadline());
         var saved = step(evidence, event.eventId(), event.sectionId(),
                 terminalOnly ? Transition.TERMINAL_DUE : Transition.EXPIRED,

@@ -17,7 +17,7 @@ public record NavigationAcknowledgement(
     public enum Action { VIEW_ATTEMPT, NAVIGATE_TO_ITEM }
     public NavigationAcknowledgement { allowedActions = List.copyOf(allowedActions); }
     public static NavigationAcknowledgement from(NavigationService.Result result) {
-        var actions = result.sectioned() && result.cursor() == null
+        var actions = result.closedSectionReadback()
                 ? List.of(Action.VIEW_ATTEMPT) : List.of(Action.VIEW_ATTEMPT, Action.NAVIGATE_TO_ITEM);
         return new NavigationAcknowledgement(result.attemptId(), result.formItemId(), result.stateVersion(), NavigationPosition.from(result.cursor()),
                 actions, result.replayed());

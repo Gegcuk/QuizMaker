@@ -100,13 +100,29 @@ public class NavigationServiceImpl implements NavigationService {
                     && ack.stateVersion() == c.expectedStateVersion(), Reason.CORRUPT);
             var cursor = result.cursor();
             boolean sectioned = call.granted.sectioned();
-            require(cursor == null ? !next && (sectioned || c.expectedNavigationVersion() == null)
+            boolean readback = switch (result.sectionView()) {
+                case ACTIVE -> {
+                    require(sectioned, Reason.CORRUPT);
+                    yield false;
+                }
+                case CLOSED_READBACK -> {
+                    require(sectioned && !next && cursor == null, Reason.CORRUPT);
+                    yield true;
+                }
+                case UNRECORDED -> {
+                    require(!sectioned || executed.replayed(), Reason.CORRUPT);
+                    // Prior structured receipts had no view marker and returned VIEW_ATTEMPT
+                    // whenever their original cursor was absent. Keep that response on replay.
+                    yield sectioned && cursor == null;
+                }
+            };
+            require(cursor == null ? !next && (readback || c.expectedNavigationVersion() == null)
                     : cursor.currentFormItemId().equals(result.targetFormItemId()) && c.expectedNavigationVersion() != null
                     && ((!next && cursor.version() == c.expectedNavigationVersion()) || c.expectedNavigationVersion() < Long.MAX_VALUE
                         && cursor.version() == c.expectedNavigationVersion() + 1), Reason.CORRUPT);
             outcome = executed.replayed() ? "replayed" : "navigated";
             return new Result(result.attemptId(), result.targetFormItemId(), ack.stateVersion(), cursor,
-                    executed.replayed(), sectioned);
+                    executed.replayed(), readback);
         } catch (RuntimeException failure) {
             var safe = safe(failure); outcome = safe.reason().name().toLowerCase(Locale.ROOT); throw safe;
         } finally {

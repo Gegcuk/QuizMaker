@@ -13,5 +13,11 @@ public interface NavigationRepository {
     void record(Result result);
     Optional<Result> result(UUID commandId);
 
-    record Result(UUID commandId, UUID attemptId, UUID targetFormItemId, Cursor cursor) { }
+    enum SectionView { UNRECORDED, ACTIVE, CLOSED_READBACK }
+
+    record Result(UUID commandId, UUID attemptId, UUID targetFormItemId, Cursor cursor, SectionView sectionView) {
+        public Result(UUID commandId, UUID attemptId, UUID targetFormItemId, Cursor cursor) {
+            this(commandId, attemptId, targetFormItemId, cursor, SectionView.UNRECORDED);
+        }
+    }
 }

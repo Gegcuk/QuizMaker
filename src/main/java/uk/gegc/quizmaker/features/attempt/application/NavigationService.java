@@ -14,7 +14,7 @@ public interface NavigationService {
         @Override public String toString() { return "NavigationCommand[redacted]"; }
     }
     record Result(UUID attemptId, UUID formItemId, long stateVersion, Cursor cursor, boolean replayed,
-                  boolean sectioned) {
+                  boolean closedSectionReadback) {
         public Result(UUID attemptId, UUID formItemId, long stateVersion, Cursor cursor, boolean replayed) {
             this(attemptId, formItemId, stateVersion, cursor, replayed, false);
         }
