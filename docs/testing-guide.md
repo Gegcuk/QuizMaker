@@ -24,6 +24,11 @@ successful on-time delivery, rollback after actual writes, competing commands, a
 exact replay. Measure SELECTs and returned rows/column bytes for small and larger forms.
 The case-text query is batched for authorized case bindings. Fixed form and revision
 metadata still scale with form size.
+Exercise reference-only case bindings before first delivery, ordinary advance, and
+whole-section delivery. Compare position, trace, results, and receipts from before the
+command. Verify that an authorized readback's returned item UUID is absent from both
+the MVC request line and handler arguments. A reached route-classification fault must
+return a bounded 503 and put only sanitized diagnostics in the repository transaction log.
 
 Run the standard four-worker clean verification after the scoped checks. A structured
 attempt can be constructed in the MySQL fixture. The public start and complete sectioned

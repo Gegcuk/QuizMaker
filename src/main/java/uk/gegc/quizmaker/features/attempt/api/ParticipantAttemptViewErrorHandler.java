@@ -14,11 +14,13 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryExcep
 @RestControllerAdvice(assignableTypes = ParticipantAttemptViewController.class)
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class ParticipantAttemptViewErrorHandler {
-    @ExceptionHandler({ResponseAcceptanceJsonConfig.InvalidRequest.class, MethodArgumentTypeMismatchException.class})
-    public ResponseEntity<ProblemDetail> invalidId(Exception failure, HttpServletRequest request) {
-        if (failure instanceof MethodArgumentTypeMismatchException mismatch && !"readbackItemId".equals(mismatch.getName())) {
-            return new AttemptDeliveryErrorHandler().invalidId(request);
-        }
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<ProblemDetail> invalidId(HttpServletRequest request) {
+        return new AttemptDeliveryErrorHandler().invalidId(request);
+    }
+
+    @ExceptionHandler(ResponseAcceptanceJsonConfig.InvalidRequest.class)
+    public ResponseEntity<ProblemDetail> invalidReadback(HttpServletRequest request) {
         return AttemptDeliveryErrorHandler.invalidReadback(request);
     }
 

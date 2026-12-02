@@ -277,7 +277,15 @@ class ParticipantAttemptViewOpenApiContractTest {
                     "AttemptFormChoices", "AttemptFormTrueFalse", "AttemptFormFillGap", "AttemptFormOrdering", "AttemptFormOpen",
                     "ParticipantAttemptSection", "ParticipantCasePassage", "ParticipantSectionClock"))
                 assertThat(schemas.has(name)).as(name).isTrue();
-            assertThat(op.path("parameters").findValuesAsText("name")).contains("readbackItemId");
+            var selectors = new java.util.ArrayList<JsonNode>();
+            op.path("parameters").forEach(parameter -> {
+                if (parameter.path("name").asText().equals("readbackItemId")) selectors.add(parameter);
+            });
+            assertThat(selectors).singleElement().satisfies(parameter -> {
+                assertThat(parameter.path("in").asText()).isEqualTo("query");
+                assertThat(parameter.path("required").asBoolean()).isFalse();
+                assertThat(parameter.at("/schema/format").asText()).isEqualTo("uuid");
+            });
             var examples = op.at("/responses/200/content/application~1json/examples");
             assertThat(examples.fieldNames()).toIterable().containsExactlyInAnyOrder(
                     "policyDriven", "timedFoundation", "branching", "translatedPractice", "releasedPractice", "sectionedCase");

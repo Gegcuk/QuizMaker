@@ -193,6 +193,19 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
         }
     }
 
+    @Override
+    public void requireAvailable(ReadScope scope, Set<UUID> caseIds) {
+        try {
+            require(scope != null && caseIds != null && caseIds.stream().noneMatch(Objects::isNull), INVALID_INPUT);
+            var requested = Set.copyOf(caseIds);
+            if (requested.isEmpty()) return;
+            readTransaction.executeWithoutResult(status ->
+                    require(contents.findAvailableCaseIds(scope, requested).equals(requested), CONTENT_UNAVAILABLE));
+        } catch (RuntimeException failure) {
+            throw translate(failure);
+        }
+    }
+
     private static CaseContentException translate(RuntimeException failure) {
         if (failure instanceof CaseContentException bounded) return bounded;
         if (failure instanceof PublicationException denied) {

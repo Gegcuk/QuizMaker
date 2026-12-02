@@ -116,21 +116,31 @@ public class ParticipantAttemptViewController {
     @ApiResponse(responseCode = "422", description = "Unsupported saved target representation or media integration", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "500", description = "Corrupt target evidence; no partial view", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "503", description = "Target read temporarily unavailable; no partial view", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
+    @Parameter(name = AttemptViewQueryPrivacyFilter.READBACK_ITEM, in = ParameterIn.QUERY,
+            description = "Optional form-item UUID for permitted read-only closed-section readback.",
+            schema = @Schema(type = "string", format = "uuid"))
     @GetMapping("/{attemptId}")
     public ResponseEntity<?> getAttempt(
             @Parameter(description = "UUID of the attempt to retrieve", required = true)
             @PathVariable UUID attemptId,
-            @Parameter(description = "Optional form-item UUID for permitted read-only closed-section readback.")
-            @RequestParam(name = "readbackItemId", required = false) UUID readbackItemId,
             jakarta.servlet.http.HttpServletRequest request
     ) {
-        var readbackParameters = request.getParameterValues("readbackItemId");
-        if (readbackParameters != null && (readbackParameters.length != 1 || readbackItemId == null))
-            throw new ResponseAcceptanceJsonConfig.InvalidRequest();
+        var readbackItemId = readbackItem(request);
         var view = ungraded.flatMap(service -> service.read(attemptId, !request.getParameterMap().isEmpty()));
         if (view.isPresent()) return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(view.get());
         var attempt = readbackItemId == null ? views.read(attemptId) : views.read(attemptId, readbackItemId);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(attempt);
+    }
+
+    private static UUID readbackItem(jakarta.servlet.http.HttpServletRequest request) {
+        var values = AttemptViewQueryPrivacyFilter.readbackParameters(request);
+        if (values == null) return null;
+        if (values.length != 1) throw new ResponseAcceptanceJsonConfig.InvalidRequest();
+        try {
+            return UUID.fromString(values[0].trim());
+        } catch (IllegalArgumentException invalid) {
+            throw new ResponseAcceptanceJsonConfig.InvalidRequest();
+        }
     }
 
     @Operation(operationId = "readParticipantAttemptReview", summary = "Read a policy-driven attempt review", description = "Read the bound participant completed review. Requires ATTEMPT_READ, current resource access, committed release and per-category RESULT access. Include parameters only narrow permitted fields. Wrong, missing, legacy and unauthorized attempts share 404; pending review returns 409. Online only; no pagination, sorting or idempotency key. Cache-Control: no-store.")

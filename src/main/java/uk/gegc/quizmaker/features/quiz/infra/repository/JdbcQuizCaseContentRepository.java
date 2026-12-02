@@ -12,6 +12,7 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -145,6 +146,33 @@ public class JdbcQuizCaseContentRepository implements QuizCaseContentRepository 
                         });
             }
             return result;
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    @Override
+    public Set<UUID> findAvailableCaseIds(ReadScope scope, Set<UUID> caseIds) {
+        var available = new HashSet<UUID>();
+        var requested = caseIds.stream().sorted().toList();
+        try {
+            for (int start = 0; start < requested.size(); start += SQL_BATCH) {
+                var batch = requested.subList(start, Math.min(requested.size(), start + SQL_BATCH));
+                sql.query("""
+                        SELECT c.id
+                        FROM quiz_revision_cases c
+                        JOIN quiz_revisions r ON r.id = c.quiz_revision_id
+                        JOIN quiz_revision_case_texts t ON t.quiz_revision_id = c.quiz_revision_id
+                            AND t.case_id = c.id AND t.stimulus_revision_id = c.stimulus_revision_id
+                        JOIN quiz_case_stimulus_texts s ON s.stimulus_revision_id = t.stimulus_revision_id
+                        WHERE r.id = :revision AND r.quiz_id = :quiz AND r.owner_id = :owner
+                          AND c.id IN (:caseIds) AND s.schema_version = :version
+                        """, Map.of("revision", bytes(scope.revisionId()), "quiz", bytes(scope.quizId()),
+                        "owner", bytes(scope.ownerId()), "caseIds", binaryIds(batch), "version", VERSION), rs -> {
+                            available.add(uuid(rs, "id"));
+                        });
+            }
+            return Set.copyOf(available);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

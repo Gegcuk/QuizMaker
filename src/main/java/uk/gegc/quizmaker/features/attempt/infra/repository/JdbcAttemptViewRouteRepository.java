@@ -2,12 +2,14 @@ package uk.gegc.quizmaker.features.attempt.infra.repository;
 
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
@@ -16,6 +18,14 @@ public class JdbcAttemptViewRouteRepository implements AttemptViewRouteRepositor
     public JdbcAttemptViewRouteRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
     @Override public Route classify(UUID attemptId, UUID trustedUserId) {
+        try {
+            return readRoute(attemptId, trustedUserId);
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private Route readRoute(UUID attemptId, UUID trustedUserId) {
         var parameters = Map.of("id", attemptId.toString(), "user", trustedUserId.toString());
         // This nonlocking probe cannot wait on a foreign attempt and disclose its existence via BUSY.
         // Legacy data keeps its existing snapshot semantics; target access uses #537 current reads.

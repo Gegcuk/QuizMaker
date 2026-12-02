@@ -29,6 +29,7 @@ import org.springframework.transaction.annotation.AnnotationTransactionAttribute
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import uk.gegc.quizmaker.features.attempt.api.NavigationController;
+import uk.gegc.quizmaker.features.attempt.api.AttemptViewQueryPrivacyFilter;
 import uk.gegc.quizmaker.features.attempt.api.NavigationErrorHandler;
 import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController;
 import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewErrorHandler;
@@ -125,6 +126,7 @@ import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizCaseContentRepos
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuestionSourceScopeRepository;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 
+import java.net.URI;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
@@ -862,14 +864,166 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         sections.submit(fixture.submit(0, 0, true, "close"));
         sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1, navigationKey(fixture, "open")));
         mvc.perform(get(url, fixture.attempt()).param("readbackItemId", fixture.item(0).toString())).andExpect(status().isNotFound());
-        navigator(clock).next(firstDelivery(fixture, 2, 1, "case-first"));
-        var position = cursor(fixture);
-        var read = mvc.perform(get(url, fixture.attempt())).andExpect(status().isInternalServerError())
-                .andExpect(header().string("Cache-Control", "no-store"))
-                .andExpect(jsonPath("$.items").doesNotExist()).andReturn().getResponse().getContentAsString();
-        assertThat(read).doesNotContain(fixture.item(1).toString(), "Author-only", "correctAnswer");
-        assertThat(cursor(fixture)).isEqualTo(position);
+        var before = deliveryWrites(fixture);
+        var navigation = navigationMvc(clock);
+        for (int request = 0; request < 2; request++) {
+            var response = navigation.perform(post("/api/v2/attempts/{attemptId}/navigation/next", fixture.attempt())
+                            .header("Idempotency-Key", "case-first")
+                            .contentType("application/json")
+                            .content("""
+                                    {"expectedStateVersion":%d,"expectedNavigationVersion":1,"expectedSectionVersion":2}
+                                    """.formatted(stateVersion(fixture))))
+                    .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.code").value("NAVIGATION_CORRUPT"))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(response).doesNotContain(fixture.item(1).toString(), "Author-only", "correctAnswer");
+            assertThat(deliveryWrites(fixture)).isEqualTo(before);
+            assertThat(delivered(fixture, fixture.item(1))).isFalse();
+        }
+        mvc.perform(get(url, fixture.attempt())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").doesNotExist())
+                .andExpect(jsonPath("$.section.firstDeliveryNavigationVersion").value(1));
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void missingTextOnTheSecondItemBlocksAdvanceOrWholeSectionDelivery(boolean wholeSection) {
+        var clock = at(NOW);
+        var source = revision(3, true);
+        var blocks = source.caseBlocks().stream().map(block -> block.sectionId().equals(source.sections().get(1).id())
+                ? new RevisionCaseBlock(block.id(), block.schemaVersion(), block.sectionId(), block.authoredPosition(),
+                        block.stimulusRevisionId(), block.atomic(), List.of(source.sections().get(1).itemIds().get(1)))
+                : block).toList();
+        var referenceOnly = new QuizRevision(source.id(), source.quizId(), source.ownerId(), source.schemaVersion(),
+                source.title(), source.description(), source.createdAt(), source.items(), source.sections(), blocks);
+        var mode = wholeSection ? DeliveryMode.ALL_AT_ONCE : DeliveryMode.ONE_AT_A_TIME;
+        var policy = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, true, false));
+        var fixture = sectionAttempt(save(referenceOnly), false, null, null, false, CLOSE_SECTION, null,
+                policy, mode, ignored -> List.of());
+        authenticateOwner();
+        var navigation = navigator(clock);
+        assertThat(navigation.next(firstDelivery(fixture, 0, 0, "first")).formItemId()).isEqualTo(fixture.item(0));
+        var sections = progression(clock);
+        sections.submit(fixture.submit(0, 0, true, "close"));
+        sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1, navigationKey(fixture, "open")));
+        NavigationService.NextCommand command;
+        if (wholeSection) {
+            command = firstDelivery(fixture, 2, 1, "whole-section");
+        } else {
+            assertThat(navigation.next(firstDelivery(fixture, 2, 1, "case-free-first")).formItemId()).isEqualTo(fixture.item(1));
+            command = new NavigationService.NextCommand(fixture.attempt(), stateVersion(fixture), 2, navigationKey(fixture, "advance"));
+        }
+        var previous = sectionReader(clock).read(fixture.attempt());
+        var before = deliveryWrites(fixture);
+        assertNavigationFailure(NavigationException.Reason.CORRUPT, () -> navigation.next(command));
+        assertThat(deliveryWrites(fixture)).isEqualTo(before);
+        assertThat(delivered(fixture, fixture.item(1, 1))).isFalse();
+        assertThat(delivered(fixture, fixture.item(1))).isEqualTo(!wholeSection);
+        assertThat(sectionReader(clock).read(fixture.attempt())).isEqualTo(previous);
+    }
+
+    @Test
+    void mvcDiagnosticsHideTheFormItemReturnedByAuthorizedReadback() throws Exception {
+        var clock = at(NOW);
+        var policy = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, false, true));
+        var fixture = sectionAttempt(2, false, null, null, false, CLOSE_SECTION, null, policy, DeliveryMode.ONE_AT_A_TIME);
+        authenticateOwner();
+        var sections = progression(clock);
+        var deliveredItem = navigator(clock).next(firstDelivery(fixture, 0, 0, "first")).formItemId();
+        recordAcceptedResponse(fixture, deliveredItem, sections, clock);
+        sections.submit(fixture.submit(0, 0, true, "close"));
+        var mvc = sectionDeliveryMvc(clock);
+        mvc.getDispatcherServlet().setEnableLoggingRequestDetails(true);
+        var dispatcher = (Logger) LoggerFactory.getLogger(mvc.getDispatcherServlet().getClass());
+        var handler = (Logger) LoggerFactory.getLogger("org.springframework.web.method.HandlerMethod");
+        var loggers = List.of(dispatcher, handler);
+        var levels = loggers.stream().map(Logger::getLevel).toList();
+        var additivity = loggers.stream().map(Logger::isAdditive).toList();
+        var logs = new ListAppender<ILoggingEvent>();
+        logs.start();
+        loggers.forEach(logger -> { logger.addAppender(logs); logger.setAdditive(false); });
+        dispatcher.setLevel(Level.DEBUG);
+        handler.setLevel(Level.TRACE);
+        try {
+            var uri = URI.create("/%61pi/v2/attempts/" + fixture.attempt());
+            var response = mvc.perform(get(uri).queryParam("readbackItemId", deliveredItem.toString())).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.section.readOnly").value(true))
+                    .andReturn().getResponse().getContentAsString();
+            var returned = new ObjectMapper().readTree(response).at("/items/0/id").asText();
+            assertThat(returned).isEqualTo(deliveredItem.toString());
+            assertThat(logs.list).anySatisfy(event -> {
+                assertThat(event.getLoggerName()).isEqualTo(dispatcher.getName());
+                assertThat(event.getFormattedMessage()).startsWith("GET ").contains("?[redacted]");
+            }).anySatisfy(event -> {
+                assertThat(event.getLoggerName()).isEqualTo(handler.getName());
+                assertThat(event.getFormattedMessage()).startsWith("Arguments:");
+            }).allSatisfy(event -> assertThat(event.getFormattedMessage()).doesNotContain(returned));
+        } finally {
+            for (int index = 0; index < loggers.size(); index++) {
+                var logger = loggers.get(index);
+                logger.detachAppender(logs);
+                logger.setLevel(levels.get(index));
+                logger.setAdditive(additivity.get(index));
+            }
+            logs.stop();
+        }
+    }
+
+    @Test
+    void routeClassificationSanitizesFailuresBeforeTheRepositoryTransactionLogsThem() throws Exception {
+        var clock = at(NOW);
+        var fixture = sectionAttempt(2, false, null, null);
+        authenticateOwner();
+        var mvc = sectionDeliveryMvc(clock);
+        var request = get("/api/v2/attempts/{attemptId}", fixture.attempt());
+        mvc.perform(request).andExpect(status().isOk());
+        var reached = new AtomicInteger();
+        source.beforeSql = (statement, connection) -> {
+            if (statement.contains("THEN 'SECTIONED'") && reached.getAndIncrement() == 0) {
+                var failure = new SQLException("private-route-driver", "08006");
+                failure.initCause(new IllegalStateException("private-route-cause"));
+                failure.setNextException(new SQLException("private-route-chain"));
+                throw failure;
+            }
+        };
+        var logger = (Logger) LoggerFactory.getLogger(TransactionInterceptor.class);
+        var level = logger.getLevel();
+        var additive = logger.isAdditive();
+        var logs = new ListAppender<ILoggingEvent>();
+        logs.start();
+        logger.addAppender(logs);
+        logger.setLevel(Level.TRACE);
+        logger.setAdditive(false);
+        try {
+            var response = mvc.perform(request).andExpect(status().isServiceUnavailable())
+                    .andExpect(header().string("Cache-Control", "no-store"))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(reached.get()).isOne();
+            assertThat(response).doesNotContain("private-route-", "SELECT CASE");
+            assertThat(logs.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("JdbcAttemptViewRouteRepository.classify", "after exception", "Database operation failed"));
+            assertThat(logs.list).allSatisfy(event -> {
+                assertThat(event.getFormattedMessage()).doesNotContain("private-route-", "SELECT CASE", "SQL [");
+                if (event.getThrowableProxy() != null) assertThat(ThrowableProxyUtil.asString(event.getThrowableProxy()))
+                        .doesNotContain("private-route-", "SELECT CASE", "SQL [");
+            });
+        } finally {
+            source.beforeSql = null;
+            logger.detachAppender(logs);
+            logger.setLevel(level);
+            logger.setAdditive(additive);
+            logs.stop();
+        }
+        mvc.perform(request).andExpect(status().isOk());
+    }
+
+    private static DeliveryWrites deliveryWrites(SectionFixture fixture) {
+        var trace = sql.queryForObject("SELECT COUNT(*) FROM attempt_trace_event WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, fixture.attempt().toString());
+        var position = rc().execute(tx -> new JdbcNavigationRepository(named).read(fixture.attempt()).orElse(null));
+        return new DeliveryWrites(position, trace, navigationRows(fixture), sectionReceipts(fixture));
+    }
+
+    private record DeliveryWrites(Cursor position, int traceEvents, int navigationResults, int receipts) {}
 
     @Test
     void sectionViewBatchesQueriesAndReadsOnlyAuthorizedCaseText() {
@@ -887,9 +1041,31 @@ class StructuredFormMaterializerMySqlIntegrationTest {
             sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1, navigationKey(fixture, "open")));
             assertThat(sectionReader(clock).read(fixture.attempt()).items()).isNull();
             var first = firstDelivery(fixture, 2, 0, "all-first");
+            source.reset();
+            if (count == 3) {
+                var before = deliveryWrites(fixture);
+                var reached = new AtomicInteger();
+                source.beforeSql = (statement, connection) -> {
+                    if (statement.contains("SELECT c.id") && statement.contains("quiz_revision_case_texts")) {
+                        reached.incrementAndGet();
+                        throw new SQLException("Synthetic case availability read failure", "08006");
+                    }
+                };
+                try {
+                    assertNavigationFailure(NavigationException.Reason.UNAVAILABLE, () -> navigator(clock).next(first));
+                } finally {
+                    source.beforeSql = null;
+                }
+                assertThat(reached.get()).isOne();
+                assertThat(deliveryWrites(fixture)).isEqualTo(before);
+                source.reset();
+            }
             var acknowledgement = navigator(clock).next(first);
             assertThat(acknowledgement.formItemId()).isEqualTo(fixture.item(1));
             assertThat(acknowledgement.cursor()).isNull();
+            assertThat(acknowledgement.replayed()).isFalse();
+            assertThat(source.selects.stream().filter(query -> query.contains("quiz_revision_case_texts")))
+                    .singleElement().satisfies(query -> assertThat(query).contains("SELECT c.id").doesNotContain("s.passage"));
             assertThat(navigator(clock).next(first).replayed()).isTrue();
             assertNavigationFailure(NavigationException.Reason.STALE,
                     () -> navigator(clock).next(firstDelivery(fixture, 2, 0, "all-repeat-with-changed-key")));
@@ -987,7 +1163,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 mock(AttemptReadFactsService.class), progression(clock), lifecycle(clock), new JdbcAcceptedResponseRepository(named),
                 proxy(new JdbcNavigationRepository(named)),
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics),
-                new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics),
+                new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics), caseContent(),
                 manager, metrics, clock);
     }
 
@@ -998,7 +1174,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private org.springframework.test.web.servlet.MockMvc sectionDeliveryMvc(Clock clock) {
         return MockMvcBuilders.standaloneSetup(new ParticipantAttemptViewController(sectionReader(clock), Optional.empty()))
-                .setControllerAdvice(new ParticipantAttemptViewErrorHandler()).build();
+                .addFilters(new AttemptViewQueryPrivacyFilter()).setControllerAdvice(new ParticipantAttemptViewErrorHandler()).build();
     }
 
     private ParticipantAttemptViewService sectionReader(Clock clock) {

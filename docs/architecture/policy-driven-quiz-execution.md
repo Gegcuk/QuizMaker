@@ -3776,12 +3776,17 @@ For whole-section delivery, one trace event records delivery of the section. Use
 zero before a cursor exists or for FREE navigation. Closing a section or starting its
 clock does not commit item delivery. First delivery commits the applicable position,
 trace, and receipt together. A delayed command cannot deliver from a later section.
+Before first delivery or a one-at-a-time cursor move, the same transaction checks the
+exact required case bindings with a metadata-only query. It checks the target item's
+case or all cases in a whole-section delivery. Missing text rejects the command before
+the position, delivery evidence, or successful receipt can commit.
 
 Case passages come from the exact published binding for visible items, in saved order.
 A `readbackItemId` requests one delivered and accepted item from a permanently closed
 section where revisit was explicitly allowed. It never moves the working position or
 returns answers, private source details, or result fields. Both views use `Cache-Control:
 no-store`. Missing required case text or conflicting saved evidence fails closed. The
+readback selector is redacted from MVC request and handler diagnostics. The
 public section start, integrated expiry and release checks, translated sections, and
 capability activation retain their separate conformance gates.
 

@@ -1,8 +1,11 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import java.time.Instant;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.Access;
 import uk.gegc.quizmaker.features.attempt.application.ExecutionTraceService;
 import uk.gegc.quizmaker.features.attempt.application.NavigationService.Command;
@@ -18,6 +21,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository;
+import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.ReadScope;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException.require;
@@ -28,13 +34,15 @@ final class SectionNavigation {
     private final AcceptedResponseRepository answers;
     private final NavigationRepository navigation;
     private final ExecutionTraceService trace;
+    private final QuizCaseContentReader caseContent;
 
     SectionNavigation(SectionProgressService sections, AcceptedResponseRepository answers,
-                      NavigationRepository navigation, ExecutionTraceService trace) {
+                      NavigationRepository navigation, ExecutionTraceService trace, QuizCaseContentReader caseContent) {
         this.sections = sections;
         this.answers = answers;
         this.navigation = navigation;
         this.trace = trace;
+        this.caseContent = caseContent;
     }
 
     CommandReceipt.Acknowledgement deliverFirst(Command command, UUID commandId, long expectedSectionVersion,
@@ -64,6 +72,8 @@ final class SectionNavigation {
         }
 
         var first = marker.firstItemId();
+        requireCaseText(granted, state.layout().members().stream().filter(member ->
+                wholeSection ? state.activeSectionId().equals(member.sectionId()) : first.equals(member.formItemId())));
         Cursor next = null;
         if (state.policy().mode() == NavigationMode.SEQUENTIAL) {
             require(version < Long.MAX_VALUE, STALE);
@@ -126,6 +136,8 @@ final class SectionNavigation {
         }
         context.check(selected, expected);
         if (cursor != null && !cursor.currentFormItemId().equals(selected)) {
+            if (oneAtATime) requireCaseText(granted, state.layout().members().stream()
+                    .filter(member -> selected.equals(member.formItemId())));
             require(cursor.version() < Long.MAX_VALUE && navigation.move(attemptId, cursor.version(), selected), STALE);
             cursor = new Cursor(formId, selected, cursor.version() + 1);
             if (next) {
@@ -134,6 +146,20 @@ final class SectionNavigation {
             }
         }
         return record(commandId, granted, scope, selected, cursor, ExecutionTrace.ReasonCode.NAVIGATED);
+    }
+
+    private void requireCaseText(Access granted, Stream<StructuredFormLayout.Membership> members) {
+        var cases = members.map(StructuredFormLayout.Membership::caseId).filter(Objects::nonNull)
+                .collect(Collectors.toUnmodifiableSet());
+        if (cases.isEmpty()) return;
+        try {
+            caseContent.requireAvailable(new ReadScope(granted.quizId(), granted.quizRevisionId(), granted.contentOwnerId()), cases);
+        } catch (CaseContentException failure) {
+            throw new NavigationException(switch (failure.reason()) {
+                case PERSISTENCE_UNAVAILABLE, UNKNOWN_OUTCOME -> UNAVAILABLE;
+                default -> CORRUPT;
+            });
+        }
     }
 
     private boolean authorizeTarget(NavigationState state, UUID attemptId, UUID target) {
