@@ -661,6 +661,48 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void queuedItemCommandRequiresSectionToBeOpenAtReceipt(boolean timed) throws Exception {
+        var fixture = sectionAttempt(2, false, timed ? Duration.ofMinutes(10) : null, null);
+        authenticateOwner();
+        var closed = progression(at(NOW)).submit(fixture.submit(0, 0, true, "close-before-item"));
+        assertThat(closed.phase()).isEqualTo(Phase.WAITING);
+
+        var openedAt = NOW.plusSeconds(360);
+        var gate = progression(at(openedAt));
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var itemCheck = rc().execute(status -> {
+                lifecycle(at(openedAt)).lock(fixture.attempt());
+                var waiting = pool.submit(() -> {
+                    authenticateOwner();
+                    try {
+                        var receivedAt = openedAt.minusNanos(1_000);
+                        return catchThrowable(() -> rc().executeWithoutResult(ignored ->
+                                gate.requireWritableItem(fixture.attempt(), fixture.item(1), receivedAt)));
+                    } finally {
+                        SecurityContextHolder.clearContext();
+                    }
+                });
+                awaitAttemptRowWait();
+                var opened = gate.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1,
+                        Key.from("open-for-item-" + fixture.attempt())));
+                assertThat(opened.phase()).isEqualTo(Phase.ACTIVE);
+                return waiting;
+            });
+
+            assertThat(itemCheck.get(20, TimeUnit.SECONDS)).isInstanceOfSatisfying(SectionCommandException.class,
+                    error -> assertThat(error.reason()).isEqualTo(SectionCommandException.Reason.STALE));
+            rc().executeWithoutResult(ignored -> gate.requireWritableItem(fixture.attempt(), fixture.item(1), openedAt));
+            assertThat(sectionRows(fixture)).isEqualTo(2);
+            assertThat(sectionReceipts(fixture)).isEqualTo(2);
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
     private static void awaitAttemptRowWait() {
         var watchdog = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         do {

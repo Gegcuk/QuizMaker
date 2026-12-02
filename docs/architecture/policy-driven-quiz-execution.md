@@ -3950,9 +3950,11 @@ passing the scheduled start is enough for the clock to run. This does not open o
 question. Polling or recreating the runtime does not change the saved start or deadline.
 
 The item-write gate uses server receipt time captured by its caller before any attempt
-lock wait. Under the lock it still checks current section membership and state. An
-opened section validates the clock against the immediately preceding closure using the
-attempt and section version. Missing or inconsistent closure evidence fails closed.
+lock wait. Under the lock it checks current section membership and state, then rejects
+writes received before the saved opening of that section. A timer may already be
+running while the section is waiting for continuation. An opened section validates the
+clock against the immediately preceding closure using the attempt and section version.
+Missing or inconsistent closure evidence fails closed.
 
 The existing expiry worker scans bounded indexed pages of overall and section deadlines.
 With the attempt lifecycle lock held, it rechecks saved timing and applies the earliest

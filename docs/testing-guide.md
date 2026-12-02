@@ -17,6 +17,9 @@ transition write. OpenAPI tests cover the named optional timing object, its exam
 authorization and discovery. Finish with the existing four-worker clean verification.
 The item-write regression confirms a real MySQL row wait while server time crosses the
 deadline, with controls for an open section and a closure committed by the holder.
+The opening regression holds the attempt lock until the next section opens. It checks
+that receipt one microsecond before the saved opening is stale and receipt exactly at
+opening passes the gate, with both timed and untimed sections.
 The restart regression shifts the clock while keeping either a submitted or expired
 predecessor in the journal and checks that reads, delivery and a fresh submission
 reject the mismatch without a transition or receipt. Read checks compare two and five

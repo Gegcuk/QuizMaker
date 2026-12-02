@@ -301,6 +301,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             var active = state.activeSection(evidence.sections());
             require(active != null && evidence.layout().members().stream().anyMatch(item ->
                     active.equals(item.sectionId()) && formItemId.equals(item.formItemId())), NOT_FOUND);
+            require(previous.isEmpty() || !receivedAt.isBefore(previous.get().effectiveAt()), STALE);
             require(permitted(evidence, currentTimer(evidence, previous, state), false, receivedAt), INACTIVE);
             return null;
         });
