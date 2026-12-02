@@ -26,8 +26,11 @@ public interface SectionProgressService {
     /** Authorized timing gate for a future delivery caller before projecting any items. */
     DeliveryEligibility checkDeliveryTiming(UUID attemptId);
 
-    /** Internal item gate. The caller holds the attempt write lock through any later mutation. */
-    void requireWritableItem(UUID attemptId, UUID formItemId);
+    /**
+     * Internal item gate. Use the server time captured at command entry, before waiting for locks.
+     * The caller holds the attempt write lock through any later mutation.
+     */
+    void requireWritableItem(UUID attemptId, UUID formItemId, Instant receivedAt);
 
     enum Action { SUBMIT_SECTION, CONTINUE_SECTION }
     record Submission(UUID attemptId, UUID sectionId, long expectedVersion, boolean completionConfirmed, Key key) {}

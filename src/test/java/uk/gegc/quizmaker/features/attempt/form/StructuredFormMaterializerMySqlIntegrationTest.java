@@ -93,6 +93,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
@@ -205,7 +206,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
             assertThat(view.allowedActions()).containsExactly(SectionProgressService.Action.CONTINUE_SECTION);
         });
         assertSectionFailure(SectionCommandException.Reason.NOT_FOUND, () -> rc().executeWithoutResult(
-                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0))));
+                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0), NOW.plusSeconds(600))));
         var advance = new SectionProgressService.Continuation(fixture.attempt(), 1, Key.from("continue-" + fixture.attempt()));
         assertThat(restarted.continueSection(advance).sectionId()).isEqualTo(second);
         assertThat(restarted.submit(cmd)).satisfies(replay -> {
@@ -216,8 +217,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         });
         assertSectionFailure(SectionCommandException.Reason.CONFLICT, () -> restarted.submit(fixture.submit(0, 0, false, "close")));
         assertSectionFailure(SectionCommandException.Reason.NOT_FOUND, () -> rc().executeWithoutResult(
-                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0))));
-        rc().executeWithoutResult(ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(1)));
+                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0), NOW.plusSeconds(600))));
+        rc().executeWithoutResult(ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(1), NOW.plusSeconds(600)));
         assertThat(sectionRows(fixture)).isEqualTo(2);
         assertThat(sql.queryForObject("""
                 SELECT COUNT(*) FROM attempt_trace_event
@@ -607,6 +608,132 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(due(fixture, 1, 1).deadline()).isEqualTo(deadline.plusSeconds(600).minusNanos(1_000));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void timelyItemGateUsesReceiptTimeAfterMysqlWaitAndRechecksClosure(boolean closeWhileWaiting) throws Exception {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var deadline = NOW.plusSeconds(600);
+        var serverTime = new AtomicReference<>(deadline.minusSeconds(1));
+        var clock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+            @Override public Instant instant() { return serverTime.get(); }
+        };
+        var gate = progression(clock);
+        var pool = Executors.newSingleThreadExecutor();
+        authenticateOwner();
+        try {
+            var itemCheck = rc().execute(status -> {
+                lifecycle(clock).lock(fixture.attempt());
+                var waiting = pool.submit(() -> {
+                    authenticateOwner();
+                    try {
+                        var receivedAt = clock.instant();
+                        return catchThrowable(() -> rc().executeWithoutResult(ignored ->
+                                gate.requireWritableItem(fixture.attempt(), fixture.item(0), receivedAt)));
+                    } finally {
+                        SecurityContextHolder.clearContext();
+                    }
+                });
+                awaitAttemptRowWait();
+                assertThat(serverTime.get()).isEqualTo(deadline.minusSeconds(1));
+                serverTime.set(deadline.plusSeconds(1));
+                if (closeWhileWaiting) {
+                    var close = progression(at(deadline.minusSeconds(1))).submit(fixture.submit(0, 0, true, "holder-close"));
+                    assertThat(close.phase()).isEqualTo(Phase.WAITING);
+                }
+                return waiting;
+            });
+            var failure = itemCheck.get(20, TimeUnit.SECONDS);
+            if (closeWhileWaiting) {
+                assertThat(failure).isInstanceOfSatisfying(SectionCommandException.class,
+                        error -> assertThat(error.reason()).isEqualTo(SectionCommandException.Reason.NOT_FOUND));
+                assertThat(sectionRows(fixture)).isOne();
+            } else {
+                assertThat(failure).isNull();
+                assertSectionFailure(SectionCommandException.Reason.INACTIVE, () -> rc().executeWithoutResult(
+                        ignored -> gate.requireWritableItem(fixture.attempt(), fixture.item(0), deadline)));
+                assertThat(sectionRows(fixture)).isZero();
+            }
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void awaitAttemptRowWait() {
+        var watchdog = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            var waiting = admin.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID AND l.ENGINE=w.ENGINE
+                    WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='attempt_lifecycle_state'
+                    """, Integer.class, DB);
+            if (waiting != null && waiting > 0) return;
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted while waiting for the item check to reach the attempt lock", failure);
+            }
+        } while (System.nanoTime() < watchdog);
+        throw new AssertionError("MySQL did not report the item check waiting on the attempt row");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void openedSectionRetainsItsClosureAnchorAfterRestart(boolean expireFirstSection) {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var closedAt = expireFirstSection ? NOW.plusSeconds(600) : NOW;
+        authenticateOwner();
+        if (expireFirstSection) {
+            assertThat(expiryWorker(at(closedAt)).expire(fixture.attempt()).outcome())
+                    .isEqualTo(AttemptExpiryService.Outcome.SECTION_CLOSED);
+        } else {
+            progression(at(closedAt)).submit(fixture.submit(0, 0, true, "anchor-close"));
+        }
+        var openedAt = closedAt.plusSeconds(360);
+        var opened = progression(at(openedAt)).continueSection(
+                new SectionProgressService.Continuation(fixture.attempt(), 1, Key.from("anchor-open-" + fixture.attempt())));
+        assertThat(opened.phase()).isEqualTo(Phase.ACTIVE);
+        var deadline = closedAt.plusSeconds(600);
+        var original = progression(at(openedAt));
+        assertThat(original.read(fixture.attempt()).sectionTiming().effectiveDeadline()).isEqualTo(deadline);
+        assertThat(original.checkDeliveryTiming(fixture.attempt()).permitted()).isTrue();
+
+        shiftClock(fixture, 4);
+        var restarted = progression(at(deadline.plusSeconds(60)));
+        var close = fixture.submit(1, 2, true, "anchor-check");
+        var receipts = sectionReceipts(fixture);
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, () -> restarted.read(fixture.attempt()));
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, () -> restarted.checkDeliveryTiming(fixture.attempt()));
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, () -> restarted.submit(close));
+        assertThat(sectionRows(fixture)).isEqualTo(2);
+        assertThat(sectionReceipts(fixture)).isEqualTo(receipts);
+        assertThat(acceptedRows(fixture)).isZero();
+
+        shiftClock(fixture, -4);
+        assertThat(restarted.read(fixture.attempt()).sectionTiming()).satisfies(view -> {
+            assertThat(view.status()).isEqualTo(SectionProgressService.ClockStatus.EXPIRED);
+            assertThat(view.effectiveDeadline()).isEqualTo(deadline);
+        });
+        assertThat(restarted.checkDeliveryTiming(fixture.attempt()).permitted()).isFalse();
+        var expired = rc().execute(status -> new JdbcSectionProgressRepository(named).latest(fixture.attempt()).orElseThrow());
+        assertThat(expired.transition()).isEqualTo(Transition.EXPIRED);
+        assertThat(expired.effectiveAt()).isEqualTo(deadline);
+        assertThat(sectionRows(fixture)).isEqualTo(3);
+        assertThat(sectionReceipts(fixture)).isEqualTo(receipts);
+    }
+
+    private static void shiftClock(SectionFixture fixture, int minutes) {
+        assertThat(sql.update("""
+                UPDATE attempt_section_timing
+                SET eligible_at=TIMESTAMPADD(MINUTE,?,eligible_at), starts_at=TIMESTAMPADD(MINUTE,?,starts_at),
+                    deadline=TIMESTAMPADD(MINUTE,?,deadline)
+                WHERE attempt_id=UUID_TO_BIN(?) AND section_id=UUID_TO_BIN(?) AND is_open=TRUE
+                """, minutes, minutes, minutes, fixture.attempt().toString(), fixture.section(1).toString())).isOne();
+    }
+
     @Test
     void temporarySnapshotReadFailureReturns503AndRetrySucceeds() throws Exception {
         var fixture = sectionAttempt(2, false, null, null);
@@ -796,7 +923,18 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(service.read(large.attempt()).activeSectionId()).isEqualTo(large.section(0));
         assertThat(selects).isPositive();
         assertThat(source.selects).hasSize(selects);
-        System.out.printf("SECTION_PROGRESS_READ timed=%b sections=2,5 selects=%d each%n", timed, selects);
+        for (var fixture : List.of(small, large)) {
+            service.submit(fixture.submit(0, 0, true, "bounded-clock-close"));
+            service.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1,
+                    Key.from("bounded-clock-open-" + fixture.attempt())));
+            source.reset();
+            assertThat(service.read(fixture.attempt()).activeSectionId()).isEqualTo(fixture.section(1));
+            assertThat(source.selects).hasSize(selects + (timed ? 1 : 0));
+            assertThat(source.selects.stream().filter(query -> query.contains("AND section_version=")).count())
+                    .isEqualTo(timed ? 1 : 0);
+        }
+        System.out.printf("SECTION_PROGRESS_READ timed=%b sections=2,5 selects=%d initial, %d after opening%n",
+                timed, selects, selects + (timed ? 1 : 0));
     }
 
     @Test
@@ -833,6 +971,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private List<StructuredFormLayout.Membership> saveSectionResponses(SectionFixture fixture, SectionProgressService service,
                                                                       Clock clock, boolean pendingSecond) {
+        var receivedAt = clock.instant();
         var lifecycle = lifecycle(clock);
         var store = new AnswerDraftStoreImpl(new JdbcAnswerDraftRepository(named), lifecycle, questionRegistry(), manager, clock, metrics);
         var items = fixture.layout().members().stream().filter(item -> item.sectionId().equals(fixture.section(0))).toList();
@@ -843,7 +982,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
             lifecycle.save(fixture.attempt(), state.rowVersion(), response.state());
             for (int index = 0; index < items.size(); index++) {
                 var item = items.get(index);
-                service.requireWritableItem(fixture.attempt(), item.formItemId());
+                service.requireWritableItem(fixture.attempt(), item.formItemId(), receivedAt);
                 var question = fixture.revision().items().stream().filter(source -> source.id().equals(item.sourceItemId()))
                         .findFirst().orElseThrow().question();
                 var ref = new AnswerDraft.Reference(fixture.attempt(), fixture.layout().formId(), item.formItemId(),

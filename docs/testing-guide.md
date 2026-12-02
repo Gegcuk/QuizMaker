@@ -15,9 +15,14 @@ scheduled and explicit break starts, overall deadline precedence, last-section h
 restart, duplicate processing, a held participant write and rollback after a real
 transition write. OpenAPI tests cover the named optional timing object, its examples,
 authorization and discovery. Finish with the existing four-worker clean verification.
-Read checks compare the total statement count for two and five sections with both
-timed and untimed policies. The clock adds an indexed JDBC point lookup. The shared
-structured form read still scales in rows with membership size.
+The item-write regression confirms a real MySQL row wait while server time crosses the
+deadline, with controls for an open section and a closure committed by the holder.
+The restart regression shifts the clock while keeping either a submitted or expired
+predecessor in the journal and checks that reads, delivery and a fresh submission
+reject the mismatch without a transition or receipt. Read checks compare two and five
+sections before and after continuation. An opened timed section adds one primary-key
+lookup for its predecessor. The shared structured form read still scales in rows with
+membership size.
 
 The terminal handoff is verified as a saved section transition and stable request ID.
 The complete terminal command, content delivery and public section start require

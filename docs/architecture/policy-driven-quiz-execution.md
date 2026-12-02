@@ -3949,6 +3949,11 @@ end. An authorized continuation during the break can move the start earlier once
 passing the scheduled start is enough for the clock to run. This does not open or deliver a
 question. Polling or recreating the runtime does not change the saved start or deadline.
 
+The item-write gate uses server receipt time captured by its caller before any attempt
+lock wait. Under the lock it still checks current section membership and state. An
+opened section validates the clock against the immediately preceding closure using the
+attempt and section version. Missing or inconsistent closure evidence fails closed.
+
 The existing expiry worker scans bounded indexed pages of overall and section deadlines.
 With the attempt lifecycle lock held, it rechecks saved timing and applies the earliest
 due event. The overall deadline wins a tie. A section-only event uses the real section

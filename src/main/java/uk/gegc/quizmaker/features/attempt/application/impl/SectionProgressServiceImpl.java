@@ -291,8 +291,9 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         return result(evidence, saved, false);
     }
 
-    @Override public void requireWritableItem(UUID attemptId, UUID formItemId) {
-        require(attemptId != null && formItemId != null && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
+    @Override public void requireWritableItem(UUID attemptId, UUID formItemId, Instant receivedAt) {
+        require(attemptId != null && formItemId != null && receivedAt != null
+                && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
         inTransaction(write, () -> {
             var evidence = lockParticipant(attemptId, Operation.ANSWER);
             var previous = progress.latest(attemptId);
@@ -300,7 +301,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             var active = state.activeSection(evidence.sections());
             require(active != null && evidence.layout().members().stream().anyMatch(item ->
                     active.equals(item.sectionId()) && formItemId.equals(item.formItemId())), NOT_FOUND);
-            require(permitted(evidence, currentTimer(evidence, previous, state), false, now()), INACTIVE);
+            require(permitted(evidence, currentTimer(evidence, previous, state), false, receivedAt), INACTIVE);
             return null;
         });
     }
@@ -436,6 +437,11 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             require(last.effectiveAt().equals(timer.eligibleAt())
                     && (breakEnd == null || timer.startsAt().equals(breakEnd)), CORRUPT);
         } else {
+            var closure = progress.byVersion(last.attemptId(), last.progress().version() - 1)
+                    .orElseThrow(() -> new SectionCommandException(CORRUPT));
+            var closed = restore(evidence, closure);
+            require(closed.phase() == Phase.WAITING && closed.closedCount() == last.progress().closedCount()
+                    && closure.effectiveAt().equals(timer.eligibleAt()), CORRUPT);
             var openedAt = last.effectiveAt();
             var expectedStart = timer.eligibleAt();
             if (breakEnd != null) expectedStart = openedAt.isBefore(breakEnd) ? openedAt : breakEnd;
