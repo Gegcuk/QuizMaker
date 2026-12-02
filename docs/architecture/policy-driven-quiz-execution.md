@@ -3739,10 +3739,13 @@ ownership/version metadata before returning selected text. MySQL projects the re
 segments, grouped by source and version, without transferring the complete document to Java.
 
 The writer owns one READ_COMMITTED transaction. It stores the complete revision, an immutable
-stimulus snapshot, the exact revision/case/stimulus binding and durable replay evidence. A
-stimulus revision ID reused by a later publication must retain identical text. The case binding
-retains document provenance privately and survives ordinary deletion of the source. A stable
-revision ID identifies a publication. Exact replay by the original publisher requires current
+stimulus snapshot, the exact revision/case/stimulus binding and durable replay evidence. When
+different quizzes concurrently insert the same stimulus or question revision, both can commit if
+the stored text or complete question and options match. Different content conflicts and rolls
+back the affected publication. A duplicate-key collision rolls the insert batch back to a
+savepoint before comparing the shared rows. The case binding retains document provenance
+privately and survives ordinary deletion of the source. A stable revision ID identifies a
+publication. Exact replay by the original publisher requires current
 quiz-publication authority and returns the stored acknowledgement without reading the document
 again. Changed inputs conflict. The fingerprint covers bounded command inputs, including
 ordered ranges and author-entered text. Source freshness uses only the persisted version.

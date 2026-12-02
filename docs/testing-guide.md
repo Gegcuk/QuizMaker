@@ -2207,7 +2207,12 @@ document selection and exact case-content reader for manual and saved-document i
 checks UTF-8 and UTF-16 boundaries, source/revision changes, access denial, replay, reached-write
 rollback and successful retry after reconstructing the reader. A source-update test observes
 the competing MySQL lock wait before letting publication complete. A separate fixture proves
-that concurrent exact requests produce one committed publication and one replay.
+that concurrent exact requests produce one committed publication and one replay. Independent
+quizzes also reach the same first-insert boundary for a stimulus and a question revision.
+Matching content lets both quizzes commit. Different text or options leave one complete
+publication and no evidence for the conflicting one. Database trace tests verify that
+successful section writes hide titles and instructions, and that source-authority failures
+hide driver diagnostics before transaction interception.
 
 The read fixture requests two passages from each of two revisions with different total case
 counts. It asserts the physical statement count and bytes of returned passage text. A large

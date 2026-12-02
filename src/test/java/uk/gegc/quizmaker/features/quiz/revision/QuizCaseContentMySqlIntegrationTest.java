@@ -1,10 +1,19 @@
 package uk.gegc.quizmaker.features.quiz.revision;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
+import ch.qos.logback.core.read.ListAppender;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -18,8 +27,11 @@ import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentPublication;
 import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizCaseContentServiceImpl;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.*;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionCaseBlock;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuestionSourceScopeRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizCaseContentRepository;
@@ -34,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -351,6 +364,220 @@ class QuizCaseContentMySqlIntegrationTest {
         }
         assertThat(count("quiz_case_content_publications", "quiz_revision_id", revision.id())).isEqualTo(1);
         assertThat(read(revision)).hasSize(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void independentQuizzesReconcileConcurrentSharedStimulusByExactText(boolean different) throws Exception {
+        var first = fixture("shared-stimulus-a-" + different);
+        var separate = cased("shared-stimulus-b-" + different);
+        seedQuestions(separate);
+        var previous = separate.caseBlocks().get(0);
+        var sharedId = binding(first, 0).stimulusRevisionId();
+        var shared = new RevisionCaseBlock(previous.id(), previous.schemaVersion(), previous.sectionId(),
+                previous.authoredPosition(), sharedId, previous.atomic(), previous.itemIds());
+        var second = independentQuiz(separate, separate.items(), List.of(shared, separate.caseBlocks().get(1)));
+        var a = direct(first, "Shared passage");
+        var b = direct(second, different ? "Different passage" : "Shared passage");
+
+        var outcomes = raceAtFirstInsert(a, b, "quiz_case_stimulus_texts");
+        assertRaceOutcome(a, b, outcomes, different);
+        assertThat(count("quiz_case_stimulus_texts", "stimulus_revision_id", sharedId)).isEqualTo(1);
+        for (int i = 0; i < outcomes.size(); i++) {
+            if (outcomes.get(i) instanceof Receipt) {
+                var command = List.of(a, b).get(i);
+                var revision = command.revision();
+                var expected = (Direct) command.sourcesByCaseId().get(binding(revision, 0).caseId());
+                assertThat(read(revision)).containsEntry(binding(revision, 0), new Snapshot(1, expected.text()));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void independentQuizzesReconcileConcurrentSharedQuestionIncludingItsOptions(boolean different) throws Exception {
+        var first = fixture("shared-question-a-" + different);
+        var separate = cased("shared-question-b-" + different);
+        seedQuestions(separate);
+        var question = first.items().get(0).question();
+        var shared = different ? withDifferentOption(question) : question;
+        var items = new ArrayList<>(separate.items());
+        var previous = items.get(0);
+        items.set(0, new QuizRevision.Item(previous.id(), previous.authoredPosition(), shared));
+        var second = independentQuiz(separate, items, separate.caseBlocks());
+        var a = direct(first, "First quiz");
+        var b = direct(second, "Second quiz");
+
+        var outcomes = raceAtFirstInsert(a, b, "question_revisions");
+        assertRaceOutcome(a, b, outcomes, different);
+        assertThat(count("question_revisions", "id", question.id())).isEqualTo(1);
+        assertThat(count("question_option_revisions", "question_revision_id", question.id()))
+                .isEqualTo(question.options().size());
+        for (int i = 0; i < outcomes.size(); i++) {
+            if (outcomes.get(i) instanceof Receipt) {
+                var revision = List.of(a, b).get(i).revision();
+                assertThat(revisions.findById(OWNER, revision.id())).contains(revision);
+                assertThat(read(revision)).hasSize(revision.caseBlocks().size());
+            }
+        }
+    }
+
+    @Test
+    void successfulPublicationDoesNotLogAuthorSectionTitleOrInstructionsAtJdbcTrace() {
+        var fixture = fixture("section-trace");
+        String title = "synthetic private section title";
+        String instructions = "synthetic private section instructions";
+        var sections = new ArrayList<>(fixture.sections());
+        var old = sections.get(0);
+        sections.set(0, new RevisionSection(old.id(), old.schemaVersion(), old.authoredPosition(),
+                title, instructions, old.itemIds()));
+        var revision = QuizRevisionCasesTest.withCases(fixture, sections, fixture.caseBlocks());
+
+        try (var trace = new TraceCapture(StatementCreatorUtils.class)) {
+            assertThat(as(ANNA, () -> publisher.publish(direct(revision, "Case content"))).replayed()).isFalse();
+            assertThat(trace.messages()).anyMatch(message -> message.contains("Setting SQL statement parameter"));
+            assertThat(trace.messages()).noneMatch(message -> message.contains(title) || message.contains(instructions));
+        }
+        assertThat(revisions.findById(OWNER, revision.id())).contains(revision);
+    }
+
+    @Test
+    void sourceAuthorityFailureIsSanitizedBeforeTransactionTraceAndTheSameRequestCanSucceed() {
+        var revision = fixture("source-authority-trace");
+        var command = direct(revision, "Case content");
+        String privateDiagnostic = "synthetic private source-authority diagnostic";
+        var reached = new AtomicBoolean();
+        source.before = (statement, connection) -> {
+            if (statement.contains("LEFT JOIN question_source_authorities a")) {
+                reached.set(true);
+                throw new SQLException(privateDiagnostic, "08006");
+            }
+        };
+
+        try (var trace = new TraceCapture(TransactionInterceptor.class)) {
+            error(PERSISTENCE_UNAVAILABLE, () -> as(ANNA, () -> publisher.publish(command)));
+            assertThat(reached).isTrue();
+            assertThat(trace.messages()).anyMatch(message -> message.contains("JdbcQuestionSourceScopeRepository.lockSources")
+                    && message.contains("after exception"));
+            assertThat(trace.messages()).noneMatch(message -> message.contains(privateDiagnostic));
+        } finally {
+            source.reset();
+        }
+        assertAbsent(revision);
+        assertThat(as(ANNA, () -> publisher.publish(command)).replayed()).isFalse();
+        assertThat(read(revision)).hasSize(revision.caseBlocks().size());
+    }
+
+    private List<Object> raceAtFirstInsert(Command a, Command b, String table) throws Exception {
+        assertThat(a.revision().quizId()).isNotEqualTo(b.revision().quizId());
+        var barrier = new CyclicBarrier(2);
+        Set<Thread> reached = ConcurrentHashMap.newKeySet();
+        source.before = (statement, connection) -> {
+            if (statement.startsWith("INSERT INTO " + table) && reached.add(Thread.currentThread())) {
+                try {
+                    barrier.await(45, TimeUnit.SECONDS);
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(failure);
+                } catch (java.util.concurrent.BrokenBarrierException | java.util.concurrent.TimeoutException failure) {
+                    throw new AssertionError("Both quiz publications must reach the shared-row insert", failure);
+                }
+            }
+        };
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> publicationOutcome(a));
+            var second = workers.submit(() -> publicationOutcome(b));
+            var outcomes = List.of(first.get(60, TimeUnit.SECONDS), second.get(60, TimeUnit.SECONDS));
+            assertThat(reached).hasSize(2);
+            return outcomes;
+        } finally {
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+            source.reset();
+        }
+    }
+
+    private Object publicationOutcome(Command command) {
+        try {
+            return as(ANNA, () -> publisher.publish(command));
+        } catch (CaseContentException conflict) {
+            return conflict.reason();
+        }
+    }
+
+    private void assertRaceOutcome(Command a, Command b, List<Object> outcomes, boolean different) {
+        if (different) {
+            assertThat(outcomes).containsOnlyOnce(IDENTITY_CONFLICT);
+        }
+        for (int i = 0; i < outcomes.size(); i++) {
+            var command = List.of(a, b).get(i);
+            UUID revisionId = command.revision().id();
+            if (different && outcomes.get(i) == IDENTITY_CONFLICT) {
+                assertAbsent(command.revision());
+                continue;
+            }
+            assertThat(outcomes.get(i)).isEqualTo(new Receipt(revisionId, false));
+            assertThat(as(ANNA, () -> publisher.publish(command))).isEqualTo(new Receipt(revisionId, true));
+        }
+    }
+
+    private static QuestionRevision withDifferentOption(QuestionRevision question) {
+        var options = new ArrayList<>(question.options());
+        var first = options.get(0);
+        options.set(0, new QuestionRevision.Option(first.id(), first.sourceKey(), first.authoredPosition() + 2));
+        return new QuestionRevision(question.id(), question.questionId(), question.schemaVersion(), question.type(),
+                question.difficulty(), question.questionText(), question.content(), question.hint(), question.explanation(),
+                question.attachmentUrl(), question.attachmentAssetId(), question.createdAt(), options);
+    }
+
+    private static QuizRevision independentQuiz(QuizRevision revision, List<QuizRevision.Item> items,
+                                               List<RevisionCaseBlock> blocks) {
+        UUID secondId = UUID.randomUUID();
+        assertThat(sql.update("""
+                INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,
+                    estimated_time_min,is_repetition_enabled,is_timer_enabled)
+                SELECT UUID_TO_BIN(?),creator_id,category_id,?,visibility,difficulty,status,
+                    estimated_time_min,is_repetition_enabled,is_timer_enabled
+                FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
+                """, secondId.toString(), "Case fixture " + secondId, QUIZ.toString())).isEqualTo(1);
+        for (var item : items) {
+            sql.update("INSERT INTO quiz_questions (quiz_id,question_id) VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                    secondId.toString(), item.question().questionId().toString());
+        }
+        return new QuizRevision(revision.id(), secondId, revision.ownerId(), revision.schemaVersion(), revision.title(),
+                revision.description(), revision.createdAt(), items, revision.sections(), blocks);
+    }
+
+    private static final class TraceCapture implements AutoCloseable {
+        private final Logger logger;
+        private final Level previousLevel;
+        private final boolean previousAdditivity;
+        private final ListAppender<ILoggingEvent> appender = new ListAppender<>();
+
+        TraceCapture(Class<?> loggerClass) {
+            logger = (Logger) LoggerFactory.getLogger(loggerClass);
+            previousLevel = logger.getLevel();
+            previousAdditivity = logger.isAdditive();
+            logger.setLevel(Level.TRACE);
+            logger.setAdditive(false);
+            appender.setContext(logger.getLoggerContext());
+            appender.start();
+            logger.addAppender(appender);
+        }
+
+        List<String> messages() {
+            return appender.list.stream().map(event -> event.getFormattedMessage() + (event.getThrowableProxy() == null
+                    ? "" : ThrowableProxyUtil.asString(event.getThrowableProxy()))).toList();
+        }
+
+        @Override
+        public void close() {
+            logger.detachAppender(appender);
+            appender.stop();
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+        }
     }
 
     @Test

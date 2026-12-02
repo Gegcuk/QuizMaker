@@ -12,11 +12,11 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.util.HashMap;
-import java.util.TreeMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.VERSION;
@@ -89,25 +89,36 @@ public class JdbcQuizCaseContentRepository implements QuizCaseContentRepository 
         var ordered = List.copyOf(pending.keySet());
         for (int start = 0; start < ordered.size(); start += SQL_BATCH) {
             var batch = ordered.subList(start, Math.min(ordered.size(), start + SQL_BATCH));
-            sql.query("""
-                    SELECT stimulus_revision_id, schema_version, passage
-                    FROM quiz_case_stimulus_texts WHERE stimulus_revision_id IN (:ids) FOR SHARE
-                    """, Map.of("ids", binaryIds(batch)), rs -> {
-                        var id = uuid(rs, "stimulus_revision_id");
-                        require(rs.getInt("schema_version") == VERSION
-                                && rs.getString("passage").equals(pending.remove(id)), IDENTITY_CONFLICT);
+            readStimuli(batch, false).forEach((id, saved) -> requireSameText(saved, pending.remove(id)));
+            var missing = batch.stream().filter(pending::containsKey).toList();
+            if (missing.isEmpty()) continue;
+
+            JdbcImmutableRevisionRows.insert(sql, """
+                    INSERT INTO quiz_case_stimulus_texts (stimulus_revision_id, schema_version, passage)
+                    VALUES (:id, :version, :passage)
+                    """, missing, id -> new MapSqlParameterSource().addValue("id", bytes(id))
+                    .addValue("version", VERSION).addValue("passage", PrivateSqlText.of(pending.get(id))),
+                    duplicates -> {
+                        var saved = readStimuli(duplicates, true);
+                        duplicates.forEach(id -> requireSameText(saved.get(id), pending.get(id)));
                     });
-            var inserts = batch.stream().filter(pending::containsKey)
-                    .map(id -> new MapSqlParameterSource().addValue("id", bytes(id))
-                            .addValue("version", VERSION).addValue("passage", PrivateSqlText.of(pending.get(id))))
-                    .toArray(MapSqlParameterSource[]::new);
-            if (inserts.length > 0) {
-                sql.batchUpdate("""
-                        INSERT INTO quiz_case_stimulus_texts (stimulus_revision_id, schema_version, passage)
-                        VALUES (:id, :version, :passage)
-                        """, inserts);
-            }
         }
+    }
+
+    private Map<UUID, Snapshot> readStimuli(List<UUID> ids, boolean current) {
+        var result = new HashMap<UUID, Snapshot>();
+        sql.query("""
+                SELECT stimulus_revision_id, schema_version, passage
+                FROM quiz_case_stimulus_texts WHERE stimulus_revision_id IN (:ids)
+                """ + (current ? " FOR SHARE" : ""), Map.of("ids", binaryIds(ids)), rs -> {
+                    result.put(uuid(rs, "stimulus_revision_id"),
+                            new Snapshot(rs.getInt("schema_version"), rs.getString("passage")));
+                });
+        return result;
+    }
+
+    private static void requireSameText(Snapshot saved, String expected) {
+        require(saved != null && saved.version() == VERSION && saved.text().equals(expected), IDENTITY_CONFLICT);
     }
 
     @Override
