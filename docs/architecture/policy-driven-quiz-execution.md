@@ -3780,10 +3780,12 @@ Before first delivery or a one-at-a-time cursor move, the same transaction check
 exact required case bindings with a metadata-only query. It checks the target item's
 case or all cases in a whole-section delivery. Missing text rejects the command before
 the position, delivery evidence, or successful receipt can commit.
-The command also checks the selected questions against the current text-only delivery
-capability. It loads the immutable questions and their bound contracts in batches for
-the target item or active section. Content that requires image rendering returns 422
-before any position, delivery event, or successful receipt can commit.
+The command verifies the saved form option order and its fingerprint against the captured
+ordering policy before delivery. It loads the immutable questions and bound contracts in
+batches for the target item or active section, then checks that they render in their saved
+option order. Corrupt order returns 500, and content that requires image rendering returns
+422. In either case the position, delivery event, and receipt remain as they were before the
+command, so a retry can deliver after the problem is resolved.
 
 Case passages come from the exact published binding for visible items, in saved order.
 A `readbackItemId` requests one delivered and accepted item from a permanently closed

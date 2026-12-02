@@ -43,11 +43,11 @@ public class NavigationServiceImpl implements NavigationService {
             SectionProgressService sections,
             AttemptLifecycleService lifecycle, AcceptedResponseRepository answers, NavigationRepository navigation,
             CommandReceiptService receipts, ExecutionTraceService trace, QuizCaseContentReader caseContent,
-            QuizRevisionRepository revisions, QuestionContractRegistry contracts,
+            QuizRevisionRepository revisions, FormOptionOrderRepository orders, QuestionContractRegistry contracts,
             PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock) {
         this.identity = identity; this.access = access; this.facts = facts; this.lifecycle = lifecycle; this.answers = answers;
         this.navigation = navigation; this.receipts = receipts; this.trace = trace; this.metrics = metrics; this.clock = clock;
-        this.sectionNavigation = new SectionNavigation(sections, answers, navigation, trace, caseContent, revisions, contracts);
+        this.sectionNavigation = new SectionNavigation(sections, answers, navigation, trace, caseContent, revisions, orders, contracts);
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
     }
 

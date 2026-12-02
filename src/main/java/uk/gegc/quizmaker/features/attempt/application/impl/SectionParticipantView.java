@@ -153,7 +153,7 @@ public class SectionParticipantView {
         require(savedForms.size() == 1 && savedOrders.size() == 1);
         var form = savedForms.get(0);
         var order = savedOrders.get(0);
-        require(order.policy().equals(delivery.answerOrdering()));
+        require(order.policy().equals(delivery.navigation().answerOrdering()));
         var revision = revisions.findById(owner, granted.quizRevisionId()).orElseThrow(() -> new AttemptDeliveryException(CORRUPT));
         require(revision.structured() && layout.equals(StructuredFormLayout.capture(form, revision, layout.policyId())));
         var selectedPerCase = layout.members().stream().filter(item -> item.caseId() != null)

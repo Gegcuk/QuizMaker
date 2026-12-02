@@ -86,15 +86,10 @@ public final class ParticipantFormProjector {
 
     private enum Projection { FLAT, BRANCH, STRUCTURED }
 
-    /** A new scenario item must be renderable by the text-only participant delivery boundary. */
-    public static void requireBranchDelivery(QuestionRevision question, ResolvedQuestionContracts contracts,
-                                             List<UUID> optionIds) {
+    /** A delivered item must be renderable in its saved order by the text-only participant boundary. */
+    public static void requireTextDelivery(QuestionRevision question, ResolvedQuestionContracts contracts,
+                                           List<UUID> optionIds) {
         requireTextOnly(projectContent(question, contracts, optionIds, false));
-    }
-
-    /** Section delivery checks media requirements before committing a position or delivery marker. */
-    public static void requireSectionDelivery(QuestionRevision question, ResolvedQuestionContracts contracts) {
-        requireTextOnly(participantContent(question, contracts, false));
     }
 
     private static void requireTextOnly(ParticipantContent content) {

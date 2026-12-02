@@ -298,9 +298,9 @@ public class SectionProgressServiceImpl implements SectionProgressService {
                 && previous.map(step -> !observedAt.isBefore(step.effectiveAt())).orElse(true)
                 && permitted(evidence, timer, false, observedAt);
         var navigation = new NavigationState(evidence.layout(), base.navigation(), base.delivery().mode(),
-                state.closedCount(), active, attemptOpen, activeOpen);
+                state.closedCount(), active, attemptOpen, activeOpen, base.answerOrdering());
         return new DeliveryState(navigation, state.version(), state.phase(), timingView(evidence, timer, observedAt),
-                evidence.timing(), observedAt, base.answerOrdering());
+                evidence.timing(), observedAt);
     }
 
     private static boolean terminalSectionDue(Evidence evidence, SectionProgress state, SectionTiming timer,

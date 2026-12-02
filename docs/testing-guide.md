@@ -34,6 +34,11 @@ whole-section delivery. Two identical commands against unsupported content must 
 422 with the original position, trace, and receipts. Text controls commit a single
 delivery and remain readable through participant GET. The SQL probe checks that the
 binding query is batched over just the target item or active section.
+Repeat the same delivery paths with a corrupted saved option count or form fingerprint.
+Both identical requests must return 500 without changing the position, trace, navigation
+results, or receipts. Restore the saved data and use the same key to commit one delivery,
+read the question through GET, and confirm exact replay. The SQL probe checks one query
+each for the order root, item counts, and option rows on a multi-item form.
 
 Run the standard four-worker clean verification after the scoped checks. A structured
 attempt can be constructed in the MySQL fixture. The public start and complete sectioned

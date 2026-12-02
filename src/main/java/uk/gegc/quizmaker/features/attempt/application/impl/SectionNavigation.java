@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.Access;
 import uk.gegc.quizmaker.features.attempt.application.ExecutionTraceService;
@@ -17,11 +18,14 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException;
+import uk.gegc.quizmaker.features.attempt.domain.model.ordering.FormOptionOrder;
+import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.FormOptionOrderRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository;
 import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
 import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
@@ -41,17 +45,19 @@ final class SectionNavigation {
     private final ExecutionTraceService trace;
     private final QuizCaseContentReader caseContent;
     private final QuizRevisionRepository revisions;
+    private final FormOptionOrderRepository orders;
     private final QuestionContractRegistry contracts;
 
     SectionNavigation(SectionProgressService sections, AcceptedResponseRepository answers,
                       NavigationRepository navigation, ExecutionTraceService trace, QuizCaseContentReader caseContent,
-                      QuizRevisionRepository revisions, QuestionContractRegistry contracts) {
+                      QuizRevisionRepository revisions, FormOptionOrderRepository orders, QuestionContractRegistry contracts) {
         this.sections = sections;
         this.answers = answers;
         this.navigation = navigation;
         this.trace = trace;
         this.caseContent = caseContent;
         this.revisions = revisions;
+        this.orders = orders;
         this.contracts = contracts;
     }
 
@@ -82,7 +88,7 @@ final class SectionNavigation {
         }
 
         var first = marker.firstItemId();
-        requireDeliverable(granted, state.layout().members().stream().filter(member ->
+        requireDeliverable(granted, state, state.layout().members().stream().filter(member ->
                 wholeSection ? state.activeSectionId().equals(member.sectionId()) : first.equals(member.formItemId())).toList());
         Cursor next = null;
         if (state.policy().mode() == NavigationMode.SEQUENTIAL) {
@@ -146,7 +152,7 @@ final class SectionNavigation {
         }
         context.check(selected, expected);
         if (cursor != null && !cursor.currentFormItemId().equals(selected)) {
-            if (oneAtATime) requireDeliverable(granted, state.layout().members().stream()
+            if (oneAtATime) requireDeliverable(granted, state, state.layout().members().stream()
                     .filter(member -> selected.equals(member.formItemId())).toList());
             require(cursor.version() < Long.MAX_VALUE && navigation.move(attemptId, cursor.version(), selected), STALE);
             cursor = new Cursor(formId, selected, cursor.version() + 1);
@@ -158,16 +164,28 @@ final class SectionNavigation {
         return record(commandId, granted, scope, selected, cursor, ExecutionTrace.ReasonCode.NAVIGATED);
     }
 
-    private void requireDeliverable(Access granted, List<Membership> members) {
+    private void requireDeliverable(Access granted, NavigationState state, List<Membership> members) {
         require(!members.isEmpty(), CORRUPT);
         requireCaseText(granted, members);
         var sourceIds = members.stream().map(Membership::sourceItemId).collect(Collectors.toUnmodifiableSet());
         try {
+            var savedOrders = orders.findByIds(granted.contentOwnerId(), List.of(granted.formId()));
+            require(savedOrders.size() == 1 && savedOrders.get(0).policy().equals(state.answerOrdering()), CORRUPT);
+            var ordersByItem = savedOrders.get(0).items().stream()
+                    .collect(Collectors.toMap(FormOptionOrder.Item::formItemId, Function.identity()));
             var questions = revisions.findSectionQuestions(granted.contentOwnerId(), granted.quizRevisionId(), sourceIds);
             require(questions.keySet().equals(sourceIds), CORRUPT);
-            for (var question : questions.values()) {
-                ParticipantFormProjector.requireSectionDelivery(question.question(), contracts.resolve(question.binding()));
+            for (var member : members) {
+                var question = questions.get(member.sourceItemId());
+                var order = ordersByItem.get(member.formItemId());
+                require(order != null && order.sourceItemId().equals(member.sourceItemId())
+                        && order.binding().equals(question.binding()), CORRUPT);
+                ParticipantFormProjector.requireTextDelivery(question.question(), contracts.resolve(question.binding()),
+                        order.optionIds());
             }
+        } catch (OptionOrderException failure) {
+            throw new NavigationException(failure.reason() == OptionOrderException.Reason.PERSISTENCE_UNAVAILABLE
+                    ? UNAVAILABLE : CORRUPT);
         } catch (RevisionIntegrityException failure) {
             throw new NavigationException(failure.reason() == RevisionIntegrityException.Reason.PERSISTENCE_UNAVAILABLE
                     ? UNAVAILABLE : CORRUPT);

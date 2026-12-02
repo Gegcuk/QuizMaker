@@ -52,9 +52,10 @@ public interface SectionProgressService {
                       Instant breakEndsAt) {}
     record DeliveryEligibility(boolean permitted, UUID clockEventId) {}
     record NavigationState(StructuredFormLayout layout, NavigationPolicy policy, DeliveryMode delivery,
-                           int closedCount, UUID activeSectionId, boolean attemptOpen, boolean activeSectionOpen) {}
+                           int closedCount, UUID activeSectionId, boolean attemptOpen, boolean activeSectionOpen,
+                           AnswerOrderingPolicy answerOrdering) {}
     record DeliveryState(NavigationState navigation, long sectionVersion, Phase phase, TimingView timing,
-                         AttemptTiming overallTiming, Instant observedAt, AnswerOrderingPolicy answerOrdering) {}
+                         AttemptTiming overallTiming, Instant observedAt) {}
     record View(UUID attemptId, long sectionVersion, Phase phase, UUID activeSectionId, List<Action> allowedActions,
                 TimingView sectionTiming) {
         public View { allowedActions = List.copyOf(allowedActions); }

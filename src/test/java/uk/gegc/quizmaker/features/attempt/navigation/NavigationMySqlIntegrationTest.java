@@ -301,6 +301,7 @@ class NavigationMySqlIntegrationTest {
                 new JdbcNavigationRepository(jdbc), new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(jdbc), manager,
                 context.getBean(Clock.class), metrics), context.getBean(ExecutionTraceService.class),
                 context.getBean(QuizCaseContentReader.class), context.getBean(QuizRevisionRepository.class),
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.FormOptionOrderRepository.class),
                 context.getBean(QuestionContractRegistry.class), manager, metrics, context.getBean(Clock.class));
     }
     private ParticipantAttemptView view(Fixture f) { return (ParticipantAttemptView) views.read(f.start().attemptId()); }

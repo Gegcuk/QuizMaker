@@ -890,6 +890,74 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"FIRST,false", "FIRST,true", "NEXT,false", "NEXT,true", "WHOLE,false", "WHOLE,true"})
+    void rejectsSectionDeliveryWithCorruptSavedOptionOrderAndAllowsRetryAfterRepair(String operation,
+                                                                                     boolean fingerprint) throws Exception {
+        var clock = at(NOW);
+        boolean next = operation.equals("NEXT");
+        boolean whole = operation.equals("WHOLE");
+        int targetIndex = next || whole ? 1 : 0;
+        var policy = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, true, true));
+        var fixture = sectionAttempt(2, false, null, null, false, CLOSE_SECTION, null, policy,
+                whole ? DeliveryMode.ALL_AT_ONCE : DeliveryMode.ONE_AT_A_TIME, ignored -> List.of());
+        authenticateOwner();
+        if (next) navigator(clock).next(firstDelivery(fixture, 0, 0, "initial-delivery"));
+        var before = deliveryWrites(fixture);
+        var item = fixture.item(0, targetIndex);
+        var form = fixture.layout().formId().toString();
+        var url = "/api/v2/attempts/{attemptId}";
+        var request = post(url + "/navigation/next", fixture.attempt())
+                .header("Idempotency-Key", "option-order-delivery-" + fixture.attempt())
+                .contentType("application/json").content(next
+                        ? "{\"expectedStateVersion\":%d,\"expectedNavigationVersion\":1}".formatted(stateVersion(fixture))
+                        : "{\"expectedStateVersion\":%d,\"expectedNavigationVersion\":0,\"expectedSectionVersion\":0}"
+                                .formatted(stateVersion(fixture)));
+        var mvc = navigationMvc(clock);
+        var view = sectionDeliveryMvc(clock);
+
+        var countWhere = " WHERE form_id=UUID_TO_BIN(?) AND item_id=UUID_TO_BIN(?)";
+        var setCount = "UPDATE attempt_form_item_option_order SET option_count=?" + countWhere;
+        var count = sql.queryForObject("SELECT option_count FROM attempt_form_item_option_order" + countWhere,
+                Integer.class, form, item.toString());
+        var rootWhere = " WHERE form_id=UUID_TO_BIN(?)";
+        var setFingerprint = "UPDATE attempt_form_option_order SET form_fingerprint=?" + rootWhere;
+        var digest = sql.queryForObject("SELECT form_fingerprint FROM attempt_form_option_order" + rootWhere,
+                byte[].class, form);
+        assertThat(fingerprint ? sql.update(setFingerprint, new byte[32], form)
+                : sql.update(setCount, count + 1, form, item.toString())).isOne();
+        var anchor = whole ? fixture.item(0) : item;
+        try {
+            for (int retry = 0; retry < 2; retry++) {
+                mvc.perform(request).andExpect(status().isInternalServerError())
+                        .andExpect(jsonPath("$.code").value("NAVIGATION_CORRUPT"));
+                assertThat(deliveryWrites(fixture)).isEqualTo(before);
+                assertThat(delivered(fixture, anchor)).isFalse();
+            }
+        } finally {
+            assertThat(fingerprint ? sql.update(setFingerprint, digest, form)
+                    : sql.update(setCount, count, form, item.toString())).isOne();
+        }
+
+        source.reset();
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.formItemId").value(anchor.toString()))
+                .andExpect(jsonPath("$.replayed").value(false));
+        assertThat(source.selects.stream().filter(statement -> statement.contains("FROM attempt_form_option_order o"))).hasSize(1);
+        assertThat(source.selects.stream().filter(statement -> statement.contains("FROM attempt_form_item_option_order i"))).hasSize(1);
+        assertThat(source.selects.stream().filter(statement -> statement.contains("position FROM attempt_form_option WHERE"))).hasSize(1);
+        var after = deliveryWrites(fixture);
+        assertThat(after.position()).isEqualTo(new Cursor(fixture.layout().formId(), anchor, next ? 2 : 1));
+        assertThat(after.traceEvents()).isEqualTo(before.traceEvents() + 2);
+        assertThat(after.navigationResults()).isEqualTo(before.navigationResults() + 1);
+        assertThat(after.receipts()).isEqualTo(before.receipts() + 1);
+        assertThat(delivered(fixture, anchor)).isTrue();
+        view.perform(get(url, fixture.attempt())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[" + (whole ? targetIndex : 0) + "].id").value(item.toString()))
+                .andExpect(jsonPath("$.items[" + (whole ? targetIndex : 0) + "].content.kind").value("CHOICES"));
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(true));
+        assertThat(deliveryWrites(fixture)).isEqualTo(after);
+    }
+
     private static QuestionRevision matchingQuestion(boolean media) {
         var content = (ObjectNode) QuestionContracts.example(QuestionType.MATCHING, QuestionContracts.View.AUTHOR).deepCopy();
         if (media) {
@@ -1253,7 +1321,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 proxy(new JdbcNavigationRepository(named)),
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics),
                 new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics), caseContent(),
-                revisions, questionRegistry(), manager, metrics, clock);
+                revisions, proxy(new JdbcFormOptionOrderRepository(named)), questionRegistry(), manager, metrics, clock);
     }
 
     private org.springframework.test.web.servlet.MockMvc navigationMvc(Clock clock) {
