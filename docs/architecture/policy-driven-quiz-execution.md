@@ -3997,7 +3997,9 @@ protected feedback. Active FREE navigation keeps `NAVIGATE_TO_ITEM` even though 
 no cursor. The structured navigation trace uses the command ID as its event ID and
 records whether the original view was active or read-only. Replay retrieves that
 evidence by its unique key and retains the original action list after section closure.
-Older receipts without it retain their original response shape.
+An existing marker must match the command, attempt, authorized form, and target.
+Contradictory evidence fails as corrupt. Older receipts without a marker retain their
+original response shape.
 
 The existing ONE_AT_A_TIME next command advances within the eligible active section
 from its already delivered current item. It never initializes a subsequent section's
@@ -4006,8 +4008,11 @@ rechecks current READ authority and returns the original acknowledgement. Stale
 versions and conflicting reuse keep the existing 409 contract. The persistence path
 uses the current cursor, receipt and trace tables without a migration or backfill.
 An effective deadline that ends the attempt prevents fresh navigation even before
-the worker records expiry. An intermediate section expiry can still permit readback
-of an earlier closed section. Navigation leaves expiry processing to its existing owner.
+the worker records expiry. Starting at the saved timer's deadline, navigation
+can account for consecutive automatically timed sections using each selected
+section's saved incoming break and duration. An untimed section stops that calculation
+until participant continuation. An intermediate expiry can still permit readback
+of an earlier closed section. The worker still owns expiry writes and terminal transitions.
 The first section-item delivery and participant content are owned by #615, with
 integrated start and public activation owned by #711.
 

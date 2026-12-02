@@ -27,10 +27,19 @@ public record SectionTiming(int version, UUID attemptId, UUID formId, UUID secti
 
     public static SectionTiming schedule(UUID attempt, UUID form, UUID section, Instant eligibleAt,
                                          Duration duration, Duration maximumBreak) {
-        var breakEndsAt = maximumBreak == null ? null : end(eligibleAt, maximumBreak);
-        var start = breakEndsAt == null ? eligibleAt : breakEndsAt;
+        var start = automaticStart(eligibleAt, maximumBreak);
+        var breakEndsAt = maximumBreak == null ? null : start;
         return new SectionTiming(VERSION, attempt, form, section, UUID.randomUUID(), eligibleAt, breakEndsAt,
                 start, end(start, duration));
+    }
+
+    /** Deadline for a timed section when no participant continuation has shortened its break. */
+    public static Instant automaticDeadline(Instant eligibleAt, Duration duration, Duration maximumBreak) {
+        return end(automaticStart(eligibleAt, maximumBreak), duration);
+    }
+
+    private static Instant automaticStart(Instant eligibleAt, Duration maximumBreak) {
+        return maximumBreak == null ? eligibleAt : end(eligibleAt, maximumBreak);
     }
 
     /** The first accepted continuation may shorten a break. A later request cannot move the clock. */

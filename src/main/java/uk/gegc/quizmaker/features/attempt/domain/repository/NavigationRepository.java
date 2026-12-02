@@ -11,7 +11,7 @@ public interface NavigationRepository {
     boolean wasDelivered(UUID attemptId, UUID formId, UUID itemId);
     Set<UUID> acceptedInSection(UUID attemptId, UUID formId, UUID revisionId, UUID sectionId);
     void record(Result result);
-    Optional<Result> result(UUID commandId);
+    Optional<Result> result(UUID commandId, UUID authorizedFormId);
 
     enum SectionView { UNRECORDED, ACTIVE, CLOSED_READBACK }
 

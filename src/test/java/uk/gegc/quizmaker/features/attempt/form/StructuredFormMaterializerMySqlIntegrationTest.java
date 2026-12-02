@@ -126,6 +126,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -337,6 +338,128 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(navigationRows(fixture)).isEqualTo(before + (terminal ? 0 : 3));
         assertThat(sectionRows(fixture)).isEqualTo(3);
         assertThat(acceptedRows(fixture)).isOne();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "3, 0, 10, 0, 20",
+            "3, 5, 10, 5, 25",
+            "4, 5, 7, 2, 34",
+            "3, 5, 7, 0, 17"
+    })
+    void sectionNavigationRejectsFreshReadbackAfterConsecutiveDeadlines(
+            int count, int globalBreakMinutes, int finalDurationMinutes, int finalBreakMinutes, int terminalMinute)
+            throws Exception {
+        var clock = at(NOW);
+        var maximumBreak = globalBreakMinutes == 0 ? null : Duration.ofMinutes(globalBreakMinutes);
+        var policy = new NavigationPolicy(NavigationMode.FREE, new NavigationRules(1, false, true));
+        var fixture = sectionAttempt(count, false, Duration.ofMinutes(10), maximumBreak, false,
+                CLOSE_SECTION, null, policy, null, revision -> {
+                    SectionPolicyResolution.BreakOverride finalBreak = finalBreakMinutes == globalBreakMinutes ? null
+                            : finalBreakMinutes == 0 ? new SectionPolicyResolution.DisableBreak()
+                            : new SectionPolicyResolution.LimitBreak(Duration.ofMinutes(finalBreakMinutes));
+                    var last = revision.sections().get(count - 1);
+                    return List.of(new SectionPolicyResolution.SectionOverride(last.id(),
+                            Duration.ofMinutes(finalDurationMinutes), finalBreak, null));
+                });
+        var sections = progression(clock);
+        var target = fixture.item(0);
+        authenticateOwner();
+        recordSectionDelivery(fixture, target, null);
+        recordAcceptedResponse(fixture, target, sections, clock);
+        sections.submit(fixture.submit(0, 0, true, "close-first"));
+        // An explicit continuation starts the second section now, even when a break was allowed.
+        sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1,
+                navigationKey(fixture, "open-second")));
+
+        var cutoff = NOW.plus(Duration.ofMinutes(terminalMinute));
+        var onTime = navigationRequest(fixture, target, "original-readback");
+        navigationMvc(at(cutoff.minusNanos(1_000))).perform(onTime).andExpect(status().isOk())
+                .andExpect(jsonPath("$.allowedActions.length()").value(1))
+                .andExpect(jsonPath("$.replayed").value(false));
+        int receipts = sectionReceipts(fixture);
+        var late = at(cutoff.plusSeconds(1));
+        navigationMvc(at(cutoff)).perform(navigationRequest(fixture, target, "at-terminal-cutoff"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("NAVIGATION_INACTIVE"));
+        navigationMvc(late).perform(navigationRequest(fixture, target, "late-before-worker"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("NAVIGATION_INACTIVE"));
+        assertThat(sectionRows(fixture)).isEqualTo(2);
+        assertThat(sectionReceipts(fixture)).isEqualTo(receipts);
+        assertThat(navigationRows(fixture)).isOne();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_section_timing WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, fixture.attempt().toString())).isEqualTo(2);
+
+        var worker = expiryWorker(late);
+        for (int index = 1; index < count; index++) {
+            var expected = index == count - 1 ? AttemptExpiryService.Outcome.SECTION_TERMINAL_REQUIRED
+                    : AttemptExpiryService.Outcome.SECTION_CLOSED;
+            assertThat(worker.expire(fixture.attempt()).outcome()).isEqualTo(expected);
+            navigationMvc(late).perform(navigationRequest(fixture, target, "after-worker-" + index))
+                    .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("NAVIGATION_INACTIVE"));
+        }
+        var last = rc().execute(tx -> new JdbcSectionProgressRepository(named).latest(fixture.attempt()).orElseThrow());
+        assertThat(last.effectiveAt()).isEqualTo(cutoff);
+        navigationMvc(late).perform(onTime).andExpect(status().isOk())
+                .andExpect(jsonPath("$.allowedActions[0]").value("VIEW_ATTEMPT"))
+                .andExpect(jsonPath("$.allowedActions.length()").value(1))
+                .andExpect(jsonPath("$.replayed").value(true));
+        assertThat(sectionReceipts(fixture)).isEqualTo(receipts);
+        assertThat(navigationRows(fixture)).isOne();
+    }
+
+    @Test
+    void sectionNavigationStopsDeadlineProjectionAtAnUntimedSection() throws Exception {
+        var clock = at(NOW);
+        var policy = new NavigationPolicy(NavigationMode.FREE, new NavigationRules(1, false, true));
+        var fixture = sectionAttempt(4, false, null, null, false, CLOSE_SECTION, null, policy, null,
+                revision -> List.of(1, 3).stream().map(index -> new SectionPolicyResolution.SectionOverride(
+                        revision.sections().get(index).id(), Duration.ofMinutes(10), null, null)).toList());
+        var sections = progression(clock);
+        var target = fixture.item(0);
+        authenticateOwner();
+        recordSectionDelivery(fixture, target, null);
+        recordAcceptedResponse(fixture, target, sections, clock);
+        sections.submit(fixture.submit(0, 0, true, "close-first"));
+        sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1,
+                navigationKey(fixture, "open-second")));
+
+        var late = at(NOW.plus(Duration.ofHours(1)));
+        var mvc = navigationMvc(late);
+        mvc.perform(navigationRequest(fixture, target, "before-untimed-handoff")).andExpect(status().isOk());
+        var worker = expiryWorker(late);
+        assertThat(worker.expire(fixture.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.SECTION_CLOSED);
+        assertThat(worker.expire(fixture.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
+        mvc.perform(navigationRequest(fixture, target, "after-untimed-handoff")).andExpect(status().isOk());
+        assertThat(sectionRows(fixture)).isEqualTo(3);
+        assertThat(navigationRows(fixture)).isEqualTo(2);
+    }
+
+    @Test
+    void sectionNavigationRejectsReplayWhenItsExistingTraceTargetDisagrees() throws Exception {
+        var clock = at(NOW);
+        var policy = new NavigationPolicy(NavigationMode.FREE, new NavigationRules(1, false, true));
+        var fixture = sectionAttempt(2, false, null, null, false, CLOSE_SECTION, null, policy, null);
+        var target = fixture.item(0);
+        var otherItem = fixture.item(0, 1);
+        authenticateOwner();
+        recordSectionDelivery(fixture, target, null);
+        var request = navigationRequest(fixture, target, "corrupt-trace-target");
+        navigationMvc(clock).perform(request).andExpect(status().isOk())
+                .andExpect(jsonPath("$.allowedActions[1]").value("NAVIGATE_TO_ITEM"))
+                .andExpect(jsonPath("$.replayed").value(false));
+        navigationMvc(clock).perform(request).andExpect(status().isOk())
+                .andExpect(jsonPath("$.allowedActions[1]").value("NAVIGATE_TO_ITEM"))
+                .andExpect(jsonPath("$.replayed").value(true));
+
+        assertThat(sql.update("""
+                UPDATE attempt_trace_event SET item_id=UUID_TO_BIN(?)
+                WHERE attempt_id=UUID_TO_BIN(?) AND event_id=command_id AND event_type='ITEM_NAVIGATED'
+                """, otherItem.toString(), fixture.attempt().toString())).isOne();
+        navigationMvc(clock).perform(request).andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value("NAVIGATION_CORRUPT"))
+                .andExpect(jsonPath("$.allowedActions").doesNotExist());
+        assertThat(sectionReceipts(fixture)).isOne();
+        assertThat(navigationRows(fixture)).isOne();
     }
 
     @Test
@@ -1579,6 +1702,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     private SectionFixture sectionAttempt(int count, boolean requireAll, Duration duration, Duration maxBreak, boolean editable,
             SectionPolicyResolution.TimeoutScope timeoutScope, Duration overallDuration, NavigationPolicy navigation,
             DeliveryMode delivery) {
+        return sectionAttempt(count, requireAll, duration, maxBreak, editable, timeoutScope, overallDuration,
+                navigation, delivery, revision -> List.of());
+    }
+
+    private SectionFixture sectionAttempt(int count, boolean requireAll, Duration duration, Duration maxBreak, boolean editable,
+            SectionPolicyResolution.TimeoutScope timeoutScope, Duration overallDuration, NavigationPolicy navigation,
+            DeliveryMode delivery, Function<QuizRevision, List<SectionPolicyResolution.SectionOverride>> sectionOverrides) {
         var revision = save(revision(count, false));
         var editing = new EditableResponsesChoice(false, AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION);
         var overall = overallDuration == null ? null : new TimingPolicy(TimingMode.TOTAL_ATTEMPT, overallDuration, null);
@@ -1592,10 +1722,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         if (delivery != null) choices.add(new DeliveryChoice(delivery));
         var override = new SourceOverrides(OverrideSource.AUTHOR, 1, grants, choices);
         var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, choices.isEmpty() ? List.of() : List.of(override));
-        var global = new SectionPolicyResolution.GlobalPolicy(base, duration != null, duration, maxBreak, timeoutScope);
-        var overrides = requireAll ? revision.sections().stream()
-                .map(section -> new SectionPolicyResolution.SectionOverride(section.id(), null, null, true)).toList()
-                : List.<SectionPolicyResolution.SectionOverride>of();
+        var overrides = new ArrayList<>(sectionOverrides.apply(revision));
+        if (requireAll) {
+            revision.sections().forEach(section ->
+                    overrides.add(new SectionPolicyResolution.SectionOverride(section.id(), null, null, true)));
+        }
+        boolean timersAllowed = duration != null || overrides.stream().anyMatch(section -> section.duration() != null);
+        var global = new SectionPolicyResolution.GlobalPolicy(base, timersAllowed, duration, maxBreak, timeoutScope);
         var publisher = new SectionExecutionPolicyServiceImpl(proxy(new JdbcQuizPublicationRepository(named)), revisions,
                 proxy(new JdbcSectionExecutionPolicyRepository(named)), resolver, Clock.fixed(NOW, ZoneOffset.UTC), metrics, manager);
         SecurityContextHolder.getContext().setAuthentication(

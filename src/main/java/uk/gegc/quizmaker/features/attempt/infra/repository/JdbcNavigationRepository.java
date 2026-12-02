@@ -90,18 +90,20 @@ public class JdbcNavigationRepository implements NavigationRepository {
             throw SafeDataAccess.sanitize(failure);
         }
     }
-    @Override public Optional<Result> result(UUID commandId) {
+    @Override public Optional<Result> result(UUID commandId, UUID authorizedFormId) {
         try {
             return jdbc.query("""
                     SELECT BIN_TO_UUID(n.command_id) command_id,BIN_TO_UUID(n.attempt_id) attempt_id,
                            BIN_TO_UUID(n.target_item_id) target_id,BIN_TO_UUID(n.form_id) form_id,
-                           BIN_TO_UUID(n.current_item_id) item_id,n.row_version,e.reason_code AS section_view_reason
+                           BIN_TO_UUID(n.current_item_id) item_id,n.row_version,e.reason_code AS section_view_reason,
+                           e.event_id IS NOT NULL AS section_view_recorded,
+                           (e.command_id=n.command_id AND e.attempt_id=n.attempt_id AND e.item_id=n.target_item_id
+                            AND e.form_id=UUID_TO_BIN(:form) AND e.schema_version=1
+                            AND e.event_type='ITEM_NAVIGATED' AND e.actor_type='PARTICIPANT') AS section_view_matches
                     FROM attempt_navigation_result n
-                    LEFT JOIN attempt_trace_event e ON e.event_id=n.command_id AND e.command_id=n.command_id
-                      AND e.attempt_id=n.attempt_id AND e.item_id=n.target_item_id
-                      AND e.event_type='ITEM_NAVIGATED' AND e.actor_type='PARTICIPANT'
+                    LEFT JOIN attempt_trace_event e ON e.event_id=n.command_id
                     WHERE n.command_id=UUID_TO_BIN(:command) FOR SHARE OF n
-                    """, Map.of("command", commandId.toString()), (r, n) -> new Result(UUID.fromString(r.getString("command_id")),
+                    """, Map.of("command", commandId.toString(), "form", authorizedFormId.toString()), (r, n) -> new Result(UUID.fromString(r.getString("command_id")),
                     UUID.fromString(r.getString("attempt_id")), UUID.fromString(r.getString("target_id")),
                     r.getString("form_id") == null ? null : cursor(r), sectionView(r))).stream().findFirst();
         } catch (DataAccessException failure) {
@@ -109,9 +111,9 @@ public class JdbcNavigationRepository implements NavigationRepository {
         }
     }
     private static SectionView sectionView(ResultSet row) throws SQLException {
-        var reason = row.getString("section_view_reason");
-        if (reason == null) return SectionView.UNRECORDED;
-        return switch (reason) {
+        if (!row.getBoolean("section_view_recorded")) return SectionView.UNRECORDED;
+        NavigationException.require(row.getBoolean("section_view_matches"), NavigationException.Reason.CORRUPT);
+        return switch (row.getString("section_view_reason")) {
             case "NAVIGATED" -> SectionView.ACTIVE;
             case "LOCKED" -> SectionView.CLOSED_READBACK;
             default -> throw new NavigationException(NavigationException.Reason.CORRUPT);

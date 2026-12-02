@@ -280,11 +280,9 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             var state = current(evidence, previous);
             var timer = currentTimer(evidence, previous, state);
             var base = evidence.policy().resolution().global().base();
-            boolean terminalSectionDue = timer != null && !receivedAt.isBefore(timer.deadline())
-                    && evidence.policy().expiryOutcome(evidence.sections().size() - state.closedCount(), false)
-                        == TimeoutScope.END_ATTEMPT;
             boolean attemptOpen = state.phase() != Phase.TERMINAL_REQUIRED
-                    && !terminalSectionDue && permitted(evidence, null, false, receivedAt);
+                    && permitted(evidence, null, false, receivedAt)
+                    && !terminalSectionDue(evidence, state, timer, receivedAt);
             var active = state.activeSection(evidence.sections());
             boolean activeOpen = attemptOpen && active != null
                     && previous.map(step -> !receivedAt.isBefore(step.effectiveAt())).orElse(true)
@@ -292,6 +290,28 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             return new NavigationState(evidence.layout(), base.navigation(), base.delivery().mode(),
                     state.closedCount(), active, attemptOpen, activeOpen);
         });
+    }
+
+    private static boolean terminalSectionDue(Evidence evidence, SectionProgress state, SectionTiming timer,
+                                              Instant receivedAt) {
+        if (timer == null || receivedAt.isBefore(timer.deadline())) return false;
+        var selected = evidence.sections();
+        var policy = evidence.policy();
+        if (policy.expiryOutcome(selected.size() - state.closedCount(), false) == TimeoutScope.END_ATTEMPT) return true;
+
+        // Start from the actual saved deadline, including any early continuation. Each later
+        // clock is anchored to the previous effective expiry, as in the worker's handoff.
+        // The selected order has already been validated against the order of the captured policy.
+        var deadline = timer.deadline();
+        int next = state.closedCount() + 1;
+        for (var section : policy.resolution().sections()) {
+            if (!selected.get(next).equals(section.sectionId())) continue;
+            if (section.duration() == null) return false;
+            deadline = SectionTiming.automaticDeadline(deadline, section.duration(), section.maximumBreakBeforeSection());
+            if (receivedAt.isBefore(deadline)) return false;
+            if (++next == selected.size()) return true;
+        }
+        throw new SectionCommandException(CORRUPT);
     }
 
     private Result applyDue(Evidence evidence, SectionProgress state, SectionTiming timer, Due event, Instant observedAt) {

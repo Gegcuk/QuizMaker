@@ -93,7 +93,7 @@ public class NavigationServiceImpl implements NavigationService {
                 throw failure;
             }
             var ack = executed.receipt().acknowledgement();
-            var result = read.execute(s -> call.checked(() -> navigation.result(ack.resultId())
+            var result = read.execute(s -> call.checked(() -> navigation.result(ack.resultId(), call.granted.attempt().formId())
                     .orElseThrow(() -> new NavigationException(Reason.CORRUPT))));
             require(result.commandId().equals(executed.receipt().id()) && result.attemptId().equals(c.attemptId())
                     && (next || result.targetFormItemId().equals(c.formItemId())) && ack.attemptId().equals(c.attemptId())

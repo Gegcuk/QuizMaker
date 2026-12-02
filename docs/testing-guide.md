@@ -2073,8 +2073,12 @@ receipts. Its starter records the initial delivery evidence as a fixture for #61
 Valid active navigation and permitted closed readback are positive controls for the
 hidden, undelivered, pending and forbidden cases. Check that navigation neither reopens
 the section nor alters accepted answers. The same effective deadline is exercised before
-and after the worker for section-only, final-section, and whole-attempt expiry. Active
-FREE acknowledgements preserve their actions on exact replay following closure.
+and after the worker for section-only, final-section, and whole-attempt expiry.
+Late-worker fixtures also cover consecutive deadlines, inherited and overridden
+breaks, effective closure times, and an untimed section that stops automatic progression.
+Active FREE acknowledgements preserve their actions on exact replay following closure.
+A conflicting trace target produces `NAVIGATION_CORRUPT`. A pre-marker receipt still
+replays with its original actions.
 An SQL failure after a cursor move and delivery
 trace must leave no cursor, trace or receipt change. The race holds the winner at a real
 write and observes the second command enter the lifecycle lock before releasing it.
