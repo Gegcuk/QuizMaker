@@ -10,6 +10,7 @@ import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptView;
  */
 public interface ParticipantAttemptViewService {
     ParticipantAttemptView read(UUID attemptId);
+    ParticipantAttemptView read(UUID attemptId, UUID readbackItemId);
     ParticipantAttemptView review(UUID attemptId,
             boolean includeUserAnswers, boolean includeCorrectAnswers, boolean includeQuestionContext);
 }

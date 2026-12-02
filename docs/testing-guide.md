@@ -1,5 +1,50 @@
 # QuizMaker Testing Guide
 
+## Section-scoped participant delivery (#615)
+
+Use JDK 17 with disposable MySQL and the offline test environment.
+
+```sh
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,ParticipantAttemptViewOpenApiContractTest,NavigationOpenApiTest
+```
+
+The structured fixture publishes actual case text, captures a policy and form, and
+uses the real section, navigation, and participant-read boundaries. The view returns
+only the eligible section and only committed current-item content in one-at-a-time mode.
+Verify the pending view before explicit delivery, stable item and case text after
+recreating the reader and publishing a later revision, and absent future content.
+For whole-section delivery, verify that one section marker covers both questions
+and supports readback of an accepted second question without per-item markers.
+
+Verify both allowed and denied closed-item readback, including unchanged cursor,
+responses, and receipts. A readback has no answers or working position. The fixture
+uses valid accepted-response evidence for the navigation/read contract. The structured
+answer API has a separate conformance gate. Verify first delivery at the saved deadline,
+successful on-time delivery, rollback after actual writes, competing commands, and
+exact replay. Measure SELECTs and returned rows/column bytes for small and larger forms.
+The case-text query is batched for authorized case bindings. Fixed form and revision
+metadata still scale with form size.
+Exercise reference-only case bindings before first delivery, ordinary advance, and
+whole-section delivery. Compare position, trace, results, and receipts from before the
+command. Verify that an authorized readback's returned item UUID is absent from both
+the MVC request line and handler arguments. A reached route-classification fault must
+return a bounded 503 and put only sanitized diagnostics in the repository transaction log.
+Compare text and image-bearing matching questions for first delivery, advance, and
+whole-section delivery. Two identical commands against unsupported content must return
+422 with the original position, trace, and receipts. Text controls commit a single
+delivery and remain readable through participant GET. The SQL probe checks that the
+binding query is batched over just the target item or active section.
+Repeat the same delivery paths with a corrupted saved option count or form fingerprint.
+Both identical requests must return 500 without changing the position, trace, navigation
+results, or receipts. Restore the saved data and use the same key to commit one delivery,
+read the question through GET, and confirm exact replay. The SQL probe checks one query
+each for the order root, item counts, and option rows on a multi-item form.
+
+Run the standard four-worker clean verification after the scoped checks. A structured
+attempt can be constructed in the MySQL fixture. The public start and complete sectioned
+HTTP workflow remain gated by #711, so the local collection cannot run a standalone
+sectioned start/resume scenario.
+
 ## Authoritative section timers (#660)
 
 Use JDK 17 with the existing disposable MySQL and offline provider configuration.

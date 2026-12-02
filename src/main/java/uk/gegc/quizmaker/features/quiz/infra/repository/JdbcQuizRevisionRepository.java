@@ -566,6 +566,43 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
+    public Map<UUID, SectionQuestion> findSectionQuestions(UUID ownerId, UUID revisionId, Set<UUID> sourceItemIds) {
+        var requested = sourceItemIds.stream().sorted().toList();
+        var result = new HashMap<UUID, SectionQuestion>();
+        try {
+            for (int start = 0; start < requested.size(); start += SQL_BATCH) {
+                var batch = requested.subList(start, Math.min(requested.size(), start + SQL_BATCH));
+                var selected = jdbc.query("""
+                        SELECT i.id AS source_id, i.question_revision_id, b.response_contract_id,b.response_contract_version,
+                               b.scoring_contract_id,b.scoring_contract_version,b.binding_hash
+                        FROM quiz_revision_items i JOIN quiz_revisions r ON r.id=i.quiz_revision_id
+                        JOIN question_revision_contract_bindings b ON b.question_revision_id=i.question_revision_id
+                        WHERE r.id=:revision AND r.owner_id=:owner AND r.schema_version IN (2,3) AND i.id IN (:items)
+                        """, Map.of("revision", bytes(revisionId), "owner", bytes(ownerId), "items", binaryIds(batch)), (row, index) -> {
+                    var binding = new QuestionContractBinding(uuid(row, "question_revision_id"),
+                            new ContractVersion(row.getString("response_contract_id"), row.getInt("response_contract_version")),
+                            new ContractVersion(row.getString("scoring_contract_id"), row.getInt("scoring_contract_version")));
+                    if (!binding.fingerprint().equals(row.getString("binding_hash")))
+                        throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+                    return new BoundItem(uuid(row, "source_id"), binding);
+                });
+                var questions = readQuestions(selected.stream().map(row -> row.binding().questionRevisionId()).distinct().toList());
+                for (var row : selected) {
+                    var question = questions.get(row.binding().questionRevisionId());
+                    if (question == null) throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+                    result.put(row.id(), new SectionQuestion(question, row.binding()));
+                }
+            }
+            return Map.copyOf(result);
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        } catch (ContractResolutionException failure) {
+            throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+        }
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
     public ScenarioExecutionSource.Source readGraph(UUID owner, UUID quiz, UUID revision) {
         try {
             var p = Map.of("owner", bytes(owner), "quiz", bytes(quiz), "revision", bytes(revision));

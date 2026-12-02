@@ -19,6 +19,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandExc
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
+import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
+import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import static uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException.*;
 
 @Service
@@ -39,27 +42,32 @@ public class NavigationServiceImpl implements NavigationService {
     public NavigationServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access, AttemptReadFactsService facts,
             SectionProgressService sections,
             AttemptLifecycleService lifecycle, AcceptedResponseRepository answers, NavigationRepository navigation,
-            CommandReceiptService receipts, ExecutionTraceService trace, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock) {
+            CommandReceiptService receipts, ExecutionTraceService trace, QuizCaseContentReader caseContent,
+            QuizRevisionRepository revisions, FormOptionOrderRepository orders, QuestionContractRegistry contracts,
+            PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock) {
         this.identity = identity; this.access = access; this.facts = facts; this.lifecycle = lifecycle; this.answers = answers;
         this.navigation = navigation; this.receipts = receipts; this.trace = trace; this.metrics = metrics; this.clock = clock;
-        this.sectionNavigation = new SectionNavigation(sections, answers, navigation, trace);
+        this.sectionNavigation = new SectionNavigation(sections, answers, navigation, trace, caseContent, revisions, orders, contracts);
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
     }
 
-    @Override public Result navigate(Command c) { return execute(c, false); }
+    @Override public Result navigate(Command c) { return execute(c, false, null); }
 
     @Override public Result next(NextCommand c) {
         require(c != null, Reason.INVALID_INPUT);
-        return execute(new Command(c.attemptId(), null, c.expectedStateVersion(), c.expectedNavigationVersion(), c.key()), true);
+        return execute(new Command(c.attemptId(), null, c.expectedStateVersion(), c.expectedNavigationVersion(), c.key()),
+                true, c.expectedSectionVersion());
     }
 
-    private Result execute(Command c, boolean next) {
+    private Result execute(Command c, boolean next, Long expectedSectionVersion) {
         AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
         String outcome = "unavailable";
         try {
             var receivedAt = clock.instant();
             require(c != null && c.attemptId() != null && (next || c.formItemId() != null) && c.expectedStateVersion() >= 0
-                    && c.key() != null && (c.expectedNavigationVersion() == null || c.expectedNavigationVersion() > 0), Reason.INVALID_INPUT);
+                    && c.key() != null && (c.expectedNavigationVersion() == null || c.expectedNavigationVersion() > 0
+                            || next && expectedSectionVersion != null && c.expectedNavigationVersion() == 0)
+                    && (expectedSectionVersion == null || expectedSectionVersion >= 0), Reason.INVALID_INPUT);
             var subject = read.execute(status -> {
                 try { return identity.resolve(c.attemptId()); }
                 catch (RuntimeException failure) { throw safe(failure); }
@@ -67,6 +75,7 @@ public class NavigationServiceImpl implements NavigationService {
             var input = JsonNodeFactory.instance.objectNode();
             if (next) input.put("direction", "NEXT");
             if (c.expectedNavigationVersion() != null) input.put("expectedNavigationVersion", c.expectedNavigationVersion());
+            if (expectedSectionVersion != null) input.put("expectedSectionVersion", expectedSectionVersion);
             var request = new CommandReceipt.Request(1, subject.userId(), c.attemptId(), AttemptCommands.Type.NAVIGATE_TO_ITEM,
                     next ? c.attemptId() : c.formItemId(), c.expectedStateVersion(), c.key(), CanonicalCommandInput.fingerprint(1, input));
             class Invocation {
@@ -84,9 +93,14 @@ public class NavigationServiceImpl implements NavigationService {
                     lifecycle.lock(c.attemptId());
                     call.granted = access.requireNavigationAccess(c.attemptId());
                     return call.granted;
-                }), id -> call.checked(() -> call.granted.sectioned()
-                        ? sectionNavigation.move(c, id, next, receivedAt, call.granted.attempt())
-                        : move(c, id, next, receivedAt)));
+                }), id -> call.checked(() -> {
+                    if (expectedSectionVersion != null) {
+                        require(call.granted.sectioned(), Reason.UNSUPPORTED);
+                        return sectionNavigation.deliverFirst(c, id, expectedSectionVersion, call.granted.attempt());
+                    }
+                    return call.granted.sectioned() ? sectionNavigation.move(c, id, next, receivedAt, call.granted.attempt())
+                            : move(c, id, next, receivedAt);
+                }));
             } catch (ReceiptException failure) {
                 if (call.failure != null && (failure.reason() == ReceiptException.Reason.ACCESS_DENIED
                         || failure.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;
@@ -109,6 +123,11 @@ public class NavigationServiceImpl implements NavigationService {
                     require(sectioned && !next && cursor == null, Reason.CORRUPT);
                     yield true;
                 }
+                case WHOLE_SECTION -> {
+                    require(sectioned && next && expectedSectionVersion != null && cursor == null
+                            && c.expectedNavigationVersion() == 0, Reason.CORRUPT);
+                    yield false;
+                }
                 case UNRECORDED -> {
                     require(!sectioned || executed.replayed(), Reason.CORRUPT);
                     // Prior structured receipts had no view marker and returned VIEW_ATTEMPT
@@ -117,6 +136,7 @@ public class NavigationServiceImpl implements NavigationService {
                 }
             };
             require(cursor == null ? !next && (readback || c.expectedNavigationVersion() == null)
+                    || result.sectionView() == NavigationRepository.SectionView.WHOLE_SECTION
                     : cursor.currentFormItemId().equals(result.targetFormItemId()) && c.expectedNavigationVersion() != null
                     && ((!next && cursor.version() == c.expectedNavigationVersion()) || c.expectedNavigationVersion() < Long.MAX_VALUE
                         && cursor.version() == c.expectedNavigationVersion() + 1), Reason.CORRUPT);

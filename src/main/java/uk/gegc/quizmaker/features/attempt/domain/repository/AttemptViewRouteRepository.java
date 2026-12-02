@@ -4,5 +4,6 @@ import java.util.UUID;
 
 /** Bounded identity classification only; never authorizes access or reconstructs target evidence. */
 public interface AttemptViewRouteRepository {
-    boolean isOwnedLegacyOnly(UUID attemptId, UUID trustedUserId);
+    enum Route { LEGACY, SECTIONED, POLICY_DRIVEN }
+    Route classify(UUID attemptId, UUID trustedUserId);
 }

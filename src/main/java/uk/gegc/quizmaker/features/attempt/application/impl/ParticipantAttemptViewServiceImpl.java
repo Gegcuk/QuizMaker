@@ -6,6 +6,7 @@ import io.micrometer.core.instrument.Timer;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -15,6 +16,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.Route;
 
 import static uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader.ContentVisibility.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.*;
@@ -33,30 +35,42 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
     private final boolean responsesEnabled;
     private final boolean submissionEnabled;
     private final PracticeLanguageProjection languages;
+    private final SectionParticipantView sectionView;
 
     public ParticipantAttemptViewServiceImpl(AuthenticatedSubjectResolver identity, AttemptViewRouteRepository routes,
             AttemptReadFactsService facts, ParticipantViewDisclosureReader disclosure,
             ParticipantViewMediaReader media, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock,
             @Value("${quizmaker.attempts.response-acceptance-enabled:false}") boolean responsesEnabled,
             @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
-            PracticeLanguageProjection languages) {
+            PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView) {
         this.identity = identity; this.routes = routes; this.facts = facts;
         this.disclosure = disclosure; this.media = media; this.metrics = metrics; this.clock = clock;
         this.responsesEnabled = responsesEnabled;
         this.submissionEnabled = submissionEnabled;
         this.languages = languages;
+        this.sectionView = sectionView;
         transaction = AttemptTransactions.readCommitted(manager); transaction.setReadOnly(true);
     }
 
     @Override public ParticipantAttemptView read(UUID attemptId) {
+        return read(attemptId, null);
+    }
+
+    @Override public ParticipantAttemptView read(UUID attemptId, UUID readbackItemId) {
+        return read(attemptId, readbackItemId, true);
+    }
+
+    private ParticipantAttemptView read(UUID attemptId, UUID readbackItemId, boolean allowSections) {
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), false);
         Timer.Sample timer = Timer.start(); String outcome = "unavailable";
         try {
             var result = transaction.execute(status -> {
-                try { return readAuthorized(attemptId); }
+                try { return readAuthorized(attemptId, readbackItemId, allowSections); }
                 catch (RuntimeException failure) { throw AttemptReadFailures.translate(failure); }
             });
-            outcome = "view";
+            if (result.section() == null) outcome = "view";
+            else if (result.section().readOnly()) outcome = "section_readback";
+            else outcome = result.items() == null ? "section_withheld" : "section_view";
             return result;
         } catch (RuntimeException failure) {
             var safe = AttemptReadFailures.translate(failure);
@@ -67,10 +81,15 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         }
     }
 
-    private ParticipantAttemptView readAuthorized(UUID attemptId) {
+    private ParticipantAttemptView readAuthorized(UUID attemptId, UUID readbackItemId, boolean allowSections) {
         if (attemptId == null) throw new AttemptDeliveryException(NOT_FOUND);
         var subject = identity.resolveCurrent(attemptId);
-        if (routes.isOwnedLegacyOnly(attemptId, subject.userId())) {
+        var route = routes.classify(attemptId, subject.userId());
+        if (route == Route.SECTIONED && allowSections) {
+            if (sectionView == null) throw new AttemptDeliveryException(UNAVAILABLE);
+            return sectionView.read(attemptId, readbackItemId);
+        }
+        if (route != Route.POLICY_DRIVEN || readbackItemId != null) {
             throw new AttemptDeliveryException(NOT_FOUND);
         }
         var saved = facts.read(attemptId, AttemptReadFactsService.Purpose.PARTICIPANT_VIEW);
@@ -125,7 +144,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
 
     @Override public ParticipantAttemptView review(UUID attemptId, boolean includeUserAnswers,
             boolean includeCorrectAnswers, boolean includeQuestionContext) {
-        var view = read(attemptId);
+        var view = read(attemptId, null, false);
         var result = view.result();
         if (result == null || !Boolean.TRUE.equals(result.reviewAvailable())) throw new AttemptDeliveryException(INACTIVE);
         var filtered = new uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView(result.releaseVersion(), result.releasedAt(),

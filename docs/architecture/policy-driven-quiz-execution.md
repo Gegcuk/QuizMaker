@@ -3766,6 +3766,36 @@ Any consumer exposing a passage must apply the relevant restriction and retentio
 delivery, and #711 owns conformance and activation. The publisher does not advance the flat
 publication head or expose an HTTP route.
 
+### Section-scoped participant delivery (#615)
+
+The existing participant GET uses current subject access, the captured section policy,
+saved progress, and the effective deadline in one READ COMMITTED transaction. It returns
+only the open eligible section after an explicit `navigation/next` with the saved section
+and navigation versions. In one-at-a-time mode, it returns the committed current item.
+For whole-section delivery, one trace event records delivery of the section. Use version
+zero before a cursor exists or for FREE navigation. Closing a section or starting its
+clock does not commit item delivery. First delivery commits the applicable position,
+trace, and receipt together. A delayed command cannot deliver from a later section.
+Before first delivery or a one-at-a-time cursor move, the same transaction checks the
+exact required case bindings with a metadata-only query. It checks the target item's
+case or all cases in a whole-section delivery. Missing text rejects the command before
+the position, delivery evidence, or successful receipt can commit.
+The command verifies the saved form option order and its fingerprint against the captured
+ordering policy before delivery. It loads the immutable questions and bound contracts in
+batches for the target item or active section, then checks that they render in their saved
+option order. Corrupt order returns 500, and content that requires image rendering returns
+422. In either case the position, delivery event, and receipt remain as they were before the
+command, so a retry can deliver after the problem is resolved.
+
+Case passages come from the exact published binding for visible items, in saved order.
+A `readbackItemId` requests one delivered and accepted item from a permanently closed
+section where revisit was explicitly allowed. It never moves the working position or
+returns answers, private source details, or result fields. Both views use `Cache-Control:
+no-store`. Missing required case text or conflicting saved evidence fails closed. The
+readback selector is redacted from MVC request and handler diagnostics. The
+public section start, integrated expiry and release checks, translated sections, and
+capability activation retain their separate conformance gates.
+
 Sections deserve explicit revision and form models.
 
 ```text

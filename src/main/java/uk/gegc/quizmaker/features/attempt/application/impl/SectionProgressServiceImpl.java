@@ -274,22 +274,33 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     @Override public NavigationState navigationState(Access captured, Instant receivedAt) {
         require(captured != null && captured.operation() == Operation.VIEW && receivedAt != null
                 && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
-        return inTransaction(write, () -> {
-            var evidence = evidence(captured);
-            var previous = progress.latest(captured.attemptId());
-            var state = current(evidence, previous);
-            var timer = currentTimer(evidence, previous, state);
-            var base = evidence.policy().resolution().global().base();
-            boolean attemptOpen = state.phase() != Phase.TERMINAL_REQUIRED
-                    && permitted(evidence, null, false, receivedAt)
-                    && !terminalSectionDue(evidence, state, timer, receivedAt);
-            var active = state.activeSection(evidence.sections());
-            boolean activeOpen = attemptOpen && active != null
-                    && previous.map(step -> !receivedAt.isBefore(step.effectiveAt())).orElse(true)
-                    && permitted(evidence, timer, false, receivedAt);
-            return new NavigationState(evidence.layout(), base.navigation(), base.delivery().mode(),
-                    state.closedCount(), active, attemptOpen, activeOpen);
-        });
+        return inTransaction(write, () -> deliveryState(captured, receivedAt).navigation());
+    }
+
+    @Override public DeliveryState deliveryState(Access captured) {
+        require(captured != null && captured.operation() == Operation.VIEW
+                && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
+        return inTransaction(read, () -> deliveryState(captured, null));
+    }
+
+    private DeliveryState deliveryState(Access captured, Instant receivedAt) {
+        var evidence = evidence(captured);
+        var previous = progress.latest(captured.attemptId());
+        var state = current(evidence, previous);
+        var timer = currentTimer(evidence, previous, state);
+        var observedAt = receivedAt == null ? now() : receivedAt;
+        var base = evidence.policy().resolution().global().base();
+        boolean attemptOpen = state.phase() != Phase.TERMINAL_REQUIRED
+                && permitted(evidence, null, false, observedAt)
+                && !terminalSectionDue(evidence, state, timer, observedAt);
+        var active = state.activeSection(evidence.sections());
+        boolean activeOpen = attemptOpen && active != null
+                && previous.map(step -> !observedAt.isBefore(step.effectiveAt())).orElse(true)
+                && permitted(evidence, timer, false, observedAt);
+        var navigation = new NavigationState(evidence.layout(), base.navigation(), base.delivery().mode(),
+                state.closedCount(), active, attemptOpen, activeOpen, base.answerOrdering());
+        return new DeliveryState(navigation, state.version(), state.phase(), timingView(evidence, timer, observedAt),
+                evidence.timing(), observedAt);
     }
 
     private static boolean terminalSectionDue(Evidence evidence, SectionProgress state, SectionTiming timer,

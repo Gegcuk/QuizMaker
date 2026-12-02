@@ -34,7 +34,14 @@ public class ParticipantAttemptViewController {
         this.views = views;
     }
 
-    @Operation(operationId = "readParticipantAttempt", summary = "Read a policy-driven attempt", description = "Read the bound participant attempt from its saved revision and form. When branching is enabled, branchProgress contains only the committed delivered path. An authorized translated practice view can include its captured language choices and mark questions displayed in their original language. Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access; caller flags grant no disclosure. TIMED views report the saved deadline and server time without asserting terminal processing. Online only; read-only, no idempotency key, pagination, filtering or sorting. Cache-Control: no-store. Disabled by default pending separate activation.")
+    @Operation(operationId = "readParticipantAttempt", summary = "Read a policy-driven attempt", description =
+            "Read the bound participant attempt from its saved revision and form. For a sectioned attempt, only the open, eligible section may return questions and bound case text. "
+            + "The section requires committed first delivery through navigation/next before this GET returns its questions. ONE_AT_A_TIME returns only the committed current question. "
+            + "Section progress and its clock can be returned without questions. With readbackItemId the view returns exactly one previously delivered, accepted item from a closed section if the saved policy permits it. "
+            + "Closed-item readback is read-only and omits the working position, answers and feedback. Unopened, unaccepted, undelivered and inaccessible item IDs return 404. "
+            + "When branching is enabled, branchProgress contains only the committed delivered path. An authorized translated practice view can include its captured language choices and mark questions displayed in their original language. "
+            + "Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access. "
+            + "TIMED views report the saved deadline and server time without asserting terminal processing. Online only; read-only, no idempotency key, pagination or sorting. Cache-Control: no-store. Disabled by default pending separate activation.")
     @ApiResponse(responseCode = "200", description = "Attempt details returned",
             content = @Content(
                     mediaType = "application/json",
@@ -81,28 +88,59 @@ public class ParticipantAttemptViewController {
                              "questionText":"Ice floats in water.","content":{"kind":"TRUE_FALSE"},"originalLanguageFallback":true}],
                              "allowedActions":["VIEW_ATTEMPT"]}
                             """),
-                        @ExampleObject(name = "releasedPractice", value = ParticipantReviewExamples.REVIEW)
+                        @ExampleObject(name = "releasedPractice", value = ParticipantReviewExamples.REVIEW),
+                        @ExampleObject(name = "sectionedCase", value = """
+                            {"representation":"POLICY_DRIVEN","schemaVersion":1,"attemptId":"10000000-0000-0000-0000-000000000001",
+                             "quizId":"20000000-0000-0000-0000-000000000001","quizRevisionId":"30000000-0000-0000-0000-000000000001",
+                             "formId":"40000000-0000-0000-0000-000000000001","stateVersion":1,"policyVersion":1,
+                             "execution":"IN_PROGRESS","answerCollection":"NOT_STARTED","startedAt":"2026-11-06T12:00:00Z",
+                             "timing":"UNTIMED","contentVisibility":"VISIBLE",
+                             "items":[{"id":"50000000-0000-0000-0000-000000000001","position":0,"type":"TRUE_FALSE",
+                             "questionText":"The library opens on Saturday.","content":{"kind":"TRUE_FALSE"}}],
+                             "navigation":{"currentFormItemId":"50000000-0000-0000-0000-000000000001","version":1},
+                             "allowedActions":["VIEW_ATTEMPT"],
+                             "section":{"sectionVersion":0,"phase":"ACTIVE","sectionId":"60000000-0000-0000-0000-000000000001",
+                             "readOnly":false,"cases":[{"caseId":"70000000-0000-0000-0000-000000000001","version":1,
+                             "text":"The library is open from Monday to Friday.","formItemIds":["50000000-0000-0000-0000-000000000001"]}]}}
+                            """)
                     }
             )
     )
-    @ApiResponse(responseCode = "404", description = "Attempt not found",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "404", description = "Attempt or requested item unavailable to this participant",
+            content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @io.swagger.v3.oas.annotations.security.SecurityRequirement(name = "bearerAuth")
-    @ApiResponse(responseCode = "400", description = "Invalid attempt identifier", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "400", description = "Invalid attempt or readback item identifier", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "403", description = "Forbidden", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "409", description = "Target attempt is currently busy", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "422", description = "Unsupported saved target representation or media integration", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "500", description = "Corrupt target evidence; no partial view", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "503", description = "Target read temporarily unavailable; no partial view", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
+    @Parameter(name = AttemptViewQueryPrivacyFilter.READBACK_ITEM, in = ParameterIn.QUERY,
+            description = "Optional form-item UUID for permitted read-only closed-section readback.",
+            schema = @Schema(type = "string", format = "uuid"))
     @GetMapping("/{attemptId}")
     public ResponseEntity<?> getAttempt(
             @Parameter(description = "UUID of the attempt to retrieve", required = true)
-            @PathVariable UUID attemptId, jakarta.servlet.http.HttpServletRequest request
+            @PathVariable UUID attemptId,
+            jakarta.servlet.http.HttpServletRequest request
     ) {
+        var readbackItemId = readbackItem(request);
         var view = ungraded.flatMap(service -> service.read(attemptId, !request.getParameterMap().isEmpty()));
         if (view.isPresent()) return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(view.get());
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(views.read(attemptId));
+        var attempt = readbackItemId == null ? views.read(attemptId) : views.read(attemptId, readbackItemId);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(attempt);
+    }
+
+    private static UUID readbackItem(jakarta.servlet.http.HttpServletRequest request) {
+        var values = AttemptViewQueryPrivacyFilter.readbackParameters(request);
+        if (values == null) return null;
+        if (values.length != 1) throw new ResponseAcceptanceJsonConfig.InvalidRequest();
+        try {
+            return UUID.fromString(values[0].trim());
+        } catch (IllegalArgumentException invalid) {
+            throw new ResponseAcceptanceJsonConfig.InvalidRequest();
+        }
     }
 
     @Operation(operationId = "readParticipantAttemptReview", summary = "Read a policy-driven attempt review", description = "Read the bound participant completed review. Requires ATTEMPT_READ, current resource access, committed release and per-category RESULT access. Include parameters only narrow permitted fields. Wrong, missing, legacy and unauthorized attempts share 404; pending review returns 409. Online only; no pagination, sorting or idempotency key. Cache-Control: no-store.")

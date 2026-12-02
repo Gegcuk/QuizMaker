@@ -45,6 +45,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.preset.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
+import uk.gegc.quizmaker.features.documentProcess.infra.repository.JdbcDocumentTextSelection;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.media.application.SavedImageStorage;
 import uk.gegc.quizmaker.features.media.application.impl.RetainedImageServiceImpl;
@@ -59,8 +60,10 @@ import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
 import uk.gegc.quizmaker.features.question.infra.handler.*;
 import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
+import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
 import uk.gegc.quizmaker.features.quiz.application.QuizRevisionPublicationService;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizPracticeSourceServiceImpl;
+import uk.gegc.quizmaker.features.quiz.application.impl.QuizCaseContentServiceImpl;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizRevisionPublicationServiceImpl;
 import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Command;
@@ -94,7 +97,8 @@ import static org.assertj.core.api.Assertions.*;
         uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository.class,
         uk.gegc.quizmaker.features.result.infra.repository.JdbcResultReleaseRepository.class,
         SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
-        JdbcQuestionSourceScopeRepository.class, PublicationContent.class, RetainedImageServiceImpl.class,
+        JdbcQuestionSourceScopeRepository.class, QuizCaseContentServiceImpl.class, JdbcQuizCaseContentRepository.class,
+        JdbcDocumentTextSelection.class, PublicationContent.class, RetainedImageServiceImpl.class,
         AppPermissionEvaluator.class, QuestionHandlerFactory.class,
         McqSingleHandler.class, McqMultiHandler.class, TrueFalseHandler.class, FillGapHandler.class, OrderingHandler.class,
         HotspotHandler.class, OpenQuestionHandler.class, MatchingHandler.class, ComplianceHandler.class,
@@ -295,7 +299,10 @@ class NavigationMySqlIntegrationTest {
                 context.getBean(AttemptReadFactsService.class), sectionProgress, lifecycle,
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.class),
                 new JdbcNavigationRepository(jdbc), new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(jdbc), manager,
-                context.getBean(Clock.class), metrics), context.getBean(ExecutionTraceService.class), manager, metrics, context.getBean(Clock.class));
+                context.getBean(Clock.class), metrics), context.getBean(ExecutionTraceService.class),
+                context.getBean(QuizCaseContentReader.class), context.getBean(QuizRevisionRepository.class),
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.FormOptionOrderRepository.class),
+                context.getBean(QuestionContractRegistry.class), manager, metrics, context.getBean(Clock.class));
     }
     private ParticipantAttemptView view(Fixture f) { return (ParticipantAttemptView) views.read(f.start().attemptId()); }
     private long count(String table) { return sql.queryForObject("SELECT COUNT(*) FROM " + table, Long.class); }

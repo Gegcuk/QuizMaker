@@ -12,6 +12,7 @@ public interface QuizCaseContentRepository {
     Optional<Publication> publication(UUID revisionId);
     void insert(UUID revisionId, Publication publication, List<NewText> texts);
     Map<Binding, SavedText> read(ReadScope scope, Set<Binding> bindings);
+    Set<UUID> findAvailableCaseIds(ReadScope scope, Set<UUID> caseIds);
 
     record Publication(UUID actorId, byte[] sourceFingerprint) { }
     record NewText(Binding binding, String passage, Kind kind, UUID documentId, Long sourceVersion) {
