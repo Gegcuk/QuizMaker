@@ -2077,8 +2077,8 @@ and after the worker for section-only, final-section, and whole-attempt expiry.
 Late-worker fixtures also cover consecutive deadlines, inherited and overridden
 breaks, effective closure times, and an untimed section that stops automatic progression.
 Active FREE acknowledgements preserve their actions on exact replay following closure.
-A conflicting trace target produces `NAVIGATION_CORRUPT`. A pre-marker receipt still
-replays with its original actions.
+A conflicting trace target or a missing event with a retained trace identity produces
+`NAVIGATION_CORRUPT`. A pre-marker receipt still replays with its original actions.
 An SQL failure after a cursor move and delivery
 trace must leave no cursor, trace or receipt change. The race holds the winner at a real
 write and observes the second command enter the lifecycle lock before releasing it.

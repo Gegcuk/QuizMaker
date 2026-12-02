@@ -3998,8 +3998,8 @@ no cursor. The structured navigation trace uses the command ID as its event ID a
 records whether the original view was active or read-only. Replay retrieves that
 evidence by its unique key and retains the original action list after section closure.
 An existing marker must match the command, attempt, authorized form, and target.
-Contradictory evidence fails as corrupt. Older receipts without a marker retain their
-original response shape.
+An existing trace identity without its event also fails as corrupt. Older receipts
+without either the marker or its identity retain their original response shape.
 
 The existing ONE_AT_A_TIME next command advances within the eligible active section
 from its already delivered current item. It never initializes a subsequent section's

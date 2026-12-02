@@ -97,6 +97,9 @@ public class JdbcNavigationRepository implements NavigationRepository {
                            BIN_TO_UUID(n.target_item_id) target_id,BIN_TO_UUID(n.form_id) form_id,
                            BIN_TO_UUID(n.current_item_id) item_id,n.row_version,e.reason_code AS section_view_reason,
                            e.event_id IS NOT NULL AS section_view_recorded,
+                           CASE WHEN e.event_id IS NULL THEN EXISTS (
+                               SELECT 1 FROM attempt_trace_identity i WHERE i.event_id=n.command_id
+                           ) ELSE FALSE END AS orphaned_section_view_identity,
                            (e.command_id=n.command_id AND e.attempt_id=n.attempt_id AND e.item_id=n.target_item_id
                             AND e.form_id=UUID_TO_BIN(:form) AND e.schema_version=1
                             AND e.event_type='ITEM_NAVIGATED' AND e.actor_type='PARTICIPANT') AS section_view_matches
@@ -111,7 +114,10 @@ public class JdbcNavigationRepository implements NavigationRepository {
         }
     }
     private static SectionView sectionView(ResultSet row) throws SQLException {
-        if (!row.getBoolean("section_view_recorded")) return SectionView.UNRECORDED;
+        if (!row.getBoolean("section_view_recorded")) {
+            NavigationException.require(!row.getBoolean("orphaned_section_view_identity"), NavigationException.Reason.CORRUPT);
+            return SectionView.UNRECORDED;
+        }
         NavigationException.require(row.getBoolean("section_view_matches"), NavigationException.Reason.CORRUPT);
         return switch (row.getString("section_view_reason")) {
             case "NAVIGATED" -> SectionView.ACTIVE;

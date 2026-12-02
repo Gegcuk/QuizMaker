@@ -434,13 +434,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(navigationRows(fixture)).isEqualTo(2);
     }
 
-    @Test
-    void sectionNavigationRejectsReplayWhenItsExistingTraceTargetDisagrees() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sectionNavigationRejectsReplayWhenTraceEvidenceDisagrees(boolean changeEventId) throws Exception {
         var clock = at(NOW);
         var policy = new NavigationPolicy(NavigationMode.FREE, new NavigationRules(1, false, true));
         var fixture = sectionAttempt(2, false, null, null, false, CLOSE_SECTION, null, policy, null);
         var target = fixture.item(0);
-        var otherItem = fixture.item(0, 1);
         authenticateOwner();
         recordSectionDelivery(fixture, target, null);
         var request = navigationRequest(fixture, target, "corrupt-trace-target");
@@ -451,10 +451,25 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 .andExpect(jsonPath("$.allowedActions[1]").value("NAVIGATE_TO_ITEM"))
                 .andExpect(jsonPath("$.replayed").value(true));
 
-        assertThat(sql.update("""
-                UPDATE attempt_trace_event SET item_id=UUID_TO_BIN(?)
-                WHERE attempt_id=UUID_TO_BIN(?) AND event_id=command_id AND event_type='ITEM_NAVIGATED'
-                """, otherItem.toString(), fixture.attempt().toString())).isOne();
+        if (changeEventId) {
+            var event = sql.queryForObject("""
+                    SELECT BIN_TO_UUID(event_id) FROM attempt_trace_event
+                    WHERE attempt_id=UUID_TO_BIN(?) AND event_id=command_id AND event_type='ITEM_NAVIGATED'
+                    """, String.class, fixture.attempt().toString());
+            var replacement = UUID.randomUUID().toString();
+            assertThat(sql.update("UPDATE attempt_trace_event SET event_id=UUID_TO_BIN(?) WHERE event_id=UUID_TO_BIN(?)",
+                    replacement, event)).isOne();
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_trace_identity i
+                    JOIN attempt_trace_event e ON e.attempt_id=i.attempt_id AND e.sequence_number=i.sequence_number
+                    WHERE i.event_id=UUID_TO_BIN(?) AND e.event_id=UUID_TO_BIN(?)
+                    """, Integer.class, event, replacement)).isOne();
+        } else {
+            assertThat(sql.update("""
+                    UPDATE attempt_trace_event SET item_id=UUID_TO_BIN(?)
+                    WHERE attempt_id=UUID_TO_BIN(?) AND event_id=command_id AND event_type='ITEM_NAVIGATED'
+                    """, fixture.item(0, 1).toString(), fixture.attempt().toString())).isOne();
+        }
         navigationMvc(clock).perform(request).andExpect(status().isInternalServerError())
                 .andExpect(jsonPath("$.code").value("NAVIGATION_CORRUPT"))
                 .andExpect(jsonPath("$.allowedActions").doesNotExist());
