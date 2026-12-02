@@ -37,6 +37,47 @@ final class SectionNavigation {
         this.trace = trace;
     }
 
+    CommandReceipt.Acknowledgement deliverFirst(Command command, UUID commandId, long expectedSectionVersion,
+                                                Access granted) {
+        var delivery = sections.deliveryState(granted);
+        var state = delivery.navigation();
+        require(delivery.sectionVersion() == expectedSectionVersion
+                && granted.stateVersion() == command.expectedStateVersion(), STALE);
+        require(state.activeSectionOpen(), INACTIVE);
+
+        var attempt = granted.attemptId();
+        var form = state.layout().formId();
+        var scope = new ExecutionTrace.Scope(attempt, granted.policySnapshotId(), form);
+        var marker = SectionDeliveryEvidence.forSection(state, attempt, state.activeSectionId());
+        boolean wholeSection = state.delivery() == DeliveryMode.ALL_AT_ONCE;
+        if (wholeSection) require(!marker.saved(navigation), STALE);
+        var cursor = navigation.read(attempt).orElse(null);
+        long version = cursor == null ? 0 : cursor.version();
+        require(command.expectedNavigationVersion() != null && version == command.expectedNavigationVersion(), STALE);
+        if (cursor != null) {
+            var previous = state.layout().members().stream()
+                    .filter(item -> item.formItemId().equals(cursor.currentFormItemId()))
+                    .findFirst().orElseThrow(() -> new NavigationException(CORRUPT));
+            require(cursor.formId().equals(form) && SectionDeliveryEvidence.wasDelivered(navigation, state, attempt, previous), CORRUPT);
+            require(state.layout().sections().stream().limit(state.closedCount())
+                    .anyMatch(section -> section.sourceId().equals(previous.sectionId())), TRANSITION_DENIED);
+        }
+
+        var first = marker.firstItemId();
+        Cursor next = null;
+        if (state.policy().mode() == NavigationMode.SEQUENTIAL) {
+            require(version < Long.MAX_VALUE, STALE);
+            next = new Cursor(form, first, version + 1);
+            if (cursor == null) navigation.initialize(attempt, next);
+            else require(navigation.move(attempt, version, first), STALE);
+        } else require(cursor == null && wholeSection, CORRUPT);
+        trace.append(scope, new ExecutionTrace.Event(1, wholeSection ? marker.eventId() : UUID.randomUUID(),
+                ExecutionTrace.Type.QUESTION_DELIVERED, ExecutionTrace.Actor.PARTICIPANT,
+                new ExecutionTrace.Data(commandId, first, null, null, ExecutionTrace.ReasonCode.DELIVERED)));
+        return record(commandId, granted, scope, first, next,
+                next == null ? ExecutionTrace.ReasonCode.DELIVERED : ExecutionTrace.ReasonCode.NAVIGATED);
+    }
+
     CommandReceipt.Acknowledgement move(Command command, UUID commandId, boolean next,
                                         Instant receivedAt, Access granted) {
         var state = sections.navigationState(granted, receivedAt);
@@ -61,7 +102,7 @@ final class SectionNavigation {
         var scope = new ExecutionTrace.Scope(attemptId, granted.policySnapshotId(), formId);
         if (closedReadback) {
             // Record the permitted read without moving or disclosing the working position.
-            return record(commandId, granted, scope, target, null, true);
+            return record(commandId, granted, scope, target, null, ExecutionTrace.ReasonCode.LOCKED);
         }
 
         var activeItems = state.layout().members().stream()
@@ -70,8 +111,11 @@ final class SectionNavigation {
         require(!activeItems.isEmpty(), CORRUPT);
         if (cursor != null) {
             // Opening the next section does not deliver its first item. Delivery anchors the cursor.
-            require(activeItems.contains(cursor.currentFormItemId()), TRANSITION_DENIED);
-            require(navigation.wasDelivered(attemptId, formId, cursor.currentFormItemId()), CORRUPT);
+            var currentId = cursor.currentFormItemId();
+            require(activeItems.contains(currentId), TRANSITION_DENIED);
+            var current = state.layout().members().stream().filter(item -> item.formItemId().equals(currentId))
+                    .findFirst().orElseThrow(() -> new NavigationException(CORRUPT));
+            require(SectionDeliveryEvidence.wasDelivered(navigation, state, attemptId, current), CORRUPT);
         }
         var accepted = cursor == null ? Set.<UUID>of() : navigation.acceptedInSection(attemptId, formId,
                 state.layout().revisionId(), state.activeSectionId());
@@ -89,7 +133,7 @@ final class SectionNavigation {
                         ExecutionTrace.ReasonCode.DELIVERED);
             }
         }
-        return record(commandId, granted, scope, selected, cursor, false);
+        return record(commandId, granted, scope, selected, cursor, ExecutionTrace.ReasonCode.NAVIGATED);
     }
 
     private boolean authorizeTarget(NavigationState state, UUID attemptId, UUID target) {
@@ -105,18 +149,17 @@ final class SectionNavigation {
             require(member.sectionId().equals(state.activeSectionId()), NOT_FOUND);
             require(state.policy().acceptedRevisit() || !answers.exists(attemptId, target), NOT_FOUND);
         }
-        require(navigation.wasDelivered(attemptId, layout.formId(), target), NOT_FOUND);
+        require(SectionDeliveryEvidence.wasDelivered(navigation, state, attemptId, member), NOT_FOUND);
         return closed;
     }
 
     private CommandReceipt.Acknowledgement record(UUID commandId, Access granted,
-            ExecutionTrace.Scope scope, UUID target, Cursor cursor, boolean closedReadback) {
+            ExecutionTrace.Scope scope, UUID target, Cursor cursor, ExecutionTrace.ReasonCode reason) {
         navigation.record(new NavigationRepository.Result(commandId, granted.attemptId(), target, cursor));
         // Use the command ID as the immutable trace event ID so acknowledgements can retrieve
         // the original view kind by index, without consulting the section's later state.
         trace.append(scope, new ExecutionTrace.Event(1, commandId, ExecutionTrace.Type.ITEM_NAVIGATED,
-                ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(commandId, target, null, null,
-                closedReadback ? ExecutionTrace.ReasonCode.LOCKED : ExecutionTrace.ReasonCode.NAVIGATED)));
+                ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(commandId, target, null, null, reason)));
         return new CommandReceipt.Acknowledgement(1, granted.attemptId(), commandId, granted.stateVersion());
     }
 

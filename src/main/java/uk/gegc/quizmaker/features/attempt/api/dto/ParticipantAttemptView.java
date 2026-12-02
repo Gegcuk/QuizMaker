@@ -35,12 +35,23 @@ public record ParticipantAttemptView(
         @Schema(description = "Saved sequential position; absent for FREE. Does not imply an answer or a change to finality.") NavigationPosition navigation,
         @Schema(description = "Absent for UNTIMED; saved overall timing for TIMED. Additive web/iOS field; no client clock authority.") ParticipantAttemptTiming timingDetails,
         @Schema(description = "Present only for a supported branching attempt. Contains committed delivered form items only.") BranchProgress branchProgress,
-        @Schema(description = "Captured language selection for an authorized translated practice view. Absent for original-only attempts or when content is withheld.") PracticeLanguage language
+        @Schema(description = "Captured language selection for an authorized translated practice view. Absent for original-only attempts or when content is withheld.") PracticeLanguage language,
+        @Schema(description = "Present only for a sectioned delivery or closed-item readback.") ParticipantAttemptSection section
 ) {
     public enum Representation { POLICY_DRIVEN }
     public enum Timing { UNTIMED, TIMED }
     public ParticipantAttemptView {
         items = items == null ? null : List.copyOf(items); allowedActions = List.copyOf(allowedActions);
+    }
+    public ParticipantAttemptView(Representation representation, int schemaVersion, UUID attemptId, UUID quizId,
+            UUID quizRevisionId, UUID formId, long stateVersion, int policyVersion, AttemptLifecycle.Execution execution,
+            AttemptLifecycle.AnswerCollection answerCollection, Instant startedAt, Instant submittedAt, Timing timing,
+            ContentVisibility contentVisibility, List<Item> items, List<AttemptCommands.Type> allowedActions,
+            uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView result, NavigationPosition navigation,
+            ParticipantAttemptTiming timingDetails, BranchProgress branchProgress, PracticeLanguage language) {
+        this(representation, schemaVersion, attemptId, quizId, quizRevisionId, formId, stateVersion, policyVersion,
+                execution, answerCollection, startedAt, submittedAt, timing, contentVisibility, items, allowedActions,
+                result, navigation, timingDetails, branchProgress, language, null);
     }
     public ParticipantAttemptView(Representation representation, int schemaVersion, UUID attemptId, UUID quizId,
             UUID quizRevisionId, UUID formId, long stateVersion, int policyVersion, AttemptLifecycle.Execution execution,

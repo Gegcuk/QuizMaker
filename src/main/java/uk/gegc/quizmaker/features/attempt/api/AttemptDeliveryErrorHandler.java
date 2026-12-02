@@ -40,6 +40,10 @@ public class AttemptDeliveryErrorHandler {
         return response(HttpStatus.BAD_REQUEST, "Invalid attempt identifier", request);
     }
 
+    static ResponseEntity<ProblemDetail> invalidReadback(HttpServletRequest request) {
+        return response(HttpStatus.BAD_REQUEST, "Invalid readback item identifier", request);
+    }
+
     private static ResponseEntity<ProblemDetail> response(HttpStatus status, String detail, HttpServletRequest request) {
         var type = switch (status) {
             case UNAUTHORIZED -> ErrorTypes.UNAUTHORIZED;

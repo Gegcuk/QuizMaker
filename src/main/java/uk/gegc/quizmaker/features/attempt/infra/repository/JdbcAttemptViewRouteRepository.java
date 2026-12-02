@@ -15,12 +15,25 @@ public class JdbcAttemptViewRouteRepository implements AttemptViewRouteRepositor
     private final NamedParameterJdbcTemplate jdbc;
     public JdbcAttemptViewRouteRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
-    @Override public boolean isOwnedLegacyOnly(UUID attemptId, UUID trustedUserId) {
+    @Override public Route classify(UUID attemptId, UUID trustedUserId) {
         var parameters = Map.of("id", attemptId.toString(), "user", trustedUserId.toString());
         // This nonlocking probe cannot wait on a foreign attempt and disclose its existence via BUSY.
         // Legacy data keeps its existing snapshot semantics; target access uses #537 current reads.
-        if (jdbc.query("SELECT 1 FROM attempts WHERE id=UUID_TO_BIN(:id) AND user_id=UUID_TO_BIN(:user)",
-                parameters, (row, index) -> true).isEmpty()) return false;
+        var route = jdbc.queryForObject("""
+                SELECT CASE
+                  WHEN EXISTS (SELECT 1 FROM attempts WHERE id=UUID_TO_BIN(:id) AND user_id=UUID_TO_BIN(:user))
+                    THEN 'LEGACY'
+                  WHEN EXISTS (
+                    SELECT 1 FROM attempt_participant_subject s
+                    JOIN attempt_trace_stream t ON t.attempt_id=s.attempt_id
+                    JOIN attempt_form f ON f.id=t.form_id
+                    JOIN quiz_revisions r ON r.id=f.quiz_revision_id
+                    WHERE s.user_id=UUID_TO_BIN(:user) AND s.attempt_id=UUID_TO_BIN(:id) AND r.schema_version IN (2,3)
+                  ) THEN 'SECTIONED'
+                  ELSE 'POLICY_DRIVEN'
+                END
+                """, parameters, (row, index) -> Route.valueOf(row.getString(1)));
+        if (route != Route.LEGACY) return route;
         // Never interpret incomplete, unknown-version or ambiguous target evidence as a legacy fallback.
         // Current reads also detect target roots committed after a caller's old RR snapshot.
         for (String table : java.util.List.of("attempt_participant_subject", "attempt_lifecycle_state", "attempt_trace_stream")) {
@@ -28,6 +41,6 @@ public class JdbcAttemptViewRouteRepository implements AttemptViewRouteRepositor
                     parameters, (row, index) -> true).isEmpty())
                 throw new AttemptDeliveryException(AttemptDeliveryException.Reason.NOT_FOUND);
         }
-        return true;
+        return route;
     }
 }

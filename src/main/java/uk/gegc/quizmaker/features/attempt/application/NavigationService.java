@@ -19,7 +19,12 @@ public interface NavigationService {
             this(attemptId, formItemId, stateVersion, cursor, replayed, false);
         }
     }
-    record NextCommand(UUID attemptId, long expectedStateVersion, long expectedNavigationVersion, CommandReceipt.Key key) {
+    record NextCommand(UUID attemptId, long expectedStateVersion, long expectedNavigationVersion,
+                       CommandReceipt.Key key, Long expectedSectionVersion) {
+        public NextCommand(UUID attemptId, long expectedStateVersion, long expectedNavigationVersion,
+                           CommandReceipt.Key key) {
+            this(attemptId, expectedStateVersion, expectedNavigationVersion, key, null);
+        }
         @Override public String toString() { return "NextItemCommand[redacted]"; }
     }
     Result navigate(Command command);

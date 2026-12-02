@@ -7,7 +7,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessExcep
 import uk.gegc.quizmaker.features.attempt.domain.model.form.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
 import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
@@ -26,6 +28,19 @@ final class AttemptReadFailures {
                 default -> CORRUPT;
             });
         if (failure instanceof AttemptDeliveryException delivery) return new AttemptDeliveryException(delivery.reason());
+        if (failure instanceof SectionCommandException section) return new AttemptDeliveryException(switch (section.reason()) {
+            case NOT_FOUND -> NOT_FOUND;
+            case UNAUTHENTICATED -> UNAUTHENTICATED;
+            case UNSUPPORTED -> UNSUPPORTED;
+            case IN_PROGRESS -> BUSY;
+            case UNAVAILABLE, RETRYABLE, UNKNOWN_OUTCOME -> UNAVAILABLE;
+            case INACTIVE, EXPIRED -> INACTIVE;
+            default -> CORRUPT;
+        });
+        if (failure instanceof CaseContentException content) return new AttemptDeliveryException(switch (content.reason()) {
+            case PERSISTENCE_UNAVAILABLE, UNKNOWN_OUTCOME -> UNAVAILABLE;
+            default -> CORRUPT;
+        });
         if (failure instanceof ResultReleaseException result && result.reason() == ResultReleaseException.Reason.RETRYABLE)
             return new AttemptDeliveryException(UNAVAILABLE);
         if (failure instanceof AttemptAccessException denied) return new AttemptDeliveryException(switch (denied.reason()) {

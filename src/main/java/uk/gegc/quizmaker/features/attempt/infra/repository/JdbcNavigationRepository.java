@@ -61,6 +61,19 @@ public class JdbcNavigationRepository implements NavigationRepository {
             throw SafeDataAccess.sanitize(failure);
         }
     }
+    @Override public boolean hasDeliveryEvent(UUID attemptId, UUID formId, UUID itemId, UUID eventId) {
+        try {
+            return !jdbc.query("""
+                    SELECT 1 FROM attempt_trace_event
+                    WHERE event_id=UUID_TO_BIN(:event) AND attempt_id=UUID_TO_BIN(:attempt) AND form_id=UUID_TO_BIN(:form)
+                      AND item_id=UUID_TO_BIN(:item) AND schema_version=1 AND actor_type='PARTICIPANT'
+                      AND event_type='QUESTION_DELIVERED' AND reason_code='DELIVERED'
+                    """, Map.of("attempt", attemptId.toString(), "form", formId.toString(), "item", itemId.toString(),
+                    "event", eventId.toString()), (row, index) -> true).isEmpty();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
     @Override public Set<UUID> acceptedInSection(UUID attemptId, UUID formId, UUID revisionId, UUID sectionId) {
         try {
             return Set.copyOf(jdbc.query("""
@@ -122,6 +135,7 @@ public class JdbcNavigationRepository implements NavigationRepository {
         return switch (row.getString("section_view_reason")) {
             case "NAVIGATED" -> SectionView.ACTIVE;
             case "LOCKED" -> SectionView.CLOSED_READBACK;
+            case "DELIVERED" -> SectionView.WHOLE_SECTION;
             default -> throw new NavigationException(NavigationException.Reason.CORRUPT);
         };
     }

@@ -1,5 +1,35 @@
 # QuizMaker Testing Guide
 
+## Section-scoped participant delivery (#615)
+
+Use JDK 17 with disposable MySQL and the offline test environment.
+
+```sh
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,ParticipantAttemptViewOpenApiContractTest,NavigationOpenApiTest
+```
+
+The structured fixture publishes actual case text, captures a policy and form, and
+uses the real section, navigation, and participant-read boundaries. The view returns
+only the eligible section and only committed current-item content in one-at-a-time mode.
+Verify the pending view before explicit delivery, stable item and case text after
+recreating the reader and publishing a later revision, and absent future content.
+For whole-section delivery, verify that one section marker covers both questions
+and supports readback of an accepted second question without per-item markers.
+
+Verify both allowed and denied closed-item readback, including unchanged cursor,
+responses, and receipts. A readback has no answers or working position. The fixture
+uses valid accepted-response evidence for the navigation/read contract. The structured
+answer API has a separate conformance gate. Verify first delivery at the saved deadline,
+successful on-time delivery, rollback after actual writes, competing commands, and
+exact replay. Measure SELECTs and returned rows/column bytes for small and larger forms.
+The case-text query is batched for authorized case bindings. Fixed form and revision
+metadata still scale with form size.
+
+Run the standard four-worker clean verification after the scoped checks. A structured
+attempt can be constructed in the MySQL fixture. The public start and complete sectioned
+HTTP workflow remain gated by #711, so the local collection cannot run a standalone
+sectioned start/resume scenario.
+
 ## Authoritative section timers (#660)
 
 Use JDK 17 with the existing disposable MySQL and offline provider configuration.

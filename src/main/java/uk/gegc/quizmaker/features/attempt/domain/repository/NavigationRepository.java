@@ -9,11 +9,12 @@ public interface NavigationRepository {
     Optional<Cursor> read(UUID attemptId);
     boolean move(UUID attemptId, long expectedVersion, UUID target);
     boolean wasDelivered(UUID attemptId, UUID formId, UUID itemId);
+    boolean hasDeliveryEvent(UUID attemptId, UUID formId, UUID itemId, UUID eventId);
     Set<UUID> acceptedInSection(UUID attemptId, UUID formId, UUID revisionId, UUID sectionId);
     void record(Result result);
     Optional<Result> result(UUID commandId, UUID authorizedFormId);
 
-    enum SectionView { UNRECORDED, ACTIVE, CLOSED_READBACK }
+    enum SectionView { UNRECORDED, ACTIVE, CLOSED_READBACK, WHOLE_SECTION }
 
     record Result(UUID commandId, UUID attemptId, UUID targetFormItemId, Cursor cursor, SectionView sectionView) {
         public Result(UUID commandId, UUID attemptId, UUID targetFormItemId, Cursor cursor) {

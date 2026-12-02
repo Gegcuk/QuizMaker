@@ -1113,7 +1113,7 @@ class ParticipantAttemptViewMySqlIntegrationTest {
                                                  io.micrometer.core.instrument.MeterRegistry meter) {
         return new ParticipantAttemptViewServiceImpl(context.getBean(AuthenticatedSubjectResolver.class),
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.class),
-                context.getBean(AttemptReadFactsService.class), disclosure, media, manager, meter, context.getBean(Clock.class), false, false, context.getBean(PracticeLanguageProjection.class));
+                context.getBean(AttemptReadFactsService.class), disclosure, media, manager, meter, context.getBean(Clock.class), false, false, context.getBean(PracticeLanguageProjection.class), null);
     }
     private void submitStateFixture(UUID id) {
         // Real storage transition only; #529/#556 must separately prove terminal commands and release.
@@ -1201,7 +1201,7 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         var later = new ParticipantAttemptViewServiceImpl(context.getBean(AuthenticatedSubjectResolver.class),
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.class),
                 context.getBean(AttemptReadFactsService.class),context.getBean(ParticipantViewDisclosureReader.class),context.getBean(ParticipantViewMediaReader.class),
-                manager,metrics,Clock.fixed(view.timingDetails().effectiveDeadline(),ZoneOffset.UTC), false, false, context.getBean(PracticeLanguageProjection.class));
+                manager,metrics,Clock.fixed(view.timingDetails().effectiveDeadline(),ZoneOffset.UTC), false, false, context.getBean(PracticeLanguageProjection.class), null);
         var expired=(ParticipantAttemptView)later.read(result.attemptId());
         assertThat(expired.timingDetails().expired()).isTrue();
         assertThat(expired.allowedActions()).containsExactly(uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.Type.VIEW_ATTEMPT);

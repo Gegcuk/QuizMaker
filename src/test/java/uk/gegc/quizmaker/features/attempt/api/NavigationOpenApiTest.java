@@ -237,6 +237,17 @@ class NavigationOpenApiTest {
                 .content("{\"expectedStateVersion\":1,\"expectedNavigationVersion\":1}")).andExpect(status().isBadRequest());
         verifyNoInteractions(navigation);
     }
+
+    @Test @WithMockUser void firstSectionDeliveryCanUseZeroAndForwardsTheSectionVersion() throws Exception {
+        when(navigation.next(any())).thenReturn(new uk.gegc.quizmaker.features.attempt.application.NavigationService.Result(
+                ATTEMPT, ITEM, 1, new uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor(UUID.randomUUID(), ITEM, 1), false));
+        mvc.perform(post(PATH + "/next", ATTEMPT).header("Idempotency-Key", "section-key").contentType("application/json")
+                        .content("""
+                                {"expectedStateVersion":1,"expectedNavigationVersion":0,"expectedSectionVersion":0}
+                                """))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.navigation.version").value(1));
+        verify(navigation).next(argThat(c -> c.expectedNavigationVersion() == 0 && Long.valueOf(0).equals(c.expectedSectionVersion())));
+    }
     @Test void anonymousNextIsRejectedBeforeApplication() throws Exception {
         mvc.perform(post(PATH + "/next", ATTEMPT).header("Idempotency-Key", "key").contentType("application/json")
                         .content("{\"expectedStateVersion\":1,\"expectedNavigationVersion\":1}"))

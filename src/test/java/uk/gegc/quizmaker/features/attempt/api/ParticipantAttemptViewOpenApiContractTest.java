@@ -274,10 +274,13 @@ class ParticipantAttemptViewOpenApiContractTest {
             for (String code : List.of("400", "401", "403", "404", "409", "422", "500", "503"))
                 assertThat(op.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
             for (String name : List.of("ParticipantAttemptView", "ParticipantAttemptItem", "ParticipantAttemptImage", "AttemptFormContent",
-                    "AttemptFormChoices", "AttemptFormTrueFalse", "AttemptFormFillGap", "AttemptFormOrdering", "AttemptFormOpen")) assertThat(schemas.has(name)).as(name).isTrue();
+                    "AttemptFormChoices", "AttemptFormTrueFalse", "AttemptFormFillGap", "AttemptFormOrdering", "AttemptFormOpen",
+                    "ParticipantAttemptSection", "ParticipantCasePassage", "ParticipantSectionClock"))
+                assertThat(schemas.has(name)).as(name).isTrue();
+            assertThat(op.path("parameters").findValuesAsText("name")).contains("readbackItemId");
             var examples = op.at("/responses/200/content/application~1json/examples");
             assertThat(examples.fieldNames()).toIterable().containsExactlyInAnyOrder(
-                    "policyDriven", "timedFoundation", "branching", "translatedPractice", "releasedPractice");
+                    "policyDriven", "timedFoundation", "branching", "translatedPractice", "releasedPractice", "sectionedCase");
             for (var example : examples) assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), example.path("value"), 0)).as("Example %s", example).isTrue();
             var value = json.valueToTree(fixture());
             assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), value, 0)).isTrue();
