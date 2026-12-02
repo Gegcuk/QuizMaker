@@ -3978,6 +3978,44 @@ transition before returning a denial. Content delivery belongs to #615. Terminal
 completion and public section start require the real composition in #711. Enabled
 pauses require #602.
 
+### Section-aware navigation (#616)
+
+The gated v2 navigation commands resolve a graded flat or sectioned attempt through the
+existing current participant and quiz authority. For a sectioned attempt they use the
+captured form and navigation policy, the committed section journal and the saved time
+window. The per-attempt lifecycle lock serializes a move against section close and
+continuation. Navigation never changes the section journal or response state.
+
+An explicit item target must already have delivery evidence. An active-section target
+follows the captured FREE or SEQUENTIAL rules. A closed-section target requires both
+an accepted response and explicitly enabled accepted-item revisit. A pending proposal
+or unanswered question in a closed section cannot be revisited. Future, undelivered,
+unauthorized and unknown explicit targets share the same 404 response. A successful
+closed-section acknowledgement contains only the target metadata and `VIEW_ATTEMPT`.
+The active cursor stays in place. Navigation does not return questions, answers or
+protected feedback. Active FREE navigation keeps `NAVIGATE_TO_ITEM` even though it has
+no cursor. The structured navigation trace uses the command ID as its event ID and
+records whether the original view was active or read-only. Replay retrieves that
+evidence by its unique key and retains the original action list after section closure.
+An existing marker must match the command, attempt, authorized form, and target.
+An existing trace identity without its event also fails as corrupt. Older receipts
+without either the marker or its identity retain their original response shape.
+
+The existing ONE_AT_A_TIME next command advances within the eligible active section
+from its already delivered current item. It never initializes a subsequent section's
+delivery. A cursor move, its trace and its receipt commit together. An exact retry
+rechecks current READ authority and returns the original acknowledgement. Stale
+versions and conflicting reuse keep the existing 409 contract. The persistence path
+uses the current cursor, receipt and trace tables without a migration or backfill.
+An effective deadline that ends the attempt prevents fresh navigation even before
+the worker records expiry. Starting at the saved timer's deadline, navigation
+can account for consecutive automatically timed sections using each selected
+section's saved incoming break and duration. An untimed section stops that calculation
+until participant continuation. An intermediate expiry can still permit readback
+of an earlier closed section. The worker still owns expiry writes and terminal transitions.
+The first section-item delivery and participant content are owned by #615, with
+integrated start and public activation owned by #711.
+
 ---
 
 ## Delivery

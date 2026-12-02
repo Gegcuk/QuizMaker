@@ -18,11 +18,14 @@ public interface AttemptAccessService {
 
     Access requireBranchAccess(UUID attemptId, Operation operation);
     Access requireSectionAccess(UUID attemptId, Operation operation);
+    NavigationAccess requireNavigationAccess(UUID attemptId);
 
     /** Internal command authority for an explicitly bound ungraded activity. */
     Access requireUngradedAnswerAccess(UUID attemptId);
 
     Access requireUngradedViewAccess(UUID attemptId);
+
+    record NavigationAccess(Access attempt, boolean sectioned) {}
 
     /** Internal references for this invocation and operation only. Never accept this value from a client. */
     record Access(UUID attemptId, Operation operation, UUID quizId, UUID quizRevisionId,

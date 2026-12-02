@@ -21,6 +21,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleExcept
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
@@ -270,9 +271,52 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         });
     }
 
+    @Override public NavigationState navigationState(Access captured, Instant receivedAt) {
+        require(captured != null && captured.operation() == Operation.VIEW && receivedAt != null
+                && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
+        return inTransaction(write, () -> {
+            var evidence = evidence(captured);
+            var previous = progress.latest(captured.attemptId());
+            var state = current(evidence, previous);
+            var timer = currentTimer(evidence, previous, state);
+            var base = evidence.policy().resolution().global().base();
+            boolean attemptOpen = state.phase() != Phase.TERMINAL_REQUIRED
+                    && permitted(evidence, null, false, receivedAt)
+                    && !terminalSectionDue(evidence, state, timer, receivedAt);
+            var active = state.activeSection(evidence.sections());
+            boolean activeOpen = attemptOpen && active != null
+                    && previous.map(step -> !receivedAt.isBefore(step.effectiveAt())).orElse(true)
+                    && permitted(evidence, timer, false, receivedAt);
+            return new NavigationState(evidence.layout(), base.navigation(), base.delivery().mode(),
+                    state.closedCount(), active, attemptOpen, activeOpen);
+        });
+    }
+
+    private static boolean terminalSectionDue(Evidence evidence, SectionProgress state, SectionTiming timer,
+                                              Instant receivedAt) {
+        if (timer == null || receivedAt.isBefore(timer.deadline())) return false;
+        var selected = evidence.sections();
+        var policy = evidence.policy();
+        if (policy.expiryOutcome(selected.size() - state.closedCount(), false) == TimeoutScope.END_ATTEMPT) return true;
+
+        // Start from the actual saved deadline, including any early continuation. Each later
+        // clock is anchored to the previous effective expiry, as in the worker's handoff.
+        // The selected order has already been validated against the order of the captured policy.
+        var deadline = timer.deadline();
+        int next = state.closedCount() + 1;
+        for (var section : policy.resolution().sections()) {
+            if (!selected.get(next).equals(section.sectionId())) continue;
+            if (section.duration() == null) return false;
+            deadline = SectionTiming.automaticDeadline(deadline, section.duration(), section.maximumBreakBeforeSection());
+            if (receivedAt.isBefore(deadline)) return false;
+            if (++next == selected.size()) return true;
+        }
+        throw new SectionCommandException(CORRUPT);
+    }
+
     private Result applyDue(Evidence evidence, SectionProgress state, SectionTiming timer, Due event, Instant observedAt) {
         boolean terminalOnly = event.deadline().equals(overallDeadline(evidence)) || evidence.policy().resolution().global().timeoutScope()
-                == uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope.END_ATTEMPT;
+                == TimeoutScope.END_ATTEMPT;
         if (!terminalOnly) completeResponses(evidence, event.sectionId(), false, true, event.deadline());
         var saved = step(evidence, event.eventId(), event.sectionId(),
                 terminalOnly ? Transition.TERMINAL_DUE : Transition.EXPIRED,

@@ -146,9 +146,20 @@ class NavigationOpenApiTest {
             for (String code : List.of("400", "401", "404", "409", "422", "500", "503"))
                 assertThat(op.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
             for (String node : List.of("/requestBody/content/application~1json", "/responses/200/content/application~1json")) {
-                var media = op.at(node); var example = media.path("example");
-                if (example.isMissingNode()) example = media.path("examples").elements().next().path("value");
-                assertThat(matchesFormSchema(spec, media.path("schema"), example, 0)).isTrue();
+                var media = op.at(node);
+                if (media.has("example")) {
+                    assertThat(matchesFormSchema(spec, media.path("schema"), media.path("example"), 0)).isTrue();
+                } else {
+                    var examples = media.path("examples");
+                    assertThat(examples.size()).isPositive();
+                    for (var example : examples)
+                        assertThat(matchesFormSchema(spec, media.path("schema"), example.path("value"), 0)).isTrue();
+                }
+            }
+            if (!next) {
+                var readback = op.at("/responses/200/content/application~1json/examples/closedSectionReadback/value");
+                assertThat(readback.path("allowedActions")).isEqualTo(json.valueToTree(List.of("VIEW_ATTEMPT")));
+                assertThat(readback.has("navigation")).isFalse();
             }
             assertThat(op.path("parameters").findValuesAsText("name")).contains("attemptId", "Idempotency-Key");
             assertThat(op.path("description").asText()).contains("ATTEMPT_READ", "Online");

@@ -2062,6 +2062,40 @@ measurements include multiple attempts, different form sizes and participant DTO
 Policy golden fixtures retain the historical FREE bytes/hash. Run `./mvnw verify` after scoped
 checks for existing API, training, migration and shared-reader compatibility.
 
+### Section-aware navigation (#616)
+
+```bash
+./mvnw test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,NavigationMySqlIntegrationTest,NavigationOpenApiTest,NavigationActivationTest
+```
+
+The section suite uses committed form, real submit/continue commands and real navigation
+receipts. Its starter records the initial delivery evidence as a fixture for #615.
+Valid active navigation and permitted closed readback are positive controls for the
+hidden, undelivered, pending and forbidden cases. Check that navigation neither reopens
+the section nor alters accepted answers. The same effective deadline is exercised before
+and after the worker for section-only, final-section, and whole-attempt expiry.
+Late-worker fixtures also cover consecutive deadlines, inherited and overridden
+breaks, effective closure times, and an untimed section that stops automatic progression.
+Active FREE acknowledgements preserve their actions on exact replay following closure.
+A conflicting trace target or a missing event with a retained trace identity produces
+`NAVIGATION_CORRUPT`. A pre-marker receipt still replays with its original actions.
+An SQL failure after a cursor move and delivery
+trace must leave no cursor, trace or receipt change. The race holds the winner at a real
+write and observes the second command enter the lifecycle lock before releasing it.
+One command advances and the stale competitor is rejected. Replay uses a recreated
+service and the committed acknowledgement. Flat compatibility uses the existing real
+start and navigation fixtures. Transaction TRACE diagnostics are checked for faults
+at cursor update, result insert, and post-commit result lookup. A failed lookup retains
+the commit and the same key recovers its original acknowledgement.
+
+The section path reads immutable structure metadata in batches and checks delivery and
+answer evidence directly. It does not load questions, answer payloads, JPA collections
+or the entire trace. The two- and six-section fixtures both run 28 SELECTs. The larger
+form returns 12 additional rows for its four section identities and eight item memberships.
+Public structured start and content delivery remain outside this navigation slice.
+An independently runnable localhost Postman flow requires a supported HTTP start for
+an authorized sectioned attempt.
+
 ## Unit Tests
 
 ### Immutable revision sections (#551)

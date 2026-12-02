@@ -116,6 +116,9 @@ import static org.assertj.core.api.Assertions.*;
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class,
         NavigationMySqlIntegrationTest.Config.class})
 class NavigationMySqlIntegrationTest {
+    @Autowired
+    SectionProgressService sectionProgress;
+
     @ParameterizedTest @ValueSource(ints = {-1, 1, 4, 8, 2})
     void rejectsIncompatibleCallerBeforeIdentityOrReservation(int isolation) {
         var f = sequential(true, true);
@@ -175,6 +178,9 @@ class NavigationMySqlIntegrationTest {
     static class Config {
         @Bean Clock clock() { return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC); }
         @Bean SimpleMeterRegistry metrics() { return new SimpleMeterRegistry(); }
+        @Bean SectionProgressService sectionProgress() {
+            return org.mockito.Mockito.mock(SectionProgressService.class);
+        }
         @Bean MediaStorageProperties mediaProperties() { return new MediaStorageProperties(); }
         @Bean SavedImageStorage storage() {
             return new SavedImageStorage() {
@@ -286,7 +292,8 @@ class NavigationMySqlIntegrationTest {
     private NavigationService restarted() {
         var jdbc = new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(source);
         return new NavigationServiceImpl(context.getBean(AuthenticatedSubjectResolver.class), access,
-                context.getBean(AttemptReadFactsService.class), lifecycle, context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.class),
+                context.getBean(AttemptReadFactsService.class), sectionProgress, lifecycle,
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.class),
                 new JdbcNavigationRepository(jdbc), new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(jdbc), manager,
                 context.getBean(Clock.class), metrics), context.getBean(ExecutionTraceService.class), manager, metrics, context.getBean(Clock.class));
     }
