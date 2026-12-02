@@ -1,5 +1,38 @@
 # QuizMaker Testing Guide
 
+## Authoritative section timers (#660)
+
+Use JDK 17 with the existing disposable MySQL and offline provider configuration.
+
+```sh
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,SectionProgressOpenApiTest,AttemptExpirySchedulerTest,AttemptExpiryContractTest,AttemptTimingTest
+```
+
+The structured fixture writes real policy, form, participant, lifecycle and clock
+evidence. It exercises the shared worker, section closure and the timing gate before
+a future delivery request. The tests cover an on-time control, a late first request,
+scheduled and explicit break starts, overall deadline precedence, last-section handoff,
+restart, duplicate processing, a held participant write and rollback after a real
+transition write. OpenAPI tests cover the named optional timing object, its examples,
+authorization and discovery. Finish with the existing four-worker clean verification.
+The item-write regression confirms a real MySQL row wait while server time crosses the
+deadline, with controls for an open section and a closure committed by the holder.
+The opening regression holds the attempt lock until the next section opens. It checks
+that receipt one microsecond before the saved opening is stale and receipt exactly at
+opening passes the gate, with both timed and untimed sections.
+The restart regression shifts the clock while keeping either a submitted or expired
+predecessor in the journal and checks that reads, delivery and a fresh submission
+reject the mismatch without a transition or receipt. Read checks compare two and five
+sections before and after continuation. An opened timed section adds one primary-key
+lookup for its predecessor. The shared structured form read still scales in rows with
+membership size.
+
+The terminal handoff is verified as a saved section transition and stable request ID.
+The complete terminal command, content delivery and public section start require
+the separate #711 conformance proof. The current local API has no section start
+for a standalone Postman run. The generated MySQL fixture exercises the internal
+composition without providing a public start flow.
+
 ## Section submission and continuation (#659)
 
 Run the contract and persistence checks on JDK 17 with disposable MySQL.

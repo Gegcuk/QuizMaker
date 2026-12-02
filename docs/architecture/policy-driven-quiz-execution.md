@@ -3934,6 +3934,50 @@ expiry and the whole-attempt rule produce one durable terminal handoff identity.
 Section clocks, terminal composition, content delivery, backtracking and public
 activation retain the separate #660, #615, #616 and #711 delivery gates.
 
+### Authoritative section timers (#660)
+
+A structured starter calls `SectionProgressService.initializeTiming` after it binds the
+attempt, form and snapshot, in the same writable READ_COMMITTED transaction. The first
+timed section starts at the saved attempt start. V149 keeps one timer per timed section,
+at most one open timer per attempt and a stable expiry event ID. Flat forms and sections
+without a duration require no new records or backfill.
+
+Closing a section writes the next timer in the same transaction as the transition. If a
+break is prohibited, the next clock starts at the effective closure time, including when
+a worker processes that closure late. A permitted break schedules the clock at its saved
+end. An authorized continuation during the break can move the start earlier once. Time
+passing the scheduled start is enough for the clock to run. This does not open or deliver a
+question. Polling or recreating the runtime does not change the saved start or deadline.
+
+The item-write gate uses server receipt time captured by its caller before any attempt
+lock wait. Under the lock it checks current section membership and state, then rejects
+writes received before the saved opening of that section. A timer may already be
+running while the section is waiting for continuation. An opened section validates the
+clock against the immediately preceding closure using the attempt and section version.
+Missing or inconsistent closure evidence fails closed.
+
+The existing expiry worker scans bounded indexed pages of overall and section deadlines.
+With the attempt lifecycle lock held, it rechecks saved timing and applies the earliest
+due event. The overall deadline wins a tie. A section-only event uses the real section
+closure and response-finalization paths. A whole-attempt event or last unclosed section
+expiry leaves one terminal request in the section journal for the completion consumer.
+This journal records the effective time and event identity without question or answer data.
+The existing polling configuration, independent worker transaction and flat expiry path
+remain in effect. Candidate count per page, oldest due age at the start of a sweep and
+committed section expiry lag use bounded metric labels. Retired section timers remain
+with detailed attempt evidence and follow its retention boundary.
+
+The existing gated progress read can return the named optional `sectionTiming` object.
+It contains the clock status, server time, scheduled or actual start, effective deadline,
+and the break deadline while on a break. It reveals neither the next section ID nor
+question content and does not process expiry. The internal delivery timing check shares
+the worker's expiry path and must run before content is projected. Its decision covers
+timing only. The delivery caller still enforces the saved section and item visibility.
+When the gate applies a due event, the caller must finish the transaction to retain the
+transition before returning a denial. Content delivery belongs to #615. Terminal
+completion and public section start require the real composition in #711. Enabled
+pauses require #602.
+
 ---
 
 ## Delivery

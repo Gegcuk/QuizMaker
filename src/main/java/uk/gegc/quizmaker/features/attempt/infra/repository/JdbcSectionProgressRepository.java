@@ -36,12 +36,16 @@ public class JdbcSectionProgressRepository implements SectionProgressRepository 
         return find(attemptId, " ORDER BY section_version DESC LIMIT 1", Map.of("attempt", attemptId.toString()));
     }
 
+    @Override public Optional<Step> byVersion(UUID attemptId, long version) {
+        return find(attemptId, " AND section_version=:version", Map.of("attempt", attemptId.toString(), "version", version));
+    }
+
     @Override public Optional<Step> byCommand(UUID attemptId, UUID commandId) {
         return find(attemptId, " AND command_id=UUID_TO_BIN(:command)",
                 Map.of("attempt", attemptId.toString(), "command", commandId.toString()));
     }
 
-    private Optional<Step> find(UUID attemptId, String predicate, Map<String, String> parameters) {
+    private Optional<Step> find(UUID attemptId, String predicate, Map<String, ?> parameters) {
         try {
             return jdbc.query(SELECT + predicate, parameters, (row, index) -> new Step(
                     UUID.fromString(row.getString("command_id")), attemptId, UUID.fromString(row.getString("form_id")),

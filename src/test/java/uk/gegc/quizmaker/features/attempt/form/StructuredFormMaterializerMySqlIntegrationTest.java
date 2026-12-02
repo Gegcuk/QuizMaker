@@ -23,11 +23,13 @@ import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import uk.gegc.quizmaker.features.attempt.api.SectionProgressController;
 import uk.gegc.quizmaker.features.attempt.api.SectionProgressErrorHandler;
+import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
+import uk.gegc.quizmaker.features.attempt.application.AttemptTerminalSubmission;
 import uk.gegc.quizmaker.features.attempt.application.SectionExecutionPolicyService;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
-import uk.gegc.quizmaker.features.attempt.application.SectionClockAuthority;
 import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer.Command;
+import uk.gegc.quizmaker.features.attempt.application.SubmissionResponseFinalizer;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
@@ -38,19 +40,24 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.AllowedChoices;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.Choice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.OverrideSource;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.SelectionChoice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.EditableResponsesChoice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.DraftsChoice;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.TimingChoice;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.SourceOverrides;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Transition;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshot;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
@@ -86,6 +93,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
@@ -97,6 +105,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.mock;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException.Reason.INPUT_MISMATCH;
@@ -175,7 +184,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     @Test
     void closesOnceResumesAndContinuesWithoutDeliveringContent() {
         var fixture = sectionAttempt(3, false, null, null);
-        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC), Optional.empty());
+        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC));
         authenticateOwner();
         var first = fixture.section(0);
         var second = fixture.section(1);
@@ -191,13 +200,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(closed.phase()).isEqualTo(Phase.WAITING);
         assertThat(closed.clockHandoff().activation()).isEqualTo(SectionExecutionPolicy.ClockActivation.PARTICIPANT_DRIVEN_UNTIMED);
 
-        var restarted = progression(Clock.fixed(NOW.plusSeconds(600), ZoneOffset.UTC), Optional.empty());
+        var restarted = progression(Clock.fixed(NOW.plusSeconds(600), ZoneOffset.UTC));
         assertThat(restarted.read(fixture.attempt())).satisfies(view -> {
             assertThat(view.activeSectionId()).isNull();
             assertThat(view.allowedActions()).containsExactly(SectionProgressService.Action.CONTINUE_SECTION);
         });
         assertSectionFailure(SectionCommandException.Reason.NOT_FOUND, () -> rc().executeWithoutResult(
-                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0))));
+                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0), NOW.plusSeconds(600))));
         var advance = new SectionProgressService.Continuation(fixture.attempt(), 1, Key.from("continue-" + fixture.attempt()));
         assertThat(restarted.continueSection(advance).sectionId()).isEqualTo(second);
         assertThat(restarted.submit(cmd)).satisfies(replay -> {
@@ -208,8 +217,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         });
         assertSectionFailure(SectionCommandException.Reason.CONFLICT, () -> restarted.submit(fixture.submit(0, 0, false, "close")));
         assertSectionFailure(SectionCommandException.Reason.NOT_FOUND, () -> rc().executeWithoutResult(
-                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0))));
-        rc().executeWithoutResult(ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(1)));
+                ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(0), NOW.plusSeconds(600))));
+        rc().executeWithoutResult(ignored -> restarted.requireWritableItem(fixture.attempt(), fixture.item(1), NOW.plusSeconds(600)));
         assertThat(sectionRows(fixture)).isEqualTo(2);
         assertThat(sql.queryForObject("""
                 SELECT COUNT(*) FROM attempt_trace_event
@@ -243,7 +252,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     @Test
     void requiredAnswersAndRollbackLeaveNeitherStepNorReceipt() {
         var required = sectionAttempt(2, true, null, null);
-        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC), Optional.empty());
+        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC));
         authenticateOwner();
         assertSectionFailure(SectionCommandException.Reason.INCOMPLETE, () -> service.submit(required.submit(0, 0, true, "required")));
         assertThat(sectionRows(required)).isZero();
@@ -267,7 +276,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     @Test
     void twoParticipantCommandsRaceOnTheAttemptAndOnlyOneCanClose() throws Exception {
         var fixture = sectionAttempt(2, false, null, null);
-        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC), Optional.empty());
+        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC));
         var winnerReachedInsert = new CountDownLatch(1);
         var releaseWinner = new CountDownLatch(1);
         var competitorReachedLock = new CountDownLatch(1);
@@ -312,8 +321,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     void suppliedExpiryRetainsTheDeadlineAndHasOneTerminalHandoff() throws Exception {
         var fixture = sectionAttempt(2, true, Duration.ofMinutes(10), null);
         var late = NOW.plusSeconds(1_800);
-        var service = progression(Clock.fixed(late, ZoneOffset.UTC), Optional.of((attempt, section, continuing, at) -> continuing));
-        var first = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, UUID.randomUUID(), NOW.plusSeconds(600));
+        var service = progression(Clock.fixed(late, ZoneOffset.UTC));
+        var first = due(fixture, 0, 0);
         var result = service.applyExpiry(first);
         assertThat(result.phase()).isEqualTo(Phase.WAITING);
         assertThat(result.clockHandoff()).satisfies(next -> {
@@ -323,7 +332,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         });
         authenticateOwner();
         assertThat(service.read(fixture.attempt()).activeSectionId()).isNull();
-        var last = new SectionProgressService.Due(fixture.attempt(), fixture.section(1), 1, UUID.randomUUID(), NOW.plusSeconds(1_200));
+        var last = due(fixture, 1, 1);
         var gate = new CountDownLatch(2);
         var pool = Executors.newFixedThreadPool(2);
         try {
@@ -347,7 +356,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 Integer.class, fixture.attempt().toString())).isZero();
 
         var entire = sectionAttempt(2, false, Duration.ofMinutes(10), null, false, END_ATTEMPT);
-        var whole = new SectionProgressService.Due(entire.attempt(), entire.section(0), 0, UUID.randomUUID(), first.deadline());
+        var whole = due(entire, 0, 0);
         var terminal = service.applyExpiry(whole);
         assertThat(terminal.phase()).isEqualTo(Phase.TERMINAL_REQUIRED);
         assertThat(terminal.terminalRequestId()).isEqualTo(whole.eventId());
@@ -359,12 +368,12 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     void onlyAnUncommittedExpiryDependsOnTheReceivingNodesClock() {
         var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
         var deadline = NOW.plusSeconds(600);
-        var event = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, UUID.randomUUID(), deadline);
-        var slower = progression(Clock.fixed(deadline.minusMillis(50), ZoneOffset.UTC), Optional.empty());
+        var event = due(fixture, 0, 0);
+        var slower = progression(Clock.fixed(deadline.minusMillis(50), ZoneOffset.UTC));
         assertSectionFailure(SectionCommandException.Reason.INACTIVE, () -> slower.applyExpiry(event));
         assertThat(sectionRows(fixture)).isZero();
 
-        var onTime = progression(Clock.fixed(deadline, ZoneOffset.UTC), Optional.empty());
+        var onTime = progression(Clock.fixed(deadline, ZoneOffset.UTC));
         var first = onTime.applyExpiry(event);
         var replay = slower.applyExpiry(event);
         assertThat(first.replayed()).isFalse();
@@ -378,9 +387,399 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     @Test
+    void boundedBreakAndExplicitEarlyStartUsePersistedDeadlinesAfterRestart() {
+        var automatic = sectionAttempt(2, false, Duration.ofMinutes(15), Duration.ofMinutes(5));
+        var early = sectionAttempt(2, false, Duration.ofMinutes(15), Duration.ofMinutes(5));
+        authenticateOwner();
+        progression(at(NOW)).submit(automatic.submit(0, 0, true, "automatic"));
+        progression(at(NOW)).submit(early.submit(0, 0, true, "early"));
+        var beforeBreakEnd = progression(at(NOW.plusSeconds(120)));
+        var waiting = beforeBreakEnd.read(automatic.attempt());
+        assertThat(waiting.activeSectionId()).isNull();
+        assertThat(waiting.sectionTiming()).isEqualTo(new SectionProgressService.TimingView(
+                SectionProgressService.ClockStatus.BREAK, NOW.plusSeconds(120), NOW.plusSeconds(300),
+                NOW.plusSeconds(1200), NOW.plusSeconds(300)));
+        assertThat(beforeBreakEnd.checkDeliveryTiming(automatic.attempt()).permitted()).isFalse();
+        var command = new SectionProgressService.Continuation(early.attempt(), 1, Key.from("early-start"));
+        var initialEvent = due(early, 1, 1).eventId();
+        assertThat(beforeBreakEnd.continueSection(command).phase()).isEqualTo(Phase.ACTIVE);
+
+        var restarted = progression(at(NOW.plusSeconds(600)));
+        var automaticallyRunning = restarted.read(automatic.attempt());
+        assertThat(automaticallyRunning.phase()).isEqualTo(Phase.WAITING);
+        assertThat(automaticallyRunning.activeSectionId()).isNull();
+        assertThat(automaticallyRunning.sectionTiming()).isEqualTo(new SectionProgressService.TimingView(
+                SectionProgressService.ClockStatus.RUNNING, NOW.plusSeconds(600), NOW.plusSeconds(300),
+                NOW.plusSeconds(1200), null));
+        assertThat(sectionRows(automatic)).isOne();
+        assertThat(restarted.continueSection(command).replayed()).isTrue();
+        assertThat(restarted.read(early.attempt()).sectionTiming().startsAt()).isEqualTo(NOW.plusSeconds(120));
+        assertThat(due(early, 1, 2)).satisfies(saved -> {
+            assertThat(saved.eventId()).isEqualTo(initialEvent);
+            assertThat(saved.deadline()).isEqualTo(NOW.plusSeconds(1020));
+        });
+    }
+
+    @Test
+    void noBreakDoesNotRestartTheClockAndExpiryRunsBeforeFirstDeliveryEligibility() {
+        var late = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var onTime = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        authenticateOwner();
+        progression(at(NOW)).submit(late.submit(0, 0, true, "close-late"));
+        progression(at(NOW)).submit(onTime.submit(0, 0, true, "close-on-time"));
+        var clockRunning = progression(at(NOW.plusSeconds(180)));
+        assertThat(clockRunning.read(onTime.attempt()).sectionTiming().effectiveDeadline()).isEqualTo(NOW.plusSeconds(600));
+        assertThat(clockRunning.checkDeliveryTiming(onTime.attempt()).permitted()).isTrue();
+        assertThat(sectionRows(onTime)).isOne();
+        assertThat(sql.queryForObject("SELECT last_sequence FROM attempt_trace_stream WHERE attempt_id=UUID_TO_BIN(?)",
+                Long.class, onTime.attempt().toString())).isEqualTo(2);
+
+        var afterRestart = progression(at(NOW.plusSeconds(600)));
+        var stored = due(late, 1, 1);
+        assertThat(afterRestart.read(late.attempt()).sectionTiming()).isEqualTo(new SectionProgressService.TimingView(
+                SectionProgressService.ClockStatus.EXPIRED, NOW.plusSeconds(600), NOW, NOW.plusSeconds(600), null));
+        assertThat(sectionRows(late)).isOne();
+        assertThat(afterRestart.checkDeliveryTiming(late.attempt())).isEqualTo(
+                new SectionProgressService.DeliveryEligibility(false, stored.eventId()));
+        assertThat(sectionRows(late)).isEqualTo(2);
+        assertThat(expiryWorker(at(NOW.plusSeconds(601))).expire(late.attempt()).outcome())
+                .isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
+        assertThat(afterRestart.applyExpiry(stored).terminalRequestId()).isEqualTo(stored.eventId());
+        assertThat(afterRestart.read(late.attempt()).sectionTiming()).isNull();
+        assertThat(acceptedRows(late)).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {479, 480, 481})
+    void workerSelectsEarlierScopeAndAnOverallTieUsesTheTerminalHandoff(int overallSeconds) {
+        var fixture = sectionAttempt(2, true, Duration.ofSeconds(480), null, false, CLOSE_SECTION,
+                Duration.ofSeconds(overallSeconds));
+        var now = NOW.plusSeconds(481);
+        var worker = expiryWorker(at(now));
+        var clockEvent = due(fixture, 0, 0);
+        var candidates = rc().execute(status -> new JdbcAttemptExpiryRepository(named).due(now, 100,
+                new AttemptExpiryService.Cursor(NOW.plusSeconds(478), fixture.attempt())));
+        assertThat(candidates.stream().filter(cursor -> cursor.attemptId().equals(fixture.attempt()))
+                .map(AttemptExpiryService.Cursor::deadline).toList()).containsExactlyElementsOf(
+                overallSeconds == 480 ? List.of(clockEvent.deadline())
+                        : Stream.of(clockEvent.deadline(), NOW.plusSeconds(overallSeconds)).sorted().toList());
+        var first = worker.expire(fixture.attempt());
+        var expected = overallSeconds > 480 ? AttemptExpiryService.Outcome.SECTION_CLOSED
+                : AttemptExpiryService.Outcome.SECTION_TERMINAL_REQUIRED;
+        assertThat(first.outcome()).isEqualTo(expected);
+        assertThat(first.acknowledgement()).isNull();
+        var step = rc().execute(status -> new JdbcSectionProgressRepository(named).latest(fixture.attempt()).orElseThrow());
+        assertThat(step.effectiveAt()).isEqualTo(NOW.plusSeconds(Math.min(overallSeconds, 480)));
+        assertThat(step.transition()).isEqualTo(overallSeconds > 480 ? Transition.EXPIRED : Transition.TERMINAL_DUE);
+        assertThat(acceptedRows(fixture)).isZero();
+        if (overallSeconds > 480) {
+            assertThat(step.commandId()).isEqualTo(clockEvent.eventId());
+            assertThat(worker.expire(fixture.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.SECTION_TERMINAL_REQUIRED);
+        } else {
+            assertThat(step.commandId()).isNotEqualTo(clockEvent.eventId());
+        }
+        assertThat(expiryWorker(at(now.plusSeconds(5))).expire(fixture.attempt()).outcome())
+                .isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
+        assertThat(sectionRows(fixture)).isEqualTo(overallSeconds > 480 ? 2 : 1);
+    }
+
+    @Test
+    void schedulerPageClosesDueSectionAndLeavesUntimedControlUntouched() {
+        var duration = Duration.ofSeconds(583);
+        var fixture = sectionAttempt(2, true, duration, null);
+        var untimed = sectionAttempt(2, false, null, null);
+        var deadline = NOW.plus(duration);
+        var cursor = new AttemptExpiryService.Cursor(deadline.minusNanos(1_000), fixture.attempt());
+        var batch = expiryWorker(at(deadline)).runBatch(1, cursor);
+        assertThat(batch).isEqualTo(new AttemptExpiryService.Batch(1, 1, 0,
+                new AttemptExpiryService.Cursor(deadline, fixture.attempt())));
+        assertThat(sectionRows(fixture)).isOne();
+        assertThat(sectionRows(untimed)).isZero();
+        authenticateOwner();
+        assertThat(progression(at(deadline)).read(fixture.attempt()).sectionTiming().startsAt()).isEqualTo(deadline);
+        assertThat(progression(at(deadline)).read(untimed.attempt()).sectionTiming()).isNull();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_section_timing WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, untimed.attempt().toString())).isZero();
+    }
+
+    @Test
+    void overallDeadlineStillHandsOffAfterAllSectionsWereVoluntarilyClosed() {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null, false, CLOSE_SECTION, Duration.ofMinutes(20));
+        authenticateOwner();
+        var participant = progression(at(NOW));
+        participant.submit(fixture.submit(0, 0, true, "first-section"));
+        participant.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1, Key.from("continue")));
+        assertThat(participant.submit(fixture.submit(1, 2, true, "last-section")).phase()).isEqualTo(Phase.COMPLETE);
+        assertThat(participant.read(fixture.attempt()).sectionTiming()).isNull();
+        var deadline = NOW.plusSeconds(1200);
+        assertThat(expiryWorker(at(deadline.minusNanos(1_000))).expire(fixture.attempt()).outcome())
+                .isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
+        assertThat(expiryWorker(at(deadline)).expire(fixture.attempt()).outcome())
+                .isEqualTo(AttemptExpiryService.Outcome.SECTION_TERMINAL_REQUIRED);
+        assertThat(progression(at(deadline)).read(fixture.attempt()).phase()).isEqualTo(Phase.TERMINAL_REQUIRED);
+        assertThat(sectionRows(fixture)).isEqualTo(4);
+    }
+
+    @Test
+    void corruptClockCannotReleaseDeliveryAndUnknownParticipantDoesNotProcessExpiry() {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var service = progression(at(NOW.plusSeconds(600)));
+        assertSectionFailure(SectionCommandException.Reason.UNAUTHENTICATED,
+                () -> service.checkDeliveryTiming(fixture.attempt()));
+        assertThat(sectionRows(fixture)).isZero();
+        authenticateOwner();
+        var command = fixture.submit(0, 0, true, "version-recheck");
+        var editor = progression(at(NOW));
+        assertThat(sql.update("UPDATE attempt_section_timing SET timing_version=2 WHERE attempt_id=UUID_TO_BIN(?)",
+                fixture.attempt().toString())).isOne();
+        assertSectionFailure(SectionCommandException.Reason.UNSUPPORTED, () -> editor.submit(command));
+        assertSectionFailure(SectionCommandException.Reason.UNSUPPORTED, () -> service.checkDeliveryTiming(fixture.attempt()));
+        assertThat(sectionRows(fixture)).isZero();
+        assertThat(sectionReceipts(fixture)).isZero();
+        assertThat(sql.update("UPDATE attempt_section_timing SET timing_version=1 WHERE attempt_id=UUID_TO_BIN(?)",
+                fixture.attempt().toString())).isOne();
+        assertThat(editor.submit(command).phase()).isEqualTo(Phase.WAITING);
+    }
+
+    @Test
+    void failureWritingNextTimerRollsBackTheRealTransitionAndRetainsOriginalDeadline() {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        authenticateOwner();
+        var service = progression(at(NOW.plusSeconds(15)));
+        var command = fixture.submit(0, 0, true, "timer-failure");
+        var original = due(fixture, 0, 0);
+        var reached = new AtomicInteger();
+        source.beforeSql = (query, connection) -> {
+            if (query.contains("INSERT INTO attempt_section_timing")) {
+                assertThat(sectionRows(fixture)).isOne();
+                assertThat(new JdbcSectionTimingRepository(named).findOpen(fixture.attempt())).isEmpty();
+                reached.incrementAndGet();
+                throw new SQLException("Synthetic timeout after retiring the old timer", "08006");
+            }
+        };
+        try {
+            assertSectionFailure(SectionCommandException.Reason.UNAVAILABLE, () -> service.submit(command));
+        } finally {
+            source.beforeSql = null;
+        }
+        assertThat(reached).hasValue(1);
+        assertThat(sectionRows(fixture)).isZero();
+        assertThat(sectionReceipts(fixture)).isZero();
+        assertThat(service.read(fixture.attempt()).activeSectionId()).isEqualTo(fixture.section(0));
+        assertThat(due(fixture, 0, 0)).isEqualTo(original);
+        assertThat(service.submit(command).phase()).isEqualTo(Phase.WAITING);
+        assertThat(due(fixture, 1, 1).deadline()).isEqualTo(NOW.plusSeconds(615));
+    }
+
+    @Test
+    void dueWorkerCannotCloseASubmittedSectionWhileItsTimelyCommandHoldsTheAttempt() throws Exception {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var deadline = NOW.plusSeconds(600);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var command = fixture.submit(0, 0, true, "race-timer");
+        var worker = expiryWorker(at(deadline));
+        source.beforeSql = (query, ignored) -> {
+            if (query.contains("INSERT INTO attempt_section_step")) {
+                entered.countDown();
+                await(release);
+            }
+        };
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var participant = pool.submit(() -> {
+                authenticateOwner();
+                try { return progression(at(deadline.minusNanos(1_000))).submit(command); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+            var due = pool.submit(() -> worker.expire(fixture.attempt()));
+            assertThat(due.get(10, TimeUnit.SECONDS).outcome()).isEqualTo(AttemptExpiryService.Outcome.BUSY);
+            release.countDown();
+            assertThat(participant.get(20, TimeUnit.SECONDS).phase()).isEqualTo(Phase.WAITING);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            source.beforeSql = null;
+        }
+        assertThat(worker.expire(fixture.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
+        assertThat(sectionRows(fixture)).isOne();
+        assertThat(due(fixture, 1, 1).deadline()).isEqualTo(deadline.plusSeconds(600).minusNanos(1_000));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void timelyItemGateUsesReceiptTimeAfterMysqlWaitAndRechecksClosure(boolean closeWhileWaiting) throws Exception {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var deadline = NOW.plusSeconds(600);
+        var serverTime = new AtomicReference<>(deadline.minusSeconds(1));
+        var clock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+            @Override public Instant instant() { return serverTime.get(); }
+        };
+        var gate = progression(clock);
+        var pool = Executors.newSingleThreadExecutor();
+        authenticateOwner();
+        try {
+            var itemCheck = rc().execute(status -> {
+                lifecycle(clock).lock(fixture.attempt());
+                var waiting = pool.submit(() -> {
+                    authenticateOwner();
+                    try {
+                        var receivedAt = clock.instant();
+                        return catchThrowable(() -> rc().executeWithoutResult(ignored ->
+                                gate.requireWritableItem(fixture.attempt(), fixture.item(0), receivedAt)));
+                    } finally {
+                        SecurityContextHolder.clearContext();
+                    }
+                });
+                awaitAttemptRowWait();
+                assertThat(serverTime.get()).isEqualTo(deadline.minusSeconds(1));
+                serverTime.set(deadline.plusSeconds(1));
+                if (closeWhileWaiting) {
+                    var close = progression(at(deadline.minusSeconds(1))).submit(fixture.submit(0, 0, true, "holder-close"));
+                    assertThat(close.phase()).isEqualTo(Phase.WAITING);
+                }
+                return waiting;
+            });
+            var failure = itemCheck.get(20, TimeUnit.SECONDS);
+            if (closeWhileWaiting) {
+                assertThat(failure).isInstanceOfSatisfying(SectionCommandException.class,
+                        error -> assertThat(error.reason()).isEqualTo(SectionCommandException.Reason.NOT_FOUND));
+                assertThat(sectionRows(fixture)).isOne();
+            } else {
+                assertThat(failure).isNull();
+                assertSectionFailure(SectionCommandException.Reason.INACTIVE, () -> rc().executeWithoutResult(
+                        ignored -> gate.requireWritableItem(fixture.attempt(), fixture.item(0), deadline)));
+                assertThat(sectionRows(fixture)).isZero();
+            }
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void queuedItemCommandRequiresSectionToBeOpenAtReceipt(boolean timed) throws Exception {
+        var fixture = sectionAttempt(2, false, timed ? Duration.ofMinutes(10) : null, null);
+        authenticateOwner();
+        var closed = progression(at(NOW)).submit(fixture.submit(0, 0, true, "close-before-item"));
+        assertThat(closed.phase()).isEqualTo(Phase.WAITING);
+
+        var openedAt = NOW.plusSeconds(360);
+        var gate = progression(at(openedAt));
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var itemCheck = rc().execute(status -> {
+                lifecycle(at(openedAt)).lock(fixture.attempt());
+                var waiting = pool.submit(() -> {
+                    authenticateOwner();
+                    try {
+                        var receivedAt = openedAt.minusNanos(1_000);
+                        return catchThrowable(() -> rc().executeWithoutResult(ignored ->
+                                gate.requireWritableItem(fixture.attempt(), fixture.item(1), receivedAt)));
+                    } finally {
+                        SecurityContextHolder.clearContext();
+                    }
+                });
+                awaitAttemptRowWait();
+                var opened = gate.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1,
+                        Key.from("open-for-item-" + fixture.attempt())));
+                assertThat(opened.phase()).isEqualTo(Phase.ACTIVE);
+                return waiting;
+            });
+
+            assertThat(itemCheck.get(20, TimeUnit.SECONDS)).isInstanceOfSatisfying(SectionCommandException.class,
+                    error -> assertThat(error.reason()).isEqualTo(SectionCommandException.Reason.STALE));
+            rc().executeWithoutResult(ignored -> gate.requireWritableItem(fixture.attempt(), fixture.item(1), openedAt));
+            assertThat(sectionRows(fixture)).isEqualTo(2);
+            assertThat(sectionReceipts(fixture)).isEqualTo(2);
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void awaitAttemptRowWait() {
+        var watchdog = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            var waiting = admin.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID AND l.ENGINE=w.ENGINE
+                    WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='attempt_lifecycle_state'
+                    """, Integer.class, DB);
+            if (waiting != null && waiting > 0) return;
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted while waiting for the item check to reach the attempt lock", failure);
+            }
+        } while (System.nanoTime() < watchdog);
+        throw new AssertionError("MySQL did not report the item check waiting on the attempt row");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void openedSectionRetainsItsClosureAnchorAfterRestart(boolean expireFirstSection) {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        var closedAt = expireFirstSection ? NOW.plusSeconds(600) : NOW;
+        authenticateOwner();
+        if (expireFirstSection) {
+            assertThat(expiryWorker(at(closedAt)).expire(fixture.attempt()).outcome())
+                    .isEqualTo(AttemptExpiryService.Outcome.SECTION_CLOSED);
+        } else {
+            progression(at(closedAt)).submit(fixture.submit(0, 0, true, "anchor-close"));
+        }
+        var openedAt = closedAt.plusSeconds(360);
+        var opened = progression(at(openedAt)).continueSection(
+                new SectionProgressService.Continuation(fixture.attempt(), 1, Key.from("anchor-open-" + fixture.attempt())));
+        assertThat(opened.phase()).isEqualTo(Phase.ACTIVE);
+        var deadline = closedAt.plusSeconds(600);
+        var original = progression(at(openedAt));
+        assertThat(original.read(fixture.attempt()).sectionTiming().effectiveDeadline()).isEqualTo(deadline);
+        assertThat(original.checkDeliveryTiming(fixture.attempt()).permitted()).isTrue();
+
+        shiftClock(fixture, 4);
+        var restarted = progression(at(deadline.plusSeconds(60)));
+        var close = fixture.submit(1, 2, true, "anchor-check");
+        var receipts = sectionReceipts(fixture);
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, () -> restarted.read(fixture.attempt()));
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, () -> restarted.checkDeliveryTiming(fixture.attempt()));
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, () -> restarted.submit(close));
+        assertThat(sectionRows(fixture)).isEqualTo(2);
+        assertThat(sectionReceipts(fixture)).isEqualTo(receipts);
+        assertThat(acceptedRows(fixture)).isZero();
+
+        shiftClock(fixture, -4);
+        assertThat(restarted.read(fixture.attempt()).sectionTiming()).satisfies(view -> {
+            assertThat(view.status()).isEqualTo(SectionProgressService.ClockStatus.EXPIRED);
+            assertThat(view.effectiveDeadline()).isEqualTo(deadline);
+        });
+        assertThat(restarted.checkDeliveryTiming(fixture.attempt()).permitted()).isFalse();
+        var expired = rc().execute(status -> new JdbcSectionProgressRepository(named).latest(fixture.attempt()).orElseThrow());
+        assertThat(expired.transition()).isEqualTo(Transition.EXPIRED);
+        assertThat(expired.effectiveAt()).isEqualTo(deadline);
+        assertThat(sectionRows(fixture)).isEqualTo(3);
+        assertThat(sectionReceipts(fixture)).isEqualTo(receipts);
+    }
+
+    private static void shiftClock(SectionFixture fixture, int minutes) {
+        assertThat(sql.update("""
+                UPDATE attempt_section_timing
+                SET eligible_at=TIMESTAMPADD(MINUTE,?,eligible_at), starts_at=TIMESTAMPADD(MINUTE,?,starts_at),
+                    deadline=TIMESTAMPADD(MINUTE,?,deadline)
+                WHERE attempt_id=UUID_TO_BIN(?) AND section_id=UUID_TO_BIN(?) AND is_open=TRUE
+                """, minutes, minutes, minutes, fixture.attempt().toString(), fixture.section(1).toString())).isOne();
+    }
+
+    @Test
     void temporarySnapshotReadFailureReturns503AndRetrySucceeds() throws Exception {
         var fixture = sectionAttempt(2, false, null, null);
-        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC), Optional.empty());
+        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC));
         var mvc = MockMvcBuilders.standaloneSetup(new SectionProgressController(service))
                 .setControllerAdvice(new SectionProgressErrorHandler()).build();
         var request = post("/api/v2/attempts/{attemptId}/sections/{sectionId}/submit", fixture.attempt(), fixture.section(0))
@@ -416,7 +815,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     void corruptSavedResponseBlocksClosureAndLeavesAllAnswersUnaccepted(boolean expiry) {
         var fixture = sectionAttempt(2, false, expiry ? Duration.ofMinutes(10) : null, null, true);
         var started = Clock.fixed(NOW, ZoneOffset.UTC);
-        var editor = progression(started, Optional.of((attempt, section, continuing, receivedAt) -> true));
+        var editor = progression(started);
         authenticateOwner();
         var items = saveSectionResponses(fixture, editor, started, false);
         var item = items.get(1);
@@ -425,11 +824,10 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 WHERE attempt_id=UUID_TO_BIN(?) AND form_item_id=UUID_TO_BIN(?) AND response_intent='EDITABLE'
                 """, fixture.attempt().toString(), item.formItemId().toString())).isOne();
         var deadline = NOW.plusSeconds(600);
-        var system = progression(Clock.fixed(deadline, ZoneOffset.UTC), Optional.empty());
-        var due = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, UUID.randomUUID(), deadline);
+        var system = progression(Clock.fixed(deadline, ZoneOffset.UTC));
         var submission = fixture.submit(0, 0, true, "corrupt-response");
         java.util.function.Supplier<SectionProgressService.Result> close = expiry
-                ? () -> system.applyExpiry(due) : () -> editor.submit(submission);
+                ? () -> system.applyExpiry(due(fixture, 0, 0)) : () -> editor.submit(submission);
         assertSectionFailure(SectionCommandException.Reason.CORRUPT, close::get);
         var accepted = rc().execute(status -> new JdbcAcceptedResponseRepository(named).references(fixture.attempt()));
         assertThat(accepted).isEmpty();
@@ -459,8 +857,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     void contractMeterFailureDoesNotBlockFinalization(boolean expiry) {
         var fixture = sectionAttempt(2, false, expiry ? Duration.ofMinutes(10) : null, null, true);
         var started = Clock.fixed(NOW, ZoneOffset.UTC);
-        var editor = progression(started, Optional.of((attempt, section, continuing, at) ->
-                fixture.attempt().equals(attempt) && fixture.section(0).equals(section) && !continuing && at.equals(NOW)));
+        var editor = progression(started);
         authenticateOwner();
         saveSectionResponses(fixture, editor, started, false);
         var name = "question.contract.resolutions";
@@ -469,11 +866,10 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         try {
             assertThatThrownBy(() -> metrics.counter(name, "outcome", "supported")).isInstanceOf(IllegalArgumentException.class);
             var deadline = NOW.plusSeconds(600);
-            var worker = progression(Clock.fixed(deadline, ZoneOffset.UTC), Optional.empty());
-            var event = new SectionProgressService.Due(fixture.attempt(), fixture.section(0), 0, UUID.randomUUID(), deadline);
+            var worker = progression(Clock.fixed(deadline, ZoneOffset.UTC));
             var submission = fixture.submit(0, 0, true, "metric-failure");
             java.util.function.Supplier<SectionProgressService.Result> close = expiry
-                    ? () -> worker.applyExpiry(event) : () -> editor.submit(submission);
+                    ? () -> worker.applyExpiry(due(fixture, 0, 0)) : () -> editor.submit(submission);
 
             var result = close.get();
             var replay = close.get();
@@ -493,7 +889,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     void damagedQuestionRevisionReturns500AndLeavesTheSectionOpen() throws Exception {
         var fixture = sectionAttempt(2, false, null, null, true);
         var clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        var editor = progression(clock, Optional.empty());
+        var editor = progression(clock);
         authenticateOwner();
         var items = saveSectionResponses(fixture, editor, clock, false);
         var question = fixture.revision().items().stream().filter(source -> source.id().equals(items.get(1).sourceItemId()))
@@ -528,7 +924,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     void lostCommitAcknowledgementReplaysTheOriginalSectionReceipt() {
         var fixture = sectionAttempt(2, false, null, null, true);
         var clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        var editor = progression(clock, Optional.empty());
+        var editor = progression(clock);
         authenticateOwner();
         saveSectionResponses(fixture, editor, clock, false);
         var command = fixture.submit(0, 0, true, "lost-commit");
@@ -545,7 +941,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(committed.get()).isOne();
         var saved = sql.queryForObject("SELECT BIN_TO_UUID(command_id) FROM attempt_section_step WHERE attempt_id=UUID_TO_BIN(?)",
                 String.class, fixture.attempt().toString());
-        var replay = progression(clock, Optional.empty()).submit(command);
+        var replay = progression(clock).submit(command);
         assertThat(replay.replayed()).isTrue();
         assertThat(replay.commandId().toString()).isEqualTo(saved);
         assertThat(replay.sectionVersion()).isOne();
@@ -554,11 +950,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(sectionReceipts(fixture)).isOne();
     }
 
-    @Test
-    void readsMultipleSectionsWithFixedSqlRoundTrips() {
-        var small = sectionAttempt(2, false, null, null);
-        var large = sectionAttempt(5, false, null, null);
-        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC), Optional.empty());
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void readsMultipleSectionsWithFixedSqlRoundTrips(boolean timed) {
+        var duration = timed ? Duration.ofMinutes(10) : null;
+        var small = sectionAttempt(2, false, duration, null);
+        var large = sectionAttempt(5, false, duration, null);
+        var service = progression(Clock.fixed(NOW, ZoneOffset.UTC));
         authenticateOwner();
         source.reset();
         assertThat(service.read(small.attempt()).activeSectionId()).isEqualTo(small.section(0));
@@ -567,19 +965,26 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(service.read(large.attempt()).activeSectionId()).isEqualTo(large.section(0));
         assertThat(selects).isPositive();
         assertThat(source.selects).hasSize(selects);
-        System.out.printf("SECTION_PROGRESS_READ sections=2,5 selects=%d each%n", selects);
+        for (var fixture : List.of(small, large)) {
+            service.submit(fixture.submit(0, 0, true, "bounded-clock-close"));
+            service.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 1,
+                    Key.from("bounded-clock-open-" + fixture.attempt())));
+            source.reset();
+            assertThat(service.read(fixture.attempt()).activeSectionId()).isEqualTo(fixture.section(1));
+            assertThat(source.selects).hasSize(selects + (timed ? 1 : 0));
+            assertThat(source.selects.stream().filter(query -> query.contains("AND section_version=")).count())
+                    .isEqualTo(timed ? 1 : 0);
+        }
+        System.out.printf("SECTION_PROGRESS_READ timed=%b sections=2,5 selects=%d initial, %d after opening%n",
+                timed, selects, selects + (timed ? 1 : 0));
     }
 
     @Test
     void finalizesOnlyOrdinaryResponsesAndKeepsTheOriginalClockHandoff() {
         var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), Duration.ofMinutes(5), true);
         var clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        var noClock = progression(clock, Optional.empty());
-        var clockAuthority = (SectionClockAuthority) (attempt, section, continuing, at) ->
-                attempt.equals(fixture.attempt()) && section.equals(fixture.section(0)) && !continuing && at.equals(NOW);
-        var service = progression(clock, Optional.of(clockAuthority));
+        var service = progression(clock);
         authenticateOwner();
-        assertSectionFailure(SectionCommandException.Reason.INACTIVE, () -> noClock.submit(fixture.submit(0, 0, true, "clock")));
 
         var inSection = saveSectionResponses(fixture, service, clock, true);
         var submission = fixture.submit(0, 0, true, "clock");
@@ -602,11 +1007,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var persisted = rc().execute(status -> new JdbcAcceptedResponseRepository(named).references(fixture.attempt()));
         assertThat(persisted).extracting(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.Reference::formItemId)
                 .containsExactly(inSection.get(0).formItemId());
-        assertThat(noClock.submit(submission).clockHandoff()).isEqualTo(outcome.clockHandoff());
+        assertThat(progression(Clock.fixed(NOW.plusSeconds(900), ZoneOffset.UTC)).submit(submission).clockHandoff())
+                .isEqualTo(outcome.clockHandoff());
     }
 
     private List<StructuredFormLayout.Membership> saveSectionResponses(SectionFixture fixture, SectionProgressService service,
                                                                       Clock clock, boolean pendingSecond) {
+        var receivedAt = clock.instant();
         var lifecycle = lifecycle(clock);
         var store = new AnswerDraftStoreImpl(new JdbcAnswerDraftRepository(named), lifecycle, questionRegistry(), manager, clock, metrics);
         var items = fixture.layout().members().stream().filter(item -> item.sectionId().equals(fixture.section(0))).toList();
@@ -617,7 +1024,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
             lifecycle.save(fixture.attempt(), state.rowVersion(), response.state());
             for (int index = 0; index < items.size(); index++) {
                 var item = items.get(index);
-                service.requireWritableItem(fixture.attempt(), item.formItemId());
+                service.requireWritableItem(fixture.attempt(), item.formItemId(), receivedAt);
                 var question = fixture.revision().items().stream().filter(source -> source.id().equals(item.sourceItemId()))
                         .findFirst().orElseThrow().question();
                 var ref = new AnswerDraft.Reference(fixture.attempt(), fixture.layout().formId(), item.formItemId(),
@@ -643,11 +1050,21 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private SectionFixture sectionAttempt(int count, boolean requireAll, Duration duration, Duration maxBreak, boolean editable,
                                           SectionPolicyResolution.TimeoutScope timeoutScope) {
+        return sectionAttempt(count, requireAll, duration, maxBreak, editable, timeoutScope, null);
+    }
+
+    private SectionFixture sectionAttempt(int count, boolean requireAll, Duration duration, Duration maxBreak, boolean editable,
+                                          SectionPolicyResolution.TimeoutScope timeoutScope, Duration overallDuration) {
         var revision = save(revision(count, false));
         var editing = new EditableResponsesChoice(false, AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION);
-        var grants = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(), Set.of(editing));
-        var editingOverride = new SourceOverrides(OverrideSource.AUTHOR, 1, grants, List.of(new DraftsChoice(true), editing));
-        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, editable ? List.of(editingOverride) : List.of());
+        var overall = overallDuration == null ? null : new TimingPolicy(TimingMode.TOTAL_ATTEMPT, overallDuration, null);
+        var grants = new AllowedChoices(Set.of(), Set.of(), Set.of(true), Set.of(), Set.of(), Set.of(), Set.of(),
+                overall == null ? Set.of() : Set.of(overall), Set.of(editing));
+        var choices = new ArrayList<Choice>();
+        if (editable) choices.addAll(List.of(new DraftsChoice(true), editing));
+        if (overall != null) choices.add(new TimingChoice(overall));
+        var override = new SourceOverrides(OverrideSource.AUTHOR, 1, grants, choices);
+        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, choices.isEmpty() ? List.of() : List.of(override));
         var global = new SectionPolicyResolution.GlobalPolicy(base, duration != null, duration, maxBreak, timeoutScope);
         var overrides = requireAll ? revision.sections().stream()
                 .map(section -> new SectionPolicyResolution.SectionOverride(section.id(), null, null, true)).toList()
@@ -665,31 +1082,59 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var layout = materializer.materialize(OWNER, cmd).layout();
         UUID attempt = UUID.randomUUID();
         var clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        rc().executeWithoutResult(ignored -> {
-            new AttemptSubjectServiceImpl(new JdbcAttemptSubjectRepository(named), manager, metrics)
-                    .bindOrReplay(OWNER, AttemptSubject.authenticated(attempt, OWNER));
-            var lifecycle = lifecycle(clock);
-            var initial = lifecycle.initialize(attempt);
-            var transition = (AttemptLifecycle.Advance) AttemptLifecycle.evaluate(
-                    initial.state(), AttemptLifecycle.Event.START, AttemptLifecycle.Context.fresh());
-            var started = lifecycle.save(attempt, initial.rowVersion(), transition.state());
-            var author = new PolicyResolution.ValueSource(PolicyResolution.Source.AUTHOR, 1);
-            var provenance = editable ? Map.of("answerChange.mode", author, "submission.requireAllAnswers", author,
-                    "submission.draftsEnabled", author) : Map.<String, PolicyResolution.ValueSource>of();
-            var snapshot = snapshots().createOrReplaySection(OWNER, new PolicySnapshot(UUID.randomUUID(),
-                    new CanonicalPolicyFormat().encodeSection(BuiltInPracticePreset.REFERENCE, base, provenance)));
-            var scope = new ExecutionTrace.Scope(attempt, snapshot.id(), layout.formId());
-            var trace = new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics);
-            var command = UUID.randomUUID();
-            trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.FORM_CREATED,
-                    ExecutionTrace.Actor.SYSTEM, new ExecutionTrace.Data(command, null, null, null, ExecutionTrace.ReasonCode.MATERIALIZED)));
-            trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.ATTEMPT_STARTED,
-                    ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(command, null, initial.state(), started.state(), ExecutionTrace.ReasonCode.ACCEPTED)));
-        });
+        authenticateOwner();
+        try {
+            rc().executeWithoutResult(ignored -> {
+                new AttemptSubjectServiceImpl(new JdbcAttemptSubjectRepository(named), manager, metrics)
+                        .bindOrReplay(OWNER, AttemptSubject.authenticated(attempt, OWNER));
+                var lifecycle = lifecycle(clock);
+                var initial = lifecycle.initialize(attempt);
+                var transition = (AttemptLifecycle.Advance) AttemptLifecycle.evaluate(
+                        initial.state(), AttemptLifecycle.Event.START, AttemptLifecycle.Context.fresh());
+                var started = lifecycle.save(attempt, initial.rowVersion(), transition.state());
+                var author = new PolicyResolution.ValueSource(PolicyResolution.Source.AUTHOR, 1);
+                var provenance = new HashMap<String, PolicyResolution.ValueSource>();
+                if (editable) provenance.putAll(Map.of("answerChange.mode", author, "submission.requireAllAnswers", author,
+                        "submission.draftsEnabled", author));
+                if (overall != null) provenance.putAll(Map.of("timing.mode", author, "timing.durationSeconds", author,
+                        "timing.durationNanos", author));
+                var snapshot = snapshots().createOrReplaySection(OWNER, new PolicySnapshot(UUID.randomUUID(),
+                        new CanonicalPolicyFormat().encodeSection(BuiltInPracticePreset.REFERENCE, base, provenance)));
+                new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics).capture(snapshot, started);
+                var scope = new ExecutionTrace.Scope(attempt, snapshot.id(), layout.formId());
+                var trace = new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics);
+                var command = UUID.randomUUID();
+                trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.FORM_CREATED,
+                        ExecutionTrace.Actor.SYSTEM, new ExecutionTrace.Data(command, null, null, null, ExecutionTrace.ReasonCode.MATERIALIZED)));
+                trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.ATTEMPT_STARTED,
+                        ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(command, null, initial.state(), started.state(), ExecutionTrace.ReasonCode.ACCEPTED)));
+                progression(clock).initializeTiming(attempt);
+            });
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
         return new SectionFixture(attempt, layout, revision);
     }
 
-    private SectionProgressService progression(Clock clock, Optional<SectionClockAuthority> clocks) {
+    private AttemptExpiryService expiryWorker(Clock clock) {
+        return new AttemptExpiryServiceImpl(new JdbcAttemptExpiryRepository(named), proxy(new JdbcAttemptAccessRepository(named)),
+                lifecycle(clock), captured -> { throw new AssertionError("Expected a structured attempt"); },
+                mock(SubmissionResponseFinalizer.class), mock(AttemptTerminalSubmission.class), progression(clock), clock,
+                metrics, manager);
+    }
+
+    private static Clock at(Instant time) { return Clock.fixed(time, ZoneOffset.UTC); }
+
+    private static SectionProgressService.Due due(SectionFixture fixture, int index, long version) {
+        return sql.queryForObject("""
+                SELECT BIN_TO_UUID(event_id) AS event_id, deadline FROM attempt_section_timing
+                WHERE attempt_id=UUID_TO_BIN(?) AND section_id=UUID_TO_BIN(?)
+                """, (row, number) -> new SectionProgressService.Due(fixture.attempt(), fixture.section(index), version,
+                UUID.fromString(row.getString("event_id")), row.getObject("deadline", java.time.LocalDateTime.class)
+                .toInstant(ZoneOffset.UTC)), fixture.attempt().toString(), fixture.section(index).toString());
+    }
+
+    private SectionProgressService progression(Clock clock) {
         var users = new AuthenticatedUserLookup() {
             @Override public Optional<UUID> findActiveUserId(String username) { return lockActiveUserId(username); }
             @Override public Optional<UUID> lockActiveUserId(String username) {
@@ -707,7 +1152,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var drafts = new JdbcAnswerDraftRepository(named);
         return new SectionProgressServiceImpl(identity, access, accessRepo, new JdbcAttemptExpiryRepository(named), lifecycle(clock),
                 proxy(new JdbcStructuredFormRepository(named)), proxy(new JdbcSectionExecutionPolicyRepository(named)), snapshots(),
-                proxy(new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics)), clocks, answers, drafts, questionRegistry(),
+                proxy(new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics)),
+                proxy(new JdbcSectionTimingRepository(named)), answers, drafts, questionRegistry(),
                 proxy(new AcceptedSubmissionResponseFinalizer(answers, drafts, clock)), proxy(new JdbcSectionProgressRepository(named)),
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics), manager, clock, metrics);
     }

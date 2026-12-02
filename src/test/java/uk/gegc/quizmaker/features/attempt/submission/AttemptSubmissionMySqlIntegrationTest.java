@@ -229,6 +229,8 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
     @Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcBranchingRepository.class, uk.gegc.quizmaker.shared.config.TransactionConfig.class, AttemptExpiryServiceImpl.class, AttemptExpiryFactsServiceImpl.class, JdbcAttemptExpiryRepository.class,
+            SectionProgressServiceImpl.class, JdbcSectionProgressRepository.class, JdbcSectionTimingRepository.class,
+            JdbcStructuredFormRepository.class, JdbcSectionExecutionPolicyRepository.class,
             SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class,
             uk.gegc.quizmaker.features.result.application.impl.AutomaticResultServiceImpl.class,
             uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository.class,
@@ -2494,7 +2496,8 @@ class AttemptSubmissionMySqlIntegrationTest {
     private AttemptExpiryService expiry() { return context.getBean(AttemptExpiryService.class); }
     private AttemptExpiryService expiry(AttemptExpiryFactsService reader, SubmissionResponseFinalizer responseFinalizer, AttemptTerminalSubmission writer) {
         return new AttemptExpiryServiceImpl(context.getBean(AttemptExpiryRepository.class), context.getBean(AttemptAccessRepository.class),
-                lifecycle,reader,responseFinalizer,writer,expiryClock(),metrics,manager);
+                lifecycle,reader,responseFinalizer,writer,context.getBean(
+                        uk.gegc.quizmaker.features.attempt.application.SectionProgressService.class),expiryClock(),metrics,manager);
     }
     private AttemptExpiryService restartedExpiry() {
         return expiry(context.getBean(AttemptExpiryFactsService.class),finalizer,terminal);

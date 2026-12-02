@@ -11,6 +11,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
 import uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import static uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Failure.Reason.*;
@@ -24,14 +27,16 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
     private final AttemptExpiryFactsService facts;
     private final SubmissionResponseFinalizer finalizer;
     private final AttemptTerminalSubmission terminal;
+    private final SectionProgressService sections;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate write,read;
     public AttemptExpiryServiceImpl(AttemptExpiryRepository repository, AttemptAccessRepository bindings, AttemptLifecycleService lifecycle,
             AttemptExpiryFactsService facts, SubmissionResponseFinalizer finalizer, AttemptTerminalSubmission terminal,
+            SectionProgressService sections,
             Clock clock, MeterRegistry metrics, PlatformTransactionManager manager) {
         this.repository=repository; this.bindings=bindings; this.lifecycle=lifecycle; this.facts=facts;
-        this.finalizer=finalizer; this.terminal=terminal; this.clock=clock; this.metrics=metrics;
+        this.finalizer=finalizer; this.terminal=terminal; this.sections=sections; this.clock=clock; this.metrics=metrics;
         write=AttemptTransactions.readCommitted(manager); write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         read=AttemptTransactions.readCommitted(manager); read.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW); read.setReadOnly(true);
     }
@@ -69,13 +74,21 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
             repository.removeWork(attempt);
             return new Result(Outcome.ALREADY_TERMINAL,null);
         }
-        var bound=bindings.lockEvidence(attempt,user).or(() -> bindings.lockBranchEvidence(attempt,user)).orElseThrow(()->new Failure(CORRUPT));
+        var flatOrBranch = bindings.lockEvidence(attempt, user).or(() -> bindings.lockBranchEvidence(attempt, user));
+        var bound = flatOrBranch.or(() -> bindings.lockSectionEvidence(attempt, user)).orElseThrow(() -> new Failure(CORRUPT));
         check(bound.lifecycle().equals(state),CORRUPT);
         var captured=new AttemptAccessService.Access(attempt,AttemptAccessService.Operation.ANSWER,bound.quizId(),bound.revisionId(),
                 bound.formId(),bound.policySnapshotId(),state.rowVersion(),bound.contentOwnerId(),state,false);
+        if (flatOrBranch.isEmpty()) {
+            var result = sections.expireDue(captured, CommandReceipt.time(clock.instant()));
+            if (result.isEmpty()) return new Result(Outcome.NOT_DUE, null);
+            if (result.get().replayed()) return new Result(Outcome.REPLAYED, null);
+            return new Result(result.get().phase() == Phase.TERMINAL_REQUIRED
+                    ? Outcome.SECTION_TERMINAL_REQUIRED : Outcome.SECTION_CLOSED, null);
+        }
         var saved=facts.read(captured);
         check(saved!=null && saved.timing()!=null,UNSUPPORTED);
-        Instant now=uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.time(clock.instant());
+        Instant now=CommandReceipt.time(clock.instant());
         if(saved.timing().decide(now)!=AttemptTiming.Decision.EXPIRED) return new Result(Outcome.NOT_DUE,null);
         var completion=finalizer.prepare(saved,false);
         var command=UUID.randomUUID();
@@ -89,10 +102,22 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
     }
     @Override public Batch runBatch(int limit, Cursor after) {
         check(limit>0 && limit<=100,INVALID);
-        var page=execute(read,()->repository.due(clock.instant(),limit,after));
+        var observedAt = clock.instant();
+        var page = execute(read, () -> repository.due(observedAt, limit, after));
+        try {
+            metrics.summary("attempt.expiry.page.candidates", "version", "1").record(page.size());
+            if (after == null && !page.isEmpty()) {
+                metrics.timer("attempt.expiry.oldest.due", "version", "1")
+                        .record(Duration.between(page.get(0).deadline(), observedAt));
+            }
+        } catch (RuntimeException ignored) { /* Telemetry cannot prevent due work. */ }
         int expired=0,failed=0;
         for(var candidate:page) {
-            try { if(expire(candidate.attemptId()).outcome()==Outcome.EXPIRED) expired++; }
+            try {
+                var outcome = expire(candidate.attemptId()).outcome();
+                if (outcome == Outcome.EXPIRED || outcome == Outcome.SECTION_CLOSED
+                        || outcome == Outcome.SECTION_TERMINAL_REQUIRED) expired++;
+            }
             catch(Failure failure) {
                 failed++;
                 log.warn("Attempt expiry deferred: version=1 outcome={}",failure.reason().name().toLowerCase(Locale.ROOT));
@@ -109,6 +134,14 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
             });
         } catch(RuntimeException failure) { throw safe(failure); }
     }
-    private static Failure safe(RuntimeException failure) { return new Failure(failure instanceof Failure known ? known.reason() : UNAVAILABLE); }
+    private static Failure safe(RuntimeException failure) {
+        if (failure instanceof Failure known) return new Failure(known.reason());
+        if (failure instanceof SectionCommandException section) return new Failure(switch (section.reason()) {
+            case NOT_FOUND, CORRUPT, CONFLICT, STALE -> CORRUPT;
+            case UNSUPPORTED -> UNSUPPORTED;
+            default -> UNAVAILABLE;
+        });
+        return new Failure(UNAVAILABLE);
+    }
     private static void check(boolean ok, Failure.Reason reason) { if(!ok) throw new Failure(reason); }
 }
