@@ -19,10 +19,14 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionCaseBlock;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidator;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionIntegrityException;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionStructure;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.ScenarioExecutionSource;
 
@@ -431,6 +435,72 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     public List<QuizRevision> findByIds(UUID ownerId, Collection<UUID> revisionIds) {
         return read(ownerId, revisionIds, false);
     }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<AuthorLayout> findAuthorLayout(UUID quizId, UUID ownerId, UUID revisionId) {
+        try {
+            var parameters = Map.of("quiz", bytes(quizId), "owner", bytes(ownerId), "revision", bytes(revisionId));
+            var roots = jdbc.query("""
+                    SELECT schema_version, section_count, case_count FROM quiz_revisions
+                    WHERE id=:revision AND quiz_id=:quiz AND owner_id=:owner
+                    """, parameters, (row, index) -> new AuthorRoot(row.getInt("schema_version"),
+                    row.getInt("section_count"), row.getInt("case_count")));
+            if (roots.isEmpty()) return Optional.empty();
+            var root = roots.get(0);
+            if (root.version() < 1 || root.version() > 3)
+                throw new RevisionIntegrityException(RevisionIntegrityException.Reason.UNSUPPORTED_VERSION);
+            Map<UUID, UUID> questions = new LinkedHashMap<>();
+            jdbc.query("""
+                    SELECT id, question_revision_id FROM quiz_revision_items
+                    WHERE quiz_revision_id=:revision ORDER BY authored_position
+                    """, parameters, row -> {
+                questions.put(uuid(row, "id"), uuid(row, "question_revision_id"));
+            });
+            var sectionRows = root.version() == 1 ? List.<RevisionSection>of()
+                    : sections.read(Map.of(revisionId, root.sections()), false).get(revisionId);
+            var blocks = root.version() == 3 ? cases.read(Map.of(revisionId, root.cases()), false).get(revisionId)
+                    : List.<RevisionCaseBlock>of();
+            var itemIds = List.copyOf(questions.keySet());
+            validateAuthorLayout(itemIds, sectionRows, blocks);
+            var bindings = blocks.stream().map(block -> new CaseContent.Binding(block.id(), block.stimulusRevisionId()))
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            return Optional.of(new AuthorLayout(root.version(), RevisionStructure.from(revisionId, itemIds, sectionRows, blocks),
+                    Map.copyOf(questions), bindings));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private static void validateAuthorLayout(List<UUID> itemIds, List<RevisionSection> sections,
+                                             List<RevisionCaseBlock> blocks) {
+        if (sections.isEmpty()) return;
+        requireStored(sections.stream().flatMap(section -> section.itemIds().stream()).toList().equals(itemIds));
+        var sectionOrder = new HashMap<UUID, Integer>();
+        var membership = new HashMap<UUID, UUID>();
+        sections.forEach(section -> {
+            sectionOrder.put(section.id(), section.authoredPosition());
+            section.itemIds().forEach(item -> membership.put(item, section.id()));
+        });
+        var claimed = new HashSet<UUID>();
+        int previousSection = -1;
+        int previousCase = -1;
+        for (var block : blocks) {
+            Integer position = sectionOrder.get(block.sectionId());
+            requireStored(position != null && (position > previousSection
+                    || (position == previousSection && block.authoredPosition() > previousCase)));
+            requireStored(block.itemIds().stream().allMatch(item -> block.sectionId().equals(membership.get(item))
+                    && claimed.add(item)));
+            previousSection = position;
+            previousCase = block.authoredPosition();
+        }
+    }
+
+    private static void requireStored(boolean valid) {
+        if (!valid) throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+    }
+
+    private record AuthorRoot(int version, int sections, int cases) { }
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)

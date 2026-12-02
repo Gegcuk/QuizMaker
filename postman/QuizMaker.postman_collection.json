@@ -22427,6 +22427,1033 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "26 Sectioned quiz authoring",
+      "description": "Local #632 author workflow. Publish two revisions and read the retained case structures. Run the full folder against the Local Docker environment. D-001 remains visible during setup. Existing fixture questions and immutable revision history are preserved.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const step = Number(pm.info.requestName.slice(5, 7));",
+              "const get = name => pm.variables.get('q632' + name);",
+              "const set = (name, value) => pm.variables.set('q632' + name, value);",
+              "const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);",
+              "const clear = () => Object.keys(pm.variables.toObject()).filter(key => key.startsWith('q632')).forEach(key => pm.variables.unset(key));",
+              "const cleanup = 'Q632 90 Check run ownership before cleanup';",
+              "",
+              "if (step === 1) {",
+              "    clear();",
+              "    let fixture;",
+              "    try {",
+              "        fixture = JSON.parse(pm.environment.get('accessFixtureData'));",
+              "        if (Array.isArray(fixture) && fixture.length === 1) fixture = fixture[0];",
+              "    } catch (_) { /* The error below gives safe setup guidance. */ }",
+              "    if (!fixture || fixture.authorUsername !== 'qmfx_author_a' || fixture.readerUsername !== 'qmfx_reader' ||",
+              "        !uuid(fixture.authorUserId) || !uuid(fixture.readerUserId) || fixture.authorUserId === fixture.readerUserId ||",
+              "        !fixture.authorPassword || !fixture.readerPassword) {",
+              "        pm.execution.setNextRequest(null);",
+              "        throw new Error('Set the local, unshared accessFixtureData Value before running this folder.');",
+              "    }",
+              "    set('AuthorId', fixture.authorUserId);",
+              "    set('ReaderId', fixture.readerUserId);",
+              "    set('ProtectedId', fixture.targetQuizId || '');",
+              "    set('AuthorLogin', JSON.stringify({username: fixture.authorUsername, password: fixture.authorPassword}));",
+              "    set('ReaderLogin', JSON.stringify({username: fixture.readerUsername, password: fixture.readerPassword}));",
+              "    const marker = 'Local sections ' + pm.variables.replaceIn('{{$guid}}');",
+              "    set('Title', marker);",
+              "    set('TitleQuery', encodeURIComponent(marker));",
+              "    set('Draft', JSON.stringify({title: marker, visibility: 'PRIVATE', estimatedTime: 10, timerDuration: 10}));",
+              "} else if (step < 90 && get('Step') !== step - 1) {",
+              "    pm.test('Run the entire #632 folder in order', () => { throw new Error('An earlier setup step did not complete.'); });",
+              "    pm.execution.setNextRequest(cleanup);",
+              "    pm.execution.skipRequest();",
+              "}",
+              "",
+              "if (step === 10) {",
+              "    set('FlatCommand', JSON.stringify({commandId: pm.variables.replaceIn('{{$guid}}'),",
+              "        expectedPublicationVersion: 0, questionOrder: [get('QuestionA'), get('QuestionB')]}));",
+              "}",
+              "if (step === 12 || step === 16) {",
+              "    const revision = pm.variables.replaceIn('{{$guid}}');",
+              "    const ids = JSON.parse(get('QuestionRevisions'));",
+              "    const text = step === 12 ? 'The first reading passage uses a compass.' : 'The revised reading passage uses a map.';",
+              "    const command = {revisionId: revision, baseRevisionId: get('BaseRevision'),",
+              "        sections: [{title: 'Reading', instructions: 'Read the passage first.', questionRevisionIds: ids,",
+              "            cases: [{questionRevisionIds: ids, atomic: true, source: {kind: 'DIRECT', text}}]}]};",
+              "    set(step === 12 ? 'FirstRevision' : 'SecondRevision', revision);",
+              "    set(step === 12 ? 'FirstText' : 'SecondText', text);",
+              "    set(step === 12 ? 'FirstCommand' : 'SecondCommand', JSON.stringify(command));",
+              "    if (step === 12) {",
+              "        command.sections[0].cases[0].source.text = 'Different content with the same identity.';",
+              "        set('ConflictCommand', JSON.stringify(command));",
+              "    }",
+              "}",
+              "",
+              "const safeDraft = get('Created') === true && !!get('AuthorToken') && uuid(get('Quiz')) &&",
+              "    get('Quiz') !== get('SourceQuiz') && get('Quiz') !== get('ProtectedId');",
+              "if (step === 90 && !safeDraft) pm.execution.skipRequest();",
+              "if (step === 91 && (!safeDraft || get('DeleteAllowed') !== true)) pm.execution.skipRequest();",
+              "if (step === 92 && (!safeDraft || get('Deleted') !== true)) pm.execution.skipRequest();",
+              "if (step === 93 && (!get('AuthorToken') || !get('SourceSnapshot'))) pm.execution.skipRequest();",
+              "if (step === 98 && !get('ReaderToken')) pm.execution.skipRequest();",
+              "if (step === 99 && !get('AuthorToken')) {",
+              "    clear();",
+              "    pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const step = Number(pm.info.requestName.slice(5, 7));",
+              "const get = name => pm.variables.get('q632' + name);",
+              "const set = (name, value) => pm.variables.set('q632' + name, value);",
+              "const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);",
+              "let ready = true;",
+              "function check(name, condition, blocks = true) {",
+              "    const passed = Boolean(condition);",
+              "    if (!passed && blocks) ready = false;",
+              "    pm.test(name, () => pm.expect(passed).to.equal(true));",
+              "    return passed;",
+              "}",
+              "function status(expected) {",
+              "    return check('Response has documented status ' + expected, pm.response.code === expected);",
+              "}",
+              "function json() {",
+              "    try { return pm.response.json(); }",
+              "    catch (_) { check('Response is valid JSON', false); return {}; }",
+              "}",
+              "function matches(label, schema, value) {",
+              "    try {",
+              "        const Ajv = require('ajv');",
+              "        const ajv = new Ajv({unknownFormats: 'ignore', logger: false});",
+              "        ajv.addFormat('int32', {type: 'number', validate: Number.isInteger});",
+              "        ajv.addFormat('int64', {type: 'number', validate: Number.isSafeInteger});",
+              "        const spec = JSON.parse(get('Spec'));",
+              "        check(label, ajv.validate({...schema, components: {schemas: spec.components.schemas}}, value));",
+              "    } catch (_) { check(label, false); }",
+              "}",
+              "function revisionSchema(method, path, statusCode) {",
+              "    const spec = JSON.parse(get('Spec'));",
+              "    const media = statusCode === 200 ? 'application/json' : 'application/problem+json';",
+              "    return spec.paths[path][method].responses[statusCode].content[media].schema;",
+              "}",
+              "function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }",
+              "function snapshot(page) {",
+              "    if (!Array.isArray(page.content)) return null;",
+              "    return page.content.map(item => ({id: item.id, type: item.type, content: item.content,",
+              "        quizIds: [...(item.quizIds || [])].sort()})).sort((a, b) => a.id.localeCompare(b.id));",
+              "}",
+              "const postPath = '/api/v1/quizzes/{quizId}/publications/structured';",
+              "const readPath = '/api/v1/quizzes/{quizId}/publications/{revisionId}/structure';",
+              "",
+              "switch (step) {",
+              "case 1:",
+              "    if (status(200)) {",
+              "        const groups = json().groups || [];",
+              "        check('API summary lists the quizzes contract', groups.some(group => group.specUrl === '/v3/api-docs/quizzes'));",
+              "    }",
+              "    break;",
+              "case 2:",
+              "    if (status(200)) {",
+              "        const spec = json();",
+              "        const post = spec.paths?.[postPath]?.post;",
+              "        const read = spec.paths?.[readPath]?.get;",
+              "        const conflict = post?.responses?.['409']?.content?.['application/problem+json']?.schema?.$ref;",
+              "        const create = spec.paths?.['/api/v1/quizzes']?.post;",
+              "        if (check('Live OpenAPI describes both author operations and bearer security',",
+              "                post?.operationId === 'publishSectionedQuiz' && read?.operationId === 'readAuthorQuizRevisionStructure' &&",
+              "                post.security?.some(item => 'bearerAuth' in item) && read.security?.some(item => 'bearerAuth' in item)) &&",
+              "            check('OpenAPI names the command, acknowledgement, structure and problem schemas',",
+              "                post.requestBody?.content?.['application/json']?.schema?.$ref?.endsWith('/PublishSectionedQuizRequest') &&",
+              "                post.responses?.['200']?.content?.['application/json']?.schema?.$ref?.endsWith('/SectionedQuizPublicationAcknowledgement') &&",
+              "                read.responses?.['200']?.content?.['application/json']?.schema?.$ref?.endsWith('/AuthorQuizRevisionStructure') &&",
+              "                conflict?.endsWith('/QuizStructureProblemDetail'))) {",
+              "            set('Spec', JSON.stringify({paths: {[postPath]: {post}, [readPath]: {get: read}},",
+              "                components: {schemas: spec.components.schemas}}));",
+              "        }",
+              "        const codes = Object.keys(create?.responses || {}).filter(code => /^2\\d\\d$/.test(code));",
+              "        if (check('OpenAPI declares a successful setup creation response', codes.length > 0)) set('CreateCodes', JSON.stringify(codes));",
+              "    }",
+              "    break;",
+              "case 3:",
+              "case 19:",
+              "    if (status(200)) {",
+              "        const token = json().accessToken;",
+              "        if (check('Login returns an access token', typeof token === 'string' && token.length > 0)) {",
+              "            set(step === 3 ? 'AuthorToken' : 'ReaderToken', token);",
+              "        }",
+              "    }",
+              "    pm.variables.unset('q632' + (step === 3 ? 'AuthorLogin' : 'ReaderLogin'));",
+              "    break;",
+              "case 4:",
+              "case 20:",
+              "    if (status(200)) {",
+              "        const user = json();",
+              "        const author = step === 4;",
+              "        check('Current identity matches the prepared persona', user.id === get(author ? 'AuthorId' : 'ReaderId') &&",
+              "            user.username === (author ? 'qmfx_author_a' : 'qmfx_reader'));",
+              "    }",
+              "    break;",
+              "case 5:",
+              "    if (status(200)) {",
+              "        const matches = (json().content || []).filter(quiz => quiz.title === 'Local fixtures v1 - Java basics' &&",
+              "            quiz.creatorId === get('AuthorId') && quiz.visibility === 'PRIVATE' && uuid(quiz.id));",
+              "        if (check('One owned prepared Java quiz was found', matches.length === 1)) set('SourceQuiz', matches[0].id);",
+              "    }",
+              "    break;",
+              "case 6:",
+              "    if (status(200)) {",
+              "        const source = snapshot(json());",
+              "        const first = (source || []).filter(item => item.type === 'MCQ_SINGLE');",
+              "        const second = (source || []).filter(item => item.type === 'TRUE_FALSE');",
+              "        if (check('Both prepared questions are distinct valid source items', first.length === 1 && second.length === 1 &&",
+              "                uuid(first[0].id) && uuid(second[0].id) && first[0].id !== second[0].id &&",
+              "                first[0].quizIds.includes(get('SourceQuiz')) && second[0].quizIds.includes(get('SourceQuiz')))) {",
+              "            set('QuestionA', first[0].id);",
+              "            set('QuestionB', second[0].id);",
+              "            set('SourceSnapshot', JSON.stringify(source));",
+              "        }",
+              "    }",
+              "    break;",
+              "case 7: {",
+              "    const documented = JSON.parse(get('CreateCodes')).includes(String(pm.response.code));",
+              "    check('Draft creation HTTP status matches live OpenAPI (D-001)', documented, false);",
+              "    if (check('Draft setup returned a usable success status', documented || pm.response.code === 201)) {",
+              "        const draft = json();",
+              "        if (check('Draft setup returned a distinct quiz ID', uuid(draft.quizId) && draft.quizId !== get('SourceQuiz') &&",
+              "                draft.quizId !== get('ProtectedId'))) {",
+              "            set('Created', true);",
+              "            set('Quiz', draft.quizId);",
+              "        }",
+              "    }",
+              "    break;",
+              "}",
+              "case 8:",
+              "case 9:",
+              "    status(204);",
+              "    break;",
+              "case 10:",
+              "    if (status(200)) {",
+              "        const ack = json();",
+              "        if (check('Flat publication captures both ordered question revisions', ack.quizId === get('Quiz') &&",
+              "                uuid(ack.quizRevisionId) && ack.publicationVersion === 1 && Array.isArray(ack.questionRevisionIds) &&",
+              "                ack.questionRevisionIds.length === 2 && ack.questionRevisionIds.every(uuid))) {",
+              "            set('BaseRevision', ack.quizRevisionId);",
+              "            set('QuestionRevisions', JSON.stringify(ack.questionRevisionIds));",
+              "        }",
+              "    }",
+              "    break;",
+              "case 11:",
+              "case 15:",
+              "case 17:",
+              "case 18:",
+              "    if (status(200)) {",
+              "        const body = json();",
+              "        matches('Read matches the named author structure schema', revisionSchema('get', readPath, 200), body);",
+              "        const section = body.sections?.[0];",
+              "        const ids = JSON.parse(get('QuestionRevisions'));",
+              "        check('Read is non-cacheable', pm.response.headers.get('Cache-Control') === 'no-store');",
+              "        check('Saved item order follows the exact published question revision order', body.quizId === get('Quiz') &&",
+              "            body.sections?.length === 1 && same(section?.items?.map(item => item.questionRevisionId), ids));",
+              "        if (step === 11) {",
+              "            check('The flat publication has one implicit section and no cases', body.revisionId === get('BaseRevision') &&",
+              "                body.revisionSchemaVersion === 1 && section?.implicit === true && section?.cases?.length === 0);",
+              "        } else {",
+              "            const later = step === 17;",
+              "            const passage = section?.cases?.[0];",
+              "            check('Exact structure carries the authorized passage and saved member IDs',",
+              "                body.revisionId === get(later ? 'SecondRevision' : 'FirstRevision') && section?.implicit === false &&",
+              "                section?.title === 'Reading' && section?.cases?.length === 1 && passage?.atomic === true &&",
+              "                passage?.text === get(later ? 'SecondText' : 'FirstText') &&",
+              "                same(passage?.itemIds, section?.items?.map(item => item.itemId)));",
+              "            check('The author structure omits source provenance and answer fields',",
+              "                passage && !['documentId', 'sourceVersion', 'ranges', 'explanation', 'correctAnswer'].some(field => field in passage));",
+              "            if (step === 15 && ready) set('FirstStructure', JSON.stringify(body));",
+              "            if (step === 18) check('First revision retains its original section, case, item identities and text',",
+              "                same(body, JSON.parse(get('FirstStructure'))));",
+              "        }",
+              "    }",
+              "    break;",
+              "case 12:",
+              "case 13:",
+              "case 16:",
+              "    if (status(200)) {",
+              "        const body = json();",
+              "        const schema = JSON.parse(get('Spec')).paths[postPath].post.requestBody.content['application/json'].schema;",
+              "        matches('Publication request matches the named command schema', schema,",
+              "            JSON.parse(get(step === 16 ? 'SecondCommand' : 'FirstCommand')));",
+              "        matches('Publication response matches the named acknowledgement schema', revisionSchema('post', postPath, 200), body);",
+              "        check('Acknowledgement names the requested immutable revision', body.quizId === get('Quiz') &&",
+              "            body.revisionId === get(step === 16 ? 'SecondRevision' : 'FirstRevision') && body.revisionSchemaVersion === 3);",
+              "        if (step === 12 && ready) set('FirstAck', JSON.stringify(body));",
+              "        if (step === 13) check('Exact replay returns the same acknowledgement', same(body, JSON.parse(get('FirstAck'))));",
+              "    }",
+              "    break;",
+              "case 14:",
+              "case 21: {",
+              "    const conflict = step === 14;",
+              "    const code = conflict ? 409 : 404;",
+              "    if (status(code)) {",
+              "        const body = json();",
+              "        matches('Error matches the named RFC 7807 schema', revisionSchema(conflict ? 'post' : 'get', conflict ? postPath : readPath, code), body);",
+              "        check('Expected safe error without passage text', body.status === code &&",
+              "            body.code === (conflict ? 'QUIZ_STRUCTURE_IDENTITY_CONFLICT' : 'QUIZ_STRUCTURE_UNAVAILABLE') &&",
+              "            pm.response.headers.get('Content-Type')?.startsWith('application/problem+json') &&",
+              "            !pm.response.text().includes(get('FirstText')));",
+              "    }",
+              "    break;",
+              "}",
+              "case 90:",
+              "    if (status(200)) {",
+              "        const draft = json();",
+              "        const owned = check('Cleanup requires this run ID, owner and unique marker', draft.id === get('Quiz') &&",
+              "            draft.creatorId === get('AuthorId') && draft.title === get('Title'));",
+              "        set('DeleteAllowed', owned);",
+              "    }",
+              "    break;",
+              "case 91:",
+              "    set('Deleted', status(204));",
+              "    break;",
+              "case 92:",
+              "    if (status(200)) check('The deleted draft is absent from the owned search', (json().content || [])",
+              "        .every(item => item.id !== get('Quiz')));",
+              "    break;",
+              "case 93:",
+              "    if (status(200)) check('Prepared questions and their original associations remain unchanged',",
+              "        same(snapshot(json()), JSON.parse(get('SourceSnapshot'))));",
+              "    break;",
+              "case 98:",
+              "    status(204);",
+              "    pm.variables.unset('q632ReaderToken');",
+              "    break;",
+              "case 99:",
+              "    status(204);",
+              "    Object.keys(pm.variables.toObject()).filter(key => key.startsWith('q632')).forEach(key => pm.variables.unset(key));",
+              "    break;",
+              "}",
+              "",
+              "if (step < 90) {",
+              "    if (ready) set('Step', step);",
+              "    else pm.execution.setNextRequest('Q632 90 Check run ownership before cleanup');",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Q632 01 Read API summary",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 02 Read the live author OpenAPI contract",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 03 Login prepared author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632AuthorLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 04 Confirm prepared author identity",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 05 Find the owned Java question source",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes?scope=me&search=Local%20fixtures%20v1%20-%20Java%20basics&page=0&size=2"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 06 Select prepared questions",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions?quizId={{q632SourceQuiz}}&pageNumber=0&size=10"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 07 Create the disposable private draft",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632Draft}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 08 Link prepared choice question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/questions/{{q632QuestionA}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 09 Link prepared true or false question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/questions/{{q632QuestionB}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 10 Publish the flat base revision",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632FlatCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 11 Read the flat implicit section",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/{{q632BaseRevision}}/structure"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 12 Publish the original reading case",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632FirstCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 13 Replay the exact original command",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632FirstCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 14 Reject changed content with the same revision ID",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632ConflictCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 15 Read the original author structure",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/{{q632FirstRevision}}/structure"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 16 Publish a second case revision",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632SecondCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 17 Read the second author structure",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/{{q632SecondRevision}}/structure"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 18 Read the historical author structure again",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/{{q632FirstRevision}}/structure"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 19 Login prepared reader",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632ReaderLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 20 Confirm prepared reader identity",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632ReaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 21 Deny the foreign reader access to the author structure",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632ReaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/{{q632FirstRevision}}/structure"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 90 Check run ownership before cleanup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 91 Delete only the draft created by this run",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 92 Confirm the temporary draft is absent",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes?scope=me&search={{q632TitleQuery}}&page=0&size=2"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 93 Check that prepared questions are preserved",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions?quizId={{q632SourceQuiz}}&pageNumber=0&size=10"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 98 Logout the prepared reader",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632ReaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 99 Logout the prepared author and clear run state",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

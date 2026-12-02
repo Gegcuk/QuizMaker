@@ -70,6 +70,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenApiContractTest.matchesFormSchema;
 
 /** Ordinary authoring and publication through the real MVC, JWT, Flyway and MySQL boundaries. */
 @Tag("db-serial")
@@ -87,6 +88,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String API = "/api/v1/quizzes";
     private static final String TRANSLATIONS = "/api/v1/questions/{questionId}/revisions/{questionRevisionId}/translations";
     private static final String PUBLICATIONS = API + "/{quizId}/publications";
+    private static final String SECTIONED = PUBLICATIONS + "/structured";
+    private static final String STRUCTURE = PUBLICATIONS + "/{revisionId}/structure";
     private static final String CATALOG = "publication_http_" + UUID.randomUUID().toString().replace("-", "");
     private static final String PORT = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
     private static final String ADMIN_USER = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root");
@@ -134,7 +137,168 @@ class QuizPublicationHttpMySqlIntegrationTest {
         faults.translationMode = null;
         faults.translationContenders = null;
         faults.translationReached = false;
+        faults.sectionRollback = false;
+        faults.sectionReached = false;
+        faults.sectionLostAcknowledgement = false;
+        faults.layoutReads = null;
         faults.gatedThreads.clear();
+    }
+
+    @Test
+    void sectionedAuthoringKeepsExactHistoricalTextAndTheFlatPublication() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var other = author("QUIZ_UPDATE");
+        var draft = draft(author, 4);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var flatState = state(draft.id());
+        var flatView = body(request(author, get(STRUCTURE, draft.id(), uuid(flat, "quizRevisionId")), null), 200);
+        assertThat(flatView.path("sections").size()).isOne();
+        assertThat(flatView.at("/sections/0/implicit").asBoolean()).isTrue();
+        assertThat(flatView.at("/sections/0/items")).extracting(item -> item.path("questionRevisionId"))
+                .containsExactlyElementsOf(flat.path("questionRevisionIds"));
+
+        UUID firstId = UUID.randomUUID();
+        var first = sectionCommand(firstId, flat, 2);
+        var ack = body(request(author, post(SECTIONED, draft.id()), first), 200);
+        assertThat(uuid(ack, "revisionId")).isEqualTo(firstId);
+        assertThat(ack.path("revisionSchemaVersion").asInt()).isEqualTo(3);
+        var material = request(author, get(STRUCTURE, draft.id(), firstId), null);
+        var original = body(material, 200);
+        assertThat(material.getResponse().getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(original.path("sections")).extracting(section -> section.path("title").asText())
+                .containsExactly("Section 1", "Section 2");
+        assertThat(original.at("/sections/0/cases/0/itemIds/0")).isEqualTo(original.at("/sections/0/items/0/itemId"));
+        assertThat(original.at("/sections/0/items/0/questionRevisionId")).isEqualTo(flat.at("/questionRevisionIds/0"));
+        assertThat(original.at("/sections/0/cases/0/text").asText()).isEqualTo("Published passage 1");
+
+        UUID document = savedDocument(draft.id(), "First 🌿 passage. Second passage.");
+        UUID secondId = UUID.randomUUID();
+        var second = sectionCommand(secondId, flat, 4);
+        var source = (ObjectNode) second.at("/sections/0/cases/0/source");
+        source.removeAll().put("kind", "DOCUMENT").put("documentId", document.toString()).put("sourceVersion", 0);
+        var ranges = source.putArray("ranges");
+        ranges.addObject().put("start", 18).put("end", 33);
+        ranges.addObject().put("start", 0).put("end", 17);
+        faults.sectionLostAcknowledgement = true;
+        structureProblem(request(author, post(SECTIONED, draft.id()), second), 503, "UNKNOWN_OUTCOME");
+        assertThat(faults.sectionReached).isTrue();
+        faults.sectionLostAcknowledgement = false;
+        sql.update("DELETE FROM normalized_documents WHERE id=UUID_TO_BIN(?)", document.toString());
+        var secondAck = body(request(author, post(SECTIONED, draft.id()), second), 200);
+        assertThat(uuid(secondAck, "revisionId")).isEqualTo(secondId);
+        assertThat(body(request(author, post(SECTIONED, draft.id()), second), 200)).isEqualTo(secondAck);
+        assertThat(body(request(author, post(SECTIONED, draft.id()), first), 200)).isEqualTo(ack);
+
+        faults.layoutReads = new ArrayList<>();
+        assertThat(body(request(author, get(STRUCTURE, draft.id(), firstId), null), 200)).isEqualTo(original);
+        var revised = body(request(author, get(STRUCTURE, draft.id(), secondId), null), 200);
+        assertThat(revised.at("/sections/0/cases/0/text").asText()).isEqualTo("Second passage.\n\nFirst 🌿 passage.");
+        assertThat(revised.toString()).doesNotContain(document.toString(), "sourceVersion", "explanation", "correctAnswer");
+        assertThat(faults.layoutReads).extracting(Wire::statements).containsExactly(6L, 6L);
+        assertThat(faults.layoutReads).allSatisfy(wire -> assertThat(wire.bytes()).isLessThan(6_000L));
+        System.out.println("#632 author layout SQL for two and four sections/cases: " + faults.layoutReads);
+        faults.layoutReads = null;
+
+        expect(request(null, get(STRUCTURE, draft.id(), firstId), null), 401);
+        expect(request(null, post(SECTIONED, draft.id()), first), 401);
+        var missing = structureProblem(request(author, get(STRUCTURE, draft.id(), UUID.randomUUID()), null), 404, "UNAVAILABLE");
+        assertThat(structureProblem(request(other, get(STRUCTURE, draft.id(), firstId), null), 404, "UNAVAILABLE"))
+                .isEqualTo(missing);
+        structureProblem(request(other, post(SECTIONED, draft.id()), first), 404, "UNAVAILABLE");
+        var differentQuiz = draft(author, 1);
+        structureProblem(request(author, get(STRUCTURE, differentQuiz.id(), firstId), null), 404, "UNAVAILABLE");
+        structureProblem(request(author, post(SECTIONED, differentQuiz.id()), sectionCommand(UUID.randomUUID(), flat, 2)),
+                404, "UNAVAILABLE");
+        ((ObjectNode) first.at("/sections/0")).put("title", "Changed input");
+        structureProblem(request(author, post(SECTIONED, draft.id()), first), 409, "IDENTITY_CONFLICT");
+        assertThat(state(draft.id())).isEqualTo(flatState);
+    }
+
+    @Test
+    void sectionedAuthoringRejectsMalformedAndForeignInputsAndRollsBackAnActualWrite() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 2);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        UUID key = UUID.randomUUID();
+        var command = sectionCommand(key, flat, 1);
+
+        var bad = command.deepCopy();
+        ((ObjectNode) bad.at("/sections/0/cases/0/source")).put("text", 105);
+        structureProblem(request(author, post(SECTIONED, draft.id()), bad), 400, "INVALID_INPUT");
+        bad = command.deepCopy();
+        ((ObjectNode) bad.at("/sections/0/cases/0")).put("atomic", "true");
+        structureProblem(request(author, post(SECTIONED, draft.id()), bad), 400, "INVALID_INPUT");
+        bad = command.deepCopy();
+        ((ObjectNode) bad.at("/sections/0")).putArray("questionRevisionIds").add(UUID.randomUUID().toString());
+        structureProblem(request(author, post(SECTIONED, draft.id()), bad), 422, "INVALID_STRUCTURE");
+        var document = savedDocument(draft(author("QUIZ_UPDATE"), 1).id(), "Foreign passage");
+        bad = command.deepCopy();
+        var source = (ObjectNode) bad.at("/sections/0/cases/0/source");
+        source.removeAll().put("kind", "DOCUMENT").put("documentId", document.toString()).put("sourceVersion", 0);
+        source.putArray("ranges").addObject().put("start", 0).put("end", 7);
+        structureProblem(request(author, post(SECTIONED, draft.id()), bad), 404, "UNAVAILABLE");
+        source.put("documentId", savedDocument(draft.id(), "Owned passage").toString()).put("sourceVersion", 1);
+        structureProblem(request(author, post(SECTIONED, draft.id()), bad), 409, "STALE_SOURCE");
+
+        faults.sectionRollback = true;
+        structureProblem(request(author, post(SECTIONED, draft.id()), command), 503, "PERSISTENCE_UNAVAILABLE");
+        assertThat(faults.sectionReached).isTrue();
+        faults.sectionRollback = false;
+        for (var tableAndKey : Map.of("quiz_revisions", "id", "quiz_case_content_publications", "quiz_revision_id",
+                "quiz_revision_case_texts", "quiz_revision_id").entrySet()) {
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM " + tableAndKey.getKey()
+                    + " WHERE " + tableAndKey.getValue() + "=UUID_TO_BIN(?)", Integer.class, key.toString())).isZero();
+        }
+        structureProblem(request(author, get(STRUCTURE, draft.id(), key), null), 404, "UNAVAILABLE");
+        assertThat(uuid(body(request(author, post(SECTIONED, draft.id()), command), 200), "revisionId")).isEqualTo(key);
+    }
+
+    @Test
+    void sectionedAuthoringPublishesNamedGroupedAndFullSchemasAndRunnableExamples() throws Exception {
+        var summary = body(request(null, get("/api/v1/api-summary"), null), 200);
+        assertThat(summary.toString()).contains("/v3/api-docs/quizzes");
+        for (var docs : List.of("/v3/api-docs/quizzes", "/v3/api-docs")) {
+            var spec = body(request(null, get(docs), null), 200);
+            var operation = spec.path("paths").path(SECTIONED).path("post");
+            var read = spec.path("paths").path(STRUCTURE).path("get");
+            assertThat(operation.path("operationId").asText()).isEqualTo("publishSectionedQuiz");
+            assertThat(read.path("operationId").asText()).isEqualTo("readAuthorQuizRevisionStructure");
+            assertThat(operation.path("security").toString()).contains("bearerAuth");
+            assertThat(read.path("security").toString()).contains("bearerAuth");
+            assertThat(read.at("/responses/200/content/application~1json/schema/$ref").asText()).endsWith("/AuthorQuizRevisionStructure");
+            assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .endsWith("/SectionedQuizPublicationAcknowledgement");
+            assertThat(operation.at("/requestBody/content/application~1json/schema/$ref").asText()).endsWith("/PublishSectionedQuizRequest");
+            assertThat(operation.at("/responses/409/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/QuizStructureProblemDetail");
+            assertThat(spec.at("/components/schemas/QuizStructureProblemDetail/properties/instance/format").asText())
+                    .isEqualTo("uri-reference");
+            var cases = spec.at("/components/schemas/QuizCaseTextSource");
+            assertThat(cases.at("/discriminator/propertyName").asText()).isEqualTo("kind");
+            var caseSource = spec.at("/components/schemas/PublishQuizCase/properties/source");
+            assertThat(caseSource.path("oneOf")).extracting(node -> node.path("$ref").asText())
+                    .containsExactlyInAnyOrder("#/components/schemas/DirectQuizCaseText", "#/components/schemas/DocumentQuizCaseText");
+            var media = operation.at("/requestBody/content/application~1json");
+            var examples = media.path("examples");
+            assertThat(examples.size()).isEqualTo(2);
+            for (var example : examples) {
+                assertThat(matchesFormSchema(spec, media.path("schema"), example.path("value"), 0))
+                        .as("%s source example, property %s and source variants %s %s", example.path("value"), caseSource,
+                                spec.at("/components/schemas/DirectQuizCaseText"), spec.at("/components/schemas/DocumentQuizCaseText")).isTrue();
+                var parsed = json.treeToValue(example.path("value"), uk.gegc.quizmaker.features.quiz.api.dto.PublishSectionedQuizRequest.class);
+                assertThat(parsed.command(UUID.randomUUID()).sections()).hasSize(1);
+            }
+            var output = read.at("/responses/200/content/application~1json");
+            var example = output.at("/examples/Structured revision/value");
+            assertThat(matchesFormSchema(spec, output.path("schema"), example, 0)).isTrue();
+            var ack = operation.at("/responses/200/content/application~1json");
+            assertThat(matchesFormSchema(spec, ack.path("schema"), ack.at("/examples/Committed revision/value"), 0))
+                    .as("Acknowledgement example %s and schema %s", ack,
+                            spec.at("/components/schemas/SectionedQuizPublicationAcknowledgement")).isTrue();
+            assertThat(json.treeToValue(example,
+                    uk.gegc.quizmaker.features.quiz.api.dto.AuthorQuizRevisionStructure.class).sections()).hasSize(1);
+        }
+        assertThat(body(request(null, get("/v3/api-docs/attempts"), null), 200).path("paths").has(SECTIONED)).isFalse();
     }
 
     @Test
@@ -768,6 +932,44 @@ class QuizPublicationHttpMySqlIntegrationTest {
         return body(result, 200);
     }
 
+    private ObjectNode sectionCommand(UUID revisionId, JsonNode flat, int sectionCount) {
+        var result = json.createObjectNode().put("revisionId", revisionId.toString())
+                .put("baseRevisionId", flat.path("quizRevisionId").asText());
+        var sections = result.putArray("sections");
+        var questions = flat.path("questionRevisionIds");
+        int itemsPerSection = questions.size() / sectionCount;
+        for (int index = 0; index < sectionCount; index++) {
+            var section = sections.addObject().put("title", "Section " + (index + 1));
+            var members = section.putArray("questionRevisionIds");
+            for (int offset = 0; offset < itemsPerSection; offset++) {
+                members.add(questions.get(index * itemsPerSection + offset));
+            }
+            var block = section.putArray("cases").addObject().put("atomic", true);
+            block.set("questionRevisionIds", members.deepCopy());
+            block.putObject("source").put("kind", "DIRECT").put("text", "Published passage " + (index + 1));
+        }
+        return result;
+    }
+
+    private UUID savedDocument(UUID quizId, String text) {
+        UUID id = UUID.randomUUID();
+        assertThat(sql.update("""
+                INSERT INTO normalized_documents(id,owner_id,source,normalized_text,char_count,status,created_at,updated_at)
+                SELECT UUID_TO_BIN(?),creator_id,'TEXT',?,?,'NORMALIZED',UTC_TIMESTAMP(),UTC_TIMESTAMP()
+                FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
+                """, id.toString(), text, text.length(), quizId.toString())).isOne();
+        return id;
+    }
+
+    private JsonNode structureProblem(MvcResult result, int status, String code) throws Exception {
+        var error = (ObjectNode) body(result, status);
+        assertThat(result.getResponse().getContentType()).startsWith("application/problem+json");
+        assertThat(error.path("code").asText()).isEqualTo("QUIZ_STRUCTURE_" + code);
+        assertThat(error.toString()).doesNotContain("Exception", "SELECT", "Published passage", "Reached", "SQL");
+        error.remove(List.of("instance", "timestamp"));
+        return error;
+    }
+
     private MvcResult request(Persona persona, MockHttpServletRequestBuilder request, JsonNode body) throws Exception {
         SecurityContextHolder.clearContext();
         if (persona != null) {
@@ -870,9 +1072,48 @@ class QuizPublicationHttpMySqlIntegrationTest {
         volatile FaultMode translationMode;
         volatile CyclicBarrier translationContenders;
         volatile boolean translationReached;
+        boolean sectionRollback;
+        boolean sectionReached;
+        boolean sectionLostAcknowledgement;
+        List<Wire> layoutReads;
         final Set<Long> gatedThreads = ConcurrentHashMap.newKeySet();
 
         PublicationFaults(JdbcTemplate sql) { this.sql = sql; }
+
+        @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizCaseContentRepository.insert(..))")
+        Object afterCaseWrite(ProceedingJoinPoint call) throws Throwable {
+            Object result = call.proceed();
+            if (sectionRollback) {
+                assertThat(sql.queryForObject("""
+                        SELECT COUNT(*) FROM quiz_revision_case_texts WHERE quiz_revision_id=UUID_TO_BIN(?)
+                        """, Integer.class, call.getArgs()[0].toString())).isPositive();
+                sectionReached = true;
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached section publication checkpoint");
+            }
+            if (sectionLostAcknowledgement) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCommit() {
+                        sectionReached = true;
+                        throw new IllegalStateException("Lost section publication acknowledgement");
+                    }
+                });
+            }
+            return result;
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository.findAuthorLayout(..))")
+        Object measureLayoutReads(ProceedingJoinPoint call) throws Throwable {
+            if (layoutReads == null) return call.proceed();
+            long connection = sql.queryForObject("SELECT CONNECTION_ID()", Long.class);
+            var observer = admin();
+            var before = wire(observer, connection);
+            var result = call.proceed();
+            var after = wire(observer, connection);
+            var difference = new Wire(after.statements() - before.statements(), after.rows() - before.rows(),
+                    after.bytes() - before.bytes());
+            layoutReads.add(difference);
+            return result;
+        }
 
         @Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionTranslationRepository.lockStream(..))")
         Object beforeTranslationLock(ProceedingJoinPoint call) throws Throwable {

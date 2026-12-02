@@ -50,7 +50,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Import({BranchProgressErrorHandler.class, ResponseAcceptanceJsonConfig.class, SecurityConfig.class, ParticipantAttemptViewErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
         ParticipantAttemptViewOpenApiContractTest.DocConfig.class})
-class ParticipantAttemptViewOpenApiContractTest {
+public class ParticipantAttemptViewOpenApiContractTest {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableConfigurationProperties(SpringDocConfigProperties.class)
     static class DocConfig { }
@@ -412,7 +412,7 @@ class ParticipantAttemptViewOpenApiContractTest {
     }
 
     /** The response's schema keywords, including exclusive unions and a recursive-schema guard. */
-    static boolean matchesFormSchema(JsonNode spec, JsonNode schema, JsonNode value, int depth) {
+    public static boolean matchesFormSchema(JsonNode spec, JsonNode schema, JsonNode value, int depth) {
         if (depth > 20 || schema.isMissingNode()) return false;
         if (value.isNull()) return schema.path("nullable").asBoolean()
                 || schema.path("type").isArray() && java.util.stream.StreamSupport.stream(schema.path("type").spliterator(), false).anyMatch(t -> t.asText().equals("null"));
@@ -445,6 +445,10 @@ class ParticipantAttemptViewOpenApiContractTest {
             catch (IllegalArgumentException invalid) { return false; }
         }
         for (var required : schema.path("required")) if (!value.has(required.asText())) return false;
+        if (value.isObject() && !schema.path("additionalProperties").asBoolean(true)) {
+            var fields = value.fieldNames();
+            while (fields.hasNext()) if (!schema.path("properties").has(fields.next())) return false;
+        }
         var fields = schema.path("properties").fields();
         while (fields.hasNext()) {
             var field = fields.next();

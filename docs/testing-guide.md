@@ -1,5 +1,22 @@
 # QuizMaker Testing Guide
 
+## Author section API (#632)
+
+Use JDK 17 with disposable MySQL and the offline test environment.
+
+```sh
+./mvnw -o test -Dtest=QuizPublicationHttpMySqlIntegrationTest,QuizCaseContentMySqlIntegrationTest,StructuredFormMaterializerMySqlIntegrationTest,ParticipantAttemptViewOpenApiContractTest
+```
+
+The MVC/MySQL suite publishes a flat quiz followed by two section revisions. It exercises
+literal text and Unicode document selections, current authority, stale and inaccessible
+sources, exact replay after deleting the source document, and rollback after the case rows
+are written. Fresh reads verify immutable history, the implicit flat section, output fields
+and the unchanged flat publication head. The physical MySQL probe compares the author layout
+queries and bytes for multiple sections and cases. The read path uses JDBC layout projections.
+The participant fixture verifies delivery and resume through the existing section boundary.
+Full and grouped OpenAPI checks cover operation discovery, named schemas and examples.
+
 ## Section-scoped participant delivery (#615)
 
 Use JDK 17 with disposable MySQL and the offline test environment.

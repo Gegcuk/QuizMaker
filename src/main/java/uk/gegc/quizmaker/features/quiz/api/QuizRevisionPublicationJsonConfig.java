@@ -1,9 +1,14 @@
 package uk.gegc.quizmaker.features.quiz.api;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JavaType;
+import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
+import com.fasterxml.jackson.databind.type.LogicalType;
 import jakarta.validation.Validator;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpInputMessage;
@@ -13,6 +18,8 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import uk.gegc.quizmaker.features.quiz.api.dto.PublishQuizRevisionRequest;
+import uk.gegc.quizmaker.features.quiz.api.dto.PublishSectionedQuizRequest;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 
 import java.io.IOException;
@@ -36,25 +43,36 @@ public class QuizRevisionPublicationJsonConfig implements WebMvcConfigurer {
                 .filter(json -> json.canRead(PublishQuizRevisionRequest.class, MediaType.APPLICATION_JSON))
                 .map(MappingJackson2HttpMessageConverter::getObjectMapper)
                 .findFirst().orElseThrow();
-        converters.add(0, new PublicationRequestConverter(mapper, validator));
+        var strict = mapper.copy().disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
+        strict.coercionConfigFor(LogicalType.Textual)
+                .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
+                .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail);
+        converters.add(0, new PublicationRequestConverter(mapper, validator, PublishQuizRevisionRequest.class));
+        converters.add(0, new PublicationRequestConverter(strict, validator, PublishSectionedQuizRequest.class));
     }
 
     private static final class PublicationRequestConverter extends MappingJackson2HttpMessageConverter {
         private final Validator validator;
+        private final Class<?> requestType;
 
-        PublicationRequestConverter(ObjectMapper mapper, Validator validator) {
+        PublicationRequestConverter(ObjectMapper mapper, Validator validator, Class<?> requestType) {
             super(mapper);
             this.validator = validator;
+            this.requestType = requestType;
         }
 
         @Override
         public boolean canRead(Class<?> type, MediaType media) {
-            return type == PublishQuizRevisionRequest.class && super.canRead(type, media);
+            return type == requestType && super.canRead(type, media);
         }
 
         @Override
         public boolean canRead(Type type, Class<?> context, MediaType media) {
-            return type == PublishQuizRevisionRequest.class && super.canRead(type, context, media);
+            return type == requestType && super.canRead(type, context, media);
         }
 
         @Override
@@ -72,7 +90,7 @@ public class QuizRevisionPublicationJsonConfig implements WebMvcConfigurer {
             try {
                 return validate(super.read(type, context, input));
             } catch (HttpMessageNotReadableException failure) {
-                throw new PublicationException(INVALID_INPUT);
+                throw invalid();
             }
         }
 
@@ -81,16 +99,22 @@ public class QuizRevisionPublicationJsonConfig implements WebMvcConfigurer {
             try {
                 return validate(super.readInternal(type, input));
             } catch (HttpMessageNotReadableException failure) {
-                throw new PublicationException(INVALID_INPUT);
+                throw invalid();
             }
         }
 
-        private PublishQuizRevisionRequest validate(Object body) {
+        private Object validate(Object body) {
             // Spring logs argument-resolution failures before controller advice can sanitize them.
-            if (!(body instanceof PublishQuizRevisionRequest command) || !validator.validate(command).isEmpty()) {
-                throw new PublicationException(INVALID_INPUT);
+            if (!requestType.isInstance(body) || !validator.validate(body).isEmpty()) {
+                throw invalid();
             }
-            return command;
+            return body;
+        }
+
+        private RuntimeException invalid() {
+            return requestType == PublishSectionedQuizRequest.class
+                    ? new CaseContentException(CaseContentException.Reason.INVALID_INPUT)
+                    : new PublicationException(INVALID_INPUT);
         }
     }
 }
