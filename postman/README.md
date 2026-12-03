@@ -591,7 +591,7 @@ Local evidence:
 ## Sectioned quiz authoring: 26 Sectioned quiz authoring
 
 Run the whole folder in the desktop Runner with **QuizMaker — Local Docker**,
-**Local**, one iteration, and all **32 requests**. Leave iteration data empty.
+**Local**, one iteration, and all **36 requests**. Leave iteration data empty.
 Use the existing local, unshared `accessFixtureData` Value. Apply the privacy
 settings from folder 20, including disabling response persistence, retained
 variables, saved cookies and logs, and running without stored cookies.
@@ -603,10 +603,11 @@ and `409` on changed input, and publishes a second revision. Fresh reads compare
 the two passages and the preserved identities of the historical revision. The
 sections-only command publishes format 2, replays the same acknowledgement and
 reads the two saved sections with their original question order. The live
-OpenAPI schema and HTTP API both reject an empty document range selection and an
-extra direct source field. An independently authenticated reader receives the
-documented `404`. The MySQL HTTP suite also covers publication from saved document
-ranges.
+OpenAPI schema and HTTP API both reject an empty document range selection, an
+extra direct source field, a negative document version, a negative range start,
+a zero range end and an empty section title. An independently authenticated
+reader receives the documented `404`. The MySQL HTTP suite also covers publication
+from saved document ranges.
 
 The existing [D-001](https://github.com/Gegcuk/QuizMaker/issues/938) assertion
 compares the live `createQuiz` success status with the observed response. A
@@ -636,6 +637,18 @@ The local image was
 `sha256:8d92258328cc86b117247c2c56ff17eb112acac8d7577f8e0be7b8468fcb79dc`
 and its JAR SHA-256 was
 `37e3dcb8ddf8993e94b48333b35402ac4b41fd330169e045ea66e0d6e6df5728`.
+
+On 3 December 2026, two further desktop runs at 00:53:54 and 00:54:03 UTC
+each ran 36 requests and 114 assertions. Each had 113 passes, one D-001 failure,
+zero skipped assertions and zero script errors. The four lower-bound requests
+all passed live schema rejection and HTTP `400` assertions. Both drafts were
+deleted and all four sessions revoked. Two format-2 and four format-3 revisions
+were retained. The backend-verified source fingerprint was
+`416e7e250898032f359af3b9043d7cb043afdd8144ceea1abaf423fb217bcf80`.
+The local image was
+`sha256:b6234c1d12690878cc5775c1c0d3e30e2ef5d929ff223e3c10814ed97b23e427`
+and its JAR SHA-256 was
+`aeee218b3ed22d713ea5fa875b5c8fa00c6d7c706a666fbc0d937058ad1e2cf6`.
 
 ## Prepared users and questions for future scenarios
 

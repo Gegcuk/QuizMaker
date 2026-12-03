@@ -397,6 +397,46 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     @Test
+    void sectionedAuthoringOpenApiAndHttpEnforceTheSameLowerBounds() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 2);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        UUID key = UUID.randomUUID();
+        var valid = sectionCommand(key, flat, 1);
+        ((ObjectNode) valid.at("/sections/0")).put("title", "A");
+        String sourcePath = "/sections/0/cases/0/source";
+        var source = (ObjectNode) valid.at(sourcePath);
+        UUID document = savedDocument(draft.id(), "Owned passage");
+        source.removeAll().put("kind", "DOCUMENT").put("documentId", document.toString()).put("sourceVersion", 0);
+        source.putArray("ranges").addObject().put("start", 0).put("end", 1);
+
+        var negativeVersion = valid.deepCopy();
+        ((ObjectNode) negativeVersion.at(sourcePath)).put("sourceVersion", -1);
+        var negativeStart = valid.deepCopy();
+        ((ObjectNode) negativeStart.at(sourcePath + "/ranges/0")).put("start", -1);
+        var zeroEnd = valid.deepCopy();
+        ((ObjectNode) zeroEnd.at(sourcePath + "/ranges/0")).put("end", 0);
+        var emptyTitle = valid.deepCopy();
+        ((ObjectNode) emptyTitle.at("/sections/0")).put("title", "");
+        var invalid = List.of(negativeVersion, negativeStart, zeroEnd, emptyTitle);
+
+        for (String path : List.of("/v3/api-docs", "/v3/api-docs/quizzes")) {
+            var spec = body(request(null, get(path), null), 200);
+            var schema = spec.path("paths").path(SECTIONED).at("/post/requestBody/content/application~1json/schema");
+            assertThat(matchesFormSchema(spec, schema, valid, 0)).as("%s accepts the lower bounds", path).isTrue();
+            for (var command : invalid) {
+                assertThat(matchesFormSchema(spec, schema, command, 0)).as("%s rejects %s", path, command).isFalse();
+            }
+        }
+        for (var command : invalid) {
+            structureProblem(request(author, post(SECTIONED, draft.id()), command), 400, "INVALID_INPUT");
+        }
+        assertThat(readCasePublicationCount(key)).isZero();
+        assertThat(body(request(author, post(SECTIONED, draft.id()), valid), 200).path("revisionSchemaVersion").asInt())
+                .isEqualTo(3);
+    }
+
+    @Test
     void publicationRequiresOneCompleteJsonDocumentBeforeWriting() throws Exception {
         var author = author("QUIZ_UPDATE");
         var draft = draft(author, 1);

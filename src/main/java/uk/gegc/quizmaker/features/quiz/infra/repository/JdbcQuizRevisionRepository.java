@@ -105,7 +105,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
                 throw new RevisionIntegrityException(RevisionIntegrityException.Reason.IDENTITY_CONFLICT);
             }
         } catch (DataAccessException failure) {
-            if (revision.schemaVersion() == 3) throw SafeDataAccess.sanitize(failure);
+            if (revision.structured()) throw SafeDataAccess.sanitize(failure);
             throw failure;
         }
     }

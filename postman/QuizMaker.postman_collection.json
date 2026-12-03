@@ -22512,6 +22512,20 @@
               "    set('InvalidSourceCommand', JSON.stringify(command));",
               "}",
               "",
+              "if (step >= 27 && step <= 30) {",
+              "    const command = JSON.parse(get('FirstCommand'));",
+              "    command.revisionId = pm.variables.replaceIn('{{$guid}}');",
+              "    const section = command.sections[0];",
+              "    if (step === 30) {",
+              "        section.title = '';",
+              "    } else {",
+              "        section.cases[0].source = {kind: 'DOCUMENT', documentId: pm.variables.replaceIn('{{$guid}}'),",
+              "            sourceVersion: step === 27 ? -1 : 0,",
+              "            ranges: [{start: step === 28 ? -1 : 0, end: step === 29 ? 0 : 1}]};",
+              "    }",
+              "    set('InvalidSourceCommand', JSON.stringify(command));",
+              "}",
+              "",
               "const safeDraft = get('Created') === true && !!get('AuthorToken') && uuid(get('Quiz')) &&",
               "    get('Quiz') !== get('SourceQuiz') && get('Quiz') !== get('ProtectedId');",
               "if (step === 90 && !safeDraft) pm.execution.skipRequest();",
@@ -22759,14 +22773,20 @@
               "    }",
               "    break;",
               "case 25:",
-              "case 26: {",
+              "case 26:",
+              "case 27:",
+              "case 28:",
+              "case 29:",
+              "case 30: {",
               "    const schema = JSON.parse(get('Spec')).paths[postPath].post.requestBody.content['application/json'].schema;",
-              "    const label = step === 25 ? 'Live Swagger rejects an empty DOCUMENT ranges array' : 'Live Swagger rejects an extra DIRECT field';",
-              "    matches(label, schema, JSON.parse(get('InvalidSourceCommand')), false);",
+              "    const invalid = ['an empty DOCUMENT ranges array', 'an extra DIRECT field', 'a negative document version',",
+              "        'a negative range start', 'a zero range end', 'an empty section title'];",
+              "    matches('Live Swagger rejects ' + invalid[step - 25], schema, JSON.parse(get('InvalidSourceCommand')), false);",
               "    if (status(400)) {",
               "        const body = json();",
-              "        matches('Invalid case source returns the named RFC 7807 problem', revisionSchema('post', postPath, 400), body);",
-              "        check('The error is bounded and omits the original passage', body.status === 400 &&",
+              "        matches('Invalid publication returns the named RFC 7807 problem', revisionSchema('post', postPath, 400), body);",
+              "        check('The invalid input error is bounded and omits the original passage', body.status === 400 &&",
+              "            body.code === 'QUIZ_STRUCTURE_INVALID_INPUT' &&",
               "            pm.response.headers.get('Content-Type')?.startsWith('application/problem+json') &&",
               "            !pm.response.text().includes(get('FirstText')));",
               "    }",
@@ -23513,6 +23533,154 @@
         },
         {
           "name": "Q632 26 Reject an extra direct source field",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidSourceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 27 Reject a negative document version",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidSourceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 28 Reject a negative range start",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidSourceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 29 Reject a zero range end",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidSourceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 30 Reject an empty section title",
           "protocolProfileBehavior": {
             "followRedirects": false,
             "disableCookies": true

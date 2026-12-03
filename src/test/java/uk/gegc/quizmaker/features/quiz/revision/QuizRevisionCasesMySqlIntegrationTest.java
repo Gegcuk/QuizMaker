@@ -14,11 +14,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.InvalidDataAccessResourceUsageException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -237,6 +239,57 @@ class QuizRevisionCasesMySqlIntegrationTest {
             publisher.publish(OWNER, write);
             assertThat(reader.read(OWNER, new RevisionReference(write.id()))).contains(RevisionStructure.from(write));
         } finally { source.reset(); logger.detachAppender(captured); logger.setLevel(previous); captured.stop(); }
+    }
+
+    @ParameterizedTest @ValueSource(ints = {2, 3})
+    void nestedStructuredWriteSanitizesJdbcFailureBeforeTransactionTrace(int format) {
+        String key = "write-diagnostics-" + format;
+        var revision = format == 2 ? QuizRevisionSectionsTest.structured(key) : cased(key);
+        var trace = new ListAppender<ILoggingEvent>();
+        var logger = (Logger) LoggerFactory.getLogger(TransactionInterceptor.class);
+        var previousLevel = logger.getLevel();
+        trace.setContext(logger.getLoggerContext());
+        trace.start();
+        logger.addAppender(trace);
+        logger.setLevel(Level.TRACE);
+        String marker = "synthetic-structured-write-diagnostics";
+        var jdbcFailure = new SQLException(marker, "42000");
+        jdbcFailure.initCause(new IllegalStateException(marker + "-cause"));
+        jdbcFailure.addSuppressed(new IllegalStateException(marker + "-suppressed"));
+        jdbcFailure.setNextException(new SQLException(marker + "-next", "42000"));
+        var reached = new AtomicBoolean();
+        try {
+            source.after = (statement, connection) -> {
+                if (statement.stripLeading().startsWith("INSERT INTO quiz_revision_sections")) {
+                    reached.set(true);
+                    throw jdbcFailure;
+                }
+            };
+            assertThatThrownBy(() -> fresh("READ_COMMITTED").executeWithoutResult(status -> {
+                var failure = catchThrowable(() -> repository.insert(revision));
+                assertThat(reached).isTrue();
+                assertThat(failure).isInstanceOf(InvalidDataAccessResourceUsageException.class)
+                        .hasMessage("Database operation failed").hasNoCause();
+                assertThat(failure.getSuppressed()).isEmpty();
+                assertThat(status.isRollbackOnly()).isTrue();
+            })).isInstanceOf(UnexpectedRollbackException.class);
+
+            assertThat(trace.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("JdbcQuizRevisionRepository.insert]", "after exception", "Database operation failed"));
+            assertThat(trace.list).allSatisfy(event -> {
+                assertThat(event.getFormattedMessage()).doesNotContain(marker, "SQL [");
+                if (event.getThrowableProxy() != null) assertThat(ThrowableProxyUtil.asString(event.getThrowableProxy()))
+                        .doesNotContain(marker, "SQL [");
+            });
+        } finally {
+            source.reset();
+            logger.detachAppender(trace);
+            logger.setLevel(previousLevel);
+            trace.stop();
+        }
+        assertAbsent(revision);
+        repository.insert(revision);
+        assertThat(repository.findById(OWNER, revision.id())).contains(revision);
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})

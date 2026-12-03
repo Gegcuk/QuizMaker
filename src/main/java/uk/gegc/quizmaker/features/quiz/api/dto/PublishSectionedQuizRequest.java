@@ -33,7 +33,7 @@ public record PublishSectionedQuizRequest(
     }
 
     @Schema(name = "PublishQuizSection", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
-    public record Section(@NotBlank @Size(max = 100) String title,
+    public record Section(@NotBlank @Size(min = 1, max = 100) String title,
                           @Size(max = 1000) @Schema(types = {"string", "null"}) String instructions,
                           @NotEmpty @Schema(description = "Question revision IDs in authored order.")
                           List<@NotNull UUID> questionRevisionIds,
@@ -72,7 +72,7 @@ public record PublishSectionedQuizRequest(
     public record Document(@NotNull @Schema(allowableValues = "DOCUMENT") String kind,
                            @NotNull @Schema(description = "Saved normalized document owned by the authenticated caller.") UUID documentId,
                            @NotNull @PositiveOrZero
-                           @Schema(description = "Expected saved document version, including zero.") Long sourceVersion,
+                           @Schema(minimum = "0", description = "Expected saved document version, including zero.") Long sourceVersion,
                            @NotNull @Size(min = 1, max = CaseContent.RANGE_LIMIT)
                            @Schema(description = "Nonoverlapping half-open UTF-16 ranges, joined in the supplied order by a blank line.")
                            List<@NotNull @Valid Range> ranges) {
@@ -85,7 +85,8 @@ public record PublishSectionedQuizRequest(
     }
 
     @Schema(name = "QuizCaseDocumentRange", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
-    public record Range(@NotNull @PositiveOrZero Integer start, @NotNull @Positive Integer end) { }
+    public record Range(@NotNull @PositiveOrZero @Schema(minimum = "0") Integer start,
+                        @NotNull @Positive @Schema(minimum = "1") Integer end) { }
 
     /** Dispatch locally so the OpenAPI variants have their own closed schemas, without inherited allOf fields. */
     static final class SourceDeserializer extends JsonDeserializer<Source> {
