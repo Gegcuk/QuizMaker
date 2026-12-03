@@ -17,9 +17,12 @@ import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepositor
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository.Recipient;
 
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.Reason.CORRUPT;
+import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.Reason.UNAVAILABLE;
 
 @Component
 public class ResultNoticeIntake {
+    private static final int SCORE_PAGE_SIZE = 64;
+
     private final ResultNoticeRepository notices;
     private final ResultNoticeMailRepository mail;
     private final Clock clock;
@@ -33,6 +36,47 @@ public class ResultNoticeIntake {
     void lockChannel(Kind kind, Recipient recipient) {
         var channel = mailChannel(kind);
         if (channel != null) mail.lockHandoff(recipient.userId(), channel);
+    }
+
+    /** Apply earlier score changes before the requested one when a delivery stream exists. */
+    Receipt storeScoreThrough(ResultNoticeEventFacts.Fact target, ResultNoticeEventFacts source) {
+        var event = target.event();
+        var recipient = target.recipient();
+        ResultEventException.require(event.kind() == Kind.TOTAL_SCORE_CHANGED && target.mailGroupId() != null, CORRUPT);
+        notices.lockRecipient(recipient.userId());
+        if (notices.processed(event.id())) return Receipt.ALREADY_PROCESSED;
+        var enabled = mail.enabledSince(recipient.userId(), Channel.SCORE);
+        var previous = mail.latest(recipient.userId(), Channel.SCORE, target.mailGroupId());
+        long through = event.source().version();
+        if (enabled.isEmpty() || !event.occurredAt().isAfter(enabled.get())
+                || previous.isEmpty() || previous.get().sourceVersion() >= through) {
+            return store(event, recipient, target);
+        }
+
+        long after = previous.get().sourceVersion();
+        var facts = source.findAuthorizedScoreChanges(recipient.userId(), target.mailGroupId(), after,
+                through, enabled.get(), SCORE_PAGE_SIZE);
+        ResultEventException.require(facts.size() <= SCORE_PAGE_SIZE, CORRUPT);
+        for (var fact : facts) {
+            var change = fact.event();
+            long version = change.source().version();
+            ResultEventException.require(change.kind() == Kind.TOTAL_SCORE_CHANGED
+                    && recipient.equals(fact.recipient()) && target.mailGroupId().equals(fact.mailGroupId())
+                    && version > after && version <= through && change.occurredAt().isAfter(enabled.get()), CORRUPT);
+            if (version == through) {
+                ResultEventException.require(change.id().equals(event.id()), CORRUPT);
+                return store(change, recipient, fact);
+            }
+            store(change, recipient, fact);
+            after = version;
+        }
+        // A full prefix can advance the durable delivery without permitting a provider call.
+        // A short prefix missing its requested end is an incomplete source read.
+        ResultEventException.require(facts.size() == SCORE_PAGE_SIZE, UNAVAILABLE);
+        long processedThrough = after;
+        ResultEventException.require(mail.latest(recipient.userId(), Channel.SCORE, target.mailGroupId())
+                .filter(mailItem -> mailItem.sourceVersion() >= processedThrough).isPresent(), UNAVAILABLE);
+        return Receipt.DEFERRED;
     }
 
     /** Caller owns the channel lock for email-bearing events; writes join its current transaction. */

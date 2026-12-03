@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.result.application;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent;
@@ -23,6 +25,22 @@ public interface ResultNoticeEventFacts {
      * unavailability must fail the read. Never fall back to a historical message's version.
      */
     Optional<Fact> findLatestAuthorizedScore(UUID recipientId, UUID mailGroupId);
+
+    /**
+     * Read an ordered prefix of currently authorized, committed score changes in the version
+     * interval, restricted to changes after this opt-in. Include changes not yet consumed.
+     * Return at most limit facts and stabilize the read in the caller transaction. Absence
+     * or temporary unavailability of required source evidence must not imply a complete prefix.
+     */
+    List<Fact> findAuthorizedScoreChanges(UUID recipientId, UUID mailGroupId, long afterVersion,
+                                         long throughVersion, Instant enabledAfter, int limit);
+
+    /**
+     * Find a committed, applicable clarification for this exact unavailable-reason revocation,
+     * also when its event is unconsumed. Stabilize its authorization in the caller transaction.
+     * Empty means no authorized clarification; an unavailable source must fail the read.
+     */
+    Optional<Fact> findAuthorizedClarification(UUID recipientId, UUID certificateId, UUID originalEventId);
 
     /** Only currently allowed, authoritative contents. No email/contact information belongs here. */
     Optional<ResultNoticeService.Content> content(Fact fact);

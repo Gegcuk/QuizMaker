@@ -82,6 +82,10 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     private Receipt consumeAdditional(UUID eventId, ResultNoticeEventFacts.Fact fact) {
         ResultEventException.require(fact.event().id().equals(eventId) && fact.event().kind() != Kind.RESULT_OPENED
                 && ((fact.event().kind() == Kind.CERTIFICATE_REASON_CLARIFIED) == (fact.clarifiedEventId() != null)), CORRUPT);
+        if (fact.event().kind() == Kind.TOTAL_SCORE_CHANGED) {
+            intake.lockChannel(fact.event().kind(), fact.recipient());
+            return intake.storeScoreThrough(fact, additionalSource.orElseThrow());
+        }
         return save(fact.event(), fact.recipient(), fact);
     }
 

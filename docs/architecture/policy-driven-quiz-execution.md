@@ -126,8 +126,12 @@ Email preferences for score changes and certificate notices are independent and 
 Each visible change keeps its own in-app notice. Before handing off a score email, the worker
 reads the authoritative current score and release state in the handoff decision transaction.
 The source must stabilize that version and its disclosure through the decision. The worker can
-consume a newer committed event using the ordinary notice and receipt writer if delivery is
-ahead of the event consumer. A source outage leaves the work due.
+catch up from the persisted delivery version through the authoritative version by applying
+committed score changes in order. This preserves extensions contributed by intervening
+corrections, even if the latest correction is outside the original retry window. Normal event
+intake uses the same ordered writer, so delivery order cannot depend on which event arrived
+first. A full prefix is persisted without sending until the requested version is reached.
+An incomplete source read or outage leaves the work due.
 
 An unsent automatic reservation belongs to the same logical delivery as a pending retry.
 Consolidation keeps the next due time and extends an active deadline only to seven days from
@@ -150,7 +154,12 @@ retries of an older uncertain handoff after confirmed non-acceptance. Provider c
 bounded synchronous adapter and run outside the domain transaction. The coordination connection
 stays held during the call and the short outcome transaction. A future runtime worker must
 size concurrency together with its connection pool.
-Invalid content terminates the affected delivery without occupying future due pages.
+Invalid content terminates the affected delivery without occupying future due pages. Before
+sending a revocation email, the worker also checks the source for an applicable committed
+clarification, including an unconsumed one. A verified clarification cancels the unsent
+fallback and queues its own email under the current opt-in. Both in-app notices and the
+original read state are preserved. An unavailable clarification read leaves the reservation
+due without sending the fallback.
 
 One manual attempt is available after temporary failures exhaust automatic retries. The caller
 needs RESULT_NOTICE_MAIL_RETRY and an explicit operator grant for the notice's quiz. No existing

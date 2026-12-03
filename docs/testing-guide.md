@@ -1243,7 +1243,11 @@ Commit a newer score in the source while its event is unconsumed, and verify the
 only that score and subsequent intake replays the receipt. Disable the source read and verify
 the worker leaves the reservation due without sending. For a correction during an unsent
 retry reservation, verify the next due time, the deadline anchored to the correction and the
-absence of provider calls after that deadline.
+absence of provider calls after that deadline. Cover two corrections with normal, delayed
+and reversed intake. Advance beyond a replay page and verify that only the complete ordered
+history can authorize handoff. Commit a verified certificate clarification before its intake
+and confirm that only the clarified email is handed to the provider. A failed clarification
+lookup must leave the fallback unsent.
 
 Score and certificate cases use typed persisted input fixtures with the real application
 consumer, preference, queue, read-state, permission and cleanup paths. A fake provider supplies

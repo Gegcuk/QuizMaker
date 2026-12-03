@@ -2113,6 +2113,113 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(work.consumer.read(correction.get())).isPresent();
     }
 
+    @ParameterizedTest
+    @CsvSource({"immediate,8,true", "delayed,8,true", "reverse,8,true", "delayed,6,false"})
+    void noticesReplayBothCorrectionsInOrderBeforeDecidingWhetherToSend(String intakeOrder, int delay, boolean expired) {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var first = work.score(1, 70, true);
+        work.consumer.consume(first);
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.PENDING);
+
+        work.forwardDays(6);
+        var middle = work.score(2, 75, true);
+        if (intakeOrder.equals("immediate")) work.consumer.consume(middle);
+        work.forwardDays(6);
+        var last = work.score(3, 80, true);
+        if (!intakeOrder.equals("delayed")) work.consumer.consume(last);
+        var deadline = work.clock.instant().plus(7, java.time.temporal.ChronoUnit.DAYS);
+
+        work.forwardDays(delay);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        assertThat(work.restartedMail().runDue(8))
+                .containsExactly(expired ? ResultNoticeMail.State.EXHAUSTED : ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.restartedMail().runDue(8)).isEmpty();
+        var delivery = work.store.find(first).orElseThrow();
+        assertThat(delivery.eventId()).isEqualTo(last);
+        assertThat(delivery.retryUntil()).isEqualTo(deadline);
+        assertThat(work.store.find(last)).isEmpty();
+        assertThat(work.consumer.consume(middle)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(work.consumer.consume(last)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(work.consumer.read(middle)).isPresent();
+        assertThat(work.consumer.read(last)).isPresent();
+        assertThat(work.sent).hasSize(expired ? 1 : 2);
+        assertThat(work.sent.get(0).body()).contains("70/100");
+        if (!expired) assertThat(work.sent.get(1).body()).contains("80/100");
+    }
+
+    @Test void noticesDoNotSendFromAnIncompleteScorePrefix() {
+        var work = new NoticeMailFixture(fixture(1, 1, 1).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var first = work.score(1, 20, true);
+        work.consumer.consume(first);
+        UUID latest = first;
+        for (int version = 2; version <= 66; version++) latest = work.score(version, version, true);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.PENDING);
+        assertThat(work.store.find(first).orElseThrow().sourceVersion()).isEqualTo(65);
+        assertThat(work.sent).isEmpty();
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.consumer.consume(latest)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(body -> assertThat(body).contains("66/100"));
+    }
+
+    @Test void noticesUnconsumedClarificationReplacesTheOriginalBeforeProviderHandoff() {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        work.forwardDays(1);
+        var original = work.certificate(false, null);
+        work.consumer.consume(original);
+        var read = work.consumer.markRead(original).orElseThrow();
+        work.forwardDays(1);
+        var clarification = work.certificate(true, original);
+        assertThat(work.consumer.read(clarification)).isEmpty();
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.CANCELLED);
+        assertThat(work.sent).isEmpty();
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.consumer.consume(clarification)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(work.restartedMail().runDue(1)).isEmpty();
+        assertThat(work.consumer.read(original)).contains(read);
+        assertThat(work.consumer.read(clarification).orElseThrow().content().participantReason()).isEqualTo("Eligibility changed");
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(body -> assertThat(body).contains("Eligibility changed")
+                        .doesNotContain("Причина отзыва сейчас недоступна"));
+    }
+
+    @Test void noticesUnavailableClarificationReadCannotSendTheOriginalFallback() {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        work.forwardDays(1);
+        var original = work.certificate(false, null);
+        work.consumer.consume(original);
+        work.forwardDays(1);
+        var clarification = work.certificate(true, original);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        var reached = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("FROM result_notice_test_certificate_head")) {
+                reached.set(true);
+                throw new SQLException("fixture reason source unavailable", "08006");
+            }
+        };
+        try { assertThat(work.mail.runDue(1)).isEmpty(); }
+        finally { observer().reset(); }
+        assertThat(reached).isTrue();
+        assertThat(work.store.find(original).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
+        assertThat(work.sent).isEmpty();
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.CANCELLED);
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.consumer.consume(clarification)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(body -> assertThat(body).contains("Eligibility changed"));
+    }
+
     @Test void noticesLateWorkerKeepsADeadlineExtendedByAnUnconsumedCorrection() {
         var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
         work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
@@ -2575,7 +2682,9 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             sql.execute("""
                     CREATE TABLE IF NOT EXISTS result_notice_test_fixture (
                         event_id BINARY(16) PRIMARY KEY, event_json JSON NOT NULL,
-                        score INT, original BINARY(16), visible BOOLEAN NOT NULL
+                        score INT, original BINARY(16), visible BOOLEAN NOT NULL,
+                        version BIGINT NOT NULL, occurred_at DATETIME(6) NOT NULL,
+                        KEY ix_notice_test_version (version,event_id)
                     )
                     """);
             sql.execute("""
@@ -2583,6 +2692,12 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                         group_id BINARY(16) PRIMARY KEY, source_version BIGINT NOT NULL, event_id BINARY(16) NOT NULL
                     )
                     """);
+            sql.execute("""
+                    CREATE TABLE IF NOT EXISTS result_notice_test_certificate_head (
+                        original_id BINARY(16) PRIMARY KEY, clarification_id BINARY(16)
+                    )
+                    """);
+            sql.update("DELETE FROM result_notice_test_certificate_head");
             sql.update("DELETE FROM result_notice_test_score_head");
             sql.update("DELETE FROM result_notice_test_fixture");
             consumer = new ResultNoticeServiceImpl(reconstructedEventReader(), notices,
@@ -2622,15 +2737,27 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                     : ResultNotificationEvent.Kind.CERTIFICATE_REVOKED,
                     new ResultNotificationEvent.Source(ResultNotificationEvent.SourceKind.CERTIFICATE, certificateGroup,
                             clarified ? 2 : 1), certificateGroup, null, clock.instant(), Set.of());
-            save(event, null, original, true);
-            return event.id();
+            return rc(() -> {
+                save(event, null, original, true);
+                if (clarified) {
+                    assertThat(sql.update("""
+                            UPDATE result_notice_test_certificate_head SET clarification_id=UUID_TO_BIN(?)
+                            WHERE original_id=UUID_TO_BIN(?)
+                            """, event.id().toString(), original.toString())).isOne();
+                } else {
+                    sql.update("INSERT INTO result_notice_test_certificate_head (original_id) VALUES (UUID_TO_BIN(?))",
+                            event.id().toString());
+                }
+                return event.id();
+            });
         }
 
         void save(ResultNotificationEvent event, Integer score, UUID original, boolean visible) {
             try {
-                sql.update("INSERT INTO result_notice_test_fixture VALUES (UUID_TO_BIN(?),?, ?,UUID_TO_BIN(?),?)",
+                sql.update("INSERT INTO result_notice_test_fixture VALUES (UUID_TO_BIN(?),?, ?,UUID_TO_BIN(?),?,?,?)",
                         event.id().toString(), json.writeValueAsString(event), score,
-                        original == null ? null : original.toString(), visible);
+                        original == null ? null : original.toString(), visible, event.source().version(),
+                        java.time.LocalDateTime.ofInstant(event.occurredAt(), ZoneOffset.UTC));
             } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
                 throw new AssertionError(error);
             }
@@ -2642,18 +2769,20 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             return sql.query("""
                     SELECT event_json, BIN_TO_UUID(original) original FROM result_notice_test_fixture
                     WHERE event_id=UUID_TO_BIN(?) AND visible
-                    """, (row, index) -> {
-                try {
-                    var event = json.readValue(row.getString("event_json"), ResultNotificationEvent.class);
-                    var original = row.getString("original");
-                    UUID group = event.source().kind() == ResultNotificationEvent.SourceKind.CERTIFICATE
-                            ? certificateGroup : resultGroup;
-                    return new Fact(event, new uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository
-                            .Recipient(ownerId, attempt, quizId), group, original == null ? null : UUID.fromString(original));
-                } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
-                    throw new AssertionError(error);
-                }
-            }, eventId.toString()).stream().findFirst();
+                    """, this::readFact, eventId.toString()).stream().findFirst();
+        }
+
+        private Fact readFact(java.sql.ResultSet row, int index) throws SQLException {
+            try {
+                var event = json.readValue(row.getString("event_json"), ResultNotificationEvent.class);
+                var original = row.getString("original");
+                UUID group = event.source().kind() == ResultNotificationEvent.SourceKind.CERTIFICATE
+                        ? certificateGroup : resultGroup;
+                return new Fact(event, new uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository
+                        .Recipient(ownerId, attempt, quizId), group, original == null ? null : UUID.fromString(original));
+            } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
+                throw new AssertionError(error);
+            }
         }
 
         @Override public Optional<Fact> findLatestAuthorizedScore(UUID recipientId, UUID mailGroupId) {
@@ -2665,6 +2794,30 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                     """, (row, index) -> UUID.fromString(row.getString("event_id")),
                     mailGroupId.toString()).stream().findFirst()
                     .flatMap(this::findAuthorized);
+        }
+
+        @Override public List<Fact> findAuthorizedScoreChanges(UUID recipientId, UUID mailGroupId, long afterVersion,
+                                                               long throughVersion, Instant enabledAfter, int limit) {
+            if (!ownerId.equals(recipientId) || !resultGroup.equals(mailGroupId)) return List.of();
+            sql.queryForObject("""
+                    SELECT source_version FROM result_notice_test_score_head WHERE group_id=UUID_TO_BIN(?) FOR SHARE
+                    """, Long.class, mailGroupId.toString());
+            return sql.query("""
+                    SELECT event_json, BIN_TO_UUID(original) original FROM result_notice_test_fixture
+                    WHERE score IS NOT NULL AND visible AND version>? AND version<=? AND occurred_at>?
+                    ORDER BY version,event_id LIMIT ? FOR SHARE
+                    """, this::readFact, afterVersion, throughVersion,
+                    java.time.LocalDateTime.ofInstant(enabledAfter, ZoneOffset.UTC), limit);
+        }
+
+        @Override public Optional<Fact> findAuthorizedClarification(UUID recipientId, UUID certificateId, UUID originalEventId) {
+            if (!ownerId.equals(recipientId) || !certificateGroup.equals(certificateId)) return Optional.empty();
+            Optional<String> clarification = sql.query("""
+                    SELECT BIN_TO_UUID(clarification_id) clarification_id FROM result_notice_test_certificate_head
+                    WHERE original_id=UUID_TO_BIN(?) FOR SHARE
+                    """, row -> row.next() ? Optional.ofNullable(row.getString("clarification_id")) : Optional.empty(),
+                    originalEventId.toString());
+            return clarification.map(UUID::fromString).flatMap(this::findAuthorized);
         }
 
         @Override public Optional<ResultNoticeService.Content> content(Fact fact) {

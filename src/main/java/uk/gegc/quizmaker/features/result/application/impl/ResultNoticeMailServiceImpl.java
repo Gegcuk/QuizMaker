@@ -20,6 +20,7 @@ import uk.gegc.quizmaker.features.result.application.ResultNoticeEventFacts;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeMailGateway;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeMailService;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeService.Content;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeService.Receipt;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Channel;
@@ -187,7 +188,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
             return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
         }
         try {
-            return work.channel() == Channel.SCORE ? startScoreHandoff(work, now) : prepareHandoff(work, now);
+            return work.channel() == Channel.SCORE ? startScoreHandoff(work, now) : startCertificateHandoff(work, now);
         } catch (ResultEventException failure) {
             if (failure.reason() == CORRUPT || failure.reason() == UNSUPPORTED) {
                 throw new InvalidMailContent(work.id(), work.claimId());
@@ -206,13 +207,16 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
         if (event.source().version() == work.sourceVersion()) {
             ResultEventException.require(event.id().equals(work.eventId()), CORRUPT);
-            return prepareHandoff(work, now);
+            return prepareHandoff(work, fact, now);
         }
 
-        // The source may be ahead of the consumer. Record its notice and use the same queue
-        // transition as normal consumption, under the existing channel and recipient locks.
-        intake.store(event, fact.recipient(), fact);
+        // A later correction can still belong to the original retry window if intervening
+        // corrections extended it. Apply the same ordered changes as normal intake.
+        var receipt = intake.storeScoreThrough(fact, source.orElseThrow());
         var current = find(work.id());
+        if (receipt == Receipt.DEFERRED) {
+            return new Handoff(current, null);
+        }
         if (current.state() == State.CLAIMED) {
             // The newer event has its own delivery, or is ineligible under the current opt-in.
             return stopBeforeHandoff(current, current.cancelBeforeHandoff(now), now);
@@ -220,14 +224,37 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         if (current.state() != State.PENDING) return new Handoff(current, null);
         ResultEventException.require(current.eventId().equals(event.id()), CORRUPT);
         if (current.expired(now)) return new Handoff(saveState(current.exhaust(now)), null);
-        return prepareHandoff(recordReservation(current, now), now);
+        return prepareHandoff(recordReservation(current, now), fact, now);
     }
 
-    private Handoff prepareHandoff(ResultNoticeMail work, Instant now) {
+    private Handoff startCertificateHandoff(ResultNoticeMail work, Instant now) {
+        var facts = source.orElseThrow();
+        var found = facts.findAuthorized(work.eventId())
+                .filter(fact -> fact.event().id().equals(work.eventId()) && sameDestination(work, fact));
+        if (found.isEmpty()) return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
+        var original = found.get();
+        if (original.event().kind() == Kind.CERTIFICATE_REVOKED) {
+            var clarification = facts.findAuthorizedClarification(work.recipientId(), work.groupId(), work.eventId());
+            if (clarification.isPresent()) {
+                var fact = clarification.get();
+                var event = fact.event();
+                ResultEventException.require(event.kind() == Kind.CERTIFICATE_REASON_CLARIFIED
+                        && original.recipient().equals(fact.recipient()) && sameDestination(work, fact)
+                        && original.event().targetId().equals(event.targetId())
+                        && work.eventId().equals(fact.clarifiedEventId()), CORRUPT);
+                intake.store(event, fact.recipient(), fact);
+                var cancelled = find(work.id()).cancelBeforeHandoff(now);
+                return stopBeforeHandoff(work, cancelled, now);
+            }
+        }
+        return prepareHandoff(work, original, now);
+    }
+
+    private Handoff prepareHandoff(ResultNoticeMail work, ResultNoticeEventFacts.Fact fact, Instant now) {
         if (mail.manualActor(work.id()).isEmpty() && work.expired(now)) {
             return stopBeforeHandoff(work, work.exhaust(now), now);
         }
-        var message = prepareMessage(work);
+        var message = prepareMessage(fact);
         if (message.isEmpty()) return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
 
         // Only this committed decision makes a provider lookup meaningful. A crash earlier
@@ -256,12 +283,10 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
                 && mail.latest(work.recipientId(), work.channel(), work.groupId()).filter(later -> later.newerThan(work)).isPresent();
     }
 
-    private Optional<ResultNoticeMailGateway.Message> prepareMessage(ResultNoticeMail work) {
+    private Optional<ResultNoticeMailGateway.Message> prepareMessage(ResultNoticeEventFacts.Fact fact) {
         var facts = source.orElseThrow();
-        return facts.findAuthorized(work.eventId())
-                .filter(fact -> fact.event().id().equals(work.eventId()) && sameDestination(work, fact))
-                .flatMap(fact -> facts.content(fact).flatMap(content -> facts.deliveryAddress(fact)
-                        .map(address -> render(fact, content.forEvent(fact.event().kind()), address))));
+        return facts.content(fact).flatMap(content -> facts.deliveryAddress(fact)
+                .map(address -> render(fact, content.forEvent(fact.event().kind()), address)));
     }
 
     private static boolean sameDestination(ResultNoticeMail work, ResultNoticeEventFacts.Fact fact) {
