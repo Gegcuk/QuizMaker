@@ -1247,13 +1247,16 @@ absence of provider calls after that deadline. Cover two corrections with normal
 and reversed intake. Advance beyond a replay page and verify that only the complete ordered
 history can authorize handoff. Commit a verified certificate clarification before its intake
 and confirm that only the clarified email is handed to the provider. A failed clarification
-lookup or a handoff lock timeout must leave the fallback unsent and let a ready score retry
+lookup or a held handoff lock must leave the fallback unsent and let a ready score retry
 proceed with a queue limit of one. With two unavailable scores ahead of a good retry, restart
 the worker and verify the good retry proceeds, then restore the source and confirm that the
 older reservations send with their original claims and schedules. An outcome-write failure
 after a provider call must still consume that slot. Verify
 the creation counter includes committed catch-up notices once and stays unchanged for a
 rolled-back catch-up or subsequent replay.
+Hold one participant's opt-out transaction open with pending and claimed rows, then verify
+another participant's ready mail sends with a queue limit of one. Cover contention both
+before selecting the page and as opt-out races reservation or handoff.
 Check oldest-due age independently per channel, including an empty queue. Compare MySQL
 handler reads with a small and a large backlog to verify the refill and channel age queries.
 

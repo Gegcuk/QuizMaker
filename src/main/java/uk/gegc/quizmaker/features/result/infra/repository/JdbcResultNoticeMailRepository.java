@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.result.infra.repository;
 
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -23,15 +24,20 @@ import static uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNotic
 
 @Repository
 public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepository {
+    private static final int MYSQL_LOCK_NOWAIT = 3572;
     private static final String SELECT = """
-            SELECT BIN_TO_UUID(id) mail_id,BIN_TO_UUID(event_id) event,BIN_TO_UUID(recipient_id) recipient,
-                BIN_TO_UUID(target_id) target,BIN_TO_UUID(claim_id) claim,
-                channel,event_at,source_version,state,next_due,retry_until,last_attempt_at,ended_at,suppressed
-            FROM result_notice_mail
+            SELECT BIN_TO_UUID(m.id) mail_id,BIN_TO_UUID(m.event_id) event,BIN_TO_UUID(m.recipient_id) recipient,
+                BIN_TO_UUID(m.target_id) target,BIN_TO_UUID(m.claim_id) claim,
+                m.channel,m.event_at,m.source_version,m.state,m.next_due,m.retry_until,m.last_attempt_at,m.ended_at,m.suppressed
+            FROM result_notice_mail m
             """;
     private static final String HANDOFF_LOCK = """
             INSERT INTO result_notice_mail_handoff (recipient_id,channel)
             VALUES (UUID_TO_BIN(?),?) ON DUPLICATE KEY UPDATE channel=result_notice_mail_handoff.channel
+            """;
+    private static final String TRY_HANDOFF_LOCK = """
+            SELECT 1 FROM result_notice_mail_handoff
+            WHERE recipient_id=UUID_TO_BIN(?) AND channel=? FOR UPDATE NOWAIT
             """;
     private final NamedParameterJdbcTemplate jdbc;
 
@@ -41,6 +47,13 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
 
     @Override public Optional<ResultNoticeMail> find(UUID id) {
         return jdbc.query(SELECT + " WHERE id=UUID_TO_BIN(:id)", id(id), this::row).stream().findFirst();
+    }
+
+    @Override public Optional<ResultNoticeMail> tryLockDelivery(UUID id) {
+        return jdbc.query(SELECT + """
+                JOIN result_notice_preferences p ON p.recipient_id=m.recipient_id
+                WHERE m.id=UUID_TO_BIN(:id) FOR UPDATE OF m,p SKIP LOCKED
+                """, id(id), this::row).stream().findFirst();
     }
 
     @Override public Optional<ResultNoticeMail> latest(UUID user, Channel channel, UUID groupId) {
@@ -56,19 +69,33 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
         var filter = "";
         if (!visited.isEmpty()) {
             parameters.addValue("visited", visited.stream().map(UUID::toString).toList());
-            filter = " AND BIN_TO_UUID(id) NOT IN (:visited)";
+            filter = " AND BIN_TO_UUID(m.id) NOT IN (:visited)";
         }
+        // Read in due-index order, skipping an opt-out or active handoff. This probe releases
+        // its locks at page commit. Dispatch checks them again.
+        // A skipped gate in a LEFT JOIN looks missing. Only a genuinely absent gate can
+        // proceed without that lock, for compatibility with deliveries before V152.
+        var availableGate = """
+                (h.recipient_id IS NOT NULL OR NOT EXISTS (
+                    SELECT 1 FROM result_notice_mail_handoff existing
+                    WHERE existing.recipient_id=m.recipient_id AND existing.channel=m.channel
+                ))
+                """;
         return jdbc.query("""
                 SELECT BIN_TO_UUID(id) mail_id,BIN_TO_UUID(event_id) event_id,next_due,queue_turn FROM (
-                    (SELECT id,event_id,next_due,queue_turn,queue_order_at FROM result_notice_mail
-                     WHERE state='PENDING' AND queue_order_at<=:now%s
-                     ORDER BY queue_order_at,queue_turn,id LIMIT :limit)
+                    (SELECT m.id,m.event_id,m.next_due,m.queue_turn,m.queue_order_at FROM result_notice_mail m
+                     STRAIGHT_JOIN result_notice_preferences p ON p.recipient_id=m.recipient_id
+                     LEFT JOIN result_notice_mail_handoff h ON h.recipient_id=m.recipient_id AND h.channel=m.channel
+                     WHERE m.state='PENDING' AND m.queue_order_at<=:now AND %s%s
+                     ORDER BY m.queue_order_at,m.queue_turn,m.id LIMIT :limit FOR UPDATE OF m,p,h SKIP LOCKED)
                     UNION ALL
-                    (SELECT id,event_id,next_due,queue_turn,queue_order_at FROM result_notice_mail
-                     WHERE state='CLAIMED' AND queue_order_at<=:now%s
-                     ORDER BY queue_order_at,queue_turn,id LIMIT :limit)
+                    (SELECT m.id,m.event_id,m.next_due,m.queue_turn,m.queue_order_at FROM result_notice_mail m
+                     STRAIGHT_JOIN result_notice_preferences p ON p.recipient_id=m.recipient_id
+                     LEFT JOIN result_notice_mail_handoff h ON h.recipient_id=m.recipient_id AND h.channel=m.channel
+                     WHERE m.state='CLAIMED' AND m.queue_order_at<=:now AND %s%s
+                     ORDER BY m.queue_order_at,m.queue_turn,m.id LIMIT :limit FOR UPDATE OF m,p,h SKIP LOCKED)
                 ) candidates ORDER BY queue_order_at,queue_turn,id LIMIT :limit
-                """.formatted(filter, filter), parameters, (row, index) ->
+                """.formatted(availableGate, filter, availableGate, filter), parameters, (row, index) ->
                 new Due(uuid(row, "mail_id"), uuid(row, "event_id"), instant(row, "next_due"), row.getLong("queue_turn")));
     }
 
@@ -138,26 +165,55 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
     }
 
     @Override public <T> T withHandoffLock(UUID recipientId, Channel channel, Supplier<T> operation) {
+        return handoff(recipientId, channel, operation, false).orElseThrow(() -> new ResultEventException(UNAVAILABLE));
+    }
+
+    @Override public <T> Optional<T> tryWithHandoffLock(UUID recipientId, Channel channel, Supplier<T> operation) {
+        return handoff(recipientId, channel, operation, true);
+    }
+
+    private <T> Optional<T> handoff(UUID recipientId, Channel channel, Supplier<T> operation, boolean skipLocked) {
         // Keep the coordination lease on its own connection across the committed handoff
         // decision and synchronous provider call. Domain transactions run independently.
         var dataSource = jdbc.getJdbcTemplate().getDataSource();
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                try (var gate = connection.prepareStatement(HANDOFF_LOCK)) {
-                    gate.setString(1, recipientId.toString());
-                    gate.setString(2, channel.name());
-                    gate.executeUpdate();
+                try {
+                    lockHandoff(connection, recipientId, channel, skipLocked);
+                } catch (SQLException failure) {
+                    if (!skipLocked || failure.getErrorCode() != MYSQL_LOCK_NOWAIT) throw failure;
+                    connection.rollback();
+                    return Optional.empty();
                 }
                 T result = operation.get();
                 connection.commit();
-                return result;
+                return Optional.of(result);
             } catch (SQLException | RuntimeException failure) {
                 connection.rollback();
                 throw failure;
             }
         } catch (SQLException failure) {
             throw new ResultEventException(UNAVAILABLE);
+        }
+    }
+
+    private static void lockHandoff(Connection connection, UUID recipient, Channel channel, boolean skipLocked)
+            throws SQLException {
+        if (skipLocked) {
+            try (var gate = connection.prepareStatement(TRY_HANDOFF_LOCK)) {
+                gate.setString(1, recipient.toString());
+                gate.setString(2, channel.name());
+                try (var rows = gate.executeQuery()) {
+                    if (rows.next()) return;
+                }
+            }
+        }
+        // Older deliveries may predate the coordination table.
+        try (var gate = connection.prepareStatement(HANDOFF_LOCK)) {
+            gate.setString(1, recipient.toString());
+            gate.setString(2, channel.name());
+            gate.executeUpdate();
         }
     }
 

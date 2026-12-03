@@ -110,6 +110,9 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         var providerCalled = new AtomicBoolean();
         try {
             outcomes.add(dispatch(candidate.id(), false, () -> providerCalled.set(true)));
+        } catch (DeliveryBusy busy) {
+            // Contention after page selection frees a slot without changing the locked work.
+            return true;
         } catch (ResultEventException failure) {
             count("unknown", failure.reason().name().toLowerCase(Locale.ROOT));
             if (failure.reason() == UNAVAILABLE && !providerCalled.get()) {
@@ -133,18 +136,20 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private State dispatch(UUID mailId, boolean manual, Runnable beforeProviderCall) {
-        var reservation = execute(() -> reserve(mailId, manual));
+        var reservation = execute(() -> reserve(lockForDispatch(mailId, manual), manual));
         var work = reservation.work();
         if (!reservation.ready()) return work.state();
-        return mail.withHandoffLock(work.recipientId(), work.channel(), () -> deliver(work, beforeProviderCall));
+        Supplier<State> deliver = () -> deliver(work, manual, beforeProviderCall);
+        if (manual) return mail.withHandoffLock(work.recipientId(), work.channel(), deliver);
+        return mail.tryWithHandoffLock(work.recipientId(), work.channel(), deliver).orElseThrow(DeliveryBusy::new);
     }
 
-    private State deliver(ResultNoticeMail work, Runnable beforeProviderCall) {
+    private State deliver(ResultNoticeMail work, boolean manual, Runnable beforeProviderCall) {
         Handoff handoff;
         try {
-            handoff = execute(() -> startHandoff(work));
+            handoff = execute(() -> startHandoff(work, manual));
         } catch (InvalidMailContent invalid) {
-            return execute(() -> quarantine(invalid));
+            return execute(() -> quarantine(invalid, manual));
         }
         if (handoff.message() == null) return handoff.work().state();
         beforeProviderCall.run();
@@ -183,8 +188,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         });
     }
 
-    private Reservation reserve(UUID mailId, boolean manual) {
-        var work = lock(mailId);
+    private Reservation reserve(ResultNoticeMail work, boolean manual) {
         UUID actor = null;
         if (manual) {
             actor = authenticated();
@@ -194,14 +198,14 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         }
 
         var now = clock.instant();
-        boolean eligibleState = manual ? work.state() == State.EXHAUSTED && mail.manualActor(mailId).isEmpty()
+        boolean eligibleState = manual ? work.state() == State.EXHAUSTED && mail.manualActor(work.id()).isEmpty()
                 : work.state() == State.PENDING && !work.nextDue().isAfter(now);
         if (!eligibleState) return new Reservation(work, false);
         if (!manual && work.channel() != Channel.SCORE && work.expired(now)) {
             return new Reservation(saveState(work.exhaust(now)), false);
         }
         if (!stillEligible(work)) return new Reservation(saveState(work.cancel(now)), false);
-        if (manual) mail.recordManualAttempt(mailId, actor, now);
+        if (manual) mail.recordManualAttempt(work.id(), actor, now);
         return new Reservation(recordReservation(work, now), true);
     }
 
@@ -211,8 +215,8 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         return reserved;
     }
 
-    private Handoff startHandoff(ResultNoticeMail reservation) {
-        var work = lock(reservation.id());
+    private Handoff startHandoff(ResultNoticeMail reservation, boolean manual) {
+        var work = lockForDispatch(reservation.id(), manual);
         if (work.state() != State.CLAIMED || !reservation.claimId().equals(work.claimId())) {
             return new Handoff(work, null);
         }
@@ -327,8 +331,8 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         return fact.recipient().userId().equals(work.recipientId()) && work.groupId().equals(fact.mailGroupId());
     }
 
-    private State quarantine(InvalidMailContent invalid) {
-        var current = lock(invalid.mailId);
+    private State quarantine(InvalidMailContent invalid, boolean manual) {
+        var current = lockForDispatch(invalid.mailId, manual);
         if (current.state() != State.CLAIMED || !invalid.claimId.equals(current.claimId())) return current.state();
         var now = clock.instant();
         return stopBeforeHandoff(current, current.invalidContent(now), now).work().state();
@@ -405,6 +409,10 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         return find(mailId);
     }
 
+    private ResultNoticeMail lockForDispatch(UUID mailId, boolean manual) {
+        return manual ? lock(mailId) : mail.tryLockDelivery(mailId).orElseThrow(DeliveryBusy::new);
+    }
+
     private ResultNoticeMail find(UUID id) {
         ResultEventException.require(id != null, INVALID_INPUT);
         return mail.find(id).orElseThrow(ResultNoticeMailServiceImpl::denied);
@@ -427,10 +435,10 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         try {
             return tx.execute(status -> {
                 try { return operation.get(); }
-                catch (ResultEventException | InvalidMailContent known) { throw known; }
+                catch (ResultEventException | InvalidMailContent | DeliveryBusy known) { throw known; }
                 catch (RuntimeException failure) { throw new ResultEventException(UNAVAILABLE); }
             });
-        } catch (ResultEventException | InvalidMailContent known) {
+        } catch (ResultEventException | InvalidMailContent | DeliveryBusy known) {
             throw known;
         } catch (RuntimeException failure) {
             throw new ResultEventException(UNAVAILABLE);
@@ -438,6 +446,10 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private static ResultEventException denied() { return new ResultEventException(UNAVAILABLE); }
+
+    private static final class DeliveryBusy extends RuntimeException {
+        private DeliveryBusy() { super(null, null, false, false); }
+    }
 
     private static final class InvalidMailContent extends RuntimeException {
         private final UUID mailId;

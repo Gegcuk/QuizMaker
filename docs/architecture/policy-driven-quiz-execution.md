@@ -166,6 +166,9 @@ yields its persisted queue position to work already due, including work in the s
 Its original claim, retry time and deadline are preserved across restart. Each sweep makes at
 most one bounded refill for unused slots and excludes rows already visited. A provider call
 still consumes its slot if recording the outcome fails.
+Both queue selections skip mail, preference and handoff rows locked by another transaction.
+Automatic dispatch rechecks those locks without waiting at reservation and handoff. An
+opt-out that starts after selection can also free a slot without moving the locked delivery.
 At sweep start the worker samples the oldest overdue pending work or committed reservation
 per channel. The `quizmaker.result.notice.mail.oldest.due` timer measures how long it has
 waited past its scheduled time and records zero when the channel has no due work.

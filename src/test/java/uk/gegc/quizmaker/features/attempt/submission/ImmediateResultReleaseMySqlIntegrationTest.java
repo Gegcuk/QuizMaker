@@ -2307,7 +2307,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 """, String.class, certificate.toString())).containsExactly(claimId.toString());
     }
 
-    @Test void noticesCertificateGateTimeoutDoesNotBlockTheDueScoreRetry() throws SQLException {
+    @Test void noticesCertificateGateContentionDoesNotBlockTheDueScoreRetry() throws SQLException {
         var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
         work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
         work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
@@ -2320,53 +2320,125 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         work.forwardDays(1);
         work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
 
-        int originalWait = sql.queryForObject("SELECT @@SESSION.innodb_lock_wait_timeout", Integer.class);
-        try {
-            setPooledLockWait(1);
-            try (var hold = source.getConnection()) {
-                hold.setAutoCommit(false);
-                try (var lock = hold.prepareStatement("""
-                        SELECT channel FROM result_notice_mail_handoff
-                        WHERE recipient_id=UUID_TO_BIN(?) AND channel='CERTIFICATE' FOR UPDATE
-                        """)) {
-                    lock.setString(1, ownerId.toString());
-                    try (var rows = lock.executeQuery()) {
-                        assertThat(rows.next()).isTrue();
-                    }
-                    assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
-                    assertThat(observer().sqlErrorCodes).contains(1205);
-                    assertThat(work.store.find(score).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.ACCEPTED);
-                    assertThat(work.store.find(certificate).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
-                    assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
-                            .allSatisfy(body -> assertThat(body).contains("70/100")).hasSize(2);
-                } finally {
-                    hold.rollback();
+        try (var hold = source.getConnection()) {
+            hold.setAutoCommit(false);
+            try (var lock = hold.prepareStatement("""
+                    SELECT channel FROM result_notice_mail_handoff
+                    WHERE recipient_id=UUID_TO_BIN(?) AND channel='CERTIFICATE' FOR UPDATE
+                    """)) {
+                lock.setString(1, ownerId.toString());
+                try (var rows = lock.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
                 }
+                assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+                assertThat(work.store.find(score).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.ACCEPTED);
+                assertThat(work.store.find(certificate).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.PENDING);
+                assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                        .allSatisfy(body -> assertThat(body).contains("70/100")).hasSize(2);
+            } finally {
+                hold.rollback();
             }
-        } finally {
-            setPooledLockWait(originalWait);
         }
         assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
         assertThat(work.restartedMail().runDue(1)).isEmpty();
         assertThat(work.sent).hasSize(3);
     }
 
-    private void setPooledLockWait(int seconds) throws SQLException {
-        var pool = (com.zaxxer.hikari.HikariDataSource) observer().getTargetDataSource();
-        var borrowed = new ArrayList<Connection>();
-        try {
-            for (int i = 0; i < pool.getMaximumPoolSize(); i++) {
-                var connection = pool.getConnection();
-                borrowed.add(connection);
-                try (var statement = connection.createStatement()) {
-                    statement.execute("SET SESSION innodb_lock_wait_timeout=" + seconds);
+    enum OptOutTiming { BEFORE_SELECTION, BEFORE_RESERVATION, BEFORE_HANDOFF }
+
+    @ParameterizedTest
+    @EnumSource(OptOutTiming.class)
+    void noticesUncommittedOptOutDoesNotHoldUpAnotherRecipient(OptOutTiming timing) throws Exception {
+        var aliceName = username;
+        var alice = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        username = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
+        ownerId = user(username, true);
+        grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+        authenticate(username);
+        var bob = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        bob.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+
+        authenticate(aliceName);
+        alice.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        alice.forwardDays(1);
+        var claimedId = alice.score(1, 30, true);
+        alice.consumer.consume(claimedId);
+        alice.unavailableScoreGroups.add(alice.resultGroup);
+        assertThat(alice.mail.runDue(1)).isEmpty();
+        alice.unavailableScoreGroups.clear();
+        alice.time.updateAndGet(at -> at.plusSeconds(1));
+        var pendingId = alice.score(UUID.randomUUID(), 1, 40, true);
+        alice.consumer.consume(pendingId);
+        var claimed = alice.store.find(claimedId).orElseThrow();
+        var pending = alice.store.find(pendingId).orElseThrow();
+        assertThat(claimed.state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
+        assertThat(pending.state()).isEqualTo(ResultNoticeMail.State.PENDING);
+
+        authenticate(username);
+        bob.forwardDays(2);
+        var healthy = bob.score(1, 80, true);
+        bob.consumer.consume(healthy);
+        bob.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+
+        var beginOptOut = new CountDownLatch(1);
+        var rowsLocked = new CountDownLatch(1);
+        var finishOptOut = new CountDownLatch(1);
+        var raced = new AtomicBoolean();
+        if (timing != OptOutTiming.BEFORE_SELECTION) {
+            var statementAtRace = timing == OptOutTiming.BEFORE_RESERVATION
+                    ? "WHERE m.id=UUID_TO_BIN(?) FOR UPDATE OF m,p SKIP LOCKED"
+                    : "AND channel=? FOR UPDATE NOWAIT";
+            observer().beforeSql = (statement, connection) -> {
+                if (statement.contains(statementAtRace) && raced.compareAndSet(false, true)) {
+                    beginOptOut.countDown();
+                    await(rowsLocked);
                 }
-            }
-        } finally {
-            for (var connection : borrowed) {
-                connection.close();
-            }
+            };
         }
+        var executor = Executors.newFixedThreadPool(2);
+        var optOut = executor.submit(() -> {
+            await(beginOptOut);
+            authenticate(aliceName);
+            try {
+                var transaction = new TransactionTemplate(manager);
+                transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+                transaction.executeWithoutResult(status -> {
+                    alice.mail.setPreference(ResultNoticeMail.Channel.SCORE, false);
+                    rowsLocked.countDown();
+                    await(finishOptOut);
+                });
+            } finally {
+                SecurityContextHolder.clearContext();
+            }
+        });
+        try {
+            if (timing == OptOutTiming.BEFORE_SELECTION) {
+                beginOptOut.countDown();
+                await(rowsLocked);
+            }
+            var delivered = executor.submit(() -> bob.restartedMail().runDue(1));
+            assertThat(delivered.get(8, TimeUnit.SECONDS)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+            assertThat(rowsLocked.getCount()).isZero();
+            assertThat(optOut.isDone()).isFalse();
+            assertThat(alice.store.find(claimedId)).contains(claimed);
+            assertThat(alice.store.find(pendingId)).contains(pending);
+            assertThat(bob.store.find(healthy).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.ACCEPTED);
+            assertThat(bob.restartedMail().runDue(1)).isEmpty();
+            assertThat(observer().sqlErrorCodes).doesNotContain(1205);
+            if (timing != OptOutTiming.BEFORE_SELECTION) assertThat(raced).isTrue();
+        } finally {
+            observer().reset();
+            beginOptOut.countDown();
+            finishOptOut.countDown();
+            try { optOut.get(10, TimeUnit.SECONDS); }
+            finally { executor.shutdownNow(); }
+        }
+        assertThat(alice.store.find(pendingId).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.CANCELLED);
+        assertThat(alice.store.find(claimedId).orElseThrow().claimId()).isEqualTo(claimed.claimId());
+        assertThat(alice.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.CANCELLED);
+        assertThat(alice.sent).isEmpty();
+        assertThat(bob.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(body -> assertThat(body).contains("80/100"));
     }
 
     @Test void noticesFailedOutcomeWriteDoesNotFreeAnAlreadyUsedProviderSlot() {
@@ -2970,6 +3042,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         final UUID resultGroup = UUID.randomUUID();
         final UUID certificateGroup = UUID.randomUUID();
         final UUID attempt;
+        final UUID recipient = ownerId;
+        final UUID quiz = quizId;
         final List<Message> sent = new CopyOnWriteArrayList<>();
         final List<UUID> reconciled = new CopyOnWriteArrayList<>();
         final Set<UUID> unavailableScoreGroups = new HashSet<>();
@@ -3092,14 +3166,14 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 var event = json.readValue(row.getString("event_json"), ResultNotificationEvent.class);
                 var original = row.getString("original");
                 return new Fact(event, new uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository
-                        .Recipient(ownerId, attempt, quizId), event.source().id(), original == null ? null : UUID.fromString(original));
+                        .Recipient(recipient, attempt, quiz), event.source().id(), original == null ? null : UUID.fromString(original));
             } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
                 throw new AssertionError(error);
             }
         }
 
         @Override public Optional<Fact> findLatestAuthorizedScore(UUID recipientId, UUID mailGroupId) {
-            if (!ownerId.equals(recipientId)) return Optional.empty();
+            if (!recipient.equals(recipientId)) return Optional.empty();
             if (unavailableScoreGroups.contains(mailGroupId)) {
                 throw new ResultEventException(ResultEventException.Reason.UNAVAILABLE);
             }
@@ -3114,7 +3188,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
         @Override public List<Fact> findAuthorizedScoreChanges(UUID recipientId, UUID mailGroupId, long afterVersion,
                                                                long throughVersion, Instant enabledAfter, int limit) {
-            if (!ownerId.equals(recipientId)) return List.of();
+            if (!recipient.equals(recipientId)) return List.of();
             sql.queryForObject("""
                     SELECT source_version FROM result_notice_test_score_head WHERE group_id=UUID_TO_BIN(?) FOR SHARE
                     """, Long.class, mailGroupId.toString());
@@ -3128,7 +3202,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         }
 
         @Override public Optional<Fact> findAuthorizedClarification(UUID recipientId, UUID certificateId, UUID originalEventId) {
-            if (!ownerId.equals(recipientId) || !certificateGroup.equals(certificateId)) return Optional.empty();
+            if (!recipient.equals(recipientId) || !certificateGroup.equals(certificateId)) return Optional.empty();
             Optional<String> clarification = sql.query("""
                     SELECT BIN_TO_UUID(clarification_id) clarification_id FROM result_notice_test_certificate_head
                     WHERE original_id=UUID_TO_BIN(?) FOR SHARE
