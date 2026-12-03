@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.TransactionException;
+import java.util.Locale;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException;
@@ -18,6 +19,12 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseA
 /** Shared bounded classification for canonical response/draft command collaborators. */
 final class AttemptCommandFailures {
     private AttemptCommandFailures() { }
+    static String outcome(ResponseAcceptanceException failure) {
+        if (failure.expectsFieldAssociation())
+            return failure.invalidField() == null ? "invalid_input_missing_field" : "invalid_input_with_field";
+        return failure.reason().name().toLowerCase(Locale.ROOT);
+    }
+
     static ResponseAcceptanceException translate(RuntimeException failure) {
         AttemptTransactionException.preserve(failure);
         if (failure instanceof ResponseAcceptanceException known) return known.sanitizedCopy();

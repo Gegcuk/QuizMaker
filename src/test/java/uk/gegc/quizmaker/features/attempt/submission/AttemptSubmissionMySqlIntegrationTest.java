@@ -828,6 +828,84 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(accepted.required("replayed").asBoolean(true)).isFalse();
     }
 
+    @ParameterizedTest @EnumSource(ResponseRetention.class)
+    void ungradedHttpAssociatesAnInvalidOptionWithoutStoringItOrLoggingTheFormItem(ResponseRetention retention) throws Exception {
+        var f = ungradedFixture(retention, 1, QuestionType.MCQ_SINGLE);
+        var mvc = participantHttp(true);
+        var path = "/api/v2/attempts/" + f.attempt();
+        var item = http(mvc, get(path), 200).at("/items/0/question");
+        var itemId = item.required("id").asText();
+        var field = item.at("/accessibility/responseField").asText();
+        assertThat(field).isEqualTo("SELECTED_OPTION_ID");
+        var answer = json.createObjectNode().put("expectedStateVersion", 1).put("formItemId", itemId);
+        var invalidOption = UUID.randomUUID().toString();
+        var response = answer.putObject("response").put("type", "MCQ_SINGLE").put("selectedOptionId", invalidOption);
+        var before = targetSnapshot();
+        var attached = metrics.counter("quizmaker.attempt.ungraded", "version", "1", "operation", "response",
+                "outcome", "invalid_input_with_field");
+        double initial = attached.count();
+        try (var logs = new TransactionLogs("org.springframework.web")) {
+            var problem = http(mvc, postCommand(path + "/responses", "answer", answer), 422);
+            assertThat(problem.path("code").asText()).isEqualTo("RESPONSE_INVALID_INPUT");
+            var association = problem.required("invalidField");
+            assertThat(association).isEqualTo(json.createObjectNode().put("formItemId", itemId).put("field", field));
+            assertThat(problem.toString()).doesNotContain(invalidOption);
+            assertThat(logs.rendered()).contains("Writing", "InvalidParticipantResponseField")
+                    .doesNotContain(association.required("formItemId").asText(), invalidOption);
+        }
+        assertThat(attached.count()).isEqualTo(initial + 1);
+        assertThat(targetSnapshot()).isEqualTo(before);
+        response.put("selectedOptionId", item.at("/content/options/0/id").asText());
+        assertThat(http(mvc, postCommand(path + "/responses", "answer", answer), 200).path("replayed").asBoolean()).isFalse();
+    }
+
+    @Test void gradedHttpAssociatesDuplicateGapsOnlyForTheCurrentAnswerableQuestion() throws Exception {
+        var f = fixture(false, 2, 0, new TimingPolicy(TimingMode.NONE), true, QuestionType.FILL_GAP);
+        var mvc = participantHttp(true);
+        var path = "/api/v2/attempts/" + f.attempt();
+        var visible = http(mvc, get(path), 200).path("items");
+        assertThat(visible).hasSize(1);
+        var item = visible.get(0);
+        var itemId = item.required("id").asText();
+        assertThat(item.at("/accessibility/responseField").asText()).isEqualTo("ANSWERS");
+        int gap = item.at("/content/gaps/0/id").intValue();
+        var other = "gap-other-" + UUID.randomUUID().toString().substring(0, 8);
+        grant(user(other, false), "ATTEMPT_CREATE");
+        var answer = json.createObjectNode().put("expectedStateVersion", f.version()).put("formItemId", itemId);
+        var entries = answer.putObject("response").put("type", "FILL_GAP").putArray("answers");
+        entries.addObject().put("gapId", gap).put("answer", "Paris");
+        entries.addObject().put("gapId", gap).put("answer", "Rome");
+        var attached = metrics.timer("quizmaker.attempt.response", "version", "1", "outcome", "invalid_input_with_field");
+        var unbound = metrics.timer("quizmaker.attempt.response", "version", "1", "outcome", "invalid_input");
+        long attachedBefore = attached.count(), unboundBefore = unbound.count();
+        var before = targetSnapshot();
+        observer().selects.clear();
+        var problem = http(mvc, postCommand(path + "/responses", "answer", answer), 422);
+        assertThat(problem.path("code").asText()).isEqualTo("RESPONSE_INVALID_INPUT");
+        assertThat(problem.path("invalidField")).isEqualTo(json.createObjectNode()
+                .put("formItemId", itemId).put("field", "ANSWERS"));
+        assertThat(observer().selects.stream().filter(query -> query.contains("FROM question_option_revisions o")))
+                .singleElement().satisfies(query -> assertThat(query).contains(" IN "));
+        assertThat(targetSnapshot()).isEqualTo(before);
+
+        authenticate(other);
+        var foreign = http(mvc, postCommand(path + "/responses", "answer", answer), 422);
+        authenticate(username);
+        answer.put("formItemId", f.items().get(1).id().toString());
+        var hidden = http(mvc, postCommand(path + "/responses", "answer", answer), 422);
+        for (var denied : List.of(foreign, hidden)) {
+            assertThat(denied.path("code").asText()).isEqualTo("RESPONSE_INVALID_INPUT");
+            assertThat(denied.has("invalidField")).isFalse();
+        }
+        assertThat(targetSnapshot()).isEqualTo(before);
+        assertThat(attached.count()).isEqualTo(attachedBefore + 1);
+        assertThat(unbound.count()).isEqualTo(unboundBefore + 2);
+
+        answer.put("formItemId", itemId);
+        entries.remove(1);
+        assertThat(http(mvc, postCommand(path + "/responses", "answer", answer), 200).path("replayed").asBoolean()).isFalse();
+    }
+
     @Test void participantHttpTraceOmitsChoicesCommandKeysAndParticipationMetadata() throws Exception {
         var f = ungradedFixture(ResponseRetention.COMPLETION_ONLY_NO_RESPONSE_RETENTION, 2);
         var mvc = participantHttp(true);
@@ -1013,7 +1091,11 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private UngradedFixture ungradedFixture(ResponseRetention retention, int size) {
-        var next = prepareUngradedStart(retention, size);
+        return ungradedFixture(retention, size, QuestionType.OPEN);
+    }
+
+    private UngradedFixture ungradedFixture(ResponseRetention retention, int size, QuestionType type) {
+        var next = prepareUngradedStart(retention, size, type);
         var started = starts.startUngraded(next.command(), next.policy());
         var items = tx.execute(status -> facts.read(started.attemptId(), AttemptReadFactsService.Purpose.UNGRADED_COMMAND)
                 .form().items().stream().map(FixedForm.Item::id).toList());
@@ -1021,7 +1103,11 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private UngradedStart prepareUngradedStart(ResponseRetention retention, int size) {
-        var draftIds = IntStream.range(0, size).mapToObj(i -> draft(QuestionType.OPEN)).toList();
+        return prepareUngradedStart(retention, size, QuestionType.OPEN);
+    }
+
+    private UngradedStart prepareUngradedStart(ResponseRetention retention, int size, QuestionType type) {
+        var draftIds = IntStream.range(0, size).mapToObj(i -> draft(type)).toList();
         var revision = publish(0, draftIds);
         binding.bind(quizId, revision);
         var required = sql.queryForObject("""
@@ -1082,7 +1168,11 @@ class AttemptSubmissionMySqlIntegrationTest {
         return fixture(requireAll,size,answered,timing,false);
     }
     private Fixture fixture(boolean requireAll, int size, int answered, TimingPolicy timing, boolean sequential) {
-        var revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        return fixture(requireAll, size, answered, timing, sequential, QuestionType.TRUE_FALSE);
+    }
+
+    private Fixture fixture(boolean requireAll, int size, int answered, TimingPolicy timing, boolean sequential, QuestionType questionType) {
+        var revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(questionType)).toList());
         binding.bind(quizId, revision);
         var base=command(revision,AnswerOrder.AUTHORED,"start-"+UUID.randomUUID());
         var started=starts.start(new AttemptStartService.Command(base.version(),base.quizId(),base.content(),base.publicationVersion(),base.key(),base.preset(),base.context(),base.legacyMode(),

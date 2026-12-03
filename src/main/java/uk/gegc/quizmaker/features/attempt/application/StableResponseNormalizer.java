@@ -106,13 +106,16 @@ public final class StableResponseNormalizer {
             case FILL_GAP -> {
                 var ids = new HashSet<Integer>();
                 var answers = array(input.path("answers"));
+                boolean repeatedGap = false;
                 for (var answer : answers) {
                     require(answer.isObject() && answer.path("gapId").isIntegralNumber()
-                            && answer.path("gapId").canConvertToInt() && ids.add(answer.path("gapId").intValue())
+                            && answer.path("gapId").canConvertToInt()
                             && answer.path("answer").isTextual(), INVALID_INPUT);
                     var text = answer.path("answer").textValue();
                     require(text.codePointCount(0, text.length()) <= 10000, INVALID_INPUT);
+                    if (!ids.add(answer.path("gapId").intValue())) repeatedGap = true;
                 }
+                if (repeatedGap) throw ResponseAcceptanceException.invalidAnswerContent();
                 var target = result.putArray("answers");
                 answers.stream().sorted(Comparator.comparingInt(a -> a.path("gapId").intValue())).forEach(a ->
                         target.addObject().put("gapId", a.path("gapId").intValue()).put("answer", a.path("answer").textValue()));

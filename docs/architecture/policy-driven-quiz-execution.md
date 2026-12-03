@@ -3868,7 +3868,8 @@ visible item. Use the saved item ID for the question and the existing option or
 statement IDs for its choices. Use `questionText` and the corresponding visible
 option text as labels in the current captured language. An unavailable question
 label is explicit. `optionsWithoutLabels` lists visible choices without text by
-ID, including image-only choices. Clients localize instruction codes and can use
+ID, including image-only choices. Non-breaking spaces alone do not make a label
+available, and the original text is preserved. Clients localize instruction codes and can use
 `allowedActions` as stable action codes. Display positions are never control IDs.
 
 | Instruction | Response field code | Property inside `response` |
@@ -3891,6 +3892,12 @@ is accessible and answerable, the existing 422 problem can include
 `invalidField.formItemId` and `invalidField.field`. The field matches the control code
 in the delivered item. Request-level errors, inaccessible items and unsupported
 contracts carry no association. The problem never repeats the submitted value.
+This applies to graded answers and both ungraded retention policies. A repeated
+gap ID is a semantic rejection. If the current question cannot be confirmed, its
+422 remains unbound. The graded response timer and ungraded response counter
+distinguish `invalid_input_with_field`, unbound `invalid_input`, and
+`invalid_input_missing_field` when a confirmed association cannot be rendered.
+Metric tags contain no item identifiers or response content.
 The existing public activation gates still apply.
 
 ### Section override resolution (#553)

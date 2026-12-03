@@ -22,5 +22,7 @@ public record ResponseAcceptanceProblem(
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID formItemId,
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED,
                     description = "The same stable control code returned as accessibility.responseField in the permitted form item.")
-            ResponseInput.Field field) {}
+            ResponseInput.Field field) {
+        @Override public String toString() { return "InvalidParticipantResponseField[field=" + field + "]"; }
+    }
 }

@@ -110,6 +110,20 @@ class AttemptFormOpenApiContractTest {
         assertThat(json.valueToTree(legacy).at("/accessibility/labelAvailability").asText()).isEqualTo("UNAVAILABLE");
     }
 
+    @Test void nonBreakingWhitespaceDoesNotSupplyALabelOrChangeDeliveredText() {
+        var whitespace = "\u00a0\u2007\u202f";
+        var blank = new AttemptFormResponse.Option(UUID.randomUUID(), whitespace);
+        var named = new AttemptFormResponse.Option(UUID.randomUUID(), "Two\u00a0words");
+        var item = new AttemptFormResponse.Item(UUID.randomUUID(), 0, QuestionType.MCQ_SINGLE, whitespace,
+                new AttemptFormResponse.Choices(List.of(blank, named)), null);
+        var wire = json.valueToTree(item);
+        assertThat(wire.path("questionText").asText()).isEqualTo(whitespace);
+        assertThat(wire.at("/content/options/0/text").asText()).isEqualTo(whitespace);
+        assertThat(wire.at("/content/options/1/text").asText()).isEqualTo(named.text());
+        assertThat(wire.at("/accessibility/labelAvailability").asText()).isEqualTo("UNAVAILABLE");
+        assertThat(wire.at("/accessibility/optionsWithoutLabels")).isEqualTo(json.valueToTree(List.of(blank.id())));
+    }
+
     @ParameterizedTest @WithMockUser
     @CsvSource({"UNAUTHENTICATED,401", "NOT_FOUND,404", "INACTIVE,409", "BUSY,409", "UNSUPPORTED,422", "CORRUPT,500", "UNAVAILABLE,503"})
     void failuresHaveSafeProblemBodiesAndNoCache(String reason, int code) throws Exception {

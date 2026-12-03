@@ -58,7 +58,8 @@ public record ParticipantAnswerSemantics(
     }
 
     private static boolean hasLabel(String text) {
-        return text != null && !text.isBlank();
+        return text != null && text.codePoints().anyMatch(point ->
+                !Character.isWhitespace(point) && !Character.isSpaceChar(point));
     }
 
     @Override public String toString() {

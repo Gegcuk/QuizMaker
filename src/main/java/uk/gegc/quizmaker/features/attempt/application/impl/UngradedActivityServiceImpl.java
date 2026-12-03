@@ -1,11 +1,13 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -67,9 +69,18 @@ public class UngradedActivityServiceImpl implements UngradedActivityService {
     @Override public Participation accept(Response command) {
         require(command != null && command.formItemId() != null, INVALID_INPUT);
         return execute(command.attemptId(), command.expectedStateVersion(), command.key(), "response", context -> {
-            var stable = StableResponseNormalizer.canonical(command.type(), command.value());
+            BooleanSupplier accepted = () -> activities.participated(command.attemptId(), command.formItemId());
+            ObjectNode stable;
+            try {
+                stable = StableResponseNormalizer.canonical(command.type(), command.value());
+            } catch (ResponseAcceptanceException invalid) {
+                if (!invalid.needsFieldContext()) throw invalid;
+                throw AcceptedResponseWork.associateIfAnswerable(context.facts(), command.formItemId(), command.type(),
+                        command.expectedStateVersion(), accepted, invalid);
+            }
             require(command.value().size() == stable.size(), INVALID_INPUT);
-            var prepared = AcceptedResponseWork.normalize(context.facts(), command.formItemId(), command.type(), stable);
+            var prepared = AcceptedResponseWork.normalizeBeforeReplay(context.facts(), command.formItemId(), command.type(),
+                    stable, command.expectedStateVersion(), accepted);
             var input = JsonNodeFactory.instance.objectNode().put("activity", ActivityContract.Kind.UNGRADED.name());
             boolean retain = context.binding().policy().responseRetention()
                     == ActivityContract.ResponseRetention.RETAIN_IMMUTABLE_RESPONSES;
@@ -223,8 +234,8 @@ public class UngradedActivityServiceImpl implements UngradedActivityService {
         } catch (RuntimeException failure) {
             var safe = failure == invocation.failure ? failure : new ResponseAcceptanceException(
                     invocation.entered ? UNKNOWN_OUTCOME : UNAVAILABLE);
-            outcome = (safe instanceof ActivityContractException activity ? activity.reason().name()
-                    : ((ResponseAcceptanceException) safe).reason().name()).toLowerCase(Locale.ROOT);
+            outcome = safe instanceof ActivityContractException activity ? activity.reason().name().toLowerCase(Locale.ROOT)
+                    : AttemptCommandFailures.outcome((ResponseAcceptanceException) safe);
             throw safe;
         } finally {
             try { metrics.counter("quizmaker.attempt.ungraded", "version", "1", "operation", operation,
