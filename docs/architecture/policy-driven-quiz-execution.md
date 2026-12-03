@@ -3632,8 +3632,8 @@ The reason code should explain the category of decision without exposing protect
 
 `QuizRevision` format 1 remains the original flat aggregate. Format 2 explicitly carries
 ordered `RevisionSection` values: stable identity, section schema version 1, authored position,
-title, optional instructions and exact revision-item identities. Titles/instructions use the
-existing revision metadata bounds of 100/1000 characters. Authored positions may have gaps;
+title, optional instructions and exact revision-item identities. Section titles and instructions
+are limited to 100 and 1000 Unicode code points, respectively. Authored positions may have gaps;
 they are preserved, not renumbered. Every item belongs to exactly one section, and concatenating
 the sections in authored order reproduces the revision's authored item order. Empty structural
 sections are representable; this does not establish executable eligibility or permit an empty attempt.
@@ -3772,10 +3772,11 @@ publication head or expose an HTTP route.
 the exact flat publication of the same quiz. The author partitions its question revision IDs
 into ordered sections. Empty case lists produce format 2. At least one case produces format 3
 and each case supplies ordered membership and one text source. Section titles and instructions
-must contain valid Unicode before the publication is fingerprinted. The
-existing publication permission, current source-question authority and document ownership
-checks apply. The revision keeps the original published question versions and gets its own section, item, case and
-passage identities. The flat publication head continues to serve flat clients.
+must contain valid Unicode before the publication is fingerprinted. Section titles and direct
+case passages must contain nonblank text. Publication checks the existing quiz permissions,
+current source-question authority and document ownership. The revision keeps the original
+published question versions and gets its own section, item, case and passage identities.
+The flat publication head continues to serve flat clients.
 
 The supplied new revision UUID identifies the command. A domain-separated request fingerprint
 binds the base revision, order, section fields, case membership and bounded input. The existing

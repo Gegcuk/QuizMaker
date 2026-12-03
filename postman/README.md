@@ -591,7 +591,7 @@ Local evidence:
 ## Sectioned quiz authoring: 26 Sectioned quiz authoring
 
 Run the whole folder in the desktop Runner with **QuizMaker — Local Docker**,
-**Local**, one iteration, and all **36 requests**. Leave iteration data empty.
+**Local**, one iteration, and all **40 requests**. Leave iteration data empty.
 Use the existing local, unshared `accessFixtureData` Value. Apply the privacy
 settings from folder 20, including disabling response persistence, retained
 variables, saved cookies and logs, and running without stored cookies.
@@ -602,10 +602,12 @@ publication, publishes a reading case, verifies the exact acknowledgement replay
 and `409` on changed input, and publishes a second revision. Fresh reads compare
 the two passages and the preserved identities of the historical revision. The
 sections-only command publishes format 2, replays the same acknowledgement and
-reads the two saved sections with their original question order. The live
+reads the two saved sections with their original question order and emoji in a
+100-code-point title and 1000-code-point instructions. The live
 OpenAPI schema and HTTP API both reject an empty document range selection, an
 extra direct source field, a negative document version, a negative range start,
-a zero range end and an empty section title. An independently authenticated
+a zero range end, an overlong title or instructions, an empty or whitespace-only
+title and a whitespace-only direct passage. An independently authenticated
 reader receives the documented `404`. The MySQL HTTP suite also covers publication
 from saved document ranges.
 
@@ -649,6 +651,19 @@ The local image was
 `sha256:b6234c1d12690878cc5775c1c0d3e30e2ef5d929ff223e3c10814ed97b23e427`
 and its JAR SHA-256 was
 `aeee218b3ed22d713ea5fa875b5c8fa00c6d7c706a666fbc0d937058ad1e2cf6`.
+
+On 3 December 2026, two desktop runs at 01:29:47 and 01:29:56 UTC each ran
+40 requests and 131 assertions. Each had 130 passes, one D-001 failure, zero
+skipped assertions and zero script errors. Both runs retrieved the exact
+text at the code-point limits and rejected overlong or whitespace-only inputs
+where required by the contract. Both drafts were deleted, all four sessions
+were revoked, and two format-2 and four format-3 revisions were retained.
+The backend-verified source fingerprint was
+`1b3d7f3a46167ee3280ffc00f8e7622a84f9aff6fb162b8316bb8104760e0e0b`.
+The local image was
+`sha256:f252265a79aca786a2f79a9ee1d3444e1afc7dea6fecfcbc54e64dd077e1d3e4`
+and its JAR SHA-256 was
+`8ec48911a2d9b11d837bfe0f0cee664cb4c7c184428e581f78e08e0077383aea`.
 
 ## Prepared users and questions for future scenarios
 

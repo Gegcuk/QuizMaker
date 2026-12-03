@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.quiz.application;
 
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.Snapshot;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.Source;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionStructure;
 
 import java.util.HashSet;
@@ -46,8 +47,7 @@ public interface QuizSectionAuthoring {
 
     record Section(String title, String instructions, List<UUID> questionRevisionIds, List<Case> cases) {
         public Section {
-            require(title != null && !title.isBlank() && title.length() <= 100 && validUnicode(title)
-                    && (instructions == null || (instructions.length() <= 1_000 && validUnicode(instructions)))
+            require(RevisionSection.validTitle(title) && RevisionSection.validInstructions(instructions)
                     && questionRevisionIds != null && !questionRevisionIds.isEmpty()
                     && questionRevisionIds.stream().allMatch(Objects::nonNull)
                     && cases != null && cases.stream().allMatch(Objects::nonNull), INVALID_INPUT);
@@ -64,10 +64,6 @@ public interface QuizSectionAuthoring {
         }
 
         @Override public String toString() { return "AuthorSection[redacted]"; }
-    }
-
-    private static boolean validUnicode(String text) {
-        return text.codePoints().noneMatch(point -> point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE);
     }
 
     record Case(List<UUID> questionRevisionIds, boolean atomic, Source source) {

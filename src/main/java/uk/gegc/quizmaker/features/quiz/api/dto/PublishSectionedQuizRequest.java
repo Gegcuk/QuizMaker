@@ -8,12 +8,16 @@ import io.swagger.v3.oas.annotations.media.DiscriminatorMapping;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
+import org.hibernate.validator.constraints.CodePointLength;
 import uk.gegc.quizmaker.features.quiz.application.QuizSectionAuthoring;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.UUID;
+
+import static uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection.INSTRUCTIONS_CODE_POINTS;
+import static uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection.TITLE_CODE_POINTS;
 
 @Schema(name = "PublishSectionedQuizRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
 public record PublishSectionedQuizRequest(
@@ -24,6 +28,10 @@ public record PublishSectionedQuizRequest(
         @NotEmpty @Schema(description = "Sections in authored order. Cover every question revision in the base exactly once.")
         List<@NotNull @Valid Section> sections) {
 
+    // Mirror Hibernate @NotBlank (trim) and the domain's String.isBlank() in an ECMA-262 pattern.
+    private static final String NON_BLANK_TEXT = "^(?=[\\s\\S]*[^\\u0000-\\u0020])[\\s\\S]*"
+            + "[^\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028\\u2029\\u205F\\u3000]";
+
     public QuizSectionAuthoring.Publication command(UUID quizId) {
         return new QuizSectionAuthoring.Publication(quizId, revisionId, baseRevisionId, sections.stream()
                 .map(section -> new QuizSectionAuthoring.Section(section.title(), section.instructions(),
@@ -33,8 +41,12 @@ public record PublishSectionedQuizRequest(
     }
 
     @Schema(name = "PublishQuizSection", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
-    public record Section(@NotBlank @Size(min = 1, max = 100) String title,
-                          @Size(max = 1000) @Schema(types = {"string", "null"}) String instructions,
+    public record Section(@NotBlank @CodePointLength(max = TITLE_CODE_POINTS)
+                          @Schema(minLength = 1, maxLength = TITLE_CODE_POINTS, pattern = NON_BLANK_TEXT,
+                                  description = "Nonblank section title, up to 100 Unicode code points.") String title,
+                          @CodePointLength(max = INSTRUCTIONS_CODE_POINTS)
+                          @Schema(types = {"string", "null"}, maxLength = INSTRUCTIONS_CODE_POINTS,
+                                  description = "Optional section instructions, up to 1000 Unicode code points.") String instructions,
                           @NotEmpty @Schema(description = "Question revision IDs in authored order.")
                           List<@NotNull UUID> questionRevisionIds,
                           @NotNull @Schema(description = "Cases in authored order. Use an empty array for a section without cases.")
@@ -63,7 +75,8 @@ public record PublishSectionedQuizRequest(
     @Schema(name = "DirectQuizCaseText", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record Direct(@NotNull @Schema(allowableValues = "DIRECT") String kind,
                          @NotBlank @Size(min = 1, max = CaseContent.TEXT_BYTES)
-                         @Schema(description = "Literal passage, at most 32 KiB when encoded as UTF-8.") String text) {
+                         @Schema(pattern = NON_BLANK_TEXT,
+                                 description = "Nonblank literal passage, at most 32 KiB when encoded as UTF-8.") String text) {
         CaseContent.Direct selection() { return new CaseContent.Direct(text); }
         @Override public String toString() { return "DirectQuizCaseText[redacted]"; }
     }

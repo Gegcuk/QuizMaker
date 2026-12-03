@@ -437,6 +437,76 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     @Test
+    void sectionedAuthoringUsesCodePointLimitsAndRejectsBlankTitlesAndPassages() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 4);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        UUID key = UUID.randomUUID();
+        var valid = sectionCommand(key, flat, 2);
+        String title = "A".repeat(99) + "🌿";
+        String instructions = "B".repeat(999) + "📖";
+        String passage = " 🌿 ";
+        ((ObjectNode) valid.at("/sections/0")).put("title", title).put("instructions", instructions);
+        ((ObjectNode) valid.at("/sections/0/cases/0/source")).put("text", passage);
+        ((ObjectNode) valid.at("/sections/1")).put("instructions", " \u2003");
+        UUID sectionsOnlyKey = UUID.randomUUID();
+        var sectionsOnly = valid.deepCopy().put("revisionId", sectionsOnlyKey.toString());
+        sectionsOnly.withArray("sections").forEach(section -> ((ObjectNode) section).putArray("cases"));
+
+        var longTitle = valid.deepCopy();
+        ((ObjectNode) longTitle.at("/sections/0")).put("title", title + "C");
+        var longInstructions = valid.deepCopy();
+        ((ObjectNode) longInstructions.at("/sections/0")).put("instructions", instructions + "D");
+        var invalid = new ArrayList<>(List.of(longTitle, longInstructions));
+        for (String blank : List.of(" ", "\0")) {
+            var blankTitle = valid.deepCopy();
+            ((ObjectNode) blankTitle.at("/sections/0")).put("title", blank);
+            invalid.add(blankTitle);
+            var blankPassage = valid.deepCopy();
+            ((ObjectNode) blankPassage.at("/sections/0/cases/0/source")).put("text", blank);
+            invalid.add(blankPassage);
+        }
+        var unicodeBlankTitle = valid.deepCopy();
+        ((ObjectNode) unicodeBlankTitle.at("/sections/0")).put("title", "\t\u2003");
+        invalid.add(unicodeBlankTitle);
+        var unicodeBlankPassage = valid.deepCopy();
+        ((ObjectNode) unicodeBlankPassage.at("/sections/0/cases/0/source")).put("text", "\t\u2003");
+
+        for (String path : List.of("/v3/api-docs", "/v3/api-docs/quizzes")) {
+            var spec = body(request(null, get(path), null), 200);
+            var schema = spec.path("paths").path(SECTIONED).at("/post/requestBody/content/application~1json/schema");
+            assertThat(matchesFormSchema(spec, schema, valid, 0)).as("%s accepts emoji at both limits", path).isTrue();
+            assertThat(matchesFormSchema(spec, schema, sectionsOnly, 0)).as("%s accepts sections without cases", path).isTrue();
+            for (int index = 0; index < invalid.size(); index++) {
+                assertThat(matchesFormSchema(spec, schema, invalid.get(index), 0))
+                        .as("%s rejects invalid text fixture %s", path, index).isFalse();
+            }
+            assertThat(matchesFormSchema(spec, schema, unicodeBlankPassage, 0))
+                    .as("%s rejects a Unicode whitespace-only passage", path).isFalse();
+        }
+        for (var command : invalid) {
+            structureProblem(request(author, post(SECTIONED, draft.id()), command), 400, "INVALID_INPUT");
+        }
+        var unusablePassage = body(request(author, post(SECTIONED, draft.id()), unicodeBlankPassage), 422);
+        assertThat(unusablePassage.path("code").asText()).isEqualTo("QUIZ_STRUCTURE_INVALID_SELECTION");
+        assertThat(readCasePublicationCount(key)).isZero();
+        assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isOne();
+
+        for (var command : List.of(valid, sectionsOnly)) {
+            UUID revision = uuid(command, "revisionId");
+            var ack = body(request(author, post(SECTIONED, draft.id()), command), 200);
+            assertThat(ack.path("revisionSchemaVersion").asInt()).isEqualTo(revision.equals(key) ? 3 : 2);
+            assertThat(body(request(author, post(SECTIONED, draft.id()), command), 200)).isEqualTo(ack);
+            assertThat(readCasePublicationCount(revision)).isOne();
+            var saved = body(request(author, get(STRUCTURE, draft.id(), revision), null), 200);
+            assertThat(saved.at("/sections/0/title").asText()).isEqualTo(title);
+            assertThat(saved.at("/sections/0/instructions").asText()).isEqualTo(instructions);
+            assertThat(saved.at("/sections/1/instructions").asText()).isEqualTo(" \u2003");
+            if (revision.equals(key)) assertThat(saved.at("/sections/0/cases/0/text").asText()).isEqualTo(passage);
+        }
+    }
+
+    @Test
     void publicationRequiresOneCompleteJsonDocumentBeforeWriting() throws Exception {
         var author = author("QUIZ_UPDATE");
         var draft = draft(author, 1);

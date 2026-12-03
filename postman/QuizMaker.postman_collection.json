@@ -22495,7 +22495,8 @@
               "if (step === 22) {",
               "    const ids = JSON.parse(get('QuestionRevisions')).reverse();",
               "    const command = {revisionId: pm.variables.replaceIn('{{$guid}}'), baseRevisionId: get('BaseRevision'),",
-              "        sections: [{title: 'Grammar', questionRevisionIds: [ids[0]], cases: []},",
+              "        sections: [{title: 'Grammar ' + 'a'.repeat(91) + '🌿', instructions: 'b'.repeat(999) + '📖',",
+              "            questionRevisionIds: [ids[0]], cases: []},",
               "            {title: 'Vocabulary', questionRevisionIds: [ids[1]], cases: []}]};",
               "    set('SectionsOnlyCommand', JSON.stringify(command));",
               "    set('SectionsOnlyRevision', command.revisionId);",
@@ -22524,6 +22525,17 @@
               "            ranges: [{start: step === 28 ? -1 : 0, end: step === 29 ? 0 : 1}]};",
               "    }",
               "    set('InvalidSourceCommand', JSON.stringify(command));",
+              "}",
+              "",
+              "if (step >= 31 && step <= 34) {",
+              "    const command = JSON.parse(get(step === 34 ? 'FirstCommand' : 'SectionsOnlyCommand'));",
+              "    command.revisionId = pm.variables.replaceIn('{{$guid}}');",
+              "    const section = command.sections[0];",
+              "    if (step === 31) section.title += 'a';",
+              "    if (step === 32) section.instructions += 'b';",
+              "    if (step === 33) section.title = ' ';",
+              "    if (step === 34) section.cases[0].source.text = ' ';",
+              "    set('InvalidTextCommand', JSON.stringify(command));",
               "}",
               "",
               "const safeDraft = get('Created') === true && !!get('AuthorToken') && uuid(get('Quiz')) &&",
@@ -22761,10 +22773,15 @@
               "case 24:",
               "    if (status(200)) {",
               "        const body = json();",
+              "        const authored = JSON.parse(get('SectionsOnlyCommand')).sections;",
               "        matches('Sections-only read satisfies the named structure schema', revisionSchema('get', readPath, 200), body);",
               "        check('The exact format-2 revision has the authored section order', body.quizId === get('Quiz') &&",
               "            body.revisionId === get('SectionsOnlyRevision') && body.revisionSchemaVersion === 2 &&",
-              "            same(body.sections?.map(section => section.title), ['Grammar', 'Vocabulary']));",
+              "            same(body.sections?.map(section => section.title), authored.map(section => section.title)));",
+              "        const first = body.sections?.[0];",
+              "        check('The title and instructions retain emoji at the 100 and 1000 code-point limits',",
+              "            first?.title === authored[0].title && first?.instructions === authored[0].instructions &&",
+              "            [...first.title].length === 100 && [...first.instructions].length === 1000);",
               "        check('Both explicit sections retain their question revision and have empty case arrays',",
               "            Array.isArray(body.sections) && body.sections.every(section => section.implicit === false &&",
               "                section.items?.length === 1 && Array.isArray(section.cases) && section.cases.length === 0) &&",
@@ -22777,11 +22794,18 @@
               "case 27:",
               "case 28:",
               "case 29:",
-              "case 30: {",
+              "case 30:",
+              "case 31:",
+              "case 32:",
+              "case 33:",
+              "case 34: {",
               "    const schema = JSON.parse(get('Spec')).paths[postPath].post.requestBody.content['application/json'].schema;",
               "    const invalid = ['an empty DOCUMENT ranges array', 'an extra DIRECT field', 'a negative document version',",
-              "        'a negative range start', 'a zero range end', 'an empty section title'];",
-              "    matches('Live Swagger rejects ' + invalid[step - 25], schema, JSON.parse(get('InvalidSourceCommand')), false);",
+              "        'a negative range start', 'a zero range end', 'an empty section title',",
+              "        'a title over 100 code points', 'instructions over 1000 code points',",
+              "        'a whitespace-only title', 'a whitespace-only direct passage'];",
+              "    matches('Live Swagger rejects ' + invalid[step - 25], schema,",
+              "        JSON.parse(get(step <= 30 ? 'InvalidSourceCommand' : 'InvalidTextCommand')), false);",
               "    if (status(400)) {",
               "        const body = json();",
               "        matches('Invalid publication returns the named RFC 7807 problem', revisionSchema('post', postPath, 400), body);",
@@ -23707,6 +23731,154 @@
             "body": {
               "mode": "raw",
               "raw": "{{q632InvalidSourceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 31 Reject a title over 100 code points",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidTextCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 32 Reject instructions over 1000 code points",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidTextCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 33 Reject a whitespace-only section title",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidTextCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 34 Reject a whitespace-only direct passage",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidTextCommand}}",
               "options": {
                 "raw": {
                   "language": "json"
