@@ -1239,6 +1239,11 @@ that opt-out, recipient access revocation and a newer committed score prevent th
 When an older handoff holds the coordination lock, prove newer notice intake waits for that
 handoff to finish. Queue cases also verify progress past invalid content and prove that separate
 attempt times, outcomes and source versions survive consolidation until the 90-day cleanup.
+Commit a newer score in the source while its event is unconsumed, and verify the worker sends
+only that score and subsequent intake replays the receipt. Disable the source read and verify
+the worker leaves the reservation due without sending. For a correction during an unsent
+retry reservation, verify the next due time, the deadline anchored to the correction and the
+absence of provider calls after that deadline.
 
 Score and certificate cases use typed persisted input fixtures with the real application
 consumer, preference, queue, read-state, permission and cleanup paths. A fake provider supplies

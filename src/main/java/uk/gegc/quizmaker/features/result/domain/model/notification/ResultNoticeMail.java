@@ -26,11 +26,11 @@ public record ResultNoticeMail(UUID id, UUID eventId, UUID recipientId, UUID gro
     public ResultNoticeMail consolidate(ResultNoticeMail newer) {
         var deadline = retryUntil == null ? null : later(retryUntil, newer.eventAt.plus(7, ChronoUnit.DAYS));
         return new ResultNoticeMail(id, newer.eventId, recipientId, groupId, channel, newer.eventAt, newer.sourceVersion,
-                state, nextDue, deadline, lastAttemptAt, claimId, endedAt, suppressed);
+                State.PENDING, nextDue, deadline, lastAttemptAt, null, null, suppressed);
     }
 
     public ResultNoticeMail claim(UUID token, Instant now) {
-        return change(State.CLAIMED, now, retryUntil, lastAttemptAt, token, null, suppressed);
+        return change(State.CLAIMED, nextDue == null ? now : nextDue, retryUntil, lastAttemptAt, token, null, suppressed);
     }
 
     public ResultNoticeMail startHandoff(Instant now) {

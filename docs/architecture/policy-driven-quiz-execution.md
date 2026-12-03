@@ -123,11 +123,21 @@ read state. First opening creates an in-app notice only. The consumer can proces
 A new sweep starts again without treating the previous cursor as a commit high-water mark.
 
 Email preferences for score changes and certificate notices are independent and initially off.
-Each visible change keeps its own in-app notice. Pending score email for the same recipient and
-result follows the authoritative source version. A newer correction in an active retry window
-can extend the deadline without moving the next due retry. A committed reservation is eligible for local recovery and cannot be reconciled with the
+Each visible change keeps its own in-app notice. Before handing off a score email, the worker
+reads the authoritative current score and release state in the handoff decision transaction.
+The source must stabilize that version and its disclosure through the decision. The worker can
+consume a newer committed event using the ordinary notice and receipt writer if delivery is
+ahead of the event consumer. A source outage leaves the work due.
+
+An unsent automatic reservation belongs to the same logical delivery as a pending retry.
+Consolidation keeps the next due time and extends an active deadline only to seven days from
+the newer correction when that is later. The previous reservation retains its original event
+and ends before handoff. The next reservation captures the newer event. Work already handed
+off or reserved for a manual attempt retains its own delivery identity.
+
+A committed reservation is eligible for local recovery and cannot be reconciled with the
 provider. In a fresh transaction the worker revalidates current recipient access, current
-delivery content, opt-in, and the newest queued version. It commits the handoff decision
+delivery content, opt-in, and the authoritative score. It commits the handoff decision
 before making the synchronous provider call. A failure before that decision leaves the same
 reservation due. A failure after it may leave acceptance unknown, which requires provider
 evidence before another attempt. Confirmed non-acceptance must rule out late acceptance of

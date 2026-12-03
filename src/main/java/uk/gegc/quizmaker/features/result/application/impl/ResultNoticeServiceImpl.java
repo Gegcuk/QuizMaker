@@ -18,10 +18,6 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessReposit
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeService;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeEventFacts;
-import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail;
-import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Channel;
-import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.State;
-import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeMailRepository;
 import uk.gegc.quizmaker.features.result.application.ResultNotificationEventReader;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent;
@@ -42,7 +38,7 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     private final QuizPracticeSourceService quizzes;
     private final AppPermissionEvaluator principal;
     private final Optional<ResultNoticeEventFacts> additionalSource;
-    private final ResultNoticeMailRepository mail;
+    private final ResultNoticeIntake intake;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final PlatformTransactionManager transactions;
@@ -51,14 +47,14 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     public ResultNoticeServiceImpl(ResultNotificationEventReader events, ResultNoticeRepository notices,
             AttemptAccessRepository attempts, QuizPracticeSourceService quizzes, AppPermissionEvaluator principal,
             Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions,
-            Optional<ResultNoticeEventFacts> additionalSource, ResultNoticeMailRepository mail) {
+            Optional<ResultNoticeEventFacts> additionalSource, ResultNoticeIntake intake) {
         this.events = events;
         this.notices = notices;
         this.attempts = attempts;
         this.quizzes = quizzes;
         this.principal = principal;
         this.additionalSource = additionalSource;
-        this.mail = mail;
+        this.intake = intake;
         this.clock = clock;
         this.metrics = metrics;
         this.transactions = transactions;
@@ -90,56 +86,8 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     }
 
     private Receipt save(ResultNotificationEvent event, Recipient recipient, ResultNoticeEventFacts.Fact fact) {
-        Channel channel = mailChannel(event.kind());
-        if (channel != null) mail.lockHandoff(recipient.userId(), channel);
-        notices.lockRecipient(recipient.userId());
-        if (notices.processed(event.id())) return Receipt.ALREADY_PROCESSED;
-        notices.saveNotice(recipient, new Notice(event.id(), recipient.attemptId(), event.targetId(),
-                event.kind(), event.occurredAt(), null), fact == null ? null : fact.clarifiedEventId());
-        if (channel != null) queueMail(fact, channel);
-        notices.acknowledge(event.id());
-        return Receipt.CREATED;
-    }
-
-    private static Channel mailChannel(Kind kind) {
-        return switch (kind) {
-            case TOTAL_SCORE_CHANGED -> Channel.SCORE;
-            case CERTIFICATE_REVOKED, CERTIFICATE_REASON_CLARIFIED -> Channel.CERTIFICATE;
-            default -> null;
-        };
-    }
-
-    private void queueMail(ResultNoticeEventFacts.Fact fact, Channel channel) {
-        var event = fact.event();
-        var recipient = fact.recipient().userId();
-        if (event.kind() == Kind.CERTIFICATE_REVOKED
-                && notices.hasClarification(event.id(), recipient, event.targetId())) return;
-        var enabled = mail.enabledSince(recipient, channel);
-        if (enabled.isEmpty() || !event.occurredAt().isAfter(enabled.get())) return;
-        ResultEventException.require(fact.mailGroupId() != null, CORRUPT);
-        var now = clock.instant();
-        var intent = ResultNoticeMail.pending(event.id(), recipient, fact.mailGroupId(), channel,
-                event.occurredAt(), event.source().version(), now);
-        if (channel == Channel.SCORE) {
-            var previous = mail.latest(recipient, channel, fact.mailGroupId());
-            if (previous.isPresent()) {
-                if (!intent.newerThan(previous.get())) return;
-                if (previous.get().state() == State.PENDING) {
-                    if (!previous.get().expired(event.occurredAt())) {
-                        mail.update(previous.get().consolidate(intent));
-                        return;
-                    }
-                    mail.update(previous.get().exhaust(now));
-                }
-            }
-        } else if (fact.clarifiedEventId() != null) {
-            // A claimed original may already have reached the provider. Suppress future retries
-            // while retaining its handoff identity until acceptance can be reconciled.
-            mail.find(fact.clarifiedEventId()).filter(original -> original.recipientId().equals(recipient)
-                    && original.channel() == channel && original.groupId().equals(fact.mailGroupId()))
-                    .ifPresent(original -> mail.update(original.cancel(now)));
-        }
-        mail.insert(intent);
+        intake.lockChannel(event.kind(), recipient);
+        return intake.store(event, recipient, fact);
     }
 
     @Override public Optional<Notice> read(UUID eventId) {

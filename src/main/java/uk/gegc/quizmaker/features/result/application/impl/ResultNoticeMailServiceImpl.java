@@ -25,6 +25,7 @@ import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeM
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Channel;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Outcome;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.State;
+import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent.Kind;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeMailRepository;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -36,6 +37,7 @@ import static uk.gegc.quizmaker.features.result.domain.model.notification.Result
 public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     private final ResultNoticeRepository notices;
     private final ResultNoticeMailRepository mail;
+    private final ResultNoticeIntake intake;
     private final Optional<ResultNoticeEventFacts> source;
     private final Optional<ResultNoticeMailGateway> provider;
     private final AppPermissionEvaluator principal;
@@ -46,9 +48,11 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     public ResultNoticeMailServiceImpl(ResultNoticeRepository notices, ResultNoticeMailRepository mail,
             Optional<ResultNoticeEventFacts> source, Optional<ResultNoticeMailGateway> provider,
-            AppPermissionEvaluator principal, Clock clock, PlatformTransactionManager transactions, MeterRegistry metrics) {
+            AppPermissionEvaluator principal, Clock clock, PlatformTransactionManager transactions, MeterRegistry metrics,
+            ResultNoticeIntake intake) {
         this.notices = notices;
         this.mail = mail;
+        this.intake = intake;
         this.source = source;
         this.provider = provider;
         this.principal = principal;
@@ -158,12 +162,18 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         boolean eligibleState = manual ? work.state() == State.EXHAUSTED && mail.manualActor(mailId).isEmpty()
                 : work.state() == State.PENDING && !work.nextDue().isAfter(now);
         if (!eligibleState) return new Reservation(work, false);
-        if (!manual && work.expired(now)) return new Reservation(saveState(work.exhaust(now)), false);
+        if (!manual && work.channel() != Channel.SCORE && work.expired(now)) {
+            return new Reservation(saveState(work.exhaust(now)), false);
+        }
         if (!stillEligible(work)) return new Reservation(saveState(work.cancel(now)), false);
         if (manual) mail.recordManualAttempt(mailId, actor, now);
+        return new Reservation(recordReservation(work, now), true);
+    }
+
+    private ResultNoticeMail recordReservation(ResultNoticeMail work, Instant now) {
         var reserved = saveState(work.claim(UUID.randomUUID(), now));
         mail.recordClaim(reserved, now);
-        return new Reservation(reserved, true);
+        return reserved;
     }
 
     private Handoff startHandoff(ResultNoticeMail reservation) {
@@ -176,7 +186,47 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         if (!stillEligible(work) || operator.filter(actor -> !operatorGranted(work, actor)).isPresent()) {
             return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
         }
-        if (operator.isEmpty() && work.expired(now)) return stopBeforeHandoff(work, work.exhaust(now), now);
+        try {
+            return work.channel() == Channel.SCORE ? startScoreHandoff(work, now) : prepareHandoff(work, now);
+        } catch (ResultEventException failure) {
+            if (failure.reason() == CORRUPT || failure.reason() == UNSUPPORTED) {
+                throw new InvalidMailContent(work.id(), work.claimId());
+            }
+            throw failure;
+        }
+    }
+
+    private Handoff startScoreHandoff(ResultNoticeMail work, Instant now) {
+        var latest = source.orElseThrow().findLatestAuthorizedScore(work.recipientId(), work.groupId());
+        if (latest.isEmpty()) return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
+        var fact = latest.get();
+        var event = fact.event();
+        ResultEventException.require(event.kind() == Kind.TOTAL_SCORE_CHANGED && sameDestination(work, fact), CORRUPT);
+        ResultEventException.require(event.source().version() >= work.sourceVersion(), UNAVAILABLE);
+
+        if (event.source().version() == work.sourceVersion()) {
+            ResultEventException.require(event.id().equals(work.eventId()), CORRUPT);
+            return prepareHandoff(work, now);
+        }
+
+        // The source may be ahead of the consumer. Record its notice and use the same queue
+        // transition as normal consumption, under the existing channel and recipient locks.
+        intake.store(event, fact.recipient(), fact);
+        var current = find(work.id());
+        if (current.state() == State.CLAIMED) {
+            // The newer event has its own delivery, or is ineligible under the current opt-in.
+            return stopBeforeHandoff(current, current.cancelBeforeHandoff(now), now);
+        }
+        if (current.state() != State.PENDING) return new Handoff(current, null);
+        ResultEventException.require(current.eventId().equals(event.id()), CORRUPT);
+        if (current.expired(now)) return new Handoff(saveState(current.exhaust(now)), null);
+        return prepareHandoff(recordReservation(current, now), now);
+    }
+
+    private Handoff prepareHandoff(ResultNoticeMail work, Instant now) {
+        if (mail.manualActor(work.id()).isEmpty() && work.expired(now)) {
+            return stopBeforeHandoff(work, work.exhaust(now), now);
+        }
         var message = prepareMessage(work);
         if (message.isEmpty()) return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
 
@@ -208,17 +258,14 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     private Optional<ResultNoticeMailGateway.Message> prepareMessage(ResultNoticeMail work) {
         var facts = source.orElseThrow();
-        try {
-            return facts.findAuthorized(work.eventId()).filter(fact -> fact.event().id().equals(work.eventId())
-                    && fact.recipient().userId().equals(work.recipientId()) && work.groupId().equals(fact.mailGroupId()))
-                    .flatMap(fact -> facts.content(fact).flatMap(content -> facts.deliveryAddress(fact)
-                            .map(address -> render(fact, content.forEvent(fact.event().kind()), address))));
-        } catch (ResultEventException failure) {
-            if (failure.reason() == CORRUPT || failure.reason() == UNSUPPORTED) {
-                throw new InvalidMailContent(work.id(), work.claimId());
-            }
-            throw failure;
-        }
+        return facts.findAuthorized(work.eventId())
+                .filter(fact -> fact.event().id().equals(work.eventId()) && sameDestination(work, fact))
+                .flatMap(fact -> facts.content(fact).flatMap(content -> facts.deliveryAddress(fact)
+                        .map(address -> render(fact, content.forEvent(fact.event().kind()), address))));
+    }
+
+    private static boolean sameDestination(ResultNoticeMail work, ResultNoticeEventFacts.Fact fact) {
+        return fact.recipient().userId().equals(work.recipientId()) && work.groupId().equals(fact.mailGroupId());
     }
 
     private State quarantine(InvalidMailContent invalid) {

@@ -16,6 +16,14 @@ public interface ResultNoticeEventFacts {
 
     Optional<Fact> findAuthorized(UUID eventId);
 
+    /**
+     * Read the current committed score change for this recipient and result from the source,
+     * including events the notice consumer has not seen. Stabilize the current version and
+     * disclosure in the caller transaction. Empty means no currently eligible score; source
+     * unavailability must fail the read. Never fall back to a historical message's version.
+     */
+    Optional<Fact> findLatestAuthorizedScore(UUID recipientId, UUID mailGroupId);
+
     /** Only currently allowed, authoritative contents. No email/contact information belongs here. */
     Optional<ResultNoticeService.Content> content(Fact fact);
 
