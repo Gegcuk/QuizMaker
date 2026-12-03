@@ -19,9 +19,20 @@ public record ParticipantAttemptSection(
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "True for closed-item readback. No working position or answer authority is returned.") boolean readOnly,
         @Schema(minimum = "0", description = "Present when requesting first delivery is allowed. Send with sectionVersion to navigation/next. Zero means no prior cursor.") Long firstDeliveryNavigationVersion,
         @Schema(description = "Authoritative section clock. Absent for an untimed section or closed-item readback.") SectionClock sectionTiming,
-        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Saved case order. Passages reference only items present in the response.") List<CasePassage> cases) {
+        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Saved case order. Passages reference only items present in the response.") List<CasePassage> cases,
+        @Schema(description = "Stable instructions for the delivered section's presentation. Present only with authorized section items.")
+        SectionSemantics accessibility) {
 
     public ParticipantAttemptSection { cases = List.copyOf(cases); }
+
+    @Schema(name = "ParticipantSectionSemantics", description = "Use the enclosing sectionId as the stable heading association. The instruction code is for client localization.")
+    public record SectionSemantics(
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) Instruction instruction,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED,
+                    description = "The participant view has no disclosed authored section label.", allowableValues = "UNAVAILABLE")
+            ParticipantAnswerSemantics.LabelAvailability labelAvailability) {
+        public enum Instruction { SECTION_CONTENT, CLOSED_SECTION_READBACK }
+    }
 
     @Schema(name = "ParticipantCasePassage", description = "Exact text captured for this published case. Source and grading data are omitted.")
     public record CasePassage(

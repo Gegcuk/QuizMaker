@@ -296,6 +296,7 @@ class ParticipantAttemptViewMySqlIntegrationTest {
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
                 .andReturn().getResponse().getContentAsString();
         assertThat(json.readTree(body)).isEqualTo(json.readTree(json.writeValueAsString(first)));
+        assertThat(json.readTree(body).at("/items/0/accessibility/responseField").asText()).isEqualTo("SELECTED_OPTION_ID");
         assertThat(body).doesNotContain("correctAnswer", "isCorrect", "explanation", "score", "sourceKey", "ownerId", "subject", "policySnapshotId");
         assertThat(writes).isEmpty(); observer().reset();
         assertThat(targetSnapshot()).isEqualTo(before);
@@ -818,7 +819,10 @@ class ParticipantAttemptViewMySqlIntegrationTest {
             }
             observer().reset();
             for (int i = 0; i < attempts.size(); i++) {
-                authenticate(names.get(i)); assertThat(json.readTree(json.writeValueAsString(view(attempts.get(i)))).path("items")).hasSize(size);
+                authenticate(names.get(i));
+                var items = json.readTree(json.writeValueAsString(view(attempts.get(i)))).path("items");
+                assertThat(items).hasSize(size).allSatisfy(item ->
+                        assertThat(item.at("/accessibility/responseField").asText()).isEqualTo("SELECTED_OPTION_ID"));
             }
             totals.add(observer().selects.size());
         }

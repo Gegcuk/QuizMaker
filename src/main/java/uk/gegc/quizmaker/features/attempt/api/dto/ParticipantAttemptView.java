@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.api.dto;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.Instant;
 import java.util.List;
@@ -29,7 +30,7 @@ public record ParticipantAttemptView(
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "UNTIMED preserves the original contract. TIMED has saved timingDetails; public timed activation requires separate conformance.") Timing timing,
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "WITHHELD means no content disclosure proof is available; it is not a grading/result state. Items are absent when withheld.") ContentVisibility contentVisibility,
         @Schema(description = "Saved item/option order. Absent when content is withheld or review context was not requested.") List<Item> items,
-        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Advisory server decisions; every command must reauthorize. The current read-only baseline reports VIEW_ATTEMPT.") List<AttemptCommands.Type> allowedActions,
+        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Stable action codes for client labels and instructions. Advisory decisions only; every command reauthorizes.") List<AttemptCommands.Type> allowedActions,
         @Schema(description = "Absent until a matching release commits. Every nested category is independently authorized; include flags cannot grant access.")
         uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView result,
         @Schema(description = "Saved sequential position; absent for FREE. Does not imply an answer or a change to finality.") NavigationPosition navigation,
@@ -115,6 +116,12 @@ public record ParticipantAttemptView(
         public Item(UUID id, int position, QuestionType type, String questionText, AttemptFormResponse.Content content, Image image) {
             this(id, position, type, questionText, content, image, null);
         }
+        @JsonProperty(value = "accessibility", access = JsonProperty.Access.READ_ONLY)
+        @Schema(accessMode = Schema.AccessMode.READ_ONLY, description = "Accessibility metadata for this visible form item.")
+        public ParticipantAnswerSemantics accessibility() {
+            return ParticipantAnswerSemantics.from(type, questionText, content);
+        }
+
         @Override public String toString() { return "ParticipantAttemptItem[type=" + type + "]"; }
     }
     @JsonInclude(JsonInclude.Include.NON_NULL)

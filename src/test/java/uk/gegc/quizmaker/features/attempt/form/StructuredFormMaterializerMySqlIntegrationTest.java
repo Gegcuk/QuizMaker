@@ -724,6 +724,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var mvc = sectionDeliveryMvc(clock);
         mvc.perform(get(url, fixture.attempt()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.items").doesNotExist())
+                .andExpect(jsonPath("$.section.accessibility").doesNotExist())
                 .andExpect(jsonPath("$.section.firstDeliveryNavigationVersion").value(0));
         mvc.perform(get(url, fixture.attempt()).param("readbackItemId", ""))
                 .andExpect(status().isBadRequest()).andExpect(header().string("Cache-Control", "no-store"));
@@ -785,6 +786,9 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.items.length()").value(1))
                 .andExpect(jsonPath("$.items[0].id").value(fixture.item(1).toString()))
+                .andExpect(jsonPath("$.items[0].accessibility.responseField").value("SELECTED_OPTION_ID"))
+                .andExpect(jsonPath("$.section.accessibility.instruction").value("SECTION_CONTENT"))
+                .andExpect(jsonPath("$.section.accessibility.labelAvailability").value("UNAVAILABLE"))
                 .andExpect(jsonPath("$.section.cases[0].text").value("original passage 0"))
                 .andExpect(jsonPath("$.section.cases[0].formItemIds.length()").value(1))
                 .andReturn().getResponse().getContentAsString();
@@ -800,11 +804,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var savedReceipts = sectionReceipts(fixture);
         var readback = sectionDeliveryMvc(clock).perform(get(url, fixture.attempt()).param("readbackItemId", fixture.item(1).toString()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.section.readOnly").value(true))
+                .andExpect(jsonPath("$.section.accessibility.instruction").value("CLOSED_SECTION_READBACK"))
+                .andExpect(jsonPath("$.items[0].accessibility.responseField").value("SELECTED_OPTION_ID"))
                 .andExpect(jsonPath("$.section.cases[0].text").value("original passage 0"))
                 .andExpect(jsonPath("$.navigation").doesNotExist()).andExpect(jsonPath("$.result").doesNotExist())
                 .andExpect(jsonPath("$.allowedActions.length()").value(1))
                 .andExpect(jsonPath("$.items.length()").value(1)).andReturn().getResponse().getContentAsString();
-        assertThat(readback).doesNotContain("correctAnswer", fixture.item(1, 1).toString(), fixture.section(2).toString());
+        assertThat(readback).doesNotContain("Author-only", "correctAnswer", fixture.item(1, 1).toString(), fixture.section(2).toString());
         for (var denied : List.of(fixture.item(1, 1), fixture.item(2), fixture.item(3), UUID.randomUUID())) {
             mvc.perform(get(url, fixture.attempt()).param("readbackItemId", denied.toString()))
                     .andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"));

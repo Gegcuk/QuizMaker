@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Clock;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.*;
@@ -12,6 +13,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptan
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
+import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import static uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException.Reason.*;
@@ -27,14 +29,40 @@ final class AcceptedResponseWork {
     private record BoundQuestion(QuestionRevision question, ResolvedQuestionContracts contracts) { }
 
     static Prepared prepare(AttemptReadFactsService.Facts saved, UUID itemId, QuestionType type, ObjectNode stable,
-                            long expectedVersion, UUID commandId, java.util.function.BooleanSupplier accepted) {
+                            long expectedVersion, UUID commandId, BooleanSupplier accepted) {
         var bound = question(saved, itemId, type);
         requireAnswerAllowed(saved, itemId, expectedVersion, commandId, accepted.getAsBoolean());
-        return normalize(itemId, bound, stable);
+        try {
+            return normalize(itemId, bound, stable);
+        } catch (ResponseAcceptanceException | QuestionContractException failure) {
+            throw AttemptCommandFailures.translate(failure).forAnswerableField(itemId, bound.question().type());
+        }
     }
 
-    static Prepared normalize(AttemptReadFactsService.Facts saved, UUID itemId, QuestionType type, ObjectNode stable) {
-        return normalize(itemId, question(saved, itemId, type), stable);
+    static Prepared normalizeBeforeReplay(AttemptReadFactsService.Facts saved, UUID itemId, QuestionType type,
+                                         ObjectNode stable, long expectedVersion, BooleanSupplier accepted) {
+        var bound = question(saved, itemId, type);
+        // Valid values still reach receipt replay even when a fresh answer is no longer allowed.
+        try {
+            return normalize(itemId, bound, stable);
+        } catch (ResponseAcceptanceException | QuestionContractException failure) {
+            var safe = AttemptCommandFailures.translate(failure);
+            throw associateIfAnswerable(saved, itemId, type, expectedVersion, accepted, safe);
+        }
+    }
+
+    static ResponseAcceptanceException associateIfAnswerable(AttemptReadFactsService.Facts saved, UUID itemId,
+            QuestionType type, long expectedVersion, BooleanSupplier accepted, ResponseAcceptanceException invalid) {
+        if (invalid.reason() != INVALID_INPUT || saved.access().stateVersion() != expectedVersion) return invalid;
+        final BoundQuestion bound;
+        try {
+            bound = question(saved, itemId, type);
+        } catch (ResponseAcceptanceException noBinding) {
+            return invalid;
+        }
+        var actions = AttemptCommands.allowedActions(answerContext(saved, itemId, accepted.getAsBoolean()));
+        return actions.contains(AttemptCommands.Type.SUBMIT_ANSWER)
+                ? invalid.forAnswerableField(itemId, bound.question().type()) : invalid;
     }
 
     private static BoundQuestion question(AttemptReadFactsService.Facts saved, UUID itemId, QuestionType type) {
@@ -51,14 +79,18 @@ final class AcceptedResponseWork {
 
     static void requireAnswerAllowed(AttemptReadFactsService.Facts saved, UUID itemId, long expectedVersion,
                                      UUID commandId, boolean accepted) {
-        var current = saved.access().lifecycle();
-        var context = new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, saved.policy(), current.state(), current.rowVersion(),
-                new AttemptCommands.ItemFacts(true, true, accepted ? CompletionFacts.ResponseState.ACCEPTED : CompletionFacts.ResponseState.EMPTY,
-                        itemId, saved.navigation()), null);
-        var decision = AttemptCommands.evaluate(new AttemptCommands.Command(1, AttemptCommands.Type.SUBMIT_ANSWER), context,
+        var decision = AttemptCommands.evaluate(new AttemptCommands.Command(1, AttemptCommands.Type.SUBMIT_ANSWER),
+                answerContext(saved, itemId, accepted),
                 new AttemptCommands.Metadata(expectedVersion, commandId, AttemptLifecycle.CommandIdentity.FRESH));
         require(decision.outcome() != AttemptCommands.Outcome.STALE, STALE);
         require(decision.outcome() == AttemptCommands.Outcome.ALLOWED, CONFLICT);
+    }
+
+    private static AttemptCommands.Context answerContext(AttemptReadFactsService.Facts saved, UUID itemId, boolean accepted) {
+        var current = saved.access().lifecycle();
+        return new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, saved.policy(), current.state(), current.rowVersion(),
+                new AttemptCommands.ItemFacts(true, true, accepted ? CompletionFacts.ResponseState.ACCEPTED : CompletionFacts.ResponseState.EMPTY,
+                        itemId, saved.navigation()), null);
     }
 
     private static Prepared normalize(UUID itemId, BoundQuestion bound, ObjectNode stable) {

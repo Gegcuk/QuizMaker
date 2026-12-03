@@ -26,7 +26,7 @@ public record AttemptFormResponse(
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID formId,
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "1", maximum = "1") int schemaVersion,
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED) List<Item> items,
-        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Advisory server decisions from proven facts. ONE_AT_A_TIME includes permitted read/navigation decisions from locked facts; every command reauthorizes.")
+        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "Stable action codes for client labels and instructions. Advisory decisions only; every command reauthorizes.")
         List<AttemptCommands.Type> allowedActions,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
         @Schema(description = "Current item and optimistic position version for ONE_AT_A_TIME; absent for ALL_AT_ONCE.") NavigationPosition navigation,
@@ -70,6 +70,13 @@ public record AttemptFormResponse(
             @JsonInclude(JsonInclude.Include.NON_NULL)
             @Schema(description = "True only when this question uses its original language in the captured mixed-language attempt.")
             Boolean originalLanguageFallback) {
+        @JsonProperty(value = "accessibility", access = JsonProperty.Access.READ_ONLY)
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @Schema(accessMode = Schema.AccessMode.READ_ONLY, description = "Accessibility metadata for this visible form item.")
+        public ParticipantAnswerSemantics accessibility() {
+            return ParticipantAnswerSemantics.from(type, questionText, content);
+        }
+
         @Override public String toString() { return "AttemptFormItem[type=" + type + "]"; }
     }
 

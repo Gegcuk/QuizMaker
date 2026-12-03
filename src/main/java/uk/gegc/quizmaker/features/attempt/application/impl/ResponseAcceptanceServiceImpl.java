@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.*;
 import io.micrometer.core.instrument.Timer;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.*;
 import java.util.function.Supplier;
 import org.springframework.stereotype.Service;
@@ -55,7 +56,7 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
                 try { return identity.resolve(c.attemptId()); }
                 catch (RuntimeException failure) { throw AttemptCommandFailures.translate(failure); }
             });
-            var stable = StableResponseNormalizer.canonical(c.type(), c.response());
+            var stable = canonical(c, receivedAt, branch);
             var input = stable.deepCopy().put("type", c.type().name());
             var request = new CommandReceipt.Request(1, subject.userId(), c.attemptId(), AttemptCommands.Type.SUBMIT_ANSWER,
                     c.formItemId(), c.expectedStateVersion(), c.key(), CanonicalCommandInput.fingerprint(1, input));
@@ -85,20 +86,52 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
             outcome = result.replayed() ? "replayed" : "accepted";
             return new Result(ack.attemptId(), ack.resultId(), ack.stateVersion(), result.replayed());
         } catch (RuntimeException failure) {
-            var safe = AttemptCommandFailures.translate(failure); outcome = safe.reason().name().toLowerCase(Locale.ROOT); throw safe;
+            var safe = AttemptCommandFailures.translate(failure); outcome = AttemptCommandFailures.outcome(safe); throw safe;
         } finally {
             try { timer.stop(Timer.builder("quizmaker.attempt.response").tags("version", "1", "outcome", outcome).register(metrics)); }
             catch (RuntimeException ignored) { /* optional telemetry does not change command authority */ }
         }
     }
 
-    private CommandReceipt.Acknowledgement acceptFresh(Command c, ObjectNode stable, UUID commandId, java.time.Instant receivedAt, boolean branch) {
+    private ObjectNode canonical(Command command, Instant receivedAt, boolean branch) {
+        try {
+            return StableResponseNormalizer.canonical(command.type(), command.response());
+        } catch (ResponseAcceptanceException invalid) {
+            if (!invalid.needsFieldContext()) throw invalid;
+            // Rejected content has no canonical command identity. Enrich it through the current
+            // read authority without touching receipts or disclosing why a binding is unavailable.
+            ResponseAcceptanceException associated;
+            try {
+                associated = read.execute(status -> {
+                    var rejection = AcceptedResponseWork.associateIfAnswerable(
+                            readAnswerFacts(command, receivedAt, branch), command.formItemId(), command.type(),
+                            command.expectedStateVersion(), () -> answers.exists(command.attemptId(), command.formItemId()), invalid);
+                    // Returning the diagnostic must still roll back a participating command.
+                    status.setRollbackOnly();
+                    return rejection;
+                });
+            } catch (RuntimeException unavailable) {
+                throw switch (AttemptCommandFailures.translate(unavailable).reason()) {
+                    case IN_PROGRESS, RETRYABLE, UNKNOWN_OUTCOME, UNAVAILABLE, CORRUPT -> invalid.withFailedFieldLookup();
+                    default -> invalid;
+                };
+            }
+            throw associated;
+        }
+    }
+
+    private CommandReceipt.Acknowledgement acceptFresh(Command c, ObjectNode stable, UUID commandId, Instant receivedAt, boolean branch) {
+        var saved = readAnswerFacts(c, receivedAt, branch);
+        var prepared = AcceptedResponseWork.prepare(saved, c.formItemId(), c.type(), stable,
+                c.expectedStateVersion(), commandId, () -> answers.exists(c.attemptId(), c.formItemId()));
+        return AcceptedResponseWork.persist(prepared, saved, saved.access().lifecycle(), commandId, answers, lifecycle, trace, clock).acknowledgement();
+    }
+
+    private AttemptReadFactsService.Facts readAnswerFacts(Command c, Instant receivedAt, boolean branch) {
         var saved = facts.read(c.attemptId(), branch ? AttemptReadFactsService.Purpose.BRANCH_RESPONSE : AttemptReadFactsService.Purpose.ACCEPT_RESPONSE, receivedAt);
         // ALL_AT_ONCE exposes this complete fixed form; no per-item delivery cursor is invented.
         if (branch) ParticipantFormProjector.projectBranch(saved.form(), saved.revision(), saved.order(), saved.contracts());
         else ParticipantFormProjector.project(saved.form(), saved.revision(), saved.order(), saved.contracts());
-        var prepared = AcceptedResponseWork.prepare(saved, c.formItemId(), c.type(), stable,
-                c.expectedStateVersion(), commandId, () -> answers.exists(c.attemptId(), c.formItemId()));
-        return AcceptedResponseWork.persist(prepared, saved, saved.access().lifecycle(), commandId, answers, lifecycle, trace, clock).acknowledgement();
+        return saved;
     }
 }

@@ -659,7 +659,10 @@ class ResponseAcceptanceMySqlIntegrationTest {
 
     @Test void httpUsesRealAcceptanceAndCannotChangeOrMoveAnAcceptedAnswer() throws Exception {
         var started = starts.start(command(prepared(), AnswerOrder.SHUFFLED_PER_ATTEMPT, "start"));
-        var items = delivery.read(started.attemptId()).form().items();
+        var delivered = delivery.read(started.attemptId());
+        var items = delivered.form().items();
+        var field = uk.gegc.quizmaker.features.attempt.api.dto.AttemptFormResponse.from(delivered)
+                .items().get(0).accessibility().responseField();
         var converter = new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter();
         var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>(List.of(converter));
         new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig().extendMessageConverters(converters);
@@ -669,11 +672,34 @@ class ResponseAcceptanceMySqlIntegrationTest {
                 .setMessageConverters(converters.toArray(org.springframework.http.converter.HttpMessageConverter[]::new)).build();
         String path = "/api/v2/attempts/" + started.attemptId() + "/responses";
         var body = json.createObjectNode().put("formItemId", items.get(0).id().toString()).put("expectedStateVersion", 1);
-        var value = body.putObject("response").put("type", "MCQ_SINGLE").put("selectedOptionId", UUID.randomUUID().toString());
+        var invalidOptionId = UUID.randomUUID().toString();
+        var value = body.putObject("response").put("type", "MCQ_SINGLE").put("selectedOptionId", invalidOptionId);
         var before = targetSnapshot();
-        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path).header("Idempotency-Key", "http-answer")
-                .contentType("application/json").content(body.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnprocessableEntity());
+        var invalid = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .header("Idempotency-Key", "http-answer").contentType("application/json").content(body.toString()))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnprocessableEntity())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(invalid).path("code").asText()).isEqualTo("RESPONSE_INVALID_INPUT");
+        assertThat(json.readTree(invalid).path("invalidField")).isEqualTo(json.createObjectNode()
+                .put("formItemId", items.get(0).id().toString()).put("field", field.name()));
+        assertThat(invalid).doesNotContain(invalidOptionId, "http-answer");
         assertThat(targetSnapshot()).isEqualTo(before);
+
+        var outsider = "outsider-" + UUID.randomUUID().toString().substring(0, 8);
+        grant(user(outsider, false), "ATTEMPT_CREATE");
+        authenticate(outsider);
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .header("Idempotency-Key", "http-answer").contentType("application/json").content(body.toString()))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.invalidField").doesNotExist());
+        authenticate(username);
+        body.put("formItemId", UUID.randomUUID().toString());
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .header("Idempotency-Key", "http-answer").contentType("application/json").content(body.toString()))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.invalidField").doesNotExist());
+        assertThat(targetSnapshot()).isEqualTo(before);
+        body.put("formItemId", items.get(0).id().toString());
         value.put("selectedOptionId", stableInput(items.get(0)).path("selectedOptionId").asText());
         String accepted = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
                 .header("Idempotency-Key", "http-answer").contentType("application/json").content(body.toString()))
