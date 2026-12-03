@@ -161,9 +161,14 @@ sending a revocation email, the worker also checks the source for an applicable 
 clarification, including an unconsumed one. A verified clarification cancels the unsent
 fallback and queues its own email under the current opt-in. Both in-app notices and the
 original read state are preserved. An unavailable clarification read leaves the reservation
-due without sending the fallback. If one channel is unavailable before handoff, the sweep can
-use its unused slots for ready work from the other channel. The original claims and retry
-schedules are preserved, and work that reached the provider still consumes a slot.
+due without sending the fallback. A temporarily unavailable delivery before provider handoff
+yields its persisted queue position to work already due, including work in the same channel.
+Its original claim, retry time and deadline are preserved across restart. Each sweep makes at
+most one bounded refill for unused slots and excludes rows already visited. A provider call
+still consumes its slot if recording the outcome fails.
+At sweep start the worker samples the oldest overdue pending work or committed reservation
+per channel. The `quizmaker.result.notice.mail.oldest.due` timer measures how long it has
+waited past its scheduled time and records zero when the channel has no due work.
 
 One manual attempt is available after temporary failures exhaust automatic retries. The caller
 needs RESULT_NOTICE_MAIL_RETRY and an explicit operator grant for the notice's quiz. No existing

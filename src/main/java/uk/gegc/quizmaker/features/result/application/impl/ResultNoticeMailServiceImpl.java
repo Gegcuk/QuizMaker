@@ -2,14 +2,15 @@ package uk.gegc.quizmaker.features.result.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -29,6 +30,7 @@ import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeM
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.State;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent.Kind;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeMailRepository;
+import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeMailRepository.Due;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
@@ -85,64 +87,67 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         ResultEventException.require(limit >= 1 && limit <= 500, INVALID_INPUT);
         requireDispatchBoundary();
         var now = clock.instant();
-        var candidates = execute(() -> mail.due(now, limit));
+        var candidates = execute(() -> mail.due(now, limit, List.of()));
+        recordOldestDue(now);
         var outcomes = new ArrayList<State>();
-        var unavailable = EnumSet.noneOf(Channel.class);
         int unused = 0;
         for (var candidate : candidates) {
-            if (dispatchDue(candidate.id(), outcomes)) {
-                unavailable.add(candidate.channel());
-                unused++;
-            }
+            if (dispatchDue(candidate, outcomes)) unused++;
         }
-        if (unavailable.size() == 1) {
-            var channel = unavailable.iterator().next();
-            var visited = candidates.stream().filter(candidate -> candidate.channel() != channel)
-                    .map(ResultNoticeMailRepository.Due::id).toList();
-            // Only a failure before provider handoff can free a slot for another channel.
+        if (unused > 0) {
+            // One bounded refill keeps progress in this run. Persisted positions let later
+            // runs continue through a longer prefix of failing rows, even after restart.
+            var visited = candidates.stream().map(Due::id).toList();
             int remaining = unused;
-            for (var candidate : execute(() -> mail.dueOutside(now, remaining, channel, visited))) {
-                dispatchDue(candidate.id(), outcomes);
+            for (var candidate : execute(() -> mail.due(now, remaining, visited))) {
+                dispatchDue(candidate, outcomes);
             }
         }
         return List.copyOf(outcomes);
     }
 
-    private boolean dispatchDue(UUID id, List<State> outcomes) {
+    private boolean dispatchDue(Due candidate, List<State> outcomes) {
+        var providerCalled = new AtomicBoolean();
         try {
-            outcomes.add(dispatch(id, false));
-        } catch (PreHandoffUnavailable failure) {
-            count("unknown", "unavailable");
-            return true;
+            outcomes.add(dispatch(candidate.id(), false, () -> providerCalled.set(true)));
         } catch (ResultEventException failure) {
             count("unknown", failure.reason().name().toLowerCase(Locale.ROOT));
+            if (failure.reason() == UNAVAILABLE && !providerCalled.get()) {
+                try {
+                    execute(() -> {
+                        mail.yieldPosition(candidate, clock.instant());
+                        return null;
+                    });
+                } catch (ResultEventException unavailable) {
+                    count("unknown", "queue_position_unavailable");
+                }
+                return true;
+            }
         }
         return false;
     }
 
     @Override public State manualRetry(UUID mailId) {
         requireDispatchBoundary();
-        return dispatch(mailId, true);
+        return dispatch(mailId, true, () -> { });
     }
 
-    private State dispatch(UUID mailId, boolean manual) {
+    private State dispatch(UUID mailId, boolean manual, Runnable beforeProviderCall) {
         var reservation = execute(() -> reserve(mailId, manual));
         var work = reservation.work();
         if (!reservation.ready()) return work.state();
-        return mail.withHandoffLock(work.recipientId(), work.channel(), () -> deliver(work, manual));
+        return mail.withHandoffLock(work.recipientId(), work.channel(), () -> deliver(work, beforeProviderCall));
     }
 
-    private State deliver(ResultNoticeMail work, boolean manual) {
+    private State deliver(ResultNoticeMail work, Runnable beforeProviderCall) {
         Handoff handoff;
         try {
             handoff = execute(() -> startHandoff(work));
         } catch (InvalidMailContent invalid) {
             return execute(() -> quarantine(invalid));
-        } catch (ResultEventException failure) {
-            if (!manual && failure.reason() == UNAVAILABLE) throw new PreHandoffUnavailable();
-            throw failure;
         }
         if (handoff.message() == null) return handoff.work().state();
+        beforeProviderCall.run();
         Outcome outcome;
         try {
             outcome = provider.orElseThrow().send(handoff.work().claimId(), handoff.message());
@@ -383,6 +388,17 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         } catch (RuntimeException ignored) { /* Diagnostics cannot change delivery. */ }
     }
 
+    private void recordOldestDue(Instant now) {
+        for (var channel : Channel.values()) {
+            try {
+                var age = execute(() -> mail.oldestDue(channel, now))
+                        .map(due -> Duration.between(due, now)).orElse(Duration.ZERO);
+                metrics.timer("quizmaker.result.notice.mail.oldest.due",
+                        "channel", channel.name().toLowerCase(Locale.ROOT)).record(age);
+            } catch (RuntimeException ignored) { /* Diagnostics cannot change delivery. */ }
+        }
+    }
+
     private ResultNoticeMail lock(UUID mailId) {
         var work = find(mailId);
         notices.lockRecipient(work.recipientId());
@@ -422,12 +438,6 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private static ResultEventException denied() { return new ResultEventException(UNAVAILABLE); }
-
-    private static final class PreHandoffUnavailable extends RuntimeException {
-        private PreHandoffUnavailable() {
-            super(null, null, false, false);
-        }
-    }
 
     private static final class InvalidMailContent extends RuntimeException {
         private final UUID mailId;

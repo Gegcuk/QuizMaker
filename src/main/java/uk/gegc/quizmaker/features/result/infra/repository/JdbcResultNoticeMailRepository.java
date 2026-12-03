@@ -51,38 +51,70 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 this::row).stream().findFirst();
     }
 
-    @Override public List<Due> due(Instant now, int limit) {
-        return selectDue(new MapSqlParameterSource("now", time(now)).addValue("limit", limit), "");
-    }
-
-    @Override public List<Due> dueOutside(Instant now, int limit, Channel unavailable, List<UUID> visited) {
-        var parameters = new MapSqlParameterSource("now", time(now)).addValue("limit", limit)
-                .addValue("unavailable", unavailable.name());
-        var filters = " AND channel<>:unavailable";
+    @Override public List<Due> due(Instant now, int limit, List<UUID> visited) {
+        var parameters = new MapSqlParameterSource("now", time(now)).addValue("limit", limit);
+        var filter = "";
         if (!visited.isEmpty()) {
             parameters.addValue("visited", visited.stream().map(UUID::toString).toList());
-            filters += " AND BIN_TO_UUID(id) NOT IN (:visited)";
+            filter = " AND BIN_TO_UUID(id) NOT IN (:visited)";
         }
-        return selectDue(parameters, filters);
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(id) mail_id,BIN_TO_UUID(event_id) event_id,next_due,queue_turn FROM (
+                    (SELECT id,event_id,next_due,queue_turn,queue_order_at FROM result_notice_mail
+                     WHERE state='PENDING' AND queue_order_at<=:now%s
+                     ORDER BY queue_order_at,queue_turn,id LIMIT :limit)
+                    UNION ALL
+                    (SELECT id,event_id,next_due,queue_turn,queue_order_at FROM result_notice_mail
+                     WHERE state='CLAIMED' AND queue_order_at<=:now%s
+                     ORDER BY queue_order_at,queue_turn,id LIMIT :limit)
+                ) candidates ORDER BY queue_order_at,queue_turn,id LIMIT :limit
+                """.formatted(filter, filter), parameters, (row, index) ->
+                new Due(uuid(row, "mail_id"), uuid(row, "event_id"), instant(row, "next_due"), row.getLong("queue_turn")));
     }
 
-    private List<Due> selectDue(MapSqlParameterSource parameters, String filters) {
+    @Override public void yieldPosition(Due candidate, Instant at) {
+        // The sequence and position commit together. Concurrent failures at the same clock tick
+        // still move to distinct positions, and a stale sweep cannot move a changed delivery.
+        var parameters = new MapSqlParameterSource("id", candidate.id().toString())
+                .addValue("event", candidate.eventId().toString()).addValue("due", time(candidate.nextDue()))
+                .addValue("turn", candidate.turn()).addValue("at", time(at));
+        var current = jdbc.queryForList("""
+                SELECT 1 FROM result_notice_mail
+                WHERE id=UUID_TO_BIN(:id) AND event_id=UUID_TO_BIN(:event) AND next_due=:due
+                    AND queue_turn=:turn AND state IN ('PENDING','CLAIMED')
+                FOR UPDATE NOWAIT
+                """, parameters, Integer.class);
+        if (current.isEmpty()) return;
+        int updated = jdbc.getJdbcTemplate().update("""
+                UPDATE result_notice_mail_queue_sequence SET last_turn=last_turn+1 WHERE id=1
+                """);
+        if (updated != 1) throw new ResultEventException(UNAVAILABLE);
+        jdbc.update("""
+                UPDATE result_notice_mail m JOIN result_notice_mail_queue_sequence s ON s.id=1
+                SET m.queue_deferred_at=:at,m.queue_turn=s.last_turn
+                WHERE m.id=UUID_TO_BIN(:id)
+                """, parameters);
+    }
+
+    @Override public Optional<Instant> oldestDue(Channel channel, Instant now) {
         return jdbc.query("""
-                SELECT BIN_TO_UUID(id) mail_id,channel FROM (
-                    (SELECT id,next_due,channel FROM result_notice_mail
-                     WHERE state='PENDING' AND next_due<=:now%s ORDER BY next_due,id LIMIT :limit)
+                SELECT MIN(next_due) AS oldest FROM (
+                    (SELECT next_due FROM result_notice_mail
+                     WHERE channel=:channel AND state='PENDING' AND next_due<=:now ORDER BY next_due LIMIT 1)
                     UNION ALL
-                    (SELECT id,next_due,channel FROM result_notice_mail
-                     WHERE state='CLAIMED' AND next_due<=:now%s ORDER BY next_due,id LIMIT :limit)
-                ) candidates ORDER BY next_due,id LIMIT :limit
-                """.formatted(filters, filters), parameters,
-                (row, index) -> new Due(uuid(row, "mail_id"), Channel.valueOf(row.getString("channel"))));
+                    (SELECT next_due FROM result_notice_mail
+                     WHERE channel=:channel AND state='CLAIMED' AND next_due<=:now ORDER BY next_due LIMIT 1)
+                ) candidates
+                """, Map.of("channel", channel.name(), "now", time(now)),
+                row -> row.next() ? Optional.ofNullable(instant(row, "oldest")) : Optional.empty());
     }
 
     @Override public void cancelChannel(UUID user, Channel channel, Instant at) {
         jdbc.update("""
                 UPDATE result_notice_mail
-                SET suppressed=true, next_due=CASE WHEN state='CLAIMED' THEN next_due ELSE NULL END,
+                SET suppressed=true, queue_deferred_at=IF(state='CLAIMED',queue_deferred_at,NULL),
+                    queue_turn=IF(state='CLAIMED',queue_turn,0),
+                    next_due=CASE WHEN state='CLAIMED' THEN next_due ELSE NULL END,
                     ended_at=CASE WHEN state IN ('CLAIMED','SENDING','UNKNOWN') THEN NULL ELSE :at END,
                     state=CASE WHEN state IN ('CLAIMED','SENDING','UNKNOWN') THEN state ELSE 'CANCELLED' END
                 WHERE recipient_id=UUID_TO_BIN(:user) AND channel=:channel
@@ -139,11 +171,15 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
     }
 
     @Override public void update(ResultNoticeMail mail) {
+        // Preserve the position when taking a reservation. A new event, retry or terminal
+        // transition drops it. Compare against the stored event and schedule before changing them.
+        var sameSchedule = "event_id=UUID_TO_BIN(:event) AND next_due<=>:due AND :state IN ('PENDING','CLAIMED')";
         jdbc.update("""
-                UPDATE result_notice_mail SET event_id=UUID_TO_BIN(:event),event_at=:eventAt,source_version=:version,
+                UPDATE result_notice_mail SET queue_deferred_at=IF(%s,queue_deferred_at,NULL),
+                    queue_turn=IF(%s,queue_turn,0),event_id=UUID_TO_BIN(:event),event_at=:eventAt,source_version=:version,
                     state=:state,next_due=:due,retry_until=:deadline,last_attempt_at=:attempted,
                     claim_id=UUID_TO_BIN(:claim),ended_at=:ended,suppressed=:suppressed WHERE id=UUID_TO_BIN(:id)
-                """, parameters(mail));
+                """.formatted(sameSchedule, sameSchedule), parameters(mail));
     }
 
     @Override public Optional<UUID> quizForNotice(UUID eventId, UUID recipientId) {
