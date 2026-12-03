@@ -121,6 +121,8 @@ It checks current participant access before creating or returning a notice. The 
 processing receipt commit together, with one durable identity per event. Reprocessing preserves
 read state. First opening creates an in-app notice only. The consumer can process bounded pages.
 A new sweep starts again without treating the previous cursor as a commit high-water mark.
+The creation counter records each committed notice, including notices written during mail
+handoff catch-up. Replays and rolled-back writes do not increase it.
 
 Email preferences for score changes and certificate notices are independent and initially off.
 Each visible change keeps its own in-app notice. Before handing off a score email, the worker
@@ -159,7 +161,9 @@ sending a revocation email, the worker also checks the source for an applicable 
 clarification, including an unconsumed one. A verified clarification cancels the unsent
 fallback and queues its own email under the current opt-in. Both in-app notices and the
 original read state are preserved. An unavailable clarification read leaves the reservation
-due without sending the fallback.
+due without sending the fallback. If one channel is unavailable before handoff, the sweep can
+use its unused slots for ready work from the other channel. The original claims and retry
+schedules are preserved, and work that reached the provider still consumes a slot.
 
 One manual attempt is available after temporary failures exhaust automatic retries. The caller
 needs RESULT_NOTICE_MAIL_RETRY and an explicit operator grant for the notice's quiz. No existing

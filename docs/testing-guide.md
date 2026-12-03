@@ -1247,7 +1247,10 @@ absence of provider calls after that deadline. Cover two corrections with normal
 and reversed intake. Advance beyond a replay page and verify that only the complete ordered
 history can authorize handoff. Commit a verified certificate clarification before its intake
 and confirm that only the clarified email is handed to the provider. A failed clarification
-lookup must leave the fallback unsent.
+lookup must leave the fallback unsent and let a ready score retry proceed with a queue limit
+of one. An outcome-write failure after a provider call must still consume that slot. Verify
+the creation counter includes committed catch-up notices once and stays unchanged for a
+rolled-back catch-up or subsequent replay.
 
 Score and certificate cases use typed persisted input fixtures with the real application
 consumer, preference, queue, read-state, permission and cleanup paths. A fake provider supplies

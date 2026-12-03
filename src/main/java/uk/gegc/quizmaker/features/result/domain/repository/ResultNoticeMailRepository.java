@@ -9,9 +9,12 @@ import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeM
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Channel;
 
 public interface ResultNoticeMailRepository {
+    record Due(UUID id, Channel channel) {}
+
     Optional<ResultNoticeMail> find(UUID id);
     Optional<ResultNoticeMail> latest(UUID user, Channel channel, UUID groupId);
-    List<UUID> due(Instant now, int limit);
+    List<Due> due(Instant now, int limit);
+    List<Due> dueOutside(Instant now, int limit, Channel unavailable, List<UUID> visited);
     void cancelChannel(UUID user, Channel channel, Instant at);
     Optional<Instant> enabledSince(UUID user, Channel channel);
     void setPreference(UUID user, Channel channel, Instant enabledAt);

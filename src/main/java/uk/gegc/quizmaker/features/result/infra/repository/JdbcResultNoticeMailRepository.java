@@ -51,16 +51,32 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 this::row).stream().findFirst();
     }
 
-    @Override public List<UUID> due(Instant now, int limit) {
+    @Override public List<Due> due(Instant now, int limit) {
+        return selectDue(new MapSqlParameterSource("now", time(now)).addValue("limit", limit), "");
+    }
+
+    @Override public List<Due> dueOutside(Instant now, int limit, Channel unavailable, List<UUID> visited) {
+        var parameters = new MapSqlParameterSource("now", time(now)).addValue("limit", limit)
+                .addValue("unavailable", unavailable.name());
+        var filters = " AND channel<>:unavailable";
+        if (!visited.isEmpty()) {
+            parameters.addValue("visited", visited.stream().map(UUID::toString).toList());
+            filters += " AND BIN_TO_UUID(id) NOT IN (:visited)";
+        }
+        return selectDue(parameters, filters);
+    }
+
+    private List<Due> selectDue(MapSqlParameterSource parameters, String filters) {
         return jdbc.query("""
-                SELECT BIN_TO_UUID(id) mail_id FROM (
-                    (SELECT id,next_due FROM result_notice_mail
-                     WHERE state='PENDING' AND next_due<=:now ORDER BY next_due,id LIMIT :limit)
+                SELECT BIN_TO_UUID(id) mail_id,channel FROM (
+                    (SELECT id,next_due,channel FROM result_notice_mail
+                     WHERE state='PENDING' AND next_due<=:now%s ORDER BY next_due,id LIMIT :limit)
                     UNION ALL
-                    (SELECT id,next_due FROM result_notice_mail
-                     WHERE state='CLAIMED' AND next_due<=:now ORDER BY next_due,id LIMIT :limit)
+                    (SELECT id,next_due,channel FROM result_notice_mail
+                     WHERE state='CLAIMED' AND next_due<=:now%s ORDER BY next_due,id LIMIT :limit)
                 ) candidates ORDER BY next_due,id LIMIT :limit
-                """, Map.of("now", time(now), "limit", limit), (row, index) -> uuid(row, "mail_id"));
+                """.formatted(filters, filters), parameters,
+                (row, index) -> new Due(uuid(row, "mail_id"), Channel.valueOf(row.getString("channel"))));
     }
 
     @Override public void cancelChannel(UUID user, Channel channel, Instant at) {

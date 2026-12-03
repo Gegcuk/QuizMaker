@@ -1,8 +1,12 @@
 package uk.gegc.quizmaker.features.result.application.impl;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Locale;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeEventFacts;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeService.Notice;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeService.Receipt;
@@ -26,11 +30,14 @@ public class ResultNoticeIntake {
     private final ResultNoticeRepository notices;
     private final ResultNoticeMailRepository mail;
     private final Clock clock;
+    private final MeterRegistry metrics;
 
-    public ResultNoticeIntake(ResultNoticeRepository notices, ResultNoticeMailRepository mail, Clock clock) {
+    public ResultNoticeIntake(ResultNoticeRepository notices, ResultNoticeMailRepository mail, Clock clock,
+                              MeterRegistry metrics) {
         this.notices = notices;
         this.mail = mail;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     void lockChannel(Kind kind, Recipient recipient) {
@@ -88,7 +95,19 @@ public class ResultNoticeIntake {
                 event.kind(), event.occurredAt(), null), fact == null ? null : fact.clarifiedEventId());
         if (channel != null) queueMail(fact, channel);
         notices.acknowledge(event.id());
+        recordOutcome(Receipt.CREATED);
         return Receipt.CREATED;
+    }
+
+    void recordOutcome(Receipt receipt) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() {
+                try {
+                    metrics.counter("quizmaker.result.notice.consume", "outcome",
+                            receipt.name().toLowerCase(Locale.ROOT)).increment();
+                } catch (RuntimeException ignored) { /* Metrics cannot alter processing. */ }
+            }
+        });
     }
 
     private static Channel mailChannel(Kind kind) {

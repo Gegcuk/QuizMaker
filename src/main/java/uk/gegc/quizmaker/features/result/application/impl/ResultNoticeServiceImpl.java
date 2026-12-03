@@ -1,17 +1,13 @@
 package uk.gegc.quizmaker.features.result.application.impl;
 
-import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
@@ -40,13 +36,12 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     private final Optional<ResultNoticeEventFacts> additionalSource;
     private final ResultNoticeIntake intake;
     private final Clock clock;
-    private final MeterRegistry metrics;
     private final PlatformTransactionManager transactions;
     private final TransactionTemplate tx;
 
     public ResultNoticeServiceImpl(ResultNotificationEventReader events, ResultNoticeRepository notices,
             AttemptAccessRepository attempts, QuizPracticeSourceService quizzes, AppPermissionEvaluator principal,
-            Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions,
+            Clock clock, PlatformTransactionManager transactions,
             Optional<ResultNoticeEventFacts> additionalSource, ResultNoticeIntake intake) {
         this.events = events;
         this.notices = notices;
@@ -56,16 +51,19 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
         this.additionalSource = additionalSource;
         this.intake = intake;
         this.clock = clock;
-        this.metrics = metrics;
         this.transactions = transactions;
         this.tx = AttemptTransactions.readCommitted(transactions);
     }
 
     @Override public Receipt consume(UUID eventId) {
         ResultEventException.require(eventId != null, INVALID_INPUT);
-        return inTransaction(() -> events.find(eventId).map(this::consumeOpening)
-                .orElseGet(() -> additionalSource.flatMap(source -> source.findAuthorized(eventId))
-                        .map(fact -> consumeAdditional(eventId, fact)).orElse(Receipt.SOURCE_UNAVAILABLE)));
+        return inTransaction(() -> {
+            var receipt = events.find(eventId).map(this::consumeOpening)
+                    .orElseGet(() -> additionalSource.flatMap(source -> source.findAuthorized(eventId))
+                            .map(fact -> consumeAdditional(eventId, fact)).orElse(Receipt.SOURCE_UNAVAILABLE));
+            if (receipt != Receipt.CREATED) intake.recordOutcome(receipt);
+            return receipt;
+        });
     }
 
     @Override public Batch consumePage(UUID after, int limit) {
@@ -143,9 +141,7 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
         try {
             return tx.execute(status -> {
                 try {
-                    T result = operation.get();
-                    if (result instanceof Receipt receipt) recordOutcome(receipt);
-                    return result;
+                    return operation.get();
                 } catch (ResultEventException failure) {
                     throw failure;
                 } catch (RuntimeException failure) {
@@ -157,18 +153,5 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
         } catch (RuntimeException failure) {
             throw new ResultEventException(UNAVAILABLE);
         }
-    }
-
-    private void recordOutcome(Receipt receipt) {
-        // Like the source counter, only acknowledge outcomes after a successful database commit.
-        TransactionSynchronizationManager.registerSynchronization(
-                new TransactionSynchronization() {
-                    @Override public void afterCommit() {
-                        try {
-                            metrics.counter("quizmaker.result.notice.consume", "outcome",
-                                    receipt.name().toLowerCase(Locale.ROOT)).increment();
-                        } catch (RuntimeException ignored) { /* Metrics cannot alter processing. */ }
-                    }
-                });
     }
 }

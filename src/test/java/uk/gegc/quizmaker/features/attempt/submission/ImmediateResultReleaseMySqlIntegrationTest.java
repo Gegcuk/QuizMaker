@@ -1939,7 +1939,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var restarted = new ResultNoticeServiceImpl(reconstructedEventReader(), new JdbcResultNoticeRepository(named()),
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository.class),
                 context.getBean(uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService.class),
-                context.getBean(AppPermissionEvaluator.class), context.getBean(Clock.class), metrics, manager,
+                context.getBean(AppPermissionEvaluator.class), context.getBean(Clock.class), manager,
                 Optional.empty(), context.getBean(ResultNoticeIntake.class));
         assertThat(restarted.consume(release.id())).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
         assertThat(restarted.read(release.id())).contains(read);
@@ -2168,10 +2168,50 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 .satisfiesExactly(body -> assertThat(body).contains("66/100"));
     }
 
+    @Test void noticesCountDelayedScoreChangesAfterCommitAndDoNotCountAnAbortedPrefix() {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var created = metrics.counter("quizmaker.result.notice.consume", "outcome", "created");
+        var before = created.count();
+        var first = work.score(1, 70, true);
+        assertThat(work.consumer.consume(first)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        var middle = work.score(2, 75, true);
+        var latest = work.score(3, 80, true);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+
+        var written = new AtomicInteger();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO result_notice_receipt")
+                    && written.incrementAndGet() == 2) {
+                throw new SQLException("fixture rollback of score catch-up", "08006");
+            }
+        };
+        try { assertThat(work.mail.runDue(1)).isEmpty(); }
+        finally { observer().reset(); }
+        assertThat(written).hasValue(2);
+        assertThat(count("result_notice")).isOne();
+        assertThat(count("result_notice_receipt")).isOne();
+        assertThat(created.count()).isEqualTo(before + 1);
+        assertThat(work.sent).isEmpty();
+
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(count("result_notice")).isEqualTo(3);
+        assertThat(count("result_notice_receipt")).isEqualTo(3);
+        assertThat(created.count()).isEqualTo(before + 3);
+        assertThat(work.consumer.consume(middle)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(work.consumer.consume(latest)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(created.count()).isEqualTo(before + 3);
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(body -> assertThat(body).contains("80/100"));
+    }
+
     @Test void noticesUnconsumedClarificationReplacesTheOriginalBeforeProviderHandoff() {
         var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
         work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
         work.forwardDays(1);
+        var created = metrics.counter("quizmaker.result.notice.consume", "outcome", "created");
+        var before = created.count();
         var original = work.certificate(false, null);
         work.consumer.consume(original);
         var read = work.consumer.markRead(original).orElseThrow();
@@ -2184,6 +2224,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(work.sent).isEmpty();
         assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
         assertThat(work.consumer.consume(clarification)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(created.count()).isEqualTo(before + 2);
         assertThat(work.restartedMail().runDue(1)).isEmpty();
         assertThat(work.consumer.read(original)).contains(read);
         assertThat(work.consumer.read(clarification).orElseThrow().content().participantReason()).isEqualTo("Eligibility changed");
@@ -2218,6 +2259,82 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(work.consumer.consume(clarification)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
         assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
                 .satisfiesExactly(body -> assertThat(body).contains("Eligibility changed"));
+    }
+
+    @Test void noticesCertificateSourceOutageDoesNotBlockTheDueScoreRetry() {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var score = work.score(1, 70, true);
+        work.consumer.consume(score);
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.PENDING);
+        var deadline = work.store.find(score).orElseThrow().retryUntil();
+        var certificate = work.certificate(false, null);
+        work.consumer.consume(certificate);
+        work.forwardDays(1);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+
+        var sourceFailures = new AtomicInteger();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("FROM result_notice_test_certificate_head")) {
+                sourceFailures.incrementAndGet();
+                throw new SQLException("fixture certificate source unavailable", "08006");
+            }
+        };
+        UUID claimId;
+        try {
+            assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+            assertThat(work.store.find(score).orElseThrow().retryUntil()).isEqualTo(deadline);
+            var reserved = work.store.find(certificate).orElseThrow();
+            assertThat(reserved.state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
+            claimId = reserved.claimId();
+            work.forwardDays(8);
+            assertThat(work.restartedMail().runDue(1)).isEmpty();
+            assertThat(work.store.find(certificate)).contains(reserved);
+        } finally {
+            observer().reset();
+        }
+        assertThat(sourceFailures).hasValue(2);
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .allSatisfy(body -> assertThat(body).contains("70/100")).hasSize(2);
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.restartedMail().runDue(1)).isEmpty();
+        assertThat(work.sent).hasSize(3);
+        assertThat(sql.queryForList("""
+                SELECT BIN_TO_UUID(claim_id) FROM result_notice_mail_attempt
+                WHERE mail_id=UUID_TO_BIN(?) AND outcome='ACCEPTED'
+                """, String.class, certificate.toString())).containsExactly(claimId.toString());
+    }
+
+    @Test void noticesFailedOutcomeWriteDoesNotFreeAnAlreadyUsedProviderSlot() {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var certificate = work.certificate(false, null);
+        work.consumer.consume(certificate);
+        work.forwardDays(1);
+        var score = work.score(1, 80, true);
+        work.consumer.consume(score);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+
+        var failed = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("UPDATE result_notice_mail_attempt SET outcome=")) {
+                failed.set(true);
+                throw new SQLException("fixture provider outcome could not be recorded", "08006");
+            }
+        };
+        try { assertThat(work.mail.runDue(1)).isEmpty(); }
+        finally { observer().reset(); }
+        assertThat(failed).isTrue();
+        assertThat(work.sent).hasSize(1);
+        assertThat(work.store.find(certificate).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.SENDING);
+        assertThat(work.store.find(score).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.PENDING);
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.restartedMail().reconcile(certificate)).isEqualTo(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.sent).hasSize(2);
     }
 
     @Test void noticesLateWorkerKeepsADeadlineExtendedByAnUnconsumedCorrection() {
@@ -2670,7 +2787,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         };
         final JdbcResultNoticeRepository notices = new JdbcResultNoticeRepository(named());
         final JdbcResultNoticeMailRepository store = new JdbcResultNoticeMailRepository(named());
-        final ResultNoticeIntake intake = new ResultNoticeIntake(notices, store, clock);
+        final ResultNoticeIntake intake = new ResultNoticeIntake(notices, store, clock, metrics);
         final ResultNoticeService consumer;
         final ResultNoticeMailServiceImpl mail;
         ResultNoticeMail.Outcome outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
@@ -2703,7 +2820,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             consumer = new ResultNoticeServiceImpl(reconstructedEventReader(), notices,
                     context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository.class),
                     context.getBean(uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService.class),
-                    context.getBean(AppPermissionEvaluator.class), clock, metrics, manager, Optional.of(this), intake);
+                    context.getBean(AppPermissionEvaluator.class), clock, manager, Optional.of(this), intake);
             mail = restartedMail();
         }
 

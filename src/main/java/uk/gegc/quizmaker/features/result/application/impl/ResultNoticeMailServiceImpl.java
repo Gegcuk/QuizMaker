@@ -5,6 +5,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -83,15 +84,40 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     @Override public List<State> runDue(int limit) {
         ResultEventException.require(limit >= 1 && limit <= 500, INVALID_INPUT);
         requireDispatchBoundary();
+        var now = clock.instant();
+        var candidates = execute(() -> mail.due(now, limit));
         var outcomes = new ArrayList<State>();
-        for (var id : execute(() -> mail.due(clock.instant(), limit))) {
-            try {
-                outcomes.add(dispatch(id, false));
-            } catch (ResultEventException failure) {
-                count("unknown", failure.reason().name().toLowerCase(Locale.ROOT));
+        var unavailable = EnumSet.noneOf(Channel.class);
+        int unused = 0;
+        for (var candidate : candidates) {
+            if (dispatchDue(candidate.id(), outcomes)) {
+                unavailable.add(candidate.channel());
+                unused++;
+            }
+        }
+        if (unavailable.size() == 1) {
+            var channel = unavailable.iterator().next();
+            var visited = candidates.stream().filter(candidate -> candidate.channel() != channel)
+                    .map(ResultNoticeMailRepository.Due::id).toList();
+            // Only a failure before provider handoff can free a slot for another channel.
+            int remaining = unused;
+            for (var candidate : execute(() -> mail.dueOutside(now, remaining, channel, visited))) {
+                dispatchDue(candidate.id(), outcomes);
             }
         }
         return List.copyOf(outcomes);
+    }
+
+    private boolean dispatchDue(UUID id, List<State> outcomes) {
+        try {
+            outcomes.add(dispatch(id, false));
+        } catch (PreHandoffUnavailable failure) {
+            count("unknown", "unavailable");
+            return true;
+        } catch (ResultEventException failure) {
+            count("unknown", failure.reason().name().toLowerCase(Locale.ROOT));
+        }
+        return false;
     }
 
     @Override public State manualRetry(UUID mailId) {
@@ -103,15 +129,18 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         var reservation = execute(() -> reserve(mailId, manual));
         var work = reservation.work();
         if (!reservation.ready()) return work.state();
-        return mail.withHandoffLock(work.recipientId(), work.channel(), () -> deliver(work));
+        return mail.withHandoffLock(work.recipientId(), work.channel(), () -> deliver(work, manual));
     }
 
-    private State deliver(ResultNoticeMail work) {
+    private State deliver(ResultNoticeMail work, boolean manual) {
         Handoff handoff;
         try {
             handoff = execute(() -> startHandoff(work));
         } catch (InvalidMailContent invalid) {
             return execute(() -> quarantine(invalid));
+        } catch (ResultEventException failure) {
+            if (!manual && failure.reason() == UNAVAILABLE) throw new PreHandoffUnavailable();
+            throw failure;
         }
         if (handoff.message() == null) return handoff.work().state();
         Outcome outcome;
@@ -393,6 +422,12 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private static ResultEventException denied() { return new ResultEventException(UNAVAILABLE); }
+
+    private static final class PreHandoffUnavailable extends RuntimeException {
+        private PreHandoffUnavailable() {
+            super(null, null, false, false);
+        }
+    }
 
     private static final class InvalidMailContent extends RuntimeException {
         private final UUID mailId;
