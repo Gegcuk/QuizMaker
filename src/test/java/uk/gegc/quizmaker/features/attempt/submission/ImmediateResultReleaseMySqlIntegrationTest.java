@@ -105,6 +105,16 @@ import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultReleaseRepos
 import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNotificationEventRepository;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNotificationEventRepository;
 import uk.gegc.quizmaker.features.result.application.ResultNotificationEventReader;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeService;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeEventFacts;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeMailGateway;
+import uk.gegc.quizmaker.features.result.application.impl.ResultNoticeMailServiceImpl;
+import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail;
+import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvents;
+import uk.gegc.quizmaker.features.result.application.impl.ResultNoticeServiceImpl;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNoticeRepository;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNoticeMailRepository;
+import uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException;
 import uk.gegc.quizmaker.features.result.domain.model.notification.*;
 import uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService;
 import uk.gegc.quizmaker.features.result.application.ResultDisclosureService;
@@ -176,6 +186,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class, AutomaticResultServiceImpl.class,
         JdbcAutomaticResultRepository.class, JdbcResultReleaseRepository.class, JdbcResultNotificationEventRepository.class,
         uk.gegc.quizmaker.features.result.application.impl.ResultNotificationEventReaderImpl.class,
+        ResultNoticeServiceImpl.class, JdbcResultNoticeRepository.class, JdbcResultNoticeMailRepository.class,
         ImmediateResultReleaseServiceImpl.class, ResultDisclosureServiceImpl.class, ParticipantResultServiceImpl.class,
         ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class,
         InitialParticipantViewDisclosureReader.class, InitialParticipantViewMediaReader.class,
@@ -262,7 +273,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     @Autowired SimpleMeterRegistry metrics;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_practice_language_selection",
+    static final List<String> TARGET_TABLES = List.of("result_notice_manual_mail", "result_notice_mail",
+            "result_notice_operator_quiz", "result_notice_receipt", "result_notice", "result_notice_preferences","attempt_practice_language_selection",
             "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture",
             "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
@@ -1887,6 +1899,343 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         }
     }
     long notificationEvents() { return count("attempt_result_notification_event"); }
+
+    @Test void noticesRealReleaseSurvivesConsumerRollbackAndRestart() {
+        var fixture = fixture(3, 3, 2);
+        var result = results.finalizeSubmission(fixture.submission());
+        var release = releases.release(fixture.submission()).release();
+        var service = context.getBean(ResultNoticeService.class);
+
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO result_notice (")) {
+                reached.set(true);
+                throw new SQLException("test failure after notice insert", "08006");
+            }
+        };
+        try {
+            assertThatThrownBy(() -> service.consume(release.id())).isInstanceOf(ResultEventException.class);
+        } finally { observer().reset(); }
+        assertThat(reached).isTrue();
+        assertThat(count("result_notice")).isZero();
+        assertThat(count("result_notice_receipt")).isZero();
+        assertThat(notificationEvents()).isOne();
+
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO result_notice_receipt")) observer().failAfterCommit.set(true);
+        };
+        try {
+            assertThatThrownBy(() -> service.consume(release.id())).isInstanceOf(ResultEventException.class);
+        } finally { observer().reset(); }
+        assertThat(count("result_notice")).isOne();
+        assertThat(count("result_notice_receipt")).isOne();
+        var read = service.markRead(release.id()).orElseThrow();
+        assertThat(read.attemptId()).isEqualTo(fixture.attempt());
+        assertThat(read.targetId()).isEqualTo(result.id());
+        assertThat(read.readAt()).isNotNull();
+
+        var restarted = new ResultNoticeServiceImpl(reconstructedEventReader(), new JdbcResultNoticeRepository(named()),
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository.class),
+                context.getBean(uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService.class),
+                context.getBean(AppPermissionEvaluator.class), context.getBean(Clock.class), metrics, manager,
+                Optional.empty(), new JdbcResultNoticeMailRepository(named()));
+        assertThat(restarted.consume(release.id())).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(restarted.read(release.id())).contains(read);
+        var other = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
+        user(other, true);
+        authenticate(other);
+        assertThat(restarted.markRead(release.id())).isEmpty();
+        authenticate(username);
+        assertThat(restarted.read(release.id())).contains(read);
+        assertThat(count("result_notice")).isOne();
+        assertThat(count("result_notice_mail")).isZero();
+        assertThat(releases.release(fixture.submission()).release()).isEqualTo(release);
+    }
+
+    @Test void noticesScoreCoalescesRetriesAcrossRestartAndRemainsAfterOptOut() {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        var scores = ResultNoticeMail.Channel.SCORE;
+        var first = work.score(1, 70, true);
+        assertThat(work.consumer.consume(first)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        assertThat(count("result_notice_mail")).isZero();
+        work.mail.setPreference(scores, true);
+        work.forwardDays(1);
+        var pending = work.score(2, 75, true);
+        work.consumer.consume(pending);
+        assertThat(work.mail.runDue(8)).containsExactly(ResultNoticeMail.State.PENDING);
+        assertThat(work.sent).hasSize(1);
+        work.forwardDays(1);
+        assertThat(work.mail.runDue(8)).containsExactly(ResultNoticeMail.State.PENDING);
+        work.forwardDays(1);
+        var newest = work.score(4, 80, true);
+        assertThat(work.consumer.consume(newest)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        var older = work.score(3, 76, true);
+        assertThat(work.consumer.consume(older)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        assertThat(work.consumer.consume(newest)).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        var pendingMail = work.store.find(pending).orElseThrow();
+        assertThat(pendingMail.eventId()).isEqualTo(newest);
+        assertThat(pendingMail.nextDue()).isEqualTo(work.clock.instant());
+        assertThat(pendingMail.retryUntil()).isEqualTo(work.clock.instant().plus(7, java.time.temporal.ChronoUnit.DAYS));
+        assertThat(work.restartedMail().runDue(8)).containsExactly(ResultNoticeMail.State.PENDING);
+        assertThat(work.sent.get(2).body()).contains("80/100", "/results/").doesNotContain("75/100");
+        work.mail.setPreference(scores, false);
+        work.mail.setPreference(scores, true);
+        work.forwardDays(1);
+        assertThat(work.mail.runDue(8)).isEmpty();
+        assertThat(work.store.find(pending).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.CANCELLED);
+        assertThat(work.consumer.read(newest)).isPresent();
+        assertThat(count("result_notice")).isEqualTo(4);
+    }
+
+    @Test void noticesScopedOperatorSharesOneManualAttemptAndUnknownBlocksResending() throws Exception {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var event = work.score(1, 80, true);
+        work.consumer.consume(event);
+        for (int day = 0; day <= 7; day++) {
+            if (day > 0) work.forwardDays(1);
+            work.mail.runDue(8);
+        }
+        assertThat(work.sent).hasSize(8);
+        assertThat(work.store.find(event).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.EXHAUSTED);
+        assertThatThrownBy(() -> work.mail.manualRetry(event)).isInstanceOf(ResultEventException.class);
+        grant(ownerId, "RESULT_NOTICE_MAIL_RETRY");
+        var otherQuiz = newQuiz();
+        sql.update("INSERT INTO result_notice_operator_quiz VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                ownerId.toString(), otherQuiz.toString());
+        assertThatThrownBy(() -> work.mail.manualRetry(event)).isInstanceOf(ResultEventException.class);
+        sql.update("INSERT INTO result_notice_operator_quiz VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                ownerId.toString(), quizId.toString());
+        var secondOperator = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
+        var secondUser = user(secondOperator, true);
+        grant(secondUser, "RESULT_NOTICE_MAIL_RETRY");
+        sql.update("INSERT INTO result_notice_operator_quiz VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                secondUser.toString(), quizId.toString());
+        work.outcome = ResultNoticeMail.Outcome.UNKNOWN;
+        var reachedHandoff = new CountDownLatch(1);
+        var returnOutcome = new CountDownLatch(1);
+        work.beforeSend = () -> {
+            reachedHandoff.countDown();
+            await(returnOutcome);
+        };
+        var executor = Executors.newSingleThreadExecutor();
+        var firstOperator = username;
+        var first = executor.submit(() -> {
+            authenticate(firstOperator);
+            try { return work.mail.manualRetry(event); }
+            finally { SecurityContextHolder.clearContext(); }
+        });
+        try {
+            await(reachedHandoff);
+            authenticate(secondOperator);
+            assertThat(work.restartedMail().manualRetry(event)).isEqualTo(ResultNoticeMail.State.CLAIMED);
+            assertThat(count("result_notice_manual_mail")).isOne();
+        } finally {
+            returnOutcome.countDown();
+            executor.shutdown();
+        }
+        assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(ResultNoticeMail.State.UNKNOWN);
+        assertThat(work.restartedMail().reconcile(event)).isEqualTo(ResultNoticeMail.State.UNKNOWN);
+        assertThat(work.mail.runDue(8)).isEmpty();
+        work.outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
+        assertThat(work.restartedMail().reconcile(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
+        assertThat(work.mail.manualRetry(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
+        assertThat(work.sent).hasSize(9);
+        assertThat(count("result_notice_manual_mail")).isOne();
+        work.forwardDays(89);
+        assertThat(work.mail.clearExpiredDiagnostics(5)).isZero();
+        work.forwardDays(1);
+        assertThat(work.mail.clearExpiredDiagnostics(5)).isOne();
+        assertThat(work.store.find(event).orElseThrow().lastAttemptAt()).isNull();
+        assertThat(work.mail.manualRetry(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
+        assertThat(count("result_notice_manual_mail")).isOne();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ResultNoticeMail.Outcome.class, names = {"ACCEPTED", "TEMPORARY_FAILURE", "UNKNOWN"})
+    void noticesClarificationRespectsOriginalAcceptance(ResultNoticeMail.Outcome originalOutcome) {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        work.forwardDays(1);
+        var original = work.certificate(false, null);
+        work.consumer.consume(original);
+        work.outcome = originalOutcome;
+        work.mail.runDue(8);
+        assertThat(work.sent.get(0).body()).contains("Причина отзыва сейчас недоступна");
+        var clarification = work.certificate(true, original);
+        work.consumer.consume(clarification);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        assertThat(work.mail.runDue(8)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.sent.get(1).body()).contains("was revoked", "Eligibility changed", "/results/");
+        var originalState = switch (originalOutcome) {
+            case ACCEPTED -> ResultNoticeMail.State.ACCEPTED;
+            case TEMPORARY_FAILURE -> ResultNoticeMail.State.CANCELLED;
+            case UNKNOWN -> ResultNoticeMail.State.UNKNOWN;
+            default -> throw new AssertionError(originalOutcome);
+        };
+        assertThat(work.store.find(original).orElseThrow().state()).isEqualTo(originalState);
+        if (originalOutcome == ResultNoticeMail.Outcome.UNKNOWN) {
+            work.outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
+            assertThat(work.restartedMail().reconcile(original)).isEqualTo(ResultNoticeMail.State.CANCELLED);
+        }
+        assertThat(work.consumer.read(original).orElseThrow().content().participantReason())
+                .isEqualTo("Причина отзыва сейчас недоступна");
+        assertThat(work.consumer.read(clarification).orElseThrow().content().participantReason())
+                .isEqualTo("Eligibility changed");
+        assertThat(count("result_notice")).isEqualTo(2);
+    }
+
+    @Test void noticesDelayedOriginalCannotReviveMailAfterClarification() {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        work.forwardDays(1);
+        var original = work.certificate(false, null);
+        var clarification = work.certificate(true, original);
+        work.consumer.consume(clarification);
+        work.consumer.consume(original);
+        assertThat(work.store.find(original)).isEmpty();
+        work.outcome = ResultNoticeMail.Outcome.PERMANENT_FAILURE;
+        assertThat(work.mail.runDue(8)).containsExactly(ResultNoticeMail.State.PERMANENT_FAILURE);
+        work.forwardDays(8);
+        assertThat(work.restartedMail().runDue(8)).isEmpty();
+        assertThat(work.sent).hasSize(1);
+        assertThat(count("result_notice")).isEqualTo(2);
+    }
+
+    @Test void noticesCurrentRecipientAccessCancelsPendingAndHiddenEventsStayHidden() {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var visible = work.score(1, 70, true);
+        work.consumer.consume(visible);
+        var hidden = work.score(2, 80, false);
+        assertThat(work.consumer.consume(hidden)).isEqualTo(ResultNoticeService.Receipt.SOURCE_UNAVAILABLE);
+        assertThat(work.consumer.read(visible)).isPresent();
+        sql.update("UPDATE result_notice_test_fixture SET visible=false WHERE event_id=UUID_TO_BIN(?)", visible.toString());
+        assertThat(work.mail.runDue(8)).containsExactly(ResultNoticeMail.State.CANCELLED);
+        assertThat(work.sent).isEmpty();
+        assertThat(work.consumer.read(visible)).isEmpty();
+        assertThat(count("result_notice")).isOne();
+        sql.update("UPDATE result_notice_test_fixture SET visible=true WHERE event_id=UUID_TO_BIN(?)", visible.toString());
+        assertThat(work.mail.runDue(8)).isEmpty();
+        assertThat(work.consumer.read(visible)).isPresent();
+    }
+
+    /** Typed, durable input fixture for future producer kinds. The #556 integration above uses the real writer. */
+    final class NoticeMailFixture implements ResultNoticeEventFacts, ResultNoticeMailGateway {
+        final UUID resultGroup = UUID.randomUUID();
+        final UUID certificateGroup = UUID.randomUUID();
+        final UUID attempt;
+        final List<Message> sent = new ArrayList<>();
+        final AtomicReference<Instant> time = new AtomicReference<>(Instant.parse("2026-11-05T12:00:00Z"));
+        final Clock clock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+            @Override public Instant instant() { return time.get(); }
+        };
+        final JdbcResultNoticeRepository notices = new JdbcResultNoticeRepository(named());
+        final JdbcResultNoticeMailRepository store = new JdbcResultNoticeMailRepository(named());
+        final ResultNoticeService consumer;
+        final ResultNoticeMailServiceImpl mail;
+        ResultNoticeMail.Outcome outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
+        Runnable beforeSend = () -> { };
+
+        NoticeMailFixture(UUID attempt) {
+            this.attempt = attempt;
+            sql.execute("""
+                    CREATE TABLE IF NOT EXISTS result_notice_test_fixture (
+                        event_id BINARY(16) PRIMARY KEY, event_json JSON NOT NULL,
+                        score INT, original BINARY(16), visible BOOLEAN NOT NULL
+                    )
+                    """);
+            sql.update("DELETE FROM result_notice_test_fixture");
+            consumer = new ResultNoticeServiceImpl(reconstructedEventReader(), notices,
+                    context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository.class),
+                    context.getBean(uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService.class),
+                    context.getBean(AppPermissionEvaluator.class), clock, metrics, manager, Optional.of(this), store);
+            mail = restartedMail();
+        }
+
+        ResultNoticeMailServiceImpl restartedMail() {
+            return new ResultNoticeMailServiceImpl(new JdbcResultNoticeRepository(named()),
+                    new JdbcResultNoticeMailRepository(named()), Optional.of(this), Optional.of(this),
+                    context.getBean(AppPermissionEvaluator.class), clock, manager, metrics);
+        }
+
+        UUID score(long version, int score, boolean visible) {
+            var event = new ResultNotificationEvent(1, ResultNotificationEvent.Kind.TOTAL_SCORE_CHANGED,
+                    new ResultNotificationEvent.Source(ResultNotificationEvent.SourceKind.SELECTED_RESULT, resultGroup, version),
+                    UUID.randomUUID(), null, clock.instant(), Set.of(
+                            uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure.Category.TOTAL_SCORE));
+            save(event, score, null, visible);
+            return event.id();
+        }
+
+        UUID certificate(boolean clarified, UUID original) {
+            var event = new ResultNotificationEvent(1, clarified ? ResultNotificationEvent.Kind.CERTIFICATE_REASON_CLARIFIED
+                    : ResultNotificationEvent.Kind.CERTIFICATE_REVOKED,
+                    new ResultNotificationEvent.Source(ResultNotificationEvent.SourceKind.CERTIFICATE, certificateGroup,
+                            clarified ? 2 : 1), certificateGroup, null, clock.instant(), Set.of());
+            save(event, null, original, true);
+            return event.id();
+        }
+
+        void save(ResultNotificationEvent event, Integer score, UUID original, boolean visible) {
+            try {
+                sql.update("INSERT INTO result_notice_test_fixture VALUES (UUID_TO_BIN(?),?, ?,UUID_TO_BIN(?),?)",
+                        event.id().toString(), json.writeValueAsString(event), score,
+                        original == null ? null : original.toString(), visible);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
+                throw new AssertionError(error);
+            }
+        }
+
+        void forwardDays(int days) { time.updateAndGet(value -> value.plus(days, java.time.temporal.ChronoUnit.DAYS)); }
+
+        @Override public Optional<Fact> findAuthorized(UUID eventId) {
+            return sql.query("""
+                    SELECT event_json, BIN_TO_UUID(original) original FROM result_notice_test_fixture
+                    WHERE event_id=UUID_TO_BIN(?) AND visible
+                    """, (row, index) -> {
+                try {
+                    var event = json.readValue(row.getString("event_json"), ResultNotificationEvent.class);
+                    var original = row.getString("original");
+                    UUID group = event.source().kind() == ResultNotificationEvent.SourceKind.CERTIFICATE
+                            ? certificateGroup : resultGroup;
+                    return new Fact(event, new uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository
+                            .Recipient(ownerId, attempt, quizId), group, original == null ? null : UUID.fromString(original));
+                } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
+                    throw new AssertionError(error);
+                }
+            }, eventId.toString()).stream().findFirst();
+        }
+
+        @Override public Optional<ResultNoticeService.Content> content(Fact fact) {
+            var points = sql.queryForObject("SELECT score FROM result_notice_test_fixture WHERE event_id=UUID_TO_BIN(?)",
+                    Integer.class, fact.event().id().toString());
+            return Optional.of(new ResultNoticeService.Content(java.net.URI.create("https://example.invalid/results/" + attempt),
+                    points == null ? null : new ResultNotificationEvents.Total(points, 100, 100 * points),
+                    fact.event().kind() == ResultNotificationEvent.Kind.CERTIFICATE_REASON_CLARIFIED ? "Eligibility changed" : null));
+        }
+
+        @Override public Optional<String> deliveryAddress(Fact fact) { return Optional.of("fixture@example.invalid"); }
+
+        @Override public ResultNoticeMail.Outcome send(UUID claimId, Message message) {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
+                    .isActualTransactionActive()).isFalse();
+            sent.add(message);
+            beforeSend.run();
+            return outcome;
+        }
+
+        @Override public ResultNoticeMail.Outcome reconcile(UUID claimId) { return outcome; }
+    }
 
     @Test void eventsRealReleaseIsReadableAfterReconstructionWithoutConsumerAcknowledgement() throws Exception {
         var f = fixture(3, 3, 2); var result = results.finalizeSubmission(f.submission());

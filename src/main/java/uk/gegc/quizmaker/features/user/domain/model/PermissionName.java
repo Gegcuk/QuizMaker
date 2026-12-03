@@ -88,6 +88,7 @@ public enum PermissionName {
 
     // System Permissions
     AUDIT_READ("audit", "read", "View audit logs"),
+    RESULT_NOTICE_MAIL_RETRY("result-notice", "mail-retry", "Retry exhausted result notice mail within a quiz grant"),
     SYSTEM_ADMIN("system", "admin", "Full system administration"),
     NOTIFICATION_READ("notification", "read", "View notifications"),
     NOTIFICATION_CREATE("notification", "create", "Create notifications"),

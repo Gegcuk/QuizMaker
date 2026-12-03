@@ -114,6 +114,38 @@ and bounded scalar SQL. Later publication/result fixtures are not #550 correctio
 delivery. Legacy v1, public activation, operational retry policy and source retention are unchanged.
 Retain V117 on application rollback and forward-fix; no automatic cleanup or provider call is added.
 
+## Result notification delivery (#800)
+
+The internal notice consumer uses the released result reference and saved attempt subject.
+It checks current participant access before creating or returning a notice. The notice and
+processing receipt commit together, with one durable identity per event. Reprocessing preserves
+read state. First opening creates an in-app notice only. The consumer can process bounded pages.
+A new sweep starts again without treating the previous cursor as a commit high-water mark.
+
+Email preferences for score changes and certificate notices are independent and initially off.
+Each visible change keeps its own in-app notice. Pending score email for the same recipient and
+result follows the authoritative source version. A newer correction in an active retry window
+can extend the deadline without moving the next due retry. Each provider attempt has a committed
+claim ID. Uncertain acceptance retains that claim across restart and requires provider status
+evidence before a repeat attempt. A confirmed non-acceptance must rule out late acceptance of
+that claim. Sending runs outside the claim transaction and cannot undo a result or notice.
+
+One manual attempt is available after temporary failures exhaust automatic retries. The caller
+needs RESULT_NOTICE_MAIL_RETRY and an explicit operator grant for the notice's quiz. No existing
+role is granted this permission by the migration. The manual allowance and audit fact commit
+before provider handoff, and the same delivery cannot gain another allowance through replay.
+Opt-out cancels pending work and prevents an uncertain handoff from producing further retries.
+A completed delivery keeps its minimal deduplication and cancellation facts. The bounded
+diagnostic cleanup clears completed attempt timing details after the approved 90-day period.
+
+The V151 tables retain references and delivery metadata. They do not copy scores, addresses,
+email bodies or reason text. Current approved content is projected through the authoritative
+source at read or dispatch. Clarification retains its own notice and preserves the original.
+The production source supports only the real immediate first release. Score and certificate
+producer integration, a provider capable of authoritative reconciliation, scheduling and
+participant HTTP/UI activation remain separate gates. Rollback leaves the additive tables in
+place, with no historical backfill or change to result or certificate ownership.
+
 ## Scheduled result release (#634)
 
 `ScheduledResultReleaseService` is an internal, independently committed RC boundary. It has no

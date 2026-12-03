@@ -1223,6 +1223,22 @@ The fingerprint includes `src/`, `.github/`, `tools/`, `.mvn/`, `pom.xml` and `m
 new nonignored files; architecture/testing Markdown is reviewed separately. #649/#667 own
 real review persistence, transaction rollback, durable duplicate races and activation evidence.
 
+## Result notification delivery (#800)
+
+Run `ImmediateResultReleaseMySqlIntegrationTest#notices*` and `ResultNotificationEventTest`
+on JDK 17 with the existing disposable MySQL launcher and offline configuration. Finish with
+the four-worker clean-verify gate. The first-opening case uses the actual release writer and
+consumer. It reaches an insert fault before the processing receipt and a lost commit
+acknowledgement. Fresh reads verify that release evidence survives, that replay creates no
+second notice and that only the participant can read or mark it.
+
+Score and certificate cases use typed persisted input fixtures with the real application
+consumer, preference, queue, read-state, permission and cleanup paths. A fake provider supplies
+acceptance, temporary failure and unknown outcomes. These fixtures establish local delivery
+behavior. Activation of an additional source requires its actual committed writer and the
+producer-to-consumer integration checks. The initial workflow introduces no public HTTP
+operation, so its verification is through the MySQL application boundary.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then
