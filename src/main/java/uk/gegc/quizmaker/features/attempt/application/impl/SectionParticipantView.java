@@ -3,8 +3,10 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptFormResponse;
 import uk.gegc.quizmaker.features.attempt.api.dto.NavigationPosition;
+import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAnswerSemantics.LabelAvailability;
 import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptSection;
 import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptSection.CasePassage;
+import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptSection.SectionSemantics;
 import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptTiming;
 import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptView;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService;
@@ -86,7 +88,9 @@ public class SectionParticipantView {
         var overallTiming = ParticipantAttemptTiming.from(delivery.overallTiming(), delivery.observedAt());
         var section = new ParticipantAttemptSection(delivery.sectionVersion(), delivery.phase(), selection.sectionId(), readback,
                 selection.firstDeliveryVersion(), readback ? null : ParticipantAttemptSection.SectionClock.from(delivery.timing()),
-                content == null ? List.of() : content.passages());
+                content == null ? List.of() : content.passages(), content == null ? null : new SectionSemantics(
+                        readback ? SectionSemantics.Instruction.CLOSED_SECTION_READBACK : SectionSemantics.Instruction.SECTION_CONTENT,
+                        LabelAvailability.UNAVAILABLE));
         var actions = selection.navigationAllowed() ? List.of(Type.VIEW_ATTEMPT, Type.NAVIGATE_TO_ITEM) : List.of(Type.VIEW_ATTEMPT);
         return new ParticipantAttemptView(ParticipantAttemptView.Representation.POLICY_DRIVEN, 1, attemptId,
                 granted.quizId(), granted.quizRevisionId(), granted.formId(), granted.stateVersion(), 1,

@@ -29,6 +29,7 @@ public class AttemptFormController {
             description = "Requires authentication, ATTEMPT_READ, the bound participant, and current quiz ownership or full question editing authority. " +
                     "Active flat ALL_AT_ONCE returns the complete permitted form; ONE_AT_A_TIME returns only its current permitted item and navigation version. Returns immutable content for the five baseline families, OPEN and MATCHING with publication-resolved inline images, " +
                     "stable item/option IDs and order; author edits do not replace saved content. No answer keys, correctness, explanations or private provenance. " +
+                    "Optional item accessibility metadata identifies instructions and answer controls by stable codes for client localization. Use existing visible text as the label; missing labels are marked explicitly. " +
                     "Translated practice uses the same captured language as the attempt view. A mixed-language form marks each question shown in its original language. " +
                     "Include flags confer no authority. Wrong, missing, legacy and unauthorized attempts share 404. " +
                     "Read-only and repeatable without an idempotency key; no partial form on failure. No filters, sorting or pagination. " +
@@ -39,7 +40,8 @@ public class AttemptFormController {
                     {"attemptId":"10000000-0000-0000-0000-000000000001","stateVersion":1,
                      "formId":"20000000-0000-0000-0000-000000000001","schemaVersion":1,
                      "items":[{"id":"30000000-0000-0000-0000-000000000001","position":0,"type":"TRUE_FALSE",
-                     "questionText":"Water freezes at 0 degrees Celsius at standard pressure.","content":{"kind":"TRUE_FALSE"}}],
+                     "questionText":"Water freezes at 0 degrees Celsius at standard pressure.","content":{"kind":"TRUE_FALSE"},
+                     "accessibility":{"version":1,"instruction":"SELECT_TRUE_OR_FALSE","responseField":"ANSWER","labelAvailability":"AVAILABLE","optionsWithoutLabels":[]}}],
                      "allowedActions":["VIEW_ATTEMPT"]}
                     """), @ExampleObject(name = "oneAtATime", value = """
                     {"attemptId":"10000000-0000-0000-0000-000000000001","stateVersion":2,

@@ -40,6 +40,7 @@ public class ParticipantAttemptViewController {
             + "Section progress and its clock can be returned without questions. With readbackItemId the view returns exactly one previously delivered, accepted item from a closed section if the saved policy permits it. "
             + "Closed-item readback is read-only and omits the working position, answers and feedback. Unopened, unaccepted, undelivered and inaccessible item IDs return 404. "
             + "When branching is enabled, branchProgress contains only the committed delivered path. An authorized translated practice view can include its captured language choices and mark questions displayed in their original language. "
+            + "Item accessibility metadata follows the visibility of its enclosing item. Section accessibility metadata identifies delivered or readback content by a stable instruction code and the visible sectionId. "
             + "Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access. "
             + "TIMED views report the saved deadline and server time without asserting terminal processing. Online only; read-only, no idempotency key, pagination or sorting. Cache-Control: no-store. Disabled by default pending separate activation.")
     @ApiResponse(responseCode = "200", description = "Attempt details returned",
@@ -96,11 +97,13 @@ public class ParticipantAttemptViewController {
                              "execution":"IN_PROGRESS","answerCollection":"NOT_STARTED","startedAt":"2026-11-06T12:00:00Z",
                              "timing":"UNTIMED","contentVisibility":"VISIBLE",
                              "items":[{"id":"50000000-0000-0000-0000-000000000001","position":0,"type":"TRUE_FALSE",
-                             "questionText":"The library opens on Saturday.","content":{"kind":"TRUE_FALSE"}}],
+                             "questionText":"The library opens on Saturday.","content":{"kind":"TRUE_FALSE"},
+                             "accessibility":{"version":1,"instruction":"SELECT_TRUE_OR_FALSE","responseField":"ANSWER","labelAvailability":"AVAILABLE","optionsWithoutLabels":[]}}],
                              "navigation":{"currentFormItemId":"50000000-0000-0000-0000-000000000001","version":1},
                              "allowedActions":["VIEW_ATTEMPT"],
                              "section":{"sectionVersion":0,"phase":"ACTIVE","sectionId":"60000000-0000-0000-0000-000000000001",
-                             "readOnly":false,"cases":[{"caseId":"70000000-0000-0000-0000-000000000001","version":1,
+                             "readOnly":false,"accessibility":{"instruction":"SECTION_CONTENT","labelAvailability":"UNAVAILABLE"},
+                             "cases":[{"caseId":"70000000-0000-0000-0000-000000000001","version":1,
                              "text":"The library is open from Monday to Friday.","formItemIds":["50000000-0000-0000-0000-000000000001"]}]}}
                             """)
                     }

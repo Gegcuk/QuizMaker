@@ -64,7 +64,14 @@ public class ResponseAcceptanceController {
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "404", description = "Absent, foreign, legacy or inaccessible attempt/item", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "409", description = "Stale/inactive/locked, conflicting replay, busy or expired receipt", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-    @ApiResponse(responseCode = "422", description = "Invalid response or unsupported saved contract", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "422", description = "Invalid response or unsupported saved contract. A confirmed field error identifies the accessible form item and its response control.",
+            content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ResponseAcceptanceProblem.class),
+                    examples = @ExampleObject(name = "invalidSelectedOption", value = """
+                    {"type":"https://quizzence.com/docs/errors/invalid-argument","title":"Unprocessable Entity","status":422,
+                     "detail":"Response command could not be accepted","instance":"/api/v2/attempts/00000000-0000-0000-0000-000000000001/responses",
+                     "code":"RESPONSE_INVALID_INPUT","timestamp":"2026-11-06T12:00:00Z",
+                     "invalidField":{"formItemId":"00000000-0000-0000-0000-000000000002","field":"SELECTED_OPTION_ID"}}
+                    """)))
     @ApiResponse(responseCode = "500", description = "Inconsistent saved evidence", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "503", description = "Storage unavailable, retryable transaction or unknown commit outcome", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     public ResponseEntity<?> accept(@PathVariable UUID attemptId,

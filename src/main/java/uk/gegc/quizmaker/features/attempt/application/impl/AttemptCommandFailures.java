@@ -20,7 +20,7 @@ final class AttemptCommandFailures {
     private AttemptCommandFailures() { }
     static ResponseAcceptanceException translate(RuntimeException failure) {
         AttemptTransactionException.preserve(failure);
-        if (failure instanceof ResponseAcceptanceException known) return new ResponseAcceptanceException(known.reason());
+        if (failure instanceof ResponseAcceptanceException known) return known.sanitizedCopy();
         if (failure instanceof SubjectResolutionException identity) return new ResponseAcceptanceException(switch (identity.reason()) {
             case UNAUTHENTICATED -> UNAUTHENTICATED; case UNAVAILABLE -> UNAVAILABLE; default -> NOT_FOUND;
         });

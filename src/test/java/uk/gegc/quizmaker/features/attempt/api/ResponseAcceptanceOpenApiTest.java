@@ -217,7 +217,8 @@ class ResponseAcceptanceOpenApiTest {
                         .contentType("application/json").content(BODY))
                 .andExpect(status().is(status)).andExpect(content().contentTypeCompatibleWith("application/problem+json"))
                 .andExpect(header().string("Cache-Control", "no-store"))
-                .andExpect(jsonPath("$.code").value("RESPONSE_" + reason)).andReturn().getResponse().getContentAsString();
+                .andExpect(jsonPath("$.code").value("RESPONSE_" + reason))
+                .andExpect(jsonPath("$.invalidField").doesNotExist()).andReturn().getResponse().getContentAsString();
         assertThat(result).doesNotContain("private-key", "Exception", "stackTrace", "Response acceptance rejected");
     }
 
@@ -368,8 +369,12 @@ class ResponseAcceptanceOpenApiTest {
             assertThat(schemas.at("/AcceptResponseRequest/properties/response/oneOf")).hasSize(8);
             assertThat(schemas.path("ConfirmedResponse").has("oneOf")).isFalse();
             assertThat(schemas.at("/ConfirmedResponse/discriminator/mapping")).hasSize(8);
-            for (String code : List.of("400", "401", "404", "409", "422", "500", "503"))
+            for (String code : List.of("400", "401", "404", "409", "500", "503"))
                 assertThat(operation.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
+            var invalid = operation.at("/responses/422/content/application~1problem+json");
+            assertThat(invalid.at("/schema/$ref").asText()).isEqualTo("#/components/schemas/ResponseAcceptanceProblem");
+            assertThat(schemas.at("/InvalidParticipantResponseField/properties/formItemId/format").asText()).isEqualTo("uuid");
+            assertThat(matchesFormSchema(spec, invalid.path("schema"), invalid.at("/examples/invalidSelectedOption/value"), 0)).isTrue();
             for (var variant : List.of(
                     "{\"type\":\"MCQ_SINGLE\",\"selectedOptionId\":\"00000000-0000-0000-0000-000000000004\"}",
                     "{\"type\":\"MCQ_MULTI\",\"selectedOptionIds\":[]}", "{\"type\":\"TRUE_FALSE\",\"answer\":false}",

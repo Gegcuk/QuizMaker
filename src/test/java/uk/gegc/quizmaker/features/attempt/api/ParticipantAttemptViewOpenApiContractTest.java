@@ -131,7 +131,7 @@ public class ParticipantAttemptViewOpenApiContractTest {
         when(legacy.getAttemptDetail("user", old.attemptId())).thenReturn(old);
         String body = mvc.perform(get("/api/v1/attempts/{attemptId}", old.attemptId())).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         assertThat(json.readTree(body)).isEqualTo(json.valueToTree(old));
-        assertThat(body).doesNotContain("representation", "stateVersion", "allowedActions", "quizRevisionId");
+        assertThat(body).doesNotContain("representation", "stateVersion", "allowedActions", "quizRevisionId", "accessibility");
         verifyNoInteractions(views);
     }
 
@@ -275,8 +275,11 @@ public class ParticipantAttemptViewOpenApiContractTest {
                 assertThat(op.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
             for (String name : List.of("ParticipantAttemptView", "ParticipantAttemptItem", "ParticipantAttemptImage", "AttemptFormContent",
                     "AttemptFormChoices", "AttemptFormTrueFalse", "AttemptFormFillGap", "AttemptFormOrdering", "AttemptFormOpen",
-                    "ParticipantAttemptSection", "ParticipantCasePassage", "ParticipantSectionClock"))
+                    "ParticipantAttemptSection", "ParticipantCasePassage", "ParticipantSectionClock",
+                    "ParticipantAnswerSemantics", "ParticipantSectionSemantics"))
                 assertThat(schemas.has(name)).as(name).isTrue();
+            assertThat(schemas.path("ParticipantAttemptItem").at("/properties/accessibility/$ref").asText())
+                    .isEqualTo("#/components/schemas/ParticipantAnswerSemantics");
             var selectors = new java.util.ArrayList<JsonNode>();
             op.path("parameters").forEach(parameter -> {
                 if (parameter.path("name").asText().equals("readbackItemId")) selectors.add(parameter);
@@ -289,6 +292,7 @@ public class ParticipantAttemptViewOpenApiContractTest {
             var examples = op.at("/responses/200/content/application~1json/examples");
             assertThat(examples.fieldNames()).toIterable().containsExactlyInAnyOrder(
                     "policyDriven", "timedFoundation", "branching", "translatedPractice", "releasedPractice", "sectionedCase");
+            assertThat(examples.at("/sectionedCase/value/section/accessibility/instruction").asText()).isEqualTo("SECTION_CONTENT");
             for (var example : examples) assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), example.path("value"), 0)).as("Example %s", example).isTrue();
             var value = json.valueToTree(fixture());
             assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), value, 0)).isTrue();

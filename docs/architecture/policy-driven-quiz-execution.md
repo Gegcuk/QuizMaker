@@ -3861,6 +3861,38 @@ Global resolved policy
         constrained by immutable question/case rules
 ```
 
+### Participant accessibility metadata (#662)
+
+The v2 form and participant view publish optional `accessibility` metadata on each
+visible item. Use the saved item ID for the question and the existing option or
+statement IDs for its choices. Use `questionText` and the corresponding visible
+option text as labels in the current captured language. An unavailable question
+label is explicit. `optionsWithoutLabels` lists visible choices without text by
+ID, including image-only choices. Clients localize instruction codes and can use
+`allowedActions` as stable action codes. Display positions are never control IDs.
+
+| Instruction | Response field code | Property inside `response` |
+| --- | --- | --- |
+| `SELECT_ONE_OPTION` | `SELECTED_OPTION_ID` | `selectedOptionId` |
+| `SELECT_MULTIPLE_OPTIONS` | `SELECTED_OPTION_IDS` | `selectedOptionIds` |
+| `SELECT_TRUE_OR_FALSE`, `ENTER_TEXT` | `ANSWER` | `answer` |
+| `FILL_GAPS` | `ANSWERS` | `answers` |
+| `ORDER_ITEMS` | `ORDERED_ITEM_IDS` | `orderedItemIds` |
+| `MATCH_PAIRS` | `MATCHES` | `matches` |
+| `SELECT_STATEMENTS` | `SELECTED_STATEMENT_IDS` | `selectedStatementIds` |
+
+Section metadata uses the existing visible `sectionId` and distinguishes delivered
+content from closed-item readback. Its authored label is unavailable to participants.
+Waiting and withheld content have no section accessibility metadata. These projections
+use already loaded participant content and preserve the current access and delivery rules.
+
+When a single answer fails semantic validation after the server confirms the form item
+is accessible and answerable, the existing 422 problem can include
+`invalidField.formItemId` and `invalidField.field`. The field matches the control code
+in the delivered item. Request-level errors, inaccessible items and unsupported
+contracts carry no association. The problem never repeats the submitted value.
+The existing public activation gates still apply.
+
 ### Section override resolution (#553)
 
 The [approved v1 rules](./decision-register.md#section-policy-overrides-v1) limit the

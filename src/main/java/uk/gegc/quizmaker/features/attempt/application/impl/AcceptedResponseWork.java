@@ -9,9 +9,11 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
+import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseInput;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
+import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import static uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException.Reason.*;
@@ -30,7 +32,16 @@ final class AcceptedResponseWork {
                             long expectedVersion, UUID commandId, java.util.function.BooleanSupplier accepted) {
         var bound = question(saved, itemId, type);
         requireAnswerAllowed(saved, itemId, expectedVersion, commandId, accepted.getAsBoolean());
-        return normalize(itemId, bound, stable);
+        try {
+            return normalize(itemId, bound, stable);
+        } catch (ResponseAcceptanceException | QuestionContractException failure) {
+            var safe = AttemptCommandFailures.translate(failure);
+            var input = ResponseInput.forType(bound.question().type());
+            if (safe.reason() == INVALID_INPUT && input != null) {
+                throw ResponseAcceptanceException.invalidField(itemId, input.field());
+            }
+            throw safe;
+        }
     }
 
     static Prepared normalize(AttemptReadFactsService.Facts saved, UUID itemId, QuestionType type, ObjectNode stable) {

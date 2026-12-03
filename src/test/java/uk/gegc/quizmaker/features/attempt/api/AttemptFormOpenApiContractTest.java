@@ -21,6 +21,7 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptFormResponse;
+import uk.gegc.quizmaker.features.attempt.api.dto.ParticipantAttemptView;
 import uk.gegc.quizmaker.features.attempt.application.AttemptDeliveryService;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
@@ -81,6 +82,32 @@ class AttemptFormOpenApiContractTest {
         assertThat(json.readTree(plain).path("items").findValues("originalLanguageFallback")).isEmpty();
         assertThat(json.readTree(plain).path("items").findValuesAsText("kind"))
                 .containsExactly("CHOICES", "CHOICES", "TRUE_FALSE", "FILL_GAP", "ORDERING");
+        assertThat(json.readTree(plain).path("items").findValuesAsText("instruction"))
+                .containsExactly("SELECT_ONE_OPTION", "SELECT_MULTIPLE_OPTIONS", "SELECT_TRUE_OR_FALSE", "FILL_GAPS", "ORDER_ITEMS");
+    }
+
+    @Test void missingLabelsUseStableOptionIdsAcrossOrderAndDoNotInventText() {
+        var questionId = UUID.randomUUID();
+        var image = new AttemptFormResponse.MatchingImage(null, 640, 480, "image/png",
+                uk.gegc.quizmaker.features.attempt.application.ParticipantViewMediaReader.Availability.RESTRICTED);
+        var imageOnly = new AttemptFormResponse.MatchingOption(UUID.randomUUID(), null, image);
+        var labelled = new AttemptFormResponse.MatchingOption(UUID.randomUUID(), "Train station", null);
+        var right = List.of(new AttemptFormResponse.MatchingOption(UUID.randomUUID(), "Old town", null),
+                new AttemptFormResponse.MatchingOption(UUID.randomUUID(), null, image));
+        var original = new AttemptFormResponse.Item(questionId, 0, QuestionType.MATCHING, "Match the places",
+                new AttemptFormResponse.Matching(List.of(imageOnly, labelled), right), null);
+        var reordered = new ParticipantAttemptView.Item(questionId, 2, QuestionType.MATCHING, "Match the places",
+                new AttemptFormResponse.Matching(List.of(labelled, imageOnly), List.of(right.get(1), right.get(0))), null);
+        var metadata = json.valueToTree(original).path("accessibility");
+        assertThat(metadata).isEqualTo(json.valueToTree(reordered).path("accessibility"));
+        assertThat(metadata.path("optionsWithoutLabels")).isEqualTo(
+                json.valueToTree(java.util.stream.Stream.of(imageOnly.id(), right.get(1).id()).sorted().toList()));
+        assertThat(metadata.path("labelAvailability").asText()).isEqualTo("AVAILABLE");
+        assertThat(metadata.path("responseField").asText()).isEqualTo("MATCHES");
+        assertThat(metadata.toString()).doesNotContain("Train station", "url", "Old town");
+        var legacy = new AttemptFormResponse.Item(questionId, 0, QuestionType.OPEN, "",
+                new AttemptFormResponse.Open(), null);
+        assertThat(json.valueToTree(legacy).at("/accessibility/labelAvailability").asText()).isEqualTo("UNAVAILABLE");
     }
 
     @ParameterizedTest @WithMockUser
@@ -125,6 +152,9 @@ class AttemptFormOpenApiContractTest {
                     "AttemptFormTrueFalse", "AttemptFormFillGap", "AttemptFormOrdering", "AttemptFormOpen", "AttemptFormMatching", "AttemptFormMatchingOption", "AttemptFormMatchingImage", "AttemptFormCompliance", "AttemptFormComplianceStatement", "AttemptFormComplianceImage", "AttemptFormOption", "AttemptFormGap"))
                 assertThat(schemas.has(name)).as(name).isTrue();
             assertThat(schemas.path("AttemptFormItem").at("/properties/content/oneOf")).hasSize(7);
+            assertThat(schemas.path("AttemptFormItem").at("/properties/accessibility/$ref").asText())
+                    .isEqualTo("#/components/schemas/ParticipantAnswerSemantics");
+            assertThat(schemas.path("AttemptFormItem").path("required").toString()).doesNotContain("accessibility");
             assertThat(schemas.path("AttemptFormContent").has("oneOf")).isFalse();
             assertThat(schemas.path("AttemptFormContent").at("/discriminator/mapping").size()).isEqualTo(7);
             assertThat(schemas.path("AttemptFormResponse").path("required").toString()).contains("formId", "stateVersion", "items", "allowedActions");
