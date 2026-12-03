@@ -16,7 +16,6 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
-import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeService;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeEventFacts;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail;
@@ -179,13 +178,8 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
         var facts = attempts.lockEvidence(recipient.attemptId(), recipient.userId());
         if (facts.isEmpty() || !facts.get().quizId().equals(recipient.quizId())
                 || facts.get().lifecycle().state().execution() != Execution.SUBMITTED) return false;
-        try {
-            return quizzes.lockParticipantAccess(recipient.userId(), recipient.quizId(), PermissionName.ATTEMPT_READ)
-                    .ownerId().equals(facts.get().contentOwnerId());
-        } catch (PublicationException unavailable) {
-            if (unavailable.reason() == PublicationException.Reason.UNAVAILABLE) return false;
-            throw unavailable;
-        }
+        return quizzes.findParticipantAccess(recipient.userId(), recipient.quizId(), PermissionName.ATTEMPT_READ)
+                .filter(grant -> grant.ownerId().equals(facts.get().contentOwnerId())).isPresent();
     }
 
     private <T> T inTransaction(Supplier<T> operation) {

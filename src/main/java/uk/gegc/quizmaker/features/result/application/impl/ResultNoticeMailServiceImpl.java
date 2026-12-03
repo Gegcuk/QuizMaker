@@ -61,6 +61,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         ResultEventException.require(channel != null, INVALID_INPUT);
         execute(() -> {
             UUID recipient = authenticated();
+            mail.lockHandoff(recipient, channel);
             notices.lockRecipient(recipient);
             var now = clock.instant();
             if (enabled) {
@@ -93,15 +94,37 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private State dispatch(UUID mailId, boolean manual) {
-        var claim = execute(() -> claim(mailId, manual));
-        if (claim.message() == null) return claim.work().state();
-        Outcome outcome;
+        Claim claim;
         try {
-            outcome = provider.orElseThrow().send(claim.work().claimId(), claim.message());
-        } catch (RuntimeException failure) {
-            outcome = Outcome.UNKNOWN;
+            claim = execute(() -> claim(mailId, manual));
+        } catch (InvalidMailContent invalid) {
+            return execute(() -> quarantine(invalid));
         }
-        return complete(claim.work(), outcome == null ? Outcome.UNKNOWN : outcome);
+        if (claim.message() == null) return claim.work().state();
+        var outcome = mail.handoff(claim.work(), () -> send(claim));
+        return outcome.isPresent() ? complete(claim.work(), outcome.get()) : cancelBeforeHandoff(claim.work());
+    }
+
+    private Outcome send(Claim claim) {
+        try {
+            var outcome = provider.orElseThrow().send(claim.work().claimId(), claim.message());
+            return outcome == null ? Outcome.UNKNOWN : outcome;
+        } catch (RuntimeException failure) {
+            return Outcome.UNKNOWN;
+        }
+    }
+
+    private State cancelBeforeHandoff(ResultNoticeMail submitted) {
+        return execute(() -> {
+            var current = lock(submitted.id());
+            if (current.state() != State.CLAIMED || !submitted.claimId().equals(current.claimId())
+                    || !(current.suppressed() || superseded(current))) return current.state();
+            var now = clock.instant();
+            var cancelled = current.cancelBeforeHandoff(now);
+            mail.recordOutcome(submitted.claimId(), State.CANCELLED.name(), now);
+            saveState(cancelled);
+            return cancelled.state();
+        });
     }
 
     @Override public State reconcile(UUID mailId) {
@@ -119,7 +142,11 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     @Override public int clearExpiredDiagnostics(int limit) {
         ResultEventException.require(limit >= 1 && limit <= 500, INVALID_INPUT);
-        return execute(() -> mail.clearDiagnosticsBefore(clock.instant().minus(90, ChronoUnit.DAYS), limit));
+        return execute(() -> {
+            var cutoff = clock.instant().minus(90, ChronoUnit.DAYS);
+            int attempts = mail.clearAttemptsBefore(cutoff, limit);
+            return attempts == limit ? attempts : attempts + mail.clearDiagnosticsBefore(cutoff, limit - attempts);
+        });
     }
 
     private Claim claim(UUID mailId, boolean manual) {
@@ -137,20 +164,43 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         if (!manual && work.expired(now)) return changed(work.exhaust(now));
         var preference = mail.enabledSince(work.recipientId(), work.channel());
         if (preference.isEmpty() || !work.eventAt().isAfter(preference.get())) return changed(work.cancel(now));
-        if (manual && work.channel() == Channel.SCORE
-                && mail.latest(work.recipientId(), work.channel(), work.groupId()).filter(later -> later.newerThan(work)).isPresent()) {
-            return changed(work.cancel(now));
-        }
-        var facts = source.orElseThrow();
-        var message = facts.findAuthorized(work.eventId()).filter(fact -> fact.event().id().equals(work.eventId())
-                && fact.recipient().userId().equals(work.recipientId()) && work.groupId().equals(fact.mailGroupId()))
-                .flatMap(fact -> facts.content(fact).flatMap(content -> facts.deliveryAddress(fact)
-                        .map(address -> render(fact, content.forEvent(fact.event().kind()), address))));
+        if (superseded(work)) return changed(work.cancel(now));
+        var message = prepareMessage(work);
         if (message.isEmpty()) return changed(work.cancel(now));
         if (manual) mail.recordManualAttempt(mailId, actor, now);
         var claimed = work.claim(UUID.randomUUID(), now);
         saveState(claimed);
+        mail.recordClaim(claimed);
         return new Claim(claimed, message.get());
+    }
+
+    private boolean superseded(ResultNoticeMail work) {
+        return work.channel() == Channel.SCORE
+                && mail.latest(work.recipientId(), work.channel(), work.groupId()).filter(later -> later.newerThan(work)).isPresent();
+    }
+
+    private Optional<ResultNoticeMailGateway.Message> prepareMessage(ResultNoticeMail work) {
+        var facts = source.orElseThrow();
+        try {
+            return facts.findAuthorized(work.eventId()).filter(fact -> fact.event().id().equals(work.eventId())
+                    && fact.recipient().userId().equals(work.recipientId()) && work.groupId().equals(fact.mailGroupId()))
+                    .flatMap(fact -> facts.content(fact).flatMap(content -> facts.deliveryAddress(fact)
+                            .map(address -> render(fact, content.forEvent(fact.event().kind()), address))));
+        } catch (ResultEventException failure) {
+            if (failure.reason() == CORRUPT || failure.reason() == UNSUPPORTED) {
+                throw new InvalidMailContent(work.id(), work.eventId(), work.state());
+            }
+            throw failure;
+        }
+    }
+
+    private State quarantine(InvalidMailContent invalid) {
+        var current = lock(invalid.mailId);
+        if (current.eventId().equals(invalid.eventId) && current.state() == invalid.state) {
+            current = current.invalidContent(clock.instant());
+            saveState(current);
+        }
+        return current.state();
     }
 
     private static ResultNoticeMailGateway.Message render(ResultNoticeEventFacts.Fact fact,
@@ -185,8 +235,13 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         return execute(() -> {
             var current = lock(submitted.id());
             if (!current.unresolved() || !current.claimId().equals(submitted.claimId())) return current.state();
-            var changed = current.complete(outcome, mail.attemptedManually(current.id()), clock.instant());
-            if (!current.equals(changed)) saveState(changed);
+            var now = clock.instant();
+            var eligible = outcome == Outcome.TEMPORARY_FAILURE && superseded(current) ? current.cancel(now) : current;
+            var changed = eligible.complete(outcome, mail.attemptedManually(current.id()), now);
+            if (!current.equals(changed)) {
+                mail.recordOutcome(submitted.claimId(), outcome.name(), now);
+                saveState(changed);
+            }
             return changed.state();
         });
     }
@@ -234,10 +289,10 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         try {
             return tx.execute(status -> {
                 try { return operation.get(); }
-                catch (ResultEventException known) { throw known; }
+                catch (ResultEventException | InvalidMailContent known) { throw known; }
                 catch (RuntimeException failure) { throw new ResultEventException(UNAVAILABLE); }
             });
-        } catch (ResultEventException known) {
+        } catch (ResultEventException | InvalidMailContent known) {
             throw known;
         } catch (RuntimeException failure) {
             throw new ResultEventException(UNAVAILABLE);
@@ -245,6 +300,19 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private static ResultEventException denied() { return new ResultEventException(UNAVAILABLE); }
+
+    private static final class InvalidMailContent extends RuntimeException {
+        private final UUID mailId;
+        private final UUID eventId;
+        private final State state;
+
+        private InvalidMailContent(UUID mailId, UUID eventId, State state) {
+            super("Invalid result notice mail content", null, false, false);
+            this.mailId = mailId;
+            this.eventId = eventId;
+            this.state = state;
+        }
+    }
 
     private record Claim(ResultNoticeMail work, ResultNoticeMailGateway.Message message) { }
 }

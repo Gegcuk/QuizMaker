@@ -1230,7 +1230,14 @@ on JDK 17 with the existing disposable MySQL launcher and offline configuration.
 the four-worker clean-verify gate. The first-opening case uses the actual release writer and
 consumer. It reaches an insert fault before the processing receipt and a lost commit
 acknowledgement. Fresh reads verify that release evidence survives, that replay creates no
-second notice and that only the participant can read or mark it.
+second notice and that only the participant can read or mark it. A real release whose participant
+loses read permission returns an ordinary denial, and the rest of the page still processes.
+
+A barrier stops the sender after claim commit and before provider handoff. Committed opt-out
+must leave provider calls at zero when the worker resumes. The queue tests also verify that a
+newer score prevents an older uncertain delivery from retrying after reconciliation, that invalid
+content cannot block the next due record, and that separate attempt times and outcomes survive
+until the 90-day diagnostic cleanup.
 
 Score and certificate cases use typed persisted input fixtures with the real application
 consumer, preference, queue, read-state, permission and cleanup paths. A fake provider supplies

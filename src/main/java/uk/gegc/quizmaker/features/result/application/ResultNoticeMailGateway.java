@@ -9,6 +9,7 @@ public interface ResultNoticeMailGateway {
         @Override public String toString() { return "ResultNoticeMailMessage[redacted]"; }
     }
 
+    /** Perform the provider handoff synchronously and within the adapter's bounded call deadline. */
     Outcome send(UUID claimId, Message message);
     /**
      * A definitive non-acceptance must also exclude a concurrent or late handoff of this claim.

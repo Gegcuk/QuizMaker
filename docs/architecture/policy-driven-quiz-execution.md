@@ -128,17 +128,24 @@ result follows the authoritative source version. A newer correction in an active
 can extend the deadline without moving the next due retry. Each provider attempt has a committed
 claim ID. Uncertain acceptance retains that claim across restart and requires provider status
 evidence before a repeat attempt. A confirmed non-acceptance must rule out late acceptance of
-that claim. Sending runs outside the claim transaction and cannot undo a result or notice.
+that claim. A MySQL lock for the recipient and channel serializes a synchronous provider handoff
+with preference updates. The worker rechecks the committed claim under that lock. Once an
+opt-out has committed, a previously claimed mail cannot start a provider call for that claim.
+Handoff runs outside the claim transaction and cannot undo a result or notice. A newer score
+prevents retries of an older message while its already-started handoff remains reconcilable.
+Invalid content terminates the affected delivery without occupying future due pages.
 
 One manual attempt is available after temporary failures exhaust automatic retries. The caller
 needs RESULT_NOTICE_MAIL_RETRY and an explicit operator grant for the notice's quiz. No existing
 role is granted this permission by the migration. The manual allowance and audit fact commit
 before provider handoff, and the same delivery cannot gain another allowance through replay.
 Opt-out cancels pending work and prevents an uncertain handoff from producing further retries.
-A completed delivery keeps its minimal deduplication and cancellation facts. The bounded
-diagnostic cleanup clears completed attempt timing details after the approved 90-day period.
+V152 records the time and outcome of each claim separately. Bounded diagnostic cleanup removes
+those records 90 days after delivery completion while preserving minimal deduplication,
+cancellation and manual-attempt facts. An older unresolved claim with a retained timestamp is
+carried forward. Previously overwritten attempts cannot be reconstructed.
 
-The V151 tables retain references and delivery metadata. They do not copy scores, addresses,
+The notification tables retain references and delivery metadata. They do not copy scores, addresses,
 email bodies or reason text. Current approved content is projected through the authoritative
 source at read or dispatch. Clarification retains its own notice and preserves the original.
 The production source supports only the real immediate first release. Score and certificate

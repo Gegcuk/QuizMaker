@@ -10,6 +10,7 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPracticeSourceRepos
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -37,15 +38,21 @@ public class QuizPracticeSourceServiceImpl implements QuizPracticeSourceService 
     }
 
     @Override public ParticipantAccess lockParticipantAccess(UUID actor, UUID quizId, PermissionName operationPermission) {
+        return findParticipantAccess(actor, quizId, operationPermission)
+                .orElseThrow(() -> new PublicationException(UNAVAILABLE));
+    }
+
+    @Override public Optional<ParticipantAccess> findParticipantAccess(UUID actor, UUID quizId,
+                                                                       PermissionName operationPermission) {
         if (actor == null || quizId == null || (operationPermission != PermissionName.ATTEMPT_READ
                 && operationPermission != PermissionName.ATTEMPT_CREATE) || !source.lockActiveUser(actor)) {
-            throw new PublicationException(UNAVAILABLE);
+            return Optional.empty();
         }
         var permissions = source.lockPermissions(actor);
-        if (!permissions.contains(operationPermission.name())) throw new PublicationException(UNAVAILABLE);
-        var quiz = source.lockQuiz(quizId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
-        if (!actor.equals(quiz.ownerId()) && !fullEditor(permissions)) throw new PublicationException(UNAVAILABLE);
-        return new ParticipantAccess(quiz.ownerId(), permissions.contains(PermissionName.ATTEMPT_CREATE.name()));
+        if (!permissions.contains(operationPermission.name())) return Optional.empty();
+        return source.lockQuiz(quizId)
+                .filter(quiz -> actor.equals(quiz.ownerId()) || fullEditor(permissions))
+                .map(quiz -> new ParticipantAccess(quiz.ownerId(), permissions.contains(PermissionName.ATTEMPT_CREATE.name())));
     }
 
     private static boolean fullEditor(Set<String> permissions) {

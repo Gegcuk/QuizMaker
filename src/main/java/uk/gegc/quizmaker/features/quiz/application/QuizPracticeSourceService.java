@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.quiz.application;
 
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Quiz-owned current access and immutable source for the dark owner/full-editor practice start. */
@@ -22,6 +23,9 @@ public interface QuizPracticeSourceService {
      * This is resource authority only; the caller must independently verify the attempt's own subject.
      */
     ParticipantAccess lockParticipantAccess(UUID trustedActorId, UUID quizId, PermissionName operationPermission);
+
+    /** Expected denial returns empty so a composing caller may safely continue its transaction. */
+    Optional<ParticipantAccess> findParticipantAccess(UUID trustedActorId, UUID quizId, PermissionName operationPermission);
 
     /** Same transaction as lockAccess; this internal value must never be accepted from transport. */
     QuizRevision readRevision(Access access, UUID revisionId);

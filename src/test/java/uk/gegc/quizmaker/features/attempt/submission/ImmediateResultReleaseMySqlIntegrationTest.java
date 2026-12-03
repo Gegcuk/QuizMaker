@@ -273,7 +273,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     @Autowired SimpleMeterRegistry metrics;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("result_notice_manual_mail", "result_notice_mail",
+    static final List<String> TARGET_TABLES = List.of("result_notice_mail_attempt", "result_notice_mail_handoff",
+            "result_notice_manual_mail", "result_notice_mail",
             "result_notice_operator_quiz", "result_notice_receipt", "result_notice", "result_notice_preferences","attempt_practice_language_selection",
             "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture",
             "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
@@ -1952,6 +1953,130 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(releases.release(fixture.submission()).release()).isEqualTo(release);
     }
 
+    @Test void noticesOptOutCommittedAfterClaimPreventsProviderHandoff() throws Exception {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var event = work.score(1, 79, true);
+        work.consumer.consume(event);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        var committed = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        work.afterClaimCommit = () -> {
+            committed.countDown();
+            await(resume);
+        };
+        var worker = Executors.newSingleThreadExecutor();
+        var result = worker.submit(() -> work.mail.runDue(1));
+        try {
+            await(committed);
+            assertThat(work.store.find(event).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
+            work.mail.setPreference(ResultNoticeMail.Channel.SCORE, false);
+            assertThat(work.sent).isEmpty();
+            assertThat(work.store.find(event).orElseThrow().suppressed()).isTrue();
+        } finally {
+            resume.countDown();
+            worker.shutdown();
+        }
+        assertThat(result.get(10, TimeUnit.SECONDS)).containsExactly(ResultNoticeMail.State.CANCELLED);
+        assertThat(work.sent).isEmpty();
+        assertThat(work.consumer.read(event)).isPresent();
+        assertThat(sql.queryForList("SELECT outcome FROM result_notice_mail_attempt", String.class))
+                .containsExactly("CANCELLED");
+    }
+
+    @Test void noticesNewerScorePreventsRetryAfterOlderUnknownIsResolved() {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var older = work.score(1, 70, true);
+        work.consumer.consume(older);
+        work.outcome = ResultNoticeMail.Outcome.UNKNOWN;
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.UNKNOWN);
+        var newer = work.score(2, 80, true);
+        work.consumer.consume(newer);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.store.find(older).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.UNKNOWN);
+        work.outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
+        assertThat(work.restartedMail().reconcile(older)).isEqualTo(ResultNoticeMail.State.CANCELLED);
+        work.forwardDays(1);
+        assertThat(work.restartedMail().runDue(1)).isEmpty();
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(first -> assertThat(first).contains("70/100"),
+                        second -> assertThat(second).contains("80/100"));
+        assertThat(work.consumer.read(older)).isPresent();
+        assertThat(work.consumer.read(newer)).isPresent();
+        assertThat(sql.queryForObject("""
+                SELECT outcome FROM result_notice_mail_attempt WHERE mail_id=UUID_TO_BIN(?)
+                """, String.class, older.toString())).isEqualTo("TEMPORARY_FAILURE");
+    }
+
+    @Test void noticesRevokedReadPermissionDoesNotStopAnAuthorizedEventOnTheSamePage() {
+        record Owner(UUID id, String name) { }
+        var recipients = new HashMap<UUID, Owner>();
+        for (int i = 0; i < 3; i++) {
+            if (i != 0) {
+                username = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
+                ownerId = user(username, true);
+                grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+                authenticate(username);
+            }
+            var fixture = fixture(1, 1, 1);
+            results.finalizeSubmission(fixture.submission());
+            var event = releases.release(fixture.submission()).release().id();
+            recipients.put(event, new Owner(ownerId, username));
+        }
+        var source = eventReader().scan(null, 3).events();
+        assertThat(source).hasSize(3);
+        var inaccessible = recipients.get(source.get(0).id());
+        var consumer = context.getBean(ResultNoticeService.class);
+        authenticate(inaccessible.name());
+        assertThat(consumer.consume(source.get(0).id())).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        assertThat(consumer.read(source.get(0).id())).isPresent();
+        assertThat(sql.update("""
+                DELETE rp FROM role_permissions rp
+                JOIN user_roles ur ON ur.role_id=rp.role_id
+                JOIN permissions p ON p.permission_id=rp.permission_id
+                WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='ATTEMPT_READ'
+                """, inaccessible.id().toString())).isPositive();
+        assertThat(consumer.read(source.get(0).id())).isEmpty();
+        assertThat(consumer.markRead(source.get(0).id())).isEmpty();
+        assertThat(consumer.consume(source.get(0).id())).isEqualTo(ResultNoticeService.Receipt.INELIGIBLE);
+        var page = consumer.consumePage(null, 2);
+        assertThat(page.receipts()).containsExactly(ResultNoticeService.Receipt.INELIGIBLE, ResultNoticeService.Receipt.CREATED);
+        assertThat(page.nextCursor()).isEqualTo(source.get(1).id());
+        var next = consumer.consumePage(page.nextCursor(), 2);
+        assertThat(next.receipts()).containsExactly(ResultNoticeService.Receipt.CREATED);
+        assertThat(next.nextCursor()).isNull();
+        authenticate(recipients.get(source.get(1).id()).name());
+        assertThat(consumer.read(source.get(1).id())).isPresent();
+    }
+
+    @Test void noticesInvalidContentDoesNotStarveTheNextMessage() {
+        var fixture = fixture(3, 3, 2);
+        var work = new NoticeMailFixture(fixture.attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        work.forwardDays(1);
+        var invalid = work.score(1, 80, true);
+        work.consumer.consume(invalid);
+        work.invalidContent = invalid;
+        work.forwardDays(1);
+        var valid = work.certificate(false, null);
+        work.consumer.consume(valid);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.INVALID_CONTENT);
+        assertThat(work.store.find(invalid).orElseThrow().nextDue()).isNull();
+        assertThat(work.sent).isEmpty();
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.store.find(valid).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.sent).hasSize(1);
+        assertThat(work.consumer.read(valid)).isPresent();
+    }
+
     @Test void noticesScoreCoalescesRetriesAcrossRestartAndRemainsAfterOptOut() {
         var fixture = fixture(3, 3, 2);
         var work = new NoticeMailFixture(fixture.attempt());
@@ -2045,10 +2170,21 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(work.mail.manualRetry(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
         assertThat(work.sent).hasSize(9);
         assertThat(count("result_notice_manual_mail")).isOne();
+        assertThat(sql.queryForObject("SELECT COUNT(DISTINCT claim_id) FROM result_notice_mail_attempt", Integer.class))
+                .isEqualTo(9);
+        assertThat(sql.queryForList("""
+                SELECT claimed_at FROM result_notice_mail_attempt ORDER BY claimed_at
+                """, java.time.LocalDateTime.class)).isSorted().hasSize(9);
+        assertThat(sql.queryForList("SELECT outcome FROM result_notice_mail_attempt", String.class))
+                .hasSize(9).containsOnly("TEMPORARY_FAILURE");
         work.forwardDays(89);
-        assertThat(work.mail.clearExpiredDiagnostics(5)).isZero();
+        assertThat(work.restartedMail().clearExpiredDiagnostics(5)).isZero();
+        assertThat(count("result_notice_mail_attempt")).isEqualTo(9);
         work.forwardDays(1);
-        assertThat(work.mail.clearExpiredDiagnostics(5)).isOne();
+        assertThat(work.restartedMail().clearExpiredDiagnostics(5)).isEqualTo(5);
+        assertThat(count("result_notice_mail_attempt")).isEqualTo(4);
+        assertThat(work.restartedMail().clearExpiredDiagnostics(5)).isEqualTo(5);
+        assertThat(count("result_notice_mail_attempt")).isZero();
         assertThat(work.store.find(event).orElseThrow().lastAttemptAt()).isNull();
         assertThat(work.mail.manualRetry(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
         assertThat(count("result_notice_manual_mail")).isOne();
@@ -2145,6 +2281,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         final ResultNoticeMailServiceImpl mail;
         ResultNoticeMail.Outcome outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
         Runnable beforeSend = () -> { };
+        Runnable afterClaimCommit;
+        UUID invalidContent;
 
         NoticeMailFixture(UUID attempt) {
             this.attempt = attempt;
@@ -2217,6 +2355,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         }
 
         @Override public Optional<ResultNoticeService.Content> content(Fact fact) {
+            if (fact.event().id().equals(invalidContent)) throw new ResultEventException(ResultEventException.Reason.CORRUPT);
             var points = sql.queryForObject("SELECT score FROM result_notice_test_fixture WHERE event_id=UUID_TO_BIN(?)",
                     Integer.class, fact.event().id().toString());
             return Optional.of(new ResultNoticeService.Content(java.net.URI.create("https://example.invalid/results/" + attempt),
@@ -2224,7 +2363,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                     fact.event().kind() == ResultNotificationEvent.Kind.CERTIFICATE_REASON_CLARIFIED ? "Eligibility changed" : null));
         }
 
-        @Override public Optional<String> deliveryAddress(Fact fact) { return Optional.of("fixture@example.invalid"); }
+        @Override public Optional<String> deliveryAddress(Fact fact) {
+            if (afterClaimCommit != null) {
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override public void afterCommit() { afterClaimCommit.run(); }
+                        });
+            }
+            return Optional.of("fixture@example.invalid");
+        }
 
         @Override public ResultNoticeMail.Outcome send(UUID claimId, Message message) {
             assertThat(org.springframework.transaction.support.TransactionSynchronizationManager

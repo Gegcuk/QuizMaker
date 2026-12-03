@@ -7,11 +7,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Channel;
+import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Outcome;
+import uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException;
+
+import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.Reason.UNAVAILABLE;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.State;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeMailRepository;
 
@@ -24,6 +29,10 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 BIN_TO_UUID(target_id) target,BIN_TO_UUID(claim_id) claim,
                 channel,event_at,source_version,state,next_due,retry_until,last_attempt_at,ended_at,suppressed
             FROM result_notice_mail
+            """;
+    private static final String HANDOFF_LOCK = """
+            INSERT INTO result_notice_mail_handoff (recipient_id,channel)
+            VALUES (UUID_TO_BIN(?),?) ON DUPLICATE KEY UPDATE channel=result_notice_mail_handoff.channel
             """;
     private final NamedParameterJdbcTemplate jdbc;
 
@@ -69,6 +78,49 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
     @Override public void setPreference(UUID user, Channel channel, Instant enabledAt) {
         jdbc.update("UPDATE result_notice_preferences SET " + column(channel) + "=:at WHERE recipient_id=UUID_TO_BIN(:id)",
                 new MapSqlParameterSource("id", user.toString()).addValue("at", time(enabledAt)));
+    }
+
+    @Override public void lockHandoff(UUID user, Channel channel) {
+        jdbc.getJdbcTemplate().update(HANDOFF_LOCK, user.toString(), channel.name());
+    }
+
+    @Override public Optional<Outcome> handoff(ResultNoticeMail claim, Supplier<Outcome> send) {
+        // Reserve a separate, short-lived coordination transaction. The committed claim
+        // survives a provider failure, and no Spring/domain transaction surrounds sending.
+        var dataSource = jdbc.getJdbcTemplate().getDataSource();
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                try (var gate = connection.prepareStatement(HANDOFF_LOCK)) {
+                    gate.setString(1, claim.recipientId().toString());
+                    gate.setString(2, claim.channel().name());
+                    gate.executeUpdate();
+                }
+                boolean allowed;
+                try (var check = connection.prepareStatement("""
+                        SELECT 1 FROM result_notice_mail current_mail
+                        WHERE id=UUID_TO_BIN(?) AND claim_id=UUID_TO_BIN(?) AND state='CLAIMED'
+                          AND NOT suppressed AND (channel<>'SCORE' OR NOT EXISTS (
+                            SELECT 1 FROM result_notice_mail newer
+                            WHERE newer.recipient_id=current_mail.recipient_id AND newer.channel=current_mail.channel
+                              AND newer.target_id=current_mail.target_id AND newer.source_version>current_mail.source_version))
+                        """)) {
+                    check.setString(1, claim.id().toString());
+                    check.setString(2, claim.claimId().toString());
+                    try (var result = check.executeQuery()) {
+                        allowed = result.next();
+                    }
+                }
+                var outcome = allowed ? Optional.of(send.get()) : Optional.<Outcome>empty();
+                connection.commit();
+                return outcome;
+            } catch (SQLException | RuntimeException failure) {
+                connection.rollback();
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new ResultEventException(UNAVAILABLE);
+        }
     }
 
     @Override public void insert(ResultNoticeMail mail) {
@@ -119,6 +171,34 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 INSERT INTO result_notice_manual_mail (mail_id,actor_id,claimed_at)
                 VALUES (UUID_TO_BIN(:id),UUID_TO_BIN(:actor),:claimed)
                 """, Map.of("id", mailId.toString(), "actor", actorId.toString(), "claimed", time(now)));
+    }
+
+    @Override public void recordClaim(ResultNoticeMail claim) {
+        jdbc.update("""
+                INSERT INTO result_notice_mail_attempt (claim_id,mail_id,claimed_at,outcome)
+                VALUES (UUID_TO_BIN(:claim),UUID_TO_BIN(:mail),:at,'CLAIMED')
+                """, Map.of("claim", claim.claimId().toString(), "mail", claim.id().toString(),
+                "at", time(claim.lastAttemptAt())));
+    }
+
+    @Override public void recordOutcome(UUID claimId, String outcome, Instant at) {
+        int updated = jdbc.update("""
+                UPDATE result_notice_mail_attempt SET outcome=:outcome,outcome_at=:at WHERE claim_id=UUID_TO_BIN(:claim)
+                """, Map.of("claim", claimId.toString(), "outcome", outcome, "at", time(at)));
+        if (updated != 1) throw new ResultEventException(UNAVAILABLE);
+    }
+
+    @Override public int clearAttemptsBefore(Instant cutoff, int limit) {
+        return jdbc.update("""
+                DELETE FROM result_notice_mail_attempt WHERE claim_id IN (
+                    SELECT claim_id FROM (
+                        SELECT a.claim_id FROM result_notice_mail m
+                        JOIN result_notice_mail_attempt a ON a.mail_id=m.id
+                        WHERE m.ended_at<=:cutoff
+                        ORDER BY m.ended_at,m.id,a.claim_id LIMIT :limit
+                    ) expired
+                )
+                """, Map.of("cutoff", time(cutoff), "limit", limit));
     }
 
     @Override public int clearDiagnosticsBefore(Instant cutoff, int limit) {

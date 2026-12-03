@@ -8,7 +8,7 @@ public record ResultNoticeMail(UUID id, UUID eventId, UUID recipientId, UUID gro
         Instant eventAt, long sourceVersion, State state, Instant nextDue, Instant retryUntil,
         Instant lastAttemptAt, UUID claimId, Instant endedAt, boolean suppressed) {
     public enum Channel { SCORE, CERTIFICATE }
-    public enum State { PENDING, CLAIMED, UNKNOWN, ACCEPTED, PERMANENT_FAILURE, EXHAUSTED, CANCELLED, MANUAL_FAILED }
+    public enum State { PENDING, CLAIMED, UNKNOWN, ACCEPTED, PERMANENT_FAILURE, INVALID_CONTENT, EXHAUSTED, CANCELLED, MANUAL_FAILED }
     public enum Outcome { ACCEPTED, TEMPORARY_FAILURE, PERMANENT_FAILURE, UNKNOWN }
 
     public static ResultNoticeMail pending(UUID eventId, UUID recipientId, UUID groupId, Channel channel,
@@ -44,6 +44,10 @@ public record ResultNoticeMail(UUID id, UUID eventId, UUID recipientId, UUID gro
     public boolean expired(Instant now) {
         return retryUntil != null && now.isAfter(retryUntil);
     }
+
+    public ResultNoticeMail cancelBeforeHandoff(Instant now) { return finish(State.CANCELLED, now); }
+
+    public ResultNoticeMail invalidContent(Instant now) { return finish(State.INVALID_CONTENT, now); }
 
     public ResultNoticeMail exhaust(Instant now) {
         return finish(State.EXHAUSTED, now);
