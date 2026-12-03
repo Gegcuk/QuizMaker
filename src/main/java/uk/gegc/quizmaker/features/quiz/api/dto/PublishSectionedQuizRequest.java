@@ -1,8 +1,9 @@
 package uk.gegc.quizmaker.features.quiz.api.dto;
 
-import com.fasterxml.jackson.annotation.JsonSubTypes;
-import com.fasterxml.jackson.annotation.JsonTypeInfo;
-import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import io.swagger.v3.oas.annotations.media.DiscriminatorMapping;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
@@ -10,6 +11,7 @@ import jakarta.validation.constraints.*;
 import uk.gegc.quizmaker.features.quiz.application.QuizSectionAuthoring;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.UUID;
 
@@ -44,40 +46,37 @@ public record PublishSectionedQuizRequest(
     public record Case(@NotEmpty @Schema(description = "Ordered distinct members of this section. Each member belongs to at most one case.")
                        List<@NotNull UUID> questionRevisionIds,
                        @NotNull Boolean atomic,
-                       @NotNull @Valid @Schema(oneOf = {Direct.class, Document.class}) Source source) {
+                       @NotNull @Valid @JsonDeserialize(using = SourceDeserializer.class)
+                       Source source) {
         @Override public String toString() { return "PublishQuizCase[redacted]"; }
     }
 
-    @Schema(name = "QuizCaseTextSource", discriminatorProperty = "kind",
+    @Schema(name = "QuizCaseTextSource", oneOf = {Direct.class, Document.class}, discriminatorProperty = "kind",
             discriminatorMapping = {@DiscriminatorMapping(value = "DIRECT", schema = Direct.class),
                     @DiscriminatorMapping(value = "DOCUMENT", schema = Document.class)})
-    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.EXISTING_PROPERTY, property = "kind")
-    @JsonSubTypes({@JsonSubTypes.Type(value = Direct.class, name = "DIRECT"),
-            @JsonSubTypes.Type(value = Document.class, name = "DOCUMENT")})
-    public sealed interface Source permits Direct, Document {
-        @JsonProperty("kind") CaseContent.Kind kind();
-        CaseContent.Source selection();
+    public record Source(@Valid @Schema(hidden = true) Direct direct, @Valid @Schema(hidden = true) Document document) {
+        CaseContent.Source selection() {
+            return direct != null ? direct.selection() : document.selection();
+        }
     }
 
-    @Schema(name = "DirectQuizCaseText")
-    public record Direct(@NotBlank @Size(max = CaseContent.TEXT_BYTES)
-                         @Schema(description = "Literal passage, at most 32 KiB when encoded as UTF-8.") String text) implements Source {
-        @Override @JsonProperty("kind") @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = "DIRECT")
-        public CaseContent.Kind kind() { return CaseContent.Kind.DIRECT; }
-        @Override public CaseContent.Source selection() { return new CaseContent.Direct(text); }
+    @Schema(name = "DirectQuizCaseText", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
+    public record Direct(@NotNull @Schema(allowableValues = "DIRECT") String kind,
+                         @NotBlank @Size(min = 1, max = CaseContent.TEXT_BYTES)
+                         @Schema(description = "Literal passage, at most 32 KiB when encoded as UTF-8.") String text) {
+        CaseContent.Direct selection() { return new CaseContent.Direct(text); }
         @Override public String toString() { return "DirectQuizCaseText[redacted]"; }
     }
 
-    @Schema(name = "DocumentQuizCaseText")
-    public record Document(@NotNull @Schema(description = "Saved normalized document owned by the authenticated caller.") UUID documentId,
+    @Schema(name = "DocumentQuizCaseText", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
+    public record Document(@NotNull @Schema(allowableValues = "DOCUMENT") String kind,
+                           @NotNull @Schema(description = "Saved normalized document owned by the authenticated caller.") UUID documentId,
                            @NotNull @PositiveOrZero
                            @Schema(description = "Expected saved document version, including zero.") Long sourceVersion,
-                           @NotEmpty @Size(max = CaseContent.RANGE_LIMIT)
+                           @NotNull @Size(min = 1, max = CaseContent.RANGE_LIMIT)
                            @Schema(description = "Nonoverlapping half-open UTF-16 ranges, joined in the supplied order by a blank line.")
-                           List<@NotNull @Valid Range> ranges) implements Source {
-        @Override @JsonProperty("kind") @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = "DOCUMENT")
-        public CaseContent.Kind kind() { return CaseContent.Kind.DOCUMENT; }
-        @Override public CaseContent.Source selection() {
+                           List<@NotNull @Valid Range> ranges) {
+        CaseContent.Document selection() {
             return new CaseContent.Document(documentId, sourceVersion,
                     ranges.stream().map(range -> new CaseContent.Range(range.start(), range.end())).toList());
         }
@@ -87,6 +86,19 @@ public record PublishSectionedQuizRequest(
 
     @Schema(name = "QuizCaseDocumentRange", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record Range(@NotNull @PositiveOrZero Integer start, @NotNull @Positive Integer end) { }
+
+    /** Dispatch locally so the OpenAPI variants have their own closed schemas, without inherited allOf fields. */
+    static final class SourceDeserializer extends JsonDeserializer<Source> {
+        @Override
+        public Source deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            var source = context.readTree(parser);
+            return switch (source.path("kind").asText("")) {
+                case "DIRECT" -> new Source(context.readTreeAsValue(source, Direct.class), null);
+                case "DOCUMENT" -> new Source(null, context.readTreeAsValue(source, Document.class));
+                default -> context.reportInputMismatch(Source.class, "Expected DIRECT or DOCUMENT case source");
+            };
+        }
+    }
 
     @Override public String toString() { return "PublishSectionedQuizRequest[redacted]"; }
 }

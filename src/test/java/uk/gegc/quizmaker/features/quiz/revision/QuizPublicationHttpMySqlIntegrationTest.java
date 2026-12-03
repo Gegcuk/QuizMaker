@@ -8,6 +8,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
@@ -104,6 +105,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     @Autowired AuthSessionService auth;
     @Autowired QuizPublicationRepository publications;
     @Autowired PublicationFaults faults;
+    @Autowired MeterRegistry metrics;
     @Autowired AutowireCapableBeanFactory beans;
     private TransactionTemplate tx;
 
@@ -145,6 +147,64 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     @Test
+    void publishesSectionsWithoutCasesAndRetainsUnicodeOrderAndOneReceipt() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 4);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var originalHead = state(draft.id());
+        UUID revision = UUID.randomUUID();
+        var command = sectionCommand(revision, flat, 2);
+        command.withArray("sections").forEach(node -> ((ObjectNode) node).putArray("cases"));
+        var questions = flat.path("questionRevisionIds");
+        var grammar = (ObjectNode) command.at("/sections/0");
+        grammar.put("title", "Grammar 🌿").put("instructions", "Choose 📖 once.");
+        grammar.putArray("questionRevisionIds").add(questions.get(1)).add(questions.get(0));
+        ((ObjectNode) command.at("/sections/1")).put("title", "Vocabulary");
+
+        for (String damaged : List.of(command.toString().replace("Grammar 🌿", "Grammar \\ud800"),
+                command.toString().replace("Choose 📖 once.", "Choose \\udc00 once."))) {
+            var response = request(author, post(SECTIONED, draft.id()).contentType("application/json").content(damaged), null);
+            structureProblem(response, 400, "INVALID_INPUT");
+            assertThat(readCasePublicationCount(revision)).isZero();
+            assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isOne();
+        }
+
+        var ack = body(request(author, post(SECTIONED, draft.id()), command), 200);
+        assertThat(ack.path("revisionSchemaVersion").asInt()).isEqualTo(2);
+        assertThat(uuid(ack, "revisionId")).isEqualTo(revision);
+        assertThat(body(request(author, post(SECTIONED, draft.id()), command), 200)).isEqualTo(ack);
+        assertThat(readCasePublicationCount(revision)).isOne();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM quiz_revision_case_texts WHERE quiz_revision_id=UUID_TO_BIN(?)",
+                Integer.class, revision.toString())).isZero();
+        assertThat(state(draft.id())).isEqualTo(originalHead);
+
+        double flatReads = authorReads("1", "found");
+        double structuredReads = authorReads("2", "found");
+        double unavailableReads = authorReads("unknown", "unavailable");
+        body(request(author, get(STRUCTURE, draft.id(), uuid(flat, "quizRevisionId")), null), 200);
+        var saved = body(request(author, get(STRUCTURE, draft.id(), revision), null), 200);
+        structureProblem(request(author, get(STRUCTURE, draft.id(), UUID.randomUUID()), null), 404, "UNAVAILABLE");
+        assertThat(authorReads("1", "found")).isEqualTo(flatReads + 1);
+        assertThat(authorReads("2", "found")).isEqualTo(structuredReads + 1);
+        assertThat(authorReads("unknown", "unavailable")).isEqualTo(unavailableReads + 1);
+
+        assertThat(saved.path("revisionSchemaVersion").asInt()).isEqualTo(2);
+        assertThat(saved.path("sections")).extracting(section -> section.path("title").asText())
+                .containsExactly("Grammar 🌿", "Vocabulary");
+        assertThat(saved.at("/sections/0/instructions").asText()).isEqualTo("Choose 📖 once.");
+        assertThat(saved.path("sections")).allSatisfy(section -> {
+            assertThat(section.path("implicit").asBoolean()).isFalse();
+            assertThat(section.path("cases").isArray()).isTrue();
+            assertThat(section.path("cases").isEmpty()).isTrue();
+        });
+        assertThat(saved.at("/sections/0/items")).extracting(item -> item.path("questionRevisionId"))
+                .containsExactly(questions.get(1), questions.get(0));
+        assertThat(saved.at("/sections/1/items")).extracting(item -> item.path("questionRevisionId"))
+                .containsExactly(questions.get(2), questions.get(3));
+        assertThat(body(request(author, get(STRUCTURE, draft.id(), revision), null), 200)).isEqualTo(saved);
+    }
+
+    @Test
     void sectionedAuthoringKeepsExactHistoricalTextAndTheFlatPublication() throws Exception {
         var author = author("QUIZ_UPDATE");
         var other = author("QUIZ_UPDATE");
@@ -162,8 +222,10 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var ack = body(request(author, post(SECTIONED, draft.id()), first), 200);
         assertThat(uuid(ack, "revisionId")).isEqualTo(firstId);
         assertThat(ack.path("revisionSchemaVersion").asInt()).isEqualTo(3);
+        double caseReads = authorReads("3", "found");
         var material = request(author, get(STRUCTURE, draft.id(), firstId), null);
         var original = body(material, 200);
+        assertThat(authorReads("3", "found")).isEqualTo(caseReads + 1);
         assertThat(material.getResponse().getHeader("Cache-Control")).isEqualTo("no-store");
         assertThat(original.path("sections")).extracting(section -> section.path("title").asText())
                 .containsExactly("Section 1", "Section 2");
@@ -239,6 +301,15 @@ class QuizPublicationHttpMySqlIntegrationTest {
         structureProblem(request(author, post(SECTIONED, draft.id()), bad), 404, "UNAVAILABLE");
         source.put("documentId", savedDocument(draft.id(), "Owned passage").toString()).put("sourceVersion", 1);
         structureProblem(request(author, post(SECTIONED, draft.id()), bad), 409, "STALE_SOURCE");
+        var malformedDirect = command.deepCopy();
+        ((ObjectNode) malformedDirect.at("/sections/0/cases/0/source")).put("sourceVersion", 0);
+        structureProblem(request(author, post(SECTIONED, draft.id()), malformedDirect), 400, "INVALID_INPUT");
+        source.put("text", "Unexpected field");
+        structureProblem(request(author, post(SECTIONED, draft.id()), bad), 400, "INVALID_INPUT");
+        source.remove("text");
+        source.putArray("ranges");
+        structureProblem(request(author, post(SECTIONED, draft.id()), bad), 400, "INVALID_INPUT");
+        assertThat(readCasePublicationCount(key)).isZero();
 
         faults.sectionRollback = true;
         structureProblem(request(author, post(SECTIONED, draft.id()), command), 503, "PERSISTENCE_UNAVAILABLE");
@@ -273,20 +344,43 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     .endsWith("/QuizStructureProblemDetail");
             assertThat(spec.at("/components/schemas/QuizStructureProblemDetail/properties/instance/format").asText())
                     .isEqualTo("uri-reference");
-            var cases = spec.at("/components/schemas/QuizCaseTextSource");
-            assertThat(cases.at("/discriminator/propertyName").asText()).isEqualTo("kind");
-            var caseSource = spec.at("/components/schemas/PublishQuizCase/properties/source");
+            var sourceProperty = spec.at("/components/schemas/PublishQuizCase/properties/source");
+            var caseSource = sourceProperty.has("$ref")
+                    ? spec.at(sourceProperty.path("$ref").asText().substring(1)) : sourceProperty;
+            assertThat(caseSource.at("/discriminator/propertyName").asText()).isEqualTo("kind");
             assertThat(caseSource.path("oneOf")).extracting(node -> node.path("$ref").asText())
                     .containsExactlyInAnyOrder("#/components/schemas/DirectQuizCaseText", "#/components/schemas/DocumentQuizCaseText");
+            var directSchema = spec.at("/components/schemas/DirectQuizCaseText");
+            var documentSchema = spec.at("/components/schemas/DocumentQuizCaseText");
+            assertThat(directSchema.path("additionalProperties").isBoolean()
+                    && !directSchema.path("additionalProperties").asBoolean()).as("Direct closure %s", directSchema).isTrue();
+            assertThat(documentSchema.path("additionalProperties").isBoolean()
+                    && !documentSchema.path("additionalProperties").asBoolean()).as("Document closure %s", documentSchema).isTrue();
+            assertThat(directSchema.at("/properties/kind/enum")).as("Direct source schema %s", directSchema).extracting(JsonNode::asText)
+                    .containsExactly("DIRECT");
+            assertThat(documentSchema.at("/properties/kind/enum")).as("Document source schema %s", documentSchema).extracting(JsonNode::asText)
+                    .containsExactly("DOCUMENT");
             var media = operation.at("/requestBody/content/application~1json");
             var examples = media.path("examples");
-            assertThat(examples.size()).isEqualTo(2);
+            assertThat(examples.size()).isEqualTo(3);
             for (var example : examples) {
                 assertThat(matchesFormSchema(spec, media.path("schema"), example.path("value"), 0))
                         .as("%s source example, property %s and source variants %s %s", example.path("value"), caseSource,
                                 spec.at("/components/schemas/DirectQuizCaseText"), spec.at("/components/schemas/DocumentQuizCaseText")).isTrue();
                 var parsed = json.treeToValue(example.path("value"), uk.gegc.quizmaker.features.quiz.api.dto.PublishSectionedQuizRequest.class);
-                assertThat(parsed.command(UUID.randomUUID()).sections()).hasSize(1);
+                assertThat(parsed.command(UUID.randomUUID()).sections()).isNotEmpty();
+            }
+            var directWithExtra = (ObjectNode) examples.at("/Direct text/value").deepCopy();
+            ((ObjectNode) directWithExtra.at("/sections/0/cases/0/source")).put("sourceVersion", 0);
+            var documentWithExtra = (ObjectNode) examples.at("/Saved document/value").deepCopy();
+            ((ObjectNode) documentWithExtra.at("/sections/0/cases/0/source")).put("text", "Unexpected field");
+            var documentWithoutRanges = (ObjectNode) examples.at("/Saved document/value").deepCopy();
+            ((ObjectNode) documentWithoutRanges.at("/sections/0/cases/0/source")).putArray("ranges");
+            for (var invalid : List.of(directWithExtra, documentWithExtra, documentWithoutRanges)) {
+                assertThat(matchesFormSchema(spec, media.path("schema"), invalid, 0))
+                        .as("%s rejects %s against %s %s %s %s %s", docs, invalid, caseSource, directSchema, documentSchema,
+                                spec.at("/components/schemas/PublishSectionedQuizRequest"),
+                                spec.at("/components/schemas/PublishQuizSection")).isFalse();
             }
             var output = read.at("/responses/200/content/application~1json");
             var example = output.at("/examples/Structured revision/value");
@@ -295,6 +389,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(matchesFormSchema(spec, ack.path("schema"), ack.at("/examples/Committed revision/value"), 0))
                     .as("Acknowledgement example %s and schema %s", ack,
                             spec.at("/components/schemas/SectionedQuizPublicationAcknowledgement")).isTrue();
+            assertThat(matchesFormSchema(spec, ack.path("schema"), ack.at("/examples/Committed sections without cases/value"), 0)).isTrue();
             assertThat(json.treeToValue(example,
                     uk.gegc.quizmaker.features.quiz.api.dto.AuthorQuizRevisionStructure.class).sections()).hasSize(1);
         }
@@ -959,6 +1054,17 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
                 """, id.toString(), text, text.length(), quizId.toString())).isOne();
         return id;
+    }
+
+    private int readCasePublicationCount(UUID revision) {
+        return sql.queryForObject("SELECT COUNT(*) FROM quiz_case_content_publications WHERE quiz_revision_id=UUID_TO_BIN(?)",
+                Integer.class, revision.toString());
+    }
+
+    private double authorReads(String format, String outcome) {
+        var counter = metrics.find("quiz.case.content").tags("operation", "author_read", "revision_format", format,
+                "outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
     }
 
     private JsonNode structureProblem(MvcResult result, int status, String code) throws Exception {

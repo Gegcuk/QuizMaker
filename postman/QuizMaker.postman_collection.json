@@ -22430,7 +22430,7 @@
     },
     {
       "name": "26 Sectioned quiz authoring",
-      "description": "Local #632 author workflow. Publish two revisions and read the retained case structures. Run the full folder against the Local Docker environment. D-001 remains visible during setup. Existing fixture questions and immutable revision history are preserved.",
+      "description": "Local #632 author workflow. Publish revisions with and without cases and read the saved section structures. Run the entire folder against the Local Docker environment. D-001 remains visible during setup. Existing fixture questions and immutable revision history are preserved.",
       "event": [
         {
           "listen": "prerequest",
@@ -22492,6 +22492,26 @@
               "    }",
               "}",
               "",
+              "if (step === 22) {",
+              "    const ids = JSON.parse(get('QuestionRevisions')).reverse();",
+              "    const command = {revisionId: pm.variables.replaceIn('{{$guid}}'), baseRevisionId: get('BaseRevision'),",
+              "        sections: [{title: 'Grammar', questionRevisionIds: [ids[0]], cases: []},",
+              "            {title: 'Vocabulary', questionRevisionIds: [ids[1]], cases: []}]};",
+              "    set('SectionsOnlyCommand', JSON.stringify(command));",
+              "    set('SectionsOnlyRevision', command.revisionId);",
+              "    set('SectionsOnlyOrder', JSON.stringify(ids));",
+              "}",
+              "if (step === 25 || step === 26) {",
+              "    const command = JSON.parse(get('FirstCommand'));",
+              "    const block = command.sections[0].cases[0];",
+              "    if (step === 25) {",
+              "        block.source = {kind: 'DOCUMENT', documentId: pm.variables.replaceIn('{{$guid}}'), sourceVersion: 0, ranges: []};",
+              "    } else {",
+              "        block.source.sourceVersion = 0;",
+              "    }",
+              "    set('InvalidSourceCommand', JSON.stringify(command));",
+              "}",
+              "",
               "const safeDraft = get('Created') === true && !!get('AuthorToken') && uuid(get('Quiz')) &&",
               "    get('Quiz') !== get('SourceQuiz') && get('Quiz') !== get('ProtectedId');",
               "if (step === 90 && !safeDraft) pm.execution.skipRequest();",
@@ -22529,14 +22549,14 @@
               "    try { return pm.response.json(); }",
               "    catch (_) { check('Response is valid JSON', false); return {}; }",
               "}",
-              "function matches(label, schema, value) {",
+              "function matches(label, schema, value, expected = true) {",
               "    try {",
               "        const Ajv = require('ajv');",
               "        const ajv = new Ajv({unknownFormats: 'ignore', logger: false});",
               "        ajv.addFormat('int32', {type: 'number', validate: Number.isInteger});",
               "        ajv.addFormat('int64', {type: 'number', validate: Number.isSafeInteger});",
               "        const spec = JSON.parse(get('Spec'));",
-              "        check(label, ajv.validate({...schema, components: {schemas: spec.components.schemas}}, value));",
+              "        check(label, ajv.validate({...schema, components: {schemas: spec.components.schemas}}, value) === expected);",
               "    } catch (_) { check(label, false); }",
               "}",
               "function revisionSchema(method, path, statusCode) {",
@@ -22705,6 +22725,48 @@
               "        matches('Error matches the named RFC 7807 schema', revisionSchema(conflict ? 'post' : 'get', conflict ? postPath : readPath, code), body);",
               "        check('Expected safe error without passage text', body.status === code &&",
               "            body.code === (conflict ? 'QUIZ_STRUCTURE_IDENTITY_CONFLICT' : 'QUIZ_STRUCTURE_UNAVAILABLE') &&",
+              "            pm.response.headers.get('Content-Type')?.startsWith('application/problem+json') &&",
+              "            !pm.response.text().includes(get('FirstText')));",
+              "    }",
+              "    break;",
+              "}",
+              "case 22:",
+              "case 23:",
+              "    if (status(200)) {",
+              "        const body = json();",
+              "        const schema = JSON.parse(get('Spec')).paths[postPath].post.requestBody.content['application/json'].schema;",
+              "        matches('Sections-only request satisfies the named command schema', schema, JSON.parse(get('SectionsOnlyCommand')));",
+              "        matches('Sections-only acknowledgement satisfies the documented schema', revisionSchema('post', postPath, 200), body);",
+              "        check('Sections-only acknowledgement identifies a format-2 revision',",
+              "            body.quizId === get('Quiz') && body.revisionId === get('SectionsOnlyRevision') && body.revisionSchemaVersion === 2);",
+              "        if (step === 22 && ready) set('SectionsOnlyAck', JSON.stringify(body));",
+              "        if (step === 23) check('Exact sections-only replay returns the original acknowledgement',",
+              "            same(body, JSON.parse(get('SectionsOnlyAck'))));",
+              "    }",
+              "    break;",
+              "case 24:",
+              "    if (status(200)) {",
+              "        const body = json();",
+              "        matches('Sections-only read satisfies the named structure schema', revisionSchema('get', readPath, 200), body);",
+              "        check('The exact format-2 revision has the authored section order', body.quizId === get('Quiz') &&",
+              "            body.revisionId === get('SectionsOnlyRevision') && body.revisionSchemaVersion === 2 &&",
+              "            same(body.sections?.map(section => section.title), ['Grammar', 'Vocabulary']));",
+              "        check('Both explicit sections retain their question revision and have empty case arrays',",
+              "            Array.isArray(body.sections) && body.sections.every(section => section.implicit === false &&",
+              "                section.items?.length === 1 && Array.isArray(section.cases) && section.cases.length === 0) &&",
+              "            same(body.sections.flatMap(section => section.items.map(item => item.questionRevisionId)),",
+              "                JSON.parse(get('SectionsOnlyOrder'))));",
+              "    }",
+              "    break;",
+              "case 25:",
+              "case 26: {",
+              "    const schema = JSON.parse(get('Spec')).paths[postPath].post.requestBody.content['application/json'].schema;",
+              "    const label = step === 25 ? 'Live Swagger rejects an empty DOCUMENT ranges array' : 'Live Swagger rejects an extra DIRECT field';",
+              "    matches(label, schema, JSON.parse(get('InvalidSourceCommand')), false);",
+              "    if (status(400)) {",
+              "        const body = json();",
+              "        matches('Invalid case source returns the named RFC 7807 problem', revisionSchema('post', postPath, 400), body);",
+              "        check('The error is bounded and omits the original passage', body.status === 400 &&",
               "            pm.response.headers.get('Content-Type')?.startsWith('application/problem+json') &&",
               "            !pm.response.text().includes(get('FirstText')));",
               "    }",
@@ -23312,6 +23374,177 @@
             "method": "GET",
             "header": [],
             "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/{{q632FirstRevision}}/structure"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 22 Publish sections without cases",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632SectionsOnlyCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 23 Replay the exact sections-only command",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632SectionsOnlyCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 24 Read both explicit sections and the saved order",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/{{q632SectionsOnlyRevision}}/structure"
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 25 Reject an empty document ranges array",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidSourceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q632 26 Reject an extra direct source field",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q632AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q632Quiz}}/publications/structured",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q632InvalidSourceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
           },
           "response": []
         },

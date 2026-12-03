@@ -3768,9 +3768,11 @@ publication head or expose an HTTP route.
 
 ### Author section API and participant contract (#632)
 
-`POST /api/v1/quizzes/{quizId}/publications/structured` assembles a format-3 revision from
+`POST /api/v1/quizzes/{quizId}/publications/structured` assembles an immutable revision from
 the exact flat publication of the same quiz. The author partitions its question revision IDs
-into ordered sections and supplies each case's ordered membership and one text source. The
+into ordered sections. Empty case lists produce format 2. At least one case produces format 3
+and each case supplies ordered membership and one text source. Section titles and instructions
+must contain valid Unicode before the publication is fingerprinted. The
 existing publication permission, current source-question authority and document ownership
 checks apply. The revision keeps the original published question versions and gets its own section, item, case and
 passage identities. The flat publication head continues to serve flat clients.
@@ -3786,6 +3788,8 @@ publication read authority. It returns the exact retained sections and case text
 stable item and case identities. A flat revision is represented by the existing deterministic
 implicit section. SQL reads only layout metadata and the requested case text in batches.
 Unsupported formats, unavailable passages and inconsistent stored membership fail closed.
+The `quiz.case.content` counter labels successful `author_read` observations with `revision_format`
+(`1`, `2` or `3`). Observations without an acknowledged format use `unknown`.
 Both operations are online, non-cacheable and documented in the `quizzes` OpenAPI group.
 Participant reads use #615 and its gated `attempts` contract. #711 retains activation and
 end-to-end section conformance.

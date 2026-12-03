@@ -33,6 +33,11 @@ import java.util.UUID;
 @ApiResponse(responseCode = "503", description = "Storage temporarily unavailable or publication outcome unknown",
         content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = QuizSectionAuthoringController.StructureProblemDetail.class)))
 public class QuizSectionAuthoringController {
+    private static final String SECTIONS_ONLY = """
+            {"revisionId":"11111111-1111-4111-8111-111111111113","baseRevisionId":"22222222-2222-4222-8222-222222222222",
+             "sections":[{"title":"Grammar","questionRevisionIds":["33333333-3333-4333-8333-333333333333"],"cases":[]},
+             {"title":"Vocabulary","questionRevisionIds":["33333333-3333-4333-8333-333333333334"],"cases":[]}]}
+            """;
     private static final String DIRECT = """
             {"revisionId":"11111111-1111-4111-8111-111111111111","baseRevisionId":"22222222-2222-4222-8222-222222222222",
              "sections":[{"title":"Reading","questionRevisionIds":["33333333-3333-4333-8333-333333333333"],
@@ -50,6 +55,10 @@ public class QuizSectionAuthoringController {
             {"quizId":"55555555-5555-4555-8555-555555555555","revisionId":"11111111-1111-4111-8111-111111111111",
              "revisionSchemaVersion":3}
             """;
+    private static final String SECTIONS_ACK = """
+            {"quizId":"55555555-5555-4555-8555-555555555555","revisionId":"11111111-1111-4111-8111-111111111113",
+             "revisionSchemaVersion":2}
+            """;
     private static final String STRUCTURE = """
             {"quizId":"55555555-5555-4555-8555-555555555555","revisionId":"11111111-1111-4111-8111-111111111111",
              "revisionSchemaVersion":3,"sections":[{"sectionId":"66666666-6666-4666-8666-666666666666","position":0,
@@ -65,19 +74,23 @@ public class QuizSectionAuthoringController {
     }
 
     @PostMapping(path = "/structured", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(operationId = "publishSectionedQuiz", summary = "Publish an immutable sectioned quiz revision with case text",
+    @Operation(operationId = "publishSectionedQuiz", summary = "Publish an immutable sectioned quiz revision",
             description = """
                     Online author operation. An active quiz owner needs QUIZ_UPDATE. QUIZ_MODERATE or QUIZ_ADMIN can publish
                     across ownership and is required for public quizzes. Current question-source authority is checked as in
                     flat publication. A document source additionally requires the caller's current ownership and its saved version.
-                    Supply every question revision of the named flat publication exactly once and at least one case. Each case
+                    Supply every question revision of the named flat publication exactly once. Use empty cases arrays for
+                    sections without cases. The acknowledgement reports format 2 when all sections have no cases and format 3
+                    when at least one case is present. Each case
                     captures at most 32 KiB of UTF-8; the revision captures at most 256 KiB. The order of sections, questions and
                     cases is saved. Unknown JSON fields are rejected. No participant starts or flat publication pointer changes.
                     Retry with the same revisionId and identical inputs after an unknown outcome. An exact retry rechecks
                     current quiz authority and returns the original acknowledgement without rereading the document.
                     """)
     @ApiResponse(responseCode = "200", description = "Published or original acknowledgement replayed",
-            content = @Content(schema = @Schema(implementation = Acknowledgement.class), examples = @ExampleObject(name = "Committed revision", value = ACK)))
+            content = @Content(schema = @Schema(implementation = Acknowledgement.class), examples = {
+                    @ExampleObject(name = "Committed revision", value = ACK),
+                    @ExampleObject(name = "Committed sections without cases", value = SECTIONS_ACK)}))
     @ApiResponse(responseCode = "409", description = "Conflicting revision identity (QUIZ_STRUCTURE_IDENTITY_CONFLICT) or stale document version (QUIZ_STRUCTURE_STALE_SOURCE)",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = QuizSectionAuthoringController.StructureProblemDetail.class)))
     @ApiResponse(responseCode = "415", description = "The command requires application/json",
@@ -87,6 +100,7 @@ public class QuizSectionAuthoringController {
     public ResponseEntity<Acknowledgement> publish(@PathVariable UUID quizId,
             @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true, content = @Content(
                     schema = @Schema(implementation = PublishSectionedQuizRequest.class), examples = {
+                    @ExampleObject(name = "Sections without cases", value = SECTIONS_ONLY),
                     @ExampleObject(name = "Direct text", value = DIRECT), @ExampleObject(name = "Saved document", value = DOCUMENT)}))
             @RequestBody PublishSectionedQuizRequest request) {
         var saved = authoring.publish(request.command(quizId));
@@ -120,7 +134,7 @@ public class QuizSectionAuthoringController {
     @Schema(name = "SectionedQuizPublicationAcknowledgement",
             requiredProperties = {"quizId", "revisionId", "revisionSchemaVersion"})
     public record Acknowledgement(UUID quizId, UUID revisionId,
-                                  @Schema(minimum = "3", maximum = "3") int revisionSchemaVersion) {
+                                  @Schema(minimum = "2", maximum = "3") int revisionSchemaVersion) {
         @Override public String toString() { return "SectionedQuizPublicationAcknowledgement[redacted]"; }
     }
 }

@@ -28,16 +28,17 @@ public interface QuizSectionAuthoring {
             sections = List.copyOf(sections);
             var questions = new HashSet<UUID>();
             long minimumBytes = 0;
-            boolean hasCase = false;
             for (var section : sections) {
                 for (var item : section.questionRevisionIds()) require(questions.add(item), INVALID_STRUCTURE);
                 for (var block : section.cases()) {
-                    hasCase = true;
                     minimumBytes += block.source().minimumBytes();
                     require(minimumBytes <= REVISION_BYTES, LIMIT_EXCEEDED);
                 }
             }
-            require(hasCase, INVALID_STRUCTURE);
+        }
+
+        public int revisionSchemaVersion() {
+            return sections.stream().allMatch(section -> section.cases().isEmpty()) ? 2 : 3;
         }
 
         @Override public String toString() { return "StructuredPublication[redacted]"; }
@@ -45,8 +46,8 @@ public interface QuizSectionAuthoring {
 
     record Section(String title, String instructions, List<UUID> questionRevisionIds, List<Case> cases) {
         public Section {
-            require(title != null && !title.isBlank() && title.length() <= 100
-                    && (instructions == null || instructions.length() <= 1_000)
+            require(title != null && !title.isBlank() && title.length() <= 100 && validUnicode(title)
+                    && (instructions == null || (instructions.length() <= 1_000 && validUnicode(instructions)))
                     && questionRevisionIds != null && !questionRevisionIds.isEmpty()
                     && questionRevisionIds.stream().allMatch(Objects::nonNull)
                     && cases != null && cases.stream().allMatch(Objects::nonNull), INVALID_INPUT);
@@ -63,6 +64,10 @@ public interface QuizSectionAuthoring {
         }
 
         @Override public String toString() { return "AuthorSection[redacted]"; }
+    }
+
+    private static boolean validUnicode(String text) {
+        return text.codePoints().noneMatch(point -> point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE);
     }
 
     record Case(List<UUID> questionRevisionIds, boolean atomic, Source source) {

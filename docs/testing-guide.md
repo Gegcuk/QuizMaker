@@ -12,10 +12,14 @@ The MVC/MySQL suite publishes a flat quiz followed by two section revisions. It 
 literal text and Unicode document selections, current authority, stale and inaccessible
 sources, exact replay after deleting the source document, and rollback after the case rows
 are written. Fresh reads verify immutable history, the implicit flat section, output fields
-and the unchanged flat publication head. The physical MySQL probe compares the author layout
+and the unchanged flat publication head. The sections-only fixture verifies format 2, one
+publication receipt, authored question order, rejection of unmatched surrogates without a
+receipt, and round-trip text with supplementary Unicode characters. The HTTP suite also
+checks the bounded author-read metric labels. The physical MySQL probe compares the author layout
 queries and bytes for multiple sections and cases. The read path uses JDBC layout projections.
 The participant fixture verifies delivery and resume through the existing section boundary.
-Full and grouped OpenAPI checks cover operation discovery, named schemas and examples.
+Full and grouped OpenAPI checks cover operation discovery, named schemas and examples, plus
+rejection of extra case source fields and an empty `DOCUMENT` ranges array.
 
 ## Section-scoped participant delivery (#615)
 

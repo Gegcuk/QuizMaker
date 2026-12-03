@@ -440,6 +440,8 @@ public class ParticipantAttemptViewOpenApiContractTest {
         }
         if (schema.has("minimum") && value.decimalValue().compareTo(schema.path("minimum").decimalValue()) < 0) return false;
         if (schema.has("maximum") && value.decimalValue().compareTo(schema.path("maximum").decimalValue()) > 0) return false;
+        if (value.isArray() && (value.size() < schema.path("minItems").asInt(0)
+                || value.size() > schema.path("maxItems").asInt(Integer.MAX_VALUE))) return false;
         if ("uuid".equals(schema.path("format").asText())) {
             try { if (!UUID.fromString(value.asText()).toString().equals(value.asText())) return false; }
             catch (IllegalArgumentException invalid) { return false; }

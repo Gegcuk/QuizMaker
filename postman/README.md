@@ -75,7 +75,7 @@ computer's localhost.
 | `23 Custom Learning` | Issue #840: custom progression, mixed FSRS sessions, replay, timezone confirmation and practice |
 | `24 Nested Learning` | Issue #841: independently runnable private-set structure, shared cycle views, deduplication, paging and ownership |
 | `25 Question translations` | Issue #94: incomplete and complete author versions, exact replay and ownership |
-| `26 Sectioned quiz authoring` | Issue #632: publish, replay and read immutable author case revisions, including a foreign-reader denial |
+| `26 Sectioned quiz authoring` | Issue #632: publish, replay and read section revisions with and without cases, check source validation and deny a foreign reader |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -591,7 +591,7 @@ Local evidence:
 ## Sectioned quiz authoring: 26 Sectioned quiz authoring
 
 Run the whole folder in the desktop Runner with **QuizMaker — Local Docker**,
-**Local**, one iteration, and all **27 requests**. Leave iteration data empty.
+**Local**, one iteration, and all **32 requests**. Leave iteration data empty.
 Use the existing local, unshared `accessFixtureData` Value. Apply the privacy
 settings from folder 20, including disabling response persistence, retained
 variables, saved cookies and logs, and running without stored cookies.
@@ -600,14 +600,18 @@ The folder checks API summary and live `quizzes` OpenAPI, then uses a disposable
 private draft and prepared questions. It reads the implicit section of the flat
 publication, publishes a reading case, verifies the exact acknowledgement replay
 and `409` on changed input, and publishes a second revision. Fresh reads compare
-the two passages and the preserved identities of the historical revision. An
-independently authenticated reader receives the documented `404`. The MySQL HTTP
-suite also covers publication from saved document ranges.
+the two passages and the preserved identities of the historical revision. The
+sections-only command publishes format 2, replays the same acknowledgement and
+reads the two saved sections with their original question order. The live
+OpenAPI schema and HTTP API both reject an empty document range selection and an
+extra direct source field. An independently authenticated reader receives the
+documented `404`. The MySQL HTTP suite also covers publication from saved document
+ranges.
 
 The existing [D-001](https://github.com/Gegcuk/QuizMaker/issues/938) assertion
 compares the live `createQuiz` success status with the observed response. A
 usable setup response allows the scenario to continue. Cleanup checks the draft
-UUID, owner and unique marker, preserves both published revisions and the
+UUID, owner and unique marker, preserves the published revisions and the
 prepared questions, and explicitly logs out both sessions.
 
 On 2 December 2026, two independent desktop runs at 23:18:06 and 23:18:28 UTC
@@ -620,6 +624,18 @@ The local image was
 `sha256:3500726bc72a231ff770cb04e4d32dd23f0b449b71f8e61c5cb144d6a7e9f32e`
 and its JAR SHA-256 was
 `587b91d868b83bece47d36b28dac3ed1b4c5dedd423cf9f6568db9fd2738e900`.
+
+On 3 December 2026, two independent desktop runs at 00:17:59 and 00:18:16 UTC
+each ran 32 requests and 98 assertions. Each had 97 passes, one D-001 failure,
+zero skipped assertions and zero script errors. Read-only local counts confirmed
+two deleted drafts, four revoked sessions, two retained format-2 revisions and
+four retained format-3 revisions. The source fingerprint matched the full
+backend verification:
+`c93b5e95bd346148d958ce7c28f41762571d56608203e10c5b1b3103745aee54`.
+The local image was
+`sha256:8d92258328cc86b117247c2c56ff17eb112acac8d7577f8e0be7b8468fcb79dc`
+and its JAR SHA-256 was
+`37e3dcb8ddf8993e94b48333b35402ac4b41fd330169e045ea66e0d6e6df5728`.
 
 ## Prepared users and questions for future scenarios
 
