@@ -1223,6 +1223,50 @@ The fingerprint includes `src/`, `.github/`, `tools/`, `.mvn/`, `pom.xml` and `m
 new nonignored files; architecture/testing Markdown is reviewed separately. #649/#667 own
 real review persistence, transaction rollback, durable duplicate races and activation evidence.
 
+## Result notification delivery (#800)
+
+Run `ImmediateResultReleaseMySqlIntegrationTest#notices*` and `ResultNotificationEventTest`
+on JDK 17 with the existing disposable MySQL launcher and offline configuration. Finish with
+the four-worker clean-verify gate. The first-opening case uses the actual release writer and
+consumer. It reaches an insert fault before the processing receipt and a lost commit
+acknowledgement. Fresh reads verify that release evidence survives, that replay creates no
+second notice and that only the participant can read or mark it. A real release whose participant
+loses read permission returns an ordinary denial, and the rest of the page still processes.
+
+Barriers stop the sender after reservation commit and before provider handoff. Verify that
+neither early reconciliation nor a transient database read can strand the reservation. Check
+that opt-out, recipient access revocation and a newer committed score prevent the provider call.
+When an older handoff holds the coordination lock, prove newer notice intake waits for that
+handoff to finish. Queue cases also verify progress past invalid content and prove that separate
+attempt times, outcomes and source versions survive consolidation until the 90-day cleanup.
+Commit a newer score in the source while its event is unconsumed, and verify the worker sends
+only that score and subsequent intake replays the receipt. Disable the source read and verify
+the worker leaves the reservation due without sending. For a correction during an unsent
+retry reservation, verify the next due time, the deadline anchored to the correction and the
+absence of provider calls after that deadline. Cover two corrections with normal, delayed
+and reversed intake. Advance beyond a replay page and verify that only the complete ordered
+history can authorize handoff. Commit a verified certificate clarification before its intake
+and confirm that only the clarified email is handed to the provider. A failed clarification
+lookup or a held handoff lock must leave the fallback unsent and let a ready score retry
+proceed with a queue limit of one. With two unavailable scores ahead of a good retry, restart
+the worker and verify the good retry proceeds, then restore the source and confirm that the
+older reservations send with their original claims and schedules. An outcome-write failure
+after a provider call must still consume that slot. Verify
+the creation counter includes committed catch-up notices once and stays unchanged for a
+rolled-back catch-up or subsequent replay.
+Hold one participant's opt-out transaction open with pending and claimed rows, then verify
+another participant's ready mail sends with a queue limit of one. Cover contention both
+before selecting the page and as opt-out races reservation or handoff.
+Check oldest-due age independently per channel, including an empty queue. Compare MySQL
+handler reads with a small and a large backlog to verify the refill and channel age queries.
+
+Score and certificate cases use typed persisted input fixtures with the real application
+consumer, preference, queue, read-state, permission and cleanup paths. A fake provider supplies
+acceptance, temporary failure and unknown outcomes. These fixtures establish local delivery
+behavior. Activation of an additional source requires its actual committed writer and the
+producer-to-consumer integration checks. The initial workflow introduces no public HTTP
+operation, so its verification is through the MySQL application boundary.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then

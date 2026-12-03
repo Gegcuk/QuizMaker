@@ -114,6 +114,84 @@ and bounded scalar SQL. Later publication/result fixtures are not #550 correctio
 delivery. Legacy v1, public activation, operational retry policy and source retention are unchanged.
 Retain V117 on application rollback and forward-fix; no automatic cleanup or provider call is added.
 
+## Result notification delivery (#800)
+
+The internal notice consumer uses the released result reference and saved attempt subject.
+It checks current participant access before creating or returning a notice. The notice and
+processing receipt commit together, with one durable identity per event. Reprocessing preserves
+read state. First opening creates an in-app notice only. The consumer can process bounded pages.
+A new sweep starts again without treating the previous cursor as a commit high-water mark.
+The creation counter records each committed notice, including notices written during mail
+handoff catch-up. Replays and rolled-back writes do not increase it.
+
+Email preferences for score changes and certificate notices are independent and initially off.
+Each visible change keeps its own in-app notice. Before handing off a score email, the worker
+reads the authoritative current score and release state in the handoff decision transaction.
+The source must stabilize that version and its disclosure through the decision. The worker can
+catch up from the persisted delivery version through the authoritative version by applying
+committed score changes in order. This preserves extensions contributed by intervening
+corrections, even if the latest correction is outside the original retry window. Normal event
+intake uses the same ordered writer, so delivery order cannot depend on which event arrived
+first. A full prefix is persisted without sending until the requested version is reached.
+An incomplete source read or outage leaves the work due.
+
+An unsent automatic reservation belongs to the same logical delivery as a pending retry.
+Consolidation keeps the next due time and extends an active deadline only to seven days from
+the newer correction when that is later. The previous reservation retains its original event
+and ends before handoff. The next reservation captures the newer event. Work already handed
+off or reserved for a manual attempt retains its own delivery identity.
+
+A committed reservation is eligible for local recovery and cannot be reconciled with the
+provider. In a fresh transaction the worker revalidates current recipient access, current
+delivery content, opt-in, and the authoritative score. It commits the handoff decision
+before making the synchronous provider call. A failure before that decision leaves the same
+reservation due. A failure after it may leave acceptance unknown, which requires provider
+evidence before another attempt. Confirmed non-acceptance must rule out late acceptance of
+that claim.
+
+One MySQL coordination lock for the recipient and channel orders preference updates, commits
+of newer email-bearing notices, and provider handoff. An opt-out or newer queued score committed
+before handoff prevents the older reservation from sending. A newer score also prevents
+retries of an older uncertain handoff after confirmed non-acceptance. Provider calls use a
+bounded synchronous adapter and run outside the domain transaction. The coordination connection
+stays held during the call and the short outcome transaction. A future runtime worker must
+size concurrency together with its connection pool.
+Invalid content terminates the affected delivery without occupying future due pages. Before
+sending a revocation email, the worker also checks the source for an applicable committed
+clarification, including an unconsumed one. A verified clarification cancels the unsent
+fallback and queues its own email under the current opt-in. Both in-app notices and the
+original read state are preserved. An unavailable clarification read leaves the reservation
+due without sending the fallback. A temporarily unavailable delivery before provider handoff
+yields its persisted queue position to work already due, including work in the same channel.
+Its original claim, retry time and deadline are preserved across restart. Each sweep makes at
+most one bounded refill for unused slots and excludes rows already visited. A provider call
+still consumes its slot if recording the outcome fails.
+Both queue selections skip mail, preference and handoff rows locked by another transaction.
+Automatic dispatch rechecks those locks without waiting at reservation and handoff. An
+opt-out that starts after selection can also free a slot without moving the locked delivery.
+At sweep start the worker samples the oldest overdue pending work or committed reservation
+per channel. The `quizmaker.result.notice.mail.oldest.due` timer measures how long it has
+waited past its scheduled time and records zero when the channel has no due work.
+
+One manual attempt is available after temporary failures exhaust automatic retries. The caller
+needs RESULT_NOTICE_MAIL_RETRY and an explicit operator grant for the notice's quiz. No existing
+role is granted this permission by the migration. The manual allowance and audit fact commit
+before provider handoff, and the same delivery cannot gain another allowance through replay.
+Opt-out cancels pending work and prevents an uncertain handoff from producing further retries.
+V152 records the time and outcome of each claim separately. V153 also captures the event,
+source version and handoff time so consolidation cannot change the history of a prior claim.
+Bounded cleanup removes diagnostics 90 days after delivery completion and keeps minimal
+deduplication, cancellation and manual-attempt facts. Older ambiguous claims are retained
+as unknown. The migration fills event identity only where the original binding is available.
+
+The notification tables retain references and delivery metadata. They do not copy scores, addresses,
+email bodies or reason text. Current approved content is projected through the authoritative
+source at read or dispatch. Clarification retains its own notice and preserves the original.
+The production source supports only the real immediate first release. Score and certificate
+producer integration, a provider capable of authoritative reconciliation, scheduling and
+participant HTTP/UI activation remain separate gates. Rollback leaves the additive tables in
+place, with no historical backfill or change to result or certificate ownership.
+
 ## Scheduled result release (#634)
 
 `ScheduledResultReleaseService` is an internal, independently committed RC boundary. It has no
