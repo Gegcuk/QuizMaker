@@ -75,6 +75,7 @@ computer's localhost.
 | `23 Custom Learning` | Issue #840: custom progression, mixed FSRS sessions, replay, timezone confirmation and practice |
 | `24 Nested Learning` | Issue #841: independently runnable private-set structure, shared cycle views, deduplication, paging and ownership |
 | `25 Question translations` | Issue #94: incomplete and complete author versions, exact replay and ownership |
+| `26 Sectioned quiz authoring` | Issue #632: publish, replay and read section revisions with and without cases, check source validation and deny a foreign reader |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -586,6 +587,83 @@ coverage thresholds, with zero failures, errors or skips.
 Local evidence:
 `/private/tmp/quizmaker-94-binding-postman-20261129/run-evidence.json` and
 `/private/tmp/quizmaker-94-binding-verify-retry-20261129/verify/result.json`.
+
+## Sectioned quiz authoring: 26 Sectioned quiz authoring
+
+Run the whole folder in the desktop Runner with **QuizMaker — Local Docker**,
+**Local**, one iteration, and all **40 requests**. Leave iteration data empty.
+Use the existing local, unshared `accessFixtureData` Value. Apply the privacy
+settings from folder 20, including disabling response persistence, retained
+variables, saved cookies and logs, and running without stored cookies.
+
+The folder checks API summary and live `quizzes` OpenAPI, then uses a disposable
+private draft and prepared questions. It reads the implicit section of the flat
+publication, publishes a reading case, verifies the exact acknowledgement replay
+and `409` on changed input, and publishes a second revision. Fresh reads compare
+the two passages and the preserved identities of the historical revision. The
+sections-only command publishes format 2, replays the same acknowledgement and
+reads the two saved sections with their original question order and emoji in a
+100-code-point title and 1000-code-point instructions. The live
+OpenAPI schema and HTTP API both reject an empty document range selection, an
+extra direct source field, a negative document version, a negative range start,
+a zero range end, an overlong title or instructions, an empty or whitespace-only
+title and a whitespace-only direct passage. An independently authenticated
+reader receives the documented `404`. The MySQL HTTP suite also covers publication
+from saved document ranges.
+
+The existing [D-001](https://github.com/Gegcuk/QuizMaker/issues/938) assertion
+compares the live `createQuiz` success status with the observed response. A
+usable setup response allows the scenario to continue. Cleanup checks the draft
+UUID, owner and unique marker, preserves the published revisions and the
+prepared questions, and explicitly logs out both sessions.
+
+On 2 December 2026, two independent desktop runs at 23:18:06 and 23:18:28 UTC
+each ran 27 requests and 77 assertions. Each had 76 passes, one D-001 failure,
+zero skipped assertions and zero script errors. Read-only local counts confirmed
+two deleted drafts, four revoked sessions and four retained case revisions. The
+tested source fingerprint was
+`78234c864eec8a82581e1ec0d5a8e7a3de62b247d7dbbc2438eaafb05a4e5452`.
+The local image was
+`sha256:3500726bc72a231ff770cb04e4d32dd23f0b449b71f8e61c5cb144d6a7e9f32e`
+and its JAR SHA-256 was
+`587b91d868b83bece47d36b28dac3ed1b4c5dedd423cf9f6568db9fd2738e900`.
+
+On 3 December 2026, two independent desktop runs at 00:17:59 and 00:18:16 UTC
+each ran 32 requests and 98 assertions. Each had 97 passes, one D-001 failure,
+zero skipped assertions and zero script errors. Read-only local counts confirmed
+two deleted drafts, four revoked sessions, two retained format-2 revisions and
+four retained format-3 revisions. The source fingerprint matched the full
+backend verification:
+`c93b5e95bd346148d958ce7c28f41762571d56608203e10c5b1b3103745aee54`.
+The local image was
+`sha256:8d92258328cc86b117247c2c56ff17eb112acac8d7577f8e0be7b8468fcb79dc`
+and its JAR SHA-256 was
+`37e3dcb8ddf8993e94b48333b35402ac4b41fd330169e045ea66e0d6e6df5728`.
+
+On 3 December 2026, two further desktop runs at 00:53:54 and 00:54:03 UTC
+each ran 36 requests and 114 assertions. Each had 113 passes, one D-001 failure,
+zero skipped assertions and zero script errors. The four lower-bound requests
+all passed live schema rejection and HTTP `400` assertions. Both drafts were
+deleted and all four sessions revoked. Two format-2 and four format-3 revisions
+were retained. The backend-verified source fingerprint was
+`416e7e250898032f359af3b9043d7cb043afdd8144ceea1abaf423fb217bcf80`.
+The local image was
+`sha256:b6234c1d12690878cc5775c1c0d3e30e2ef5d929ff223e3c10814ed97b23e427`
+and its JAR SHA-256 was
+`aeee218b3ed22d713ea5fa875b5c8fa00c6d7c706a666fbc0d937058ad1e2cf6`.
+
+On 3 December 2026, two desktop runs at 01:29:47 and 01:29:56 UTC each ran
+40 requests and 131 assertions. Each had 130 passes, one D-001 failure, zero
+skipped assertions and zero script errors. Both runs retrieved the exact
+text at the code-point limits and rejected overlong or whitespace-only inputs
+where required by the contract. Both drafts were deleted, all four sessions
+were revoked, and two format-2 and four format-3 revisions were retained.
+The backend-verified source fingerprint was
+`1b3d7f3a46167ee3280ffc00f8e7622a84f9aff6fb162b8316bb8104760e0e0b`.
+The local image was
+`sha256:f252265a79aca786a2f79a9ee1d3444e1afc7dea6fecfcbc54e64dd077e1d3e4`
+and its JAR SHA-256 was
+`8ec48911a2d9b11d837bfe0f0cee664cb4c7c184428e581f78e08e0077383aea`.
 
 ## Prepared users and questions for future scenarios
 

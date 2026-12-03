@@ -628,7 +628,8 @@ class QuizCaseContentMySqlIntegrationTest {
         var named = new NamedParameterJdbcTemplate(source);
         var service = new QuizCaseContentServiceImpl(proxy(new JdbcQuizPublicationRepository(named)),
                 proxy(new JdbcQuestionSourceScopeRepository(named)), proxy(new JdbcQuizRevisionRepository(named)),
-                proxy(new JdbcQuizCaseContentRepository(named)), proxy(new JdbcDocumentTextSelection(named)), metrics, manager);
+                proxy(new JdbcQuizCaseContentRepository(named)), proxy(new JdbcDocumentTextSelection(named)), metrics,
+                manager, java.time.Clock.systemUTC());
         publisher = service;
         reader = service;
     }

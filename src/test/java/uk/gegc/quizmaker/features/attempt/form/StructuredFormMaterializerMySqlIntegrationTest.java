@@ -1382,7 +1382,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     private QuizCaseContentServiceImpl caseContent() {
         return new QuizCaseContentServiceImpl(proxy(new JdbcQuizPublicationRepository(named)),
                 proxy(new JdbcQuestionSourceScopeRepository(named)), revisions, proxy(new JdbcQuizCaseContentRepository(named)),
-                proxy(new JdbcDocumentTextSelection(named)), metrics, manager);
+                proxy(new JdbcDocumentTextSelection(named)), metrics, manager, Clock.systemUTC());
     }
 
     private void recordSectionDelivery(SectionFixture fixture, UUID item, Cursor initial) {

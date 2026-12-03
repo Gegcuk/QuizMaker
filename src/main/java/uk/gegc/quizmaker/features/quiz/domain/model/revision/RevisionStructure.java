@@ -29,17 +29,23 @@ public record RevisionStructure(Provenance provenance, UUID revisionId, List<Sec
     public static RevisionStructure from(QuizRevision revision) {
         if (revision.scenarioGraph() != null)
             throw new RevisionIntegrityException(RevisionIntegrityException.Reason.UNSUPPORTED_VERSION);
-        if (revision.flat()) {
+        return from(revision.id(), revision.items().stream().map(QuizRevision.Item::id).toList(),
+                revision.sections(), revision.caseBlocks());
+    }
+
+    public static RevisionStructure from(UUID revisionId, List<UUID> itemIds,
+                                         List<RevisionSection> sections, List<RevisionCaseBlock> cases) {
+        if (sections.isEmpty()) {
             // Bounded identity metadata only; never read/hash document or question content.
-            UUID implicitId = UUID.nameUUIDFromBytes(("quizmaker:implicit-section:v1:" + revision.id())
+            UUID implicitId = UUID.nameUUIDFromBytes(("quizmaker:implicit-section:v1:" + revisionId)
                     .getBytes(StandardCharsets.UTF_8));
-            return new RevisionStructure(Provenance.IMPLICIT_FLAT, revision.id(), List.of(new Section(
-                    implicitId, 1, 0, true, null, null, revision.items().stream().map(QuizRevision.Item::id).toList())));
+            return new RevisionStructure(Provenance.IMPLICIT_FLAT, revisionId, List.of(new Section(
+                    implicitId, 1, 0, true, null, null, itemIds)));
         }
-        return new RevisionStructure(Provenance.EXPLICIT, revision.id(), revision.sections().stream()
+        return new RevisionStructure(Provenance.EXPLICIT, revisionId, sections.stream()
                 .map(section -> new Section(section.id(), section.schemaVersion(), section.authoredPosition(), false,
                         section.title(), section.instructions(), section.itemIds())).toList(),
-                revision.caseBlocks().stream().map(block -> new CaseBlock(block.id(), block.schemaVersion(), block.sectionId(),
+                cases.stream().map(block -> new CaseBlock(block.id(), block.schemaVersion(), block.sectionId(),
                         block.authoredPosition(), block.atomic(), block.itemIds())).toList());
     }
 

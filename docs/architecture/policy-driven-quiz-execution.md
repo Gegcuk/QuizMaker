@@ -3632,8 +3632,8 @@ The reason code should explain the category of decision without exposing protect
 
 `QuizRevision` format 1 remains the original flat aggregate. Format 2 explicitly carries
 ordered `RevisionSection` values: stable identity, section schema version 1, authored position,
-title, optional instructions and exact revision-item identities. Titles/instructions use the
-existing revision metadata bounds of 100/1000 characters. Authored positions may have gaps;
+title, optional instructions and exact revision-item identities. Section titles and instructions
+are limited to 100 and 1000 Unicode code points, respectively. Authored positions may have gaps;
 they are preserved, not renumbered. Every item belongs to exactly one section, and concatenating
 the sections in authored order reproduces the revision's authored item order. Empty structural
 sections are representable; this does not establish executable eligibility or permit an empty attempt.
@@ -3765,6 +3765,35 @@ Any consumer exposing a passage must apply the relevant restriction and retentio
 #632 owns public author and section representations, #615 owns participant eligibility and
 delivery, and #711 owns conformance and activation. The publisher does not advance the flat
 publication head or expose an HTTP route.
+
+### Author section API and participant contract (#632)
+
+`POST /api/v1/quizzes/{quizId}/publications/structured` assembles an immutable revision from
+the exact flat publication of the same quiz. The author partitions its question revision IDs
+into ordered sections. Empty case lists produce format 2. At least one case produces format 3
+and each case supplies ordered membership and one text source. Section titles and instructions
+must contain valid Unicode before the publication is fingerprinted. Section titles and direct
+case passages must contain nonblank text. Publication checks the existing quiz permissions,
+current source-question authority and document ownership. The revision keeps the original
+published question versions and gets its own section, item, case and passage identities.
+The flat publication head continues to serve flat clients.
+
+The supplied new revision UUID identifies the command. A domain-separated request fingerprint
+binds the base revision, order, section fields, case membership and bounded input. The existing
+case publication receipt and immutable rows commit together in READ COMMITTED. An exact retry
+checks current quiz authority and returns the same acknowledgment from the committed receipt.
+The retry uses the stored fingerprint and skips mutable sources and document extraction.
+
+`GET /api/v1/quizzes/{quizId}/publications/{revisionId}/structure` uses current author
+publication read authority. It returns the exact retained sections and case text with
+stable item and case identities. A flat revision is represented by the existing deterministic
+implicit section. SQL reads only layout metadata and the requested case text in batches.
+Unsupported formats, unavailable passages and inconsistent stored membership fail closed.
+The `quiz.case.content` counter labels successful `author_read` observations with `revision_format`
+(`1`, `2` or `3`). Observations without an acknowledged format use `unknown`.
+Both operations are online, non-cacheable and documented in the `quizzes` OpenAPI group.
+Participant reads use #615 and its gated `attempts` contract. #711 retains activation and
+end-to-end section conformance.
 
 ### Section-scoped participant delivery (#615)
 

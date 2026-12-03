@@ -11,29 +11,34 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.documentProcess.application.DocumentTextSelection;
 import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentPublication;
 import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
+import uk.gegc.quizmaker.features.quiz.application.QuizSectionAuthoring;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.*;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionCaseBlock;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionIntegrityException;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Actor;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizCaseContentRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizCaseContentRepository.NewText;
-import uk.gegc.quizmaker.features.quiz.domain.repository.QuizCaseContentRepository.Publication;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 
 import java.security.MessageDigest;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static uk.gegc.quizmaker.features.quiz.application.impl.QuizPublicationAccess.*;
@@ -42,26 +47,28 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentE
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException.require;
 
 @Service
-public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, QuizCaseContentReader {
+public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, QuizCaseContentReader, QuizSectionAuthoring {
     private final QuizPublicationRepository quizzes;
     private final QuestionSourceScopeRepository questionSources;
     private final QuizRevisionRepository revisions;
     private final QuizCaseContentRepository contents;
     private final DocumentTextSelection documents;
     private final MeterRegistry metrics;
+    private final Clock clock;
     private final TransactionTemplate publishTransaction;
     private final TransactionTemplate readTransaction;
 
     public QuizCaseContentServiceImpl(QuizPublicationRepository quizzes, QuestionSourceScopeRepository questionSources,
                                       QuizRevisionRepository revisions, QuizCaseContentRepository contents,
                                       DocumentTextSelection documents, MeterRegistry metrics,
-                                      PlatformTransactionManager transactions) {
+                                      PlatformTransactionManager transactions, Clock clock) {
         this.quizzes = quizzes;
         this.questionSources = questionSources;
         this.revisions = revisions;
         this.contents = contents;
         this.documents = documents;
         this.metrics = metrics;
+        this.clock = clock;
         publishTransaction = new TransactionTemplate(transactions);
         publishTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         readTransaction = new TransactionTemplate(transactions);
@@ -70,17 +77,30 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
 
     @Override
     public Receipt publish(Command command) {
-        String source = command == null ? "unknown" : sourceLabel(command.sourcesByCaseId().values().stream()
+        var source = command == null ? "unknown" : sourceLabel(command.sourcesByCaseId().values().stream()
                 .map(Source::kind).collect(Collectors.toSet()));
+        return publish(source, () -> publishInTransaction(command));
+    }
+
+    @Override
+    public Published publish(QuizSectionAuthoring.Publication command) {
+        require(command != null, INVALID_INPUT);
+        var source = sourceLabel(command.sections().stream().flatMap(section -> section.cases().stream())
+                .map(block -> block.source().kind()).collect(Collectors.toSet()));
+        int revisionFormat = command.revisionSchemaVersion();
+        publish(source, () -> publishAuthorRevision(command, revisionFormat));
+        return new Published(command.quizId(), command.revisionId(), revisionFormat);
+    }
+
+    private Receipt publish(String source, Supplier<Receipt> command) {
         String outcome = "unknown_outcome";
         class TransactionFailure { CaseContentException cause; }
         var known = new TransactionFailure();
         try {
-            require(command != null, INVALID_INPUT);
             require(!TransactionSynchronizationManager.isActualTransactionActive(), TRANSACTION_NOT_ALLOWED);
             var receipt = publishTransaction.execute(status -> {
                 try {
-                    return publishInTransaction(command);
+                    return command.get();
                 } catch (RuntimeException failure) {
                     known.cause = translate(failure);
                     throw known.cause;
@@ -100,6 +120,7 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
     }
 
     private Receipt publishInTransaction(Command command) {
+        require(command != null, INVALID_INPUT);
         QuizRevision revision = command.revision();
         var actor = quizzes.actor(principal()).orElseThrow(() -> new CaseContentException(UNAVAILABLE));
         var quiz = authorized(quizzes, actor, revision.quizId(), true);
@@ -115,19 +136,71 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
             return new Receipt(revision.id(), true);
         }
 
+        return persist(revision, command.sourcesByCaseId(), actor, fingerprint);
+    }
+
+    private Receipt publishAuthorRevision(QuizSectionAuthoring.Publication request, int revisionFormat) {
+        var actor = quizzes.actor(principal()).orElseThrow(() -> new CaseContentException(UNAVAILABLE));
+        var quiz = authorized(quizzes, actor, request.quizId(), true);
+        var fingerprint = CaseContentFingerprint.authorRequest(request);
+        var saved = contents.publication(request.revisionId());
+        if (saved.isPresent()) {
+            require(actor.id().equals(saved.get().actorId())
+                    && MessageDigest.isEqual(fingerprint, saved.get().sourceFingerprint()), IDENTITY_CONFLICT);
+            return new Receipt(request.revisionId(), true);
+        }
+
+        require(quizzes.revision(quiz.id(), request.baseRevisionId()).isPresent(), UNAVAILABLE);
+        var base = revisions.findById(quiz.ownerId(), request.baseRevisionId())
+                .filter(revision -> revision.quizId().equals(quiz.id()) && revision.flat())
+                .orElseThrow(() -> new CaseContentException(UNAVAILABLE));
+        var byQuestion = base.items().stream().collect(Collectors.toMap(item -> item.question().id(), item -> item.question()));
+        var requested = request.sections().stream().flatMap(section -> section.questionRevisionIds().stream())
+                .collect(Collectors.toSet());
+        require(byQuestion.keySet().equals(requested), INVALID_STRUCTURE);
+
+        List<QuizRevision.Item> items = new ArrayList<>();
+        List<RevisionSection> sections = new ArrayList<>();
+        List<RevisionCaseBlock> cases = new ArrayList<>();
+        Map<UUID, Source> sources = new HashMap<>();
+        for (var section : request.sections()) {
+            var sectionId = UUID.randomUUID();
+            Map<UUID, UUID> itemIds = new LinkedHashMap<>();
+            for (var questionId : section.questionRevisionIds()) {
+                var itemId = UUID.randomUUID();
+                items.add(new QuizRevision.Item(itemId, items.size(), byQuestion.get(questionId)));
+                itemIds.put(questionId, itemId);
+            }
+            sections.add(new RevisionSection(sectionId, 1, sections.size(), section.title(), section.instructions(),
+                    List.copyOf(itemIds.values())));
+            for (int position = 0; position < section.cases().size(); position++) {
+                var block = section.cases().get(position);
+                var caseId = UUID.randomUUID();
+                cases.add(new RevisionCaseBlock(caseId, 1, sectionId, position, UUID.randomUUID(), block.atomic(),
+                        block.questionRevisionIds().stream().map(itemIds::get).toList()));
+                sources.put(caseId, block.source());
+            }
+        }
+        var revision = new QuizRevision(request.revisionId(), quiz.id(), quiz.ownerId(), revisionFormat, base.title(),
+                base.description(), clock.instant(), items, sections, cases);
+        return persist(revision, sources, actor, fingerprint);
+    }
+
+    private Receipt persist(QuizRevision revision, Map<UUID, Source> sources, Actor actor, byte[] fingerprint) {
         requireQuestionSources(questionSources, actor,
                 revision.items().stream().map(item -> item.question().questionId()).distinct().toList());
-        var texts = materialize(command, actor.id());
+        var texts = materialize(revision.caseBlocks(), sources, actor.id());
         revisions.insert(revision);
-        contents.insert(revision.id(), new Publication(actor.id(), fingerprint), texts);
+        // The publication receipt is also retained for sections without case bindings.
+        contents.insert(revision.id(), new QuizCaseContentRepository.Publication(actor.id(), fingerprint), texts);
         return new Receipt(revision.id(), false);
     }
 
-    private List<NewText> materialize(Command command, UUID actor) {
+    private List<NewText> materialize(List<RevisionCaseBlock> caseBlocks, Map<UUID, Source> sources, UUID actor) {
         var byDocument = new HashMap<DocumentVersion, List<RevisionCaseBlock>>();
-        var texts = new ArrayList<NewText>(command.revision().caseBlocks().size());
-        for (var block : command.revision().caseBlocks()) {
-            var source = command.sourcesByCaseId().get(block.id());
+        var texts = new ArrayList<NewText>(caseBlocks.size());
+        for (var block : caseBlocks) {
+            var source = sources.get(block.id());
             if (source instanceof Direct direct) {
                 texts.add(new NewText(binding(block), direct.text(), Kind.DIRECT, null, null));
             } else if (source instanceof Document document) {
@@ -139,12 +212,12 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
                 .comparing(DocumentVersion::id).thenComparingLong(DocumentVersion::version)).toList();
         for (var version : versions) {
             var blocks = byDocument.get(version);
-            var ranges = blocks.stream().flatMap(block -> documentSource(command, block).ranges().stream())
+            var ranges = blocks.stream().flatMap(block -> documentSource(sources, block).ranges().stream())
                     .map(range -> new DocumentTextSelection.Range(range.start(), range.end())).toList();
             var slices = documents.select(actor, version.id(), version.version(), ranges);
             int offset = 0;
             for (var block : blocks) {
-                int next = offset + documentSource(command, block).ranges().size();
+                int next = offset + documentSource(sources, block).ranges().size();
                 String passage = String.join(SEPARATOR, slices.subList(offset, next));
                 texts.add(new NewText(binding(block), passage, Kind.DOCUMENT, version.id(), version.version()));
                 offset = next;
@@ -155,12 +228,53 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
         return texts;
     }
 
-    private static Document documentSource(Command command, RevisionCaseBlock block) {
-        return (Document) command.sourcesByCaseId().get(block.id());
+    private static Document documentSource(Map<UUID, Source> sources, RevisionCaseBlock block) {
+        return (Document) sources.get(block.id());
     }
 
     private static Binding binding(RevisionCaseBlock block) {
         return new Binding(block.id(), block.stimulusRevisionId());
+    }
+
+    @Override
+    public AuthorRevision read(UUID quizId, UUID revisionId) {
+        require(quizId != null && revisionId != null, INVALID_INPUT);
+        String outcome = "unavailable";
+        String revisionFormat = "unknown";
+        try {
+            var result = publishTransaction.execute(status -> {
+                var actor = quizzes.actor(principal()).orElseThrow(() -> new CaseContentException(UNAVAILABLE));
+                var quiz = authorized(quizzes, actor, quizId, false);
+                var layout = revisions.findAuthorLayout(quizId, quiz.ownerId(), revisionId)
+                        .orElseThrow(() -> new CaseContentException(UNAVAILABLE));
+                var passages = read(new ReadScope(quizId, revisionId, quiz.ownerId()), layout.bindings());
+                return new AuthorRevision(quizId, layout.schemaVersion(), layout.structure(), layout.questionRevisions(),
+                        passages.entrySet().stream().collect(Collectors.toUnmodifiableMap(
+                                entry -> entry.getKey().caseId(), Map.Entry::getValue)));
+            });
+            revisionFormat = switch (result.revisionSchemaVersion()) {
+                case 1 -> "1";
+                case 2 -> "2";
+                case 3 -> "3";
+                default -> "unknown";
+            };
+            outcome = "found";
+            return result;
+        } catch (RevisionIntegrityException failure) {
+            var reason = switch (failure.reason()) {
+                case UNSUPPORTED_VERSION -> CONTENT_UNAVAILABLE;
+                case PERSISTENCE_UNAVAILABLE -> PERSISTENCE_UNAVAILABLE;
+                default -> CORRUPT_STRUCTURE;
+            };
+            outcome = label(reason);
+            throw new CaseContentException(reason);
+        } catch (RuntimeException failure) {
+            var reported = translate(failure);
+            outcome = label(reported.reason());
+            throw reported;
+        } finally {
+            record("author_read", "unknown", outcome, revisionFormat);
+        }
     }
 
     @Override
@@ -233,6 +347,7 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
     }
 
     private static String sourceLabel(Set<Kind> kinds) {
+        if (kinds.isEmpty()) return "none";
         return kinds.size() == 1 ? label(kinds.iterator().next()) : "mixed";
     }
 
@@ -241,8 +356,13 @@ public class QuizCaseContentServiceImpl implements QuizCaseContentPublication, Q
     }
 
     private void record(String operation, String source, String outcome) {
+        record(operation, source, outcome, "unknown");
+    }
+
+    private void record(String operation, String source, String outcome, String revisionFormat) {
         try {
-            metrics.counter("quiz.case.content", "operation", operation, "source", source, "outcome", outcome)
+            metrics.counter("quiz.case.content", "operation", operation, "source", source, "outcome", outcome,
+                            "revision_format", revisionFormat)
                     .increment();
         } catch (RuntimeException ignored) { /* Telemetry cannot affect the outcome. */ }
     }

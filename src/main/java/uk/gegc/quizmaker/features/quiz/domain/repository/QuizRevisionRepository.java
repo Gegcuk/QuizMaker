@@ -3,6 +3,8 @@ package uk.gegc.quizmaker.features.quiz.domain.repository;
 import uk.gegc.quizmaker.features.question.domain.model.contract.QuestionContractBinding;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.Binding;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionStructure;
 
 import java.util.Collection;
 import java.util.List;
@@ -30,6 +32,12 @@ public interface QuizRevisionRepository {
     record SectionQuestion(QuestionRevision question, QuestionContractBinding binding) { }
 
     List<QuizRevision> findByIds(UUID ownerId, Collection<UUID> revisionIds);
+
+    /** Exact author structure after authorization, without question or option payloads. */
+    Optional<AuthorLayout> findAuthorLayout(UUID quizId, UUID ownerId, UUID revisionId);
+
+    record AuthorLayout(int schemaVersion, RevisionStructure structure, Map<UUID, UUID> questionRevisions,
+                        Set<Binding> bindings) { }
 
     /** Single-question reads for callers that already established current source authority. */
     boolean containsPublishedQuestion(UUID questionId, UUID questionRevisionId);
