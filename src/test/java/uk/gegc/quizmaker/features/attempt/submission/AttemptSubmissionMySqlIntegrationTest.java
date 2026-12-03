@@ -872,9 +872,8 @@ class AttemptSubmissionMySqlIntegrationTest {
         var other = "gap-other-" + UUID.randomUUID().toString().substring(0, 8);
         grant(user(other, false), "ATTEMPT_CREATE");
         var answer = json.createObjectNode().put("expectedStateVersion", f.version()).put("formItemId", itemId);
-        var entries = answer.putObject("response").put("type", "FILL_GAP").putArray("answers");
-        entries.addObject().put("gapId", gap).put("answer", "Paris");
-        entries.addObject().put("gapId", gap).put("answer", "Rome");
+        var payload = duplicateGapAnswer(gap);
+        answer.set("response", payload);
         var attached = metrics.timer("quizmaker.attempt.response", "version", "1", "outcome", "invalid_input_with_field");
         var unbound = metrics.timer("quizmaker.attempt.response", "version", "1", "outcome", "invalid_input");
         long attachedBefore = attached.count(), unboundBefore = unbound.count();
@@ -902,8 +901,65 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(unbound.count()).isEqualTo(unboundBefore + 2);
 
         answer.put("formItemId", itemId);
-        entries.remove(1);
+        var failedLookup = metrics.timer("quizmaker.attempt.response", "version", "1",
+                "outcome", "invalid_input_field_lookup_failed");
+        assertThat(failedLookup.count()).isZero(); // The foreign and hidden cases were not lookup failures.
+        var faultReached = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("SELECT 1 FROM attempt_accepted_response") && faultReached.compareAndSet(false, true))
+                throw new SQLException("private-field-lookup", "08006");
+        };
+        try {
+            var unavailable = http(mvc, postCommand(path + "/responses", "answer", answer), 422);
+            assertThat(unavailable.path("code").asText()).isEqualTo("RESPONSE_INVALID_INPUT");
+            assertThat(unavailable.has("invalidField")).isFalse();
+            assertThat(unavailable.toString()).doesNotContain("private-field-lookup", itemId);
+        } finally {
+            observer().reset();
+        }
+        assertThat(faultReached).isTrue();
+        assertThat(failedLookup.count()).isOne();
+        assertThat(unbound.count()).isEqualTo(unboundBefore + 2);
+        assertThat(targetSnapshot()).isEqualTo(before);
+
+        ((com.fasterxml.jackson.databind.node.ArrayNode) payload.path("answers")).remove(1);
         assertThat(http(mvc, postCommand(path + "/responses", "answer", answer), 200).path("replayed").asBoolean()).isFalse();
+    }
+
+    @Test void caughtDuplicateGapFailureRollsBackEarlierWritesOfOuterReadCommittedCaller() {
+        var f = fixture(false, 1, 0, new TimingPolicy(TimingMode.NONE), false, QuestionType.FILL_GAP);
+        var item = f.items().get(0);
+        var gap = ((uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent.FillGap) item.content()).gaps().get(0).id();
+        var command = new ResponseAcceptanceService.Command(f.attempt(), item.id(), f.version(),
+                CommandReceipt.Key.from("duplicate-gap"), QuestionType.FILL_GAP, duplicateGapAnswer(gap));
+        var before = targetSnapshot();
+        var markerId = new AtomicReference<UUID>();
+        var caller = new TransactionTemplate(manager);
+        caller.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+        var commitFailure = catchThrowable(() -> caller.executeWithoutResult(status -> {
+            var marker = new Category();
+            marker.setName("rollback-probe-" + UUID.randomUUID());
+            markerId.set(categories.saveAndFlush(marker).getId());
+            assertThat(categories.findById(markerId.get())).isPresent();
+            assertThatThrownBy(() -> responses.accept(command)).isInstanceOfSatisfying(
+                    uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException.class, invalid -> {
+                        assertThat(invalid.reason().name()).isEqualTo("INVALID_INPUT");
+                        assertThat(invalid.invalidField().formItemId()).isEqualTo(item.id());
+                        assertThat(invalid.invalidField().field().name()).isEqualTo("ANSWERS");
+                    });
+        }));
+        assertThat(markerId.get()).isNotNull();
+        assertThat(categories.findById(markerId.get())).isEmpty();
+        assertThat(commitFailure).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
+        assertThat(targetSnapshot()).isEqualTo(before);
+    }
+
+    private ObjectNode duplicateGapAnswer(int gap) {
+        var answer = json.createObjectNode().put("type", "FILL_GAP");
+        var entries = answer.putArray("answers");
+        entries.addObject().put("gapId", gap).put("answer", "Paris");
+        entries.addObject().put("gapId", gap).put("answer", "Rome");
+        return answer;
     }
 
     @Test void participantHttpTraceOmitsChoicesCommandKeysAndParticipationMetadata() throws Exception {

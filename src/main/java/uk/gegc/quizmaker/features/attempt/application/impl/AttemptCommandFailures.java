@@ -20,6 +20,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseA
 final class AttemptCommandFailures {
     private AttemptCommandFailures() { }
     static String outcome(ResponseAcceptanceException failure) {
+        if (failure.fieldLookupFailed()) return "invalid_input_field_lookup_failed";
         if (failure.expectsFieldAssociation())
             return failure.invalidField() == null ? "invalid_input_missing_field" : "invalid_input_with_field";
         return failure.reason().name().toLowerCase(Locale.ROOT);

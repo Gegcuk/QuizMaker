@@ -8,34 +8,44 @@ import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 public final class ResponseAcceptanceException extends RuntimeException {
     public enum Reason { UNAUTHENTICATED, NOT_FOUND, INVALID_INPUT, UNSUPPORTED, CONFLICT, STALE,
         INACTIVE, IN_PROGRESS, RETRYABLE, EXPIRED, UNKNOWN_OUTCOME, UNAVAILABLE, CORRUPT }
+    private enum FieldLookup { NONE, NEEDED, FAILED }
+
     private final Reason reason;
-    private final boolean invalidAnswerContent;
+    private final FieldLookup fieldLookup;
     private final FieldContext fieldContext;
 
     public ResponseAcceptanceException(Reason reason) {
-        this(reason, false, null);
+        this(reason, FieldLookup.NONE, null);
     }
 
-    private ResponseAcceptanceException(Reason reason, boolean invalidAnswerContent, FieldContext fieldContext) {
+    private ResponseAcceptanceException(Reason reason, FieldLookup fieldLookup, FieldContext fieldContext) {
         super("Response acceptance rejected: " + reason);
         this.reason = reason;
-        this.invalidAnswerContent = invalidAnswerContent;
+        this.fieldLookup = fieldLookup;
         this.fieldContext = fieldContext;
     }
 
     public Reason reason() { return reason; }
 
     public static ResponseAcceptanceException invalidAnswerContent() {
-        return new ResponseAcceptanceException(Reason.INVALID_INPUT, true, null);
+        return new ResponseAcceptanceException(Reason.INVALID_INPUT, FieldLookup.NEEDED, null);
     }
 
     public boolean needsFieldContext() {
-        return invalidAnswerContent && fieldContext == null;
+        return fieldLookup == FieldLookup.NEEDED;
+    }
+
+    public boolean fieldLookupFailed() {
+        return fieldLookup == FieldLookup.FAILED;
+    }
+
+    public ResponseAcceptanceException withFailedFieldLookup() {
+        return new ResponseAcceptanceException(reason, FieldLookup.FAILED, null);
     }
 
     public ResponseAcceptanceException forAnswerableField(UUID formItemId, QuestionType savedType) {
         if (reason != Reason.INVALID_INPUT || savedType == QuestionType.HOTSPOT) return this;
-        return new ResponseAcceptanceException(reason, true,
+        return new ResponseAcceptanceException(reason, FieldLookup.NONE,
                 new FieldContext(Objects.requireNonNull(formItemId), Objects.requireNonNull(savedType)));
     }
 
@@ -50,7 +60,7 @@ public final class ResponseAcceptanceException extends RuntimeException {
     }
 
     public ResponseAcceptanceException sanitizedCopy() {
-        return new ResponseAcceptanceException(reason, invalidAnswerContent, fieldContext);
+        return new ResponseAcceptanceException(reason, fieldLookup, fieldContext);
     }
 
     private record FieldContext(UUID formItemId, QuestionType type) {}

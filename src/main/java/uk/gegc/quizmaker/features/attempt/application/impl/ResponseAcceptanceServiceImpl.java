@@ -1,7 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
-import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -103,12 +102,19 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
             // read authority without touching receipts or disclosing why a binding is unavailable.
             ResponseAcceptanceException associated;
             try {
-                associated = read.execute(status -> AcceptedResponseWork.associateIfAnswerable(
-                        readAnswerFacts(command, receivedAt, branch), command.formItemId(), command.type(),
-                        command.expectedStateVersion(), () -> answers.exists(command.attemptId(), command.formItemId()), invalid));
+                associated = read.execute(status -> {
+                    var rejection = AcceptedResponseWork.associateIfAnswerable(
+                            readAnswerFacts(command, receivedAt, branch), command.formItemId(), command.type(),
+                            command.expectedStateVersion(), () -> answers.exists(command.attemptId(), command.formItemId()), invalid);
+                    // Returning the diagnostic must still roll back a participating command.
+                    status.setRollbackOnly();
+                    return rejection;
+                });
             } catch (RuntimeException unavailable) {
-                AttemptTransactionException.preserve(unavailable);
-                throw invalid;
+                throw switch (AttemptCommandFailures.translate(unavailable).reason()) {
+                    case IN_PROGRESS, RETRYABLE, UNKNOWN_OUTCOME, UNAVAILABLE, CORRUPT -> invalid.withFailedFieldLookup();
+                    default -> invalid;
+                };
             }
             throw associated;
         }

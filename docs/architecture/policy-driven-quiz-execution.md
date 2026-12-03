@@ -3894,9 +3894,14 @@ in the delivered item. Request-level errors, inaccessible items and unsupported
 contracts carry no association. The problem never repeats the submitted value.
 This applies to graded answers and both ungraded retention policies. A repeated
 gap ID is a semantic rejection. If the current question cannot be confirmed, its
-422 remains unbound. The graded response timer and ungraded response counter
+422 remains unbound. The rejected command marks any participating READ COMMITTED
+transaction rollback-only, even if its caller catches the error. The graded response
+timer and ungraded response counter
 distinguish `invalid_input_with_field`, unbound `invalid_input`, and
 `invalid_input_missing_field` when a confirmed association cannot be rendered.
+A technical failure during the graded field lookup has its own
+`invalid_input_field_lookup_failed` outcome. Denied or hidden questions use the
+ordinary `invalid_input` outcome.
 Metric tags contain no item identifiers or response content.
 The existing public activation gates still apply.
 
