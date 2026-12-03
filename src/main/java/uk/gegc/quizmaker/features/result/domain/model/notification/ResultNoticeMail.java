@@ -8,7 +8,9 @@ public record ResultNoticeMail(UUID id, UUID eventId, UUID recipientId, UUID gro
         Instant eventAt, long sourceVersion, State state, Instant nextDue, Instant retryUntil,
         Instant lastAttemptAt, UUID claimId, Instant endedAt, boolean suppressed) {
     public enum Channel { SCORE, CERTIFICATE }
-    public enum State { PENDING, CLAIMED, UNKNOWN, ACCEPTED, PERMANENT_FAILURE, INVALID_CONTENT, EXHAUSTED, CANCELLED, MANUAL_FAILED }
+    public enum State {
+        PENDING, CLAIMED, SENDING, UNKNOWN, ACCEPTED, PERMANENT_FAILURE, INVALID_CONTENT, EXHAUSTED, CANCELLED, MANUAL_FAILED
+    }
     public enum Outcome { ACCEPTED, TEMPORARY_FAILURE, PERMANENT_FAILURE, UNKNOWN }
 
     public static ResultNoticeMail pending(UUID eventId, UUID recipientId, UUID groupId, Channel channel,
@@ -28,18 +30,22 @@ public record ResultNoticeMail(UUID id, UUID eventId, UUID recipientId, UUID gro
     }
 
     public ResultNoticeMail claim(UUID token, Instant now) {
-        return change(State.CLAIMED, null, retryUntil, now, token, null, suppressed);
+        return change(State.CLAIMED, now, retryUntil, lastAttemptAt, token, null, suppressed);
+    }
+
+    public ResultNoticeMail startHandoff(Instant now) {
+        return change(State.SENDING, null, retryUntil, now, claimId, null, false);
     }
 
     public ResultNoticeMail cancel(Instant now) {
         return switch (state) {
-            case CLAIMED, UNKNOWN -> change(state, null, retryUntil, lastAttemptAt, claimId, null, true);
+            case CLAIMED, SENDING, UNKNOWN -> change(state, nextDue, retryUntil, lastAttemptAt, claimId, null, true);
             case PENDING, EXHAUSTED -> finish(State.CANCELLED, now);
             default -> this;
         };
     }
 
-    public boolean unresolved() { return state == State.CLAIMED || state == State.UNKNOWN; }
+    public boolean unresolved() { return state == State.SENDING || state == State.UNKNOWN; }
 
     public boolean expired(Instant now) {
         return retryUntil != null && now.isAfter(retryUntil);

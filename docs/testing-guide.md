@@ -1233,11 +1233,12 @@ acknowledgement. Fresh reads verify that release evidence survives, that replay 
 second notice and that only the participant can read or mark it. A real release whose participant
 loses read permission returns an ordinary denial, and the rest of the page still processes.
 
-A barrier stops the sender after claim commit and before provider handoff. Committed opt-out
-must leave provider calls at zero when the worker resumes. The queue tests also verify that a
-newer score prevents an older uncertain delivery from retrying after reconciliation, that invalid
-content cannot block the next due record, and that separate attempt times and outcomes survive
-until the 90-day diagnostic cleanup.
+Barriers stop the sender after reservation commit and before provider handoff. Verify that
+neither early reconciliation nor a transient database read can strand the reservation. Check
+that opt-out, recipient access revocation and a newer committed score prevent the provider call.
+When an older handoff holds the coordination lock, prove newer notice intake waits for that
+handoff to finish. Queue cases also verify progress past invalid content and prove that separate
+attempt times, outcomes and source versions survive consolidation until the 90-day cleanup.
 
 Score and certificate cases use typed persisted input fixtures with the real application
 consumer, preference, queue, read-state, permission and cleanup paths. A fake provider supplies

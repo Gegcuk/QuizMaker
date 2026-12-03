@@ -125,14 +125,21 @@ A new sweep starts again without treating the previous cursor as a commit high-w
 Email preferences for score changes and certificate notices are independent and initially off.
 Each visible change keeps its own in-app notice. Pending score email for the same recipient and
 result follows the authoritative source version. A newer correction in an active retry window
-can extend the deadline without moving the next due retry. Each provider attempt has a committed
-claim ID. Uncertain acceptance retains that claim across restart and requires provider status
-evidence before a repeat attempt. A confirmed non-acceptance must rule out late acceptance of
-that claim. A MySQL lock for the recipient and channel serializes a synchronous provider handoff
-with preference updates. The worker rechecks the committed claim under that lock. Once an
-opt-out has committed, a previously claimed mail cannot start a provider call for that claim.
-Handoff runs outside the claim transaction and cannot undo a result or notice. A newer score
-prevents retries of an older message while its already-started handoff remains reconcilable.
+can extend the deadline without moving the next due retry. A committed reservation is eligible for local recovery and cannot be reconciled with the
+provider. In a fresh transaction the worker revalidates current recipient access, current
+delivery content, opt-in, and the newest queued version. It commits the handoff decision
+before making the synchronous provider call. A failure before that decision leaves the same
+reservation due. A failure after it may leave acceptance unknown, which requires provider
+evidence before another attempt. Confirmed non-acceptance must rule out late acceptance of
+that claim.
+
+One MySQL coordination lock for the recipient and channel orders preference updates, commits
+of newer email-bearing notices, and provider handoff. An opt-out or newer queued score committed
+before handoff prevents the older reservation from sending. A newer score also prevents
+retries of an older uncertain handoff after confirmed non-acceptance. Provider calls use a
+bounded synchronous adapter and run outside the domain transaction. The coordination connection
+stays held during the call and the short outcome transaction. A future runtime worker must
+size concurrency together with its connection pool.
 Invalid content terminates the affected delivery without occupying future due pages.
 
 One manual attempt is available after temporary failures exhaust automatic retries. The caller
@@ -140,10 +147,11 @@ needs RESULT_NOTICE_MAIL_RETRY and an explicit operator grant for the notice's q
 role is granted this permission by the migration. The manual allowance and audit fact commit
 before provider handoff, and the same delivery cannot gain another allowance through replay.
 Opt-out cancels pending work and prevents an uncertain handoff from producing further retries.
-V152 records the time and outcome of each claim separately. Bounded diagnostic cleanup removes
-those records 90 days after delivery completion while preserving minimal deduplication,
-cancellation and manual-attempt facts. An older unresolved claim with a retained timestamp is
-carried forward. Previously overwritten attempts cannot be reconstructed.
+V152 records the time and outcome of each claim separately. V153 also captures the event,
+source version and handoff time so consolidation cannot change the history of a prior claim.
+Bounded cleanup removes diagnostics 90 days after delivery completion and keeps minimal
+deduplication, cancellation and manual-attempt facts. Older ambiguous claims are retained
+as unknown. The migration fills event identity only where the original binding is available.
 
 The notification tables retain references and delivery metadata. They do not copy scores, addresses,
 email bodies or reason text. Current approved content is projected through the authoritative

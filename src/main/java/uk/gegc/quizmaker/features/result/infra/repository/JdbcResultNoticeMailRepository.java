@@ -13,7 +13,6 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Channel;
-import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.Outcome;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException;
 
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.Reason.UNAVAILABLE;
@@ -54,18 +53,24 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
 
     @Override public List<UUID> due(Instant now, int limit) {
         return jdbc.query("""
-                SELECT BIN_TO_UUID(id) mail_id FROM result_notice_mail
-                WHERE state='PENDING' AND next_due<=:now ORDER BY next_due,id LIMIT :limit
+                SELECT BIN_TO_UUID(id) mail_id FROM (
+                    (SELECT id,next_due FROM result_notice_mail
+                     WHERE state='PENDING' AND next_due<=:now ORDER BY next_due,id LIMIT :limit)
+                    UNION ALL
+                    (SELECT id,next_due FROM result_notice_mail
+                     WHERE state='CLAIMED' AND next_due<=:now ORDER BY next_due,id LIMIT :limit)
+                ) candidates ORDER BY next_due,id LIMIT :limit
                 """, Map.of("now", time(now), "limit", limit), (row, index) -> uuid(row, "mail_id"));
     }
 
     @Override public void cancelChannel(UUID user, Channel channel, Instant at) {
         jdbc.update("""
                 UPDATE result_notice_mail
-                SET suppressed=true, next_due=NULL, ended_at=CASE WHEN state IN ('CLAIMED','UNKNOWN') THEN NULL ELSE :at END,
-                    state=CASE WHEN state IN ('CLAIMED','UNKNOWN') THEN state ELSE 'CANCELLED' END
+                SET suppressed=true, next_due=CASE WHEN state='CLAIMED' THEN next_due ELSE NULL END,
+                    ended_at=CASE WHEN state IN ('CLAIMED','SENDING','UNKNOWN') THEN NULL ELSE :at END,
+                    state=CASE WHEN state IN ('CLAIMED','SENDING','UNKNOWN') THEN state ELSE 'CANCELLED' END
                 WHERE recipient_id=UUID_TO_BIN(:user) AND channel=:channel
-                    AND state IN ('PENDING','EXHAUSTED','CLAIMED','UNKNOWN')
+                    AND state IN ('PENDING','EXHAUSTED','CLAIMED','SENDING','UNKNOWN')
                 """, Map.of("user", user.toString(), "channel", channel.name(), "at", time(at)));
     }
 
@@ -84,36 +89,21 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
         jdbc.getJdbcTemplate().update(HANDOFF_LOCK, user.toString(), channel.name());
     }
 
-    @Override public Optional<Outcome> handoff(ResultNoticeMail claim, Supplier<Outcome> send) {
-        // Reserve a separate, short-lived coordination transaction. The committed claim
-        // survives a provider failure, and no Spring/domain transaction surrounds sending.
+    @Override public <T> T withHandoffLock(UUID recipientId, Channel channel, Supplier<T> operation) {
+        // Keep the coordination lease on its own connection across the committed handoff
+        // decision and synchronous provider call. Domain transactions run independently.
         var dataSource = jdbc.getJdbcTemplate().getDataSource();
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
                 try (var gate = connection.prepareStatement(HANDOFF_LOCK)) {
-                    gate.setString(1, claim.recipientId().toString());
-                    gate.setString(2, claim.channel().name());
+                    gate.setString(1, recipientId.toString());
+                    gate.setString(2, channel.name());
                     gate.executeUpdate();
                 }
-                boolean allowed;
-                try (var check = connection.prepareStatement("""
-                        SELECT 1 FROM result_notice_mail current_mail
-                        WHERE id=UUID_TO_BIN(?) AND claim_id=UUID_TO_BIN(?) AND state='CLAIMED'
-                          AND NOT suppressed AND (channel<>'SCORE' OR NOT EXISTS (
-                            SELECT 1 FROM result_notice_mail newer
-                            WHERE newer.recipient_id=current_mail.recipient_id AND newer.channel=current_mail.channel
-                              AND newer.target_id=current_mail.target_id AND newer.source_version>current_mail.source_version))
-                        """)) {
-                    check.setString(1, claim.id().toString());
-                    check.setString(2, claim.claimId().toString());
-                    try (var result = check.executeQuery()) {
-                        allowed = result.next();
-                    }
-                }
-                var outcome = allowed ? Optional.of(send.get()) : Optional.<Outcome>empty();
+                T result = operation.get();
                 connection.commit();
-                return outcome;
+                return result;
             } catch (SQLException | RuntimeException failure) {
                 connection.rollback();
                 throw failure;
@@ -161,9 +151,10 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 """, Map.of("operator", operatorId.toString(), "quiz", quizId.toString()), Integer.class).isEmpty();
     }
 
-    @Override public boolean attemptedManually(UUID mailId) {
-        return !jdbc.queryForList("SELECT 1 FROM result_notice_manual_mail WHERE mail_id=UUID_TO_BIN(:id)",
-                id(mailId), Integer.class).isEmpty();
+    @Override public Optional<UUID> manualActor(UUID mailId) {
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(actor_id) actor FROM result_notice_manual_mail WHERE mail_id=UUID_TO_BIN(:id)
+                """, id(mailId), (row, index) -> uuid(row, "actor")).stream().findFirst();
     }
 
     @Override public void recordManualAttempt(UUID mailId, UUID actorId, Instant now) {
@@ -173,12 +164,20 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 """, Map.of("id", mailId.toString(), "actor", actorId.toString(), "claimed", time(now)));
     }
 
-    @Override public void recordClaim(ResultNoticeMail claim) {
+    @Override public void recordClaim(ResultNoticeMail claim, Instant at) {
         jdbc.update("""
-                INSERT INTO result_notice_mail_attempt (claim_id,mail_id,claimed_at,outcome)
-                VALUES (UUID_TO_BIN(:claim),UUID_TO_BIN(:mail),:at,'CLAIMED')
-                """, Map.of("claim", claim.claimId().toString(), "mail", claim.id().toString(),
-                "at", time(claim.lastAttemptAt())));
+                INSERT INTO result_notice_mail_attempt (claim_id,mail_id,claimed_at,outcome,event_id,source_version)
+                VALUES (UUID_TO_BIN(:claim),UUID_TO_BIN(:mail),:at,'CLAIMED',UUID_TO_BIN(:event),:version)
+                """, Map.of("claim", claim.claimId().toString(), "mail", claim.id().toString(), "at", time(at),
+                "event", claim.eventId().toString(), "version", claim.sourceVersion()));
+    }
+
+    @Override public void recordHandoff(UUID claimId, Instant at) {
+        int updated = jdbc.update("""
+                UPDATE result_notice_mail_attempt SET handoff_at=:at,outcome='SENDING',outcome_at=:at
+                WHERE claim_id=UUID_TO_BIN(:claim) AND outcome='CLAIMED'
+                """, Map.of("claim", claimId.toString(), "at", time(at)));
+        if (updated != 1) throw new ResultEventException(UNAVAILABLE);
     }
 
     @Override public void recordOutcome(UUID claimId, String outcome, Instant at) {

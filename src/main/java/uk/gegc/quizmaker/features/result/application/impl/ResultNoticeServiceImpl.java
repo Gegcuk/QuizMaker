@@ -90,24 +90,28 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     }
 
     private Receipt save(ResultNotificationEvent event, Recipient recipient, ResultNoticeEventFacts.Fact fact) {
+        Channel channel = mailChannel(event.kind());
+        if (channel != null) mail.lockHandoff(recipient.userId(), channel);
         notices.lockRecipient(recipient.userId());
         if (notices.processed(event.id())) return Receipt.ALREADY_PROCESSED;
         notices.saveNotice(recipient, new Notice(event.id(), recipient.attemptId(), event.targetId(),
                 event.kind(), event.occurredAt(), null), fact == null ? null : fact.clarifiedEventId());
-        if (fact != null) queueMail(fact);
+        if (channel != null) queueMail(fact, channel);
         notices.acknowledge(event.id());
         return Receipt.CREATED;
     }
 
-    private void queueMail(ResultNoticeEventFacts.Fact fact) {
-        var event = fact.event();
-        var recipient = fact.recipient().userId();
-        Channel channel = switch (event.kind()) {
+    private static Channel mailChannel(Kind kind) {
+        return switch (kind) {
             case TOTAL_SCORE_CHANGED -> Channel.SCORE;
             case CERTIFICATE_REVOKED, CERTIFICATE_REASON_CLARIFIED -> Channel.CERTIFICATE;
             default -> null;
         };
-        if (channel == null) return;
+    }
+
+    private void queueMail(ResultNoticeEventFacts.Fact fact, Channel channel) {
+        var event = fact.event();
+        var recipient = fact.recipient().userId();
         if (event.kind() == Kind.CERTIFICATE_REVOKED
                 && notices.hasClarification(event.id(), recipient, event.targetId())) return;
         var enabled = mail.enabledSince(recipient, channel);

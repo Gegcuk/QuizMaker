@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.result.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
@@ -94,50 +95,44 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private State dispatch(UUID mailId, boolean manual) {
-        Claim claim;
+        var reservation = execute(() -> reserve(mailId, manual));
+        var work = reservation.work();
+        if (!reservation.ready()) return work.state();
+        return mail.withHandoffLock(work.recipientId(), work.channel(), () -> deliver(work));
+    }
+
+    private State deliver(ResultNoticeMail work) {
+        Handoff handoff;
         try {
-            claim = execute(() -> claim(mailId, manual));
+            handoff = execute(() -> startHandoff(work));
         } catch (InvalidMailContent invalid) {
             return execute(() -> quarantine(invalid));
         }
-        if (claim.message() == null) return claim.work().state();
-        var outcome = mail.handoff(claim.work(), () -> send(claim));
-        return outcome.isPresent() ? complete(claim.work(), outcome.get()) : cancelBeforeHandoff(claim.work());
-    }
-
-    private Outcome send(Claim claim) {
+        if (handoff.message() == null) return handoff.work().state();
+        Outcome outcome;
         try {
-            var outcome = provider.orElseThrow().send(claim.work().claimId(), claim.message());
-            return outcome == null ? Outcome.UNKNOWN : outcome;
+            outcome = provider.orElseThrow().send(handoff.work().claimId(), handoff.message());
         } catch (RuntimeException failure) {
-            return Outcome.UNKNOWN;
+            outcome = Outcome.UNKNOWN;
         }
-    }
-
-    private State cancelBeforeHandoff(ResultNoticeMail submitted) {
-        return execute(() -> {
-            var current = lock(submitted.id());
-            if (current.state() != State.CLAIMED || !submitted.claimId().equals(current.claimId())
-                    || !(current.suppressed() || superseded(current))) return current.state();
-            var now = clock.instant();
-            var cancelled = current.cancelBeforeHandoff(now);
-            mail.recordOutcome(submitted.claimId(), State.CANCELLED.name(), now);
-            saveState(cancelled);
-            return cancelled.state();
-        });
+        return complete(handoff.work(), outcome == null ? Outcome.UNKNOWN : outcome);
     }
 
     @Override public State reconcile(UUID mailId) {
         requireDispatchBoundary();
-        var work = execute(() -> find(mailId));
-        if (!work.unresolved()) return work.state();
-        Outcome outcome;
-        try {
-            outcome = provider.orElseThrow().reconcile(work.claimId());
-        } catch (RuntimeException failure) {
-            outcome = Outcome.UNKNOWN;
-        }
-        return complete(work, outcome == null ? Outcome.UNKNOWN : outcome);
+        var observed = execute(() -> find(mailId));
+        if (!observed.unresolved()) return observed.state();
+        return mail.withHandoffLock(observed.recipientId(), observed.channel(), () -> {
+            var work = execute(() -> find(mailId));
+            if (!work.unresolved() || !observed.claimId().equals(work.claimId())) return work.state();
+            Outcome outcome;
+            try {
+                outcome = provider.orElseThrow().reconcile(work.claimId());
+            } catch (RuntimeException failure) {
+                outcome = Outcome.UNKNOWN;
+            }
+            return complete(work, outcome == null ? Outcome.UNKNOWN : outcome);
+        });
     }
 
     @Override public int clearExpiredDiagnostics(int limit) {
@@ -149,29 +144,61 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         });
     }
 
-    private Claim claim(UUID mailId, boolean manual) {
+    private Reservation reserve(UUID mailId, boolean manual) {
         var work = lock(mailId);
         UUID actor = null;
         if (manual) {
             actor = authenticated();
-            var quiz = mail.quizForNotice(work.eventId(), work.recipientId()).orElseThrow(ResultNoticeMailServiceImpl::denied);
-            if (!mail.operatorGranted(actor, quiz)) throw denied();
+            if (!operatorGranted(work, actor)) throw denied();
+        } else if (work.state() == State.CLAIMED) {
+            return new Reservation(work, true);
+        }
+
+        var now = clock.instant();
+        boolean eligibleState = manual ? work.state() == State.EXHAUSTED && mail.manualActor(mailId).isEmpty()
+                : work.state() == State.PENDING && !work.nextDue().isAfter(now);
+        if (!eligibleState) return new Reservation(work, false);
+        if (!manual && work.expired(now)) return new Reservation(saveState(work.exhaust(now)), false);
+        if (!stillEligible(work)) return new Reservation(saveState(work.cancel(now)), false);
+        if (manual) mail.recordManualAttempt(mailId, actor, now);
+        var reserved = saveState(work.claim(UUID.randomUUID(), now));
+        mail.recordClaim(reserved, now);
+        return new Reservation(reserved, true);
+    }
+
+    private Handoff startHandoff(ResultNoticeMail reservation) {
+        var work = lock(reservation.id());
+        if (work.state() != State.CLAIMED || !reservation.claimId().equals(work.claimId())) {
+            return new Handoff(work, null);
         }
         var now = clock.instant();
-        boolean eligibleState = manual ? work.state() == State.EXHAUSTED && !mail.attemptedManually(mailId)
-                : work.state() == State.PENDING && !work.nextDue().isAfter(now);
-        if (!eligibleState) return new Claim(work, null);
-        if (!manual && work.expired(now)) return changed(work.exhaust(now));
-        var preference = mail.enabledSince(work.recipientId(), work.channel());
-        if (preference.isEmpty() || !work.eventAt().isAfter(preference.get())) return changed(work.cancel(now));
-        if (superseded(work)) return changed(work.cancel(now));
+        var operator = mail.manualActor(work.id());
+        if (!stillEligible(work) || operator.filter(actor -> !operatorGranted(work, actor)).isPresent()) {
+            return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
+        }
+        if (operator.isEmpty() && work.expired(now)) return stopBeforeHandoff(work, work.exhaust(now), now);
         var message = prepareMessage(work);
-        if (message.isEmpty()) return changed(work.cancel(now));
-        if (manual) mail.recordManualAttempt(mailId, actor, now);
-        var claimed = work.claim(UUID.randomUUID(), now);
-        saveState(claimed);
-        mail.recordClaim(claimed);
-        return new Claim(claimed, message.get());
+        if (message.isEmpty()) return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
+
+        // Only this committed decision makes a provider lookup meaningful. A crash earlier
+        // leaves the reservation due; a crash after it leaves an ambiguous handoff.
+        var sending = saveState(work.startHandoff(now));
+        mail.recordHandoff(work.claimId(), now);
+        return new Handoff(sending, message.get());
+    }
+
+    private Handoff stopBeforeHandoff(ResultNoticeMail reserved, ResultNoticeMail stopped, Instant now) {
+        mail.recordOutcome(reserved.claimId(), stopped.state().name(), now);
+        return new Handoff(saveState(stopped), null);
+    }
+
+    private boolean operatorGranted(ResultNoticeMail work, UUID actor) {
+        return mail.quizForNotice(work.eventId(), work.recipientId()).filter(quiz -> mail.operatorGranted(actor, quiz)).isPresent();
+    }
+
+    private boolean stillEligible(ResultNoticeMail work) {
+        return !work.suppressed() && mail.enabledSince(work.recipientId(), work.channel())
+                .filter(work.eventAt()::isAfter).isPresent() && !superseded(work);
     }
 
     private boolean superseded(ResultNoticeMail work) {
@@ -188,7 +215,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
                             .map(address -> render(fact, content.forEvent(fact.event().kind()), address))));
         } catch (ResultEventException failure) {
             if (failure.reason() == CORRUPT || failure.reason() == UNSUPPORTED) {
-                throw new InvalidMailContent(work.id(), work.eventId(), work.state());
+                throw new InvalidMailContent(work.id(), work.claimId());
             }
             throw failure;
         }
@@ -196,11 +223,9 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     private State quarantine(InvalidMailContent invalid) {
         var current = lock(invalid.mailId);
-        if (current.eventId().equals(invalid.eventId) && current.state() == invalid.state) {
-            current = current.invalidContent(clock.instant());
-            saveState(current);
-        }
-        return current.state();
+        if (current.state() != State.CLAIMED || !invalid.claimId.equals(current.claimId())) return current.state();
+        var now = clock.instant();
+        return stopBeforeHandoff(current, current.invalidContent(now), now).work().state();
     }
 
     private static ResultNoticeMailGateway.Message render(ResultNoticeEventFacts.Fact fact,
@@ -226,18 +251,13 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         };
     }
 
-    private Claim changed(ResultNoticeMail work) {
-        saveState(work);
-        return new Claim(work, null);
-    }
-
     private State complete(ResultNoticeMail submitted, Outcome outcome) {
         return execute(() -> {
             var current = lock(submitted.id());
             if (!current.unresolved() || !current.claimId().equals(submitted.claimId())) return current.state();
             var now = clock.instant();
             var eligible = outcome == Outcome.TEMPORARY_FAILURE && superseded(current) ? current.cancel(now) : current;
-            var changed = eligible.complete(outcome, mail.attemptedManually(current.id()), now);
+            var changed = eligible.complete(outcome, mail.manualActor(current.id()).isPresent(), now);
             if (!current.equals(changed)) {
                 mail.recordOutcome(submitted.claimId(), outcome.name(), now);
                 saveState(changed);
@@ -246,13 +266,14 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         });
     }
 
-    private void saveState(ResultNoticeMail work) {
+    private ResultNoticeMail saveState(ResultNoticeMail work) {
         mail.update(work);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override public void afterCommit() {
                 count(work.channel().name().toLowerCase(Locale.ROOT), work.state().name().toLowerCase(Locale.ROOT));
             }
         });
+        return work;
     }
 
     private void count(String channel, String outcome) {
@@ -303,16 +324,15 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     private static final class InvalidMailContent extends RuntimeException {
         private final UUID mailId;
-        private final UUID eventId;
-        private final State state;
+        private final UUID claimId;
 
-        private InvalidMailContent(UUID mailId, UUID eventId, State state) {
+        private InvalidMailContent(UUID mailId, UUID claimId) {
             super("Invalid result notice mail content", null, false, false);
             this.mailId = mailId;
-            this.eventId = eventId;
-            this.state = state;
+            this.claimId = claimId;
         }
     }
 
-    private record Claim(ResultNoticeMail work, ResultNoticeMailGateway.Message message) { }
+    private record Reservation(ResultNoticeMail work, boolean ready) { }
+    private record Handoff(ResultNoticeMail work, ResultNoticeMailGateway.Message message) { }
 }

@@ -1961,29 +1961,202 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var event = work.score(1, 79, true);
         work.consumer.consume(event);
         work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
-        var committed = new CountDownLatch(1);
-        var resume = new CountDownLatch(1);
-        work.afterClaimCommit = () -> {
-            committed.countDown();
-            await(resume);
-        };
-        var worker = Executors.newSingleThreadExecutor();
-        var result = worker.submit(() -> work.mail.runDue(1));
-        try {
-            await(committed);
+        var outcome = afterMailReservation(work, () -> {
             assertThat(work.store.find(event).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
             work.mail.setPreference(ResultNoticeMail.Channel.SCORE, false);
             assertThat(work.sent).isEmpty();
             assertThat(work.store.find(event).orElseThrow().suppressed()).isTrue();
-        } finally {
-            resume.countDown();
-            worker.shutdown();
-        }
-        assertThat(result.get(10, TimeUnit.SECONDS)).containsExactly(ResultNoticeMail.State.CANCELLED);
+        });
+        assertThat(outcome).containsExactly(ResultNoticeMail.State.CANCELLED);
         assertThat(work.sent).isEmpty();
         assertThat(work.consumer.read(event)).isPresent();
         assertThat(sql.queryForList("SELECT outcome FROM result_notice_mail_attempt", String.class))
                 .containsExactly("CANCELLED");
+    }
+
+    @Test void noticesReconciliationCannotStopAReservedFirstSend() throws Exception {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var event = work.score(1, 75, true);
+        work.consumer.consume(event);
+        work.outcome = ResultNoticeMail.Outcome.UNKNOWN;
+
+        assertThat(afterMailReservation(work, () -> {
+            assertThat(work.restartedMail().reconcile(event)).isEqualTo(ResultNoticeMail.State.CLAIMED);
+            assertThat(work.reconciled).isEmpty();
+            assertThat(work.sent).isEmpty();
+        })).containsExactly(ResultNoticeMail.State.UNKNOWN);
+        assertThat(work.sent).hasSize(1);
+        assertThat(work.restartedMail().reconcile(event)).isEqualTo(ResultNoticeMail.State.UNKNOWN);
+        assertThat(work.reconciled).hasSize(1);
+        assertThat(work.mail.runDue(1)).isEmpty();
+    }
+
+    @Test void noticesRetryTheSameReservationAfterTransientPreHandoffReadFailure() {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var event = work.score(1, 75, true);
+        work.consumer.consume(event);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        var reserved = new AtomicBoolean();
+        var failed = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO result_notice_mail_attempt")) reserved.set(true);
+        };
+        observer().beforeSql = (statement, connection) -> {
+            if (reserved.get() && statement.contains("SELECT score_enabled_at AS enabled")
+                    && failed.compareAndSet(false, true)) throw new SQLException("fixture handoff read unavailable", "08006");
+        };
+        try {
+            assertThat(work.mail.runDue(1)).isEmpty();
+        } finally {
+            observer().reset();
+        }
+        assertThat(failed).isTrue();
+        assertThat(work.sent).isEmpty();
+        var claim = work.store.find(event).orElseThrow();
+        assertThat(claim.state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
+        assertThat(work.restartedMail().reconcile(event)).isEqualTo(ResultNoticeMail.State.CLAIMED);
+        assertThat(work.reconciled).isEmpty();
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.sent).hasSize(1);
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(claim_id) FROM result_notice_mail_attempt", String.class))
+                .containsExactly(claim.claimId().toString());
+    }
+
+    @Test void noticesNewScoreCommittedBeforeHandoffPreventsTheReservedOldSend() throws Exception {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var original = work.score(1, 70, true);
+        work.consumer.consume(original);
+        var correction = work.score(2, 80, true);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+
+        assertThat(afterMailReservation(work, () -> {
+            assertThat(work.consumer.consume(correction)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+            assertThat(work.sent).isEmpty();
+        })).containsExactly(ResultNoticeMail.State.CANCELLED);
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(body -> assertThat(body).contains("80/100"));
+        assertThat(work.consumer.read(original)).isPresent();
+        assertThat(work.consumer.read(correction)).isPresent();
+    }
+
+    @Test void noticesScoreIntakeCannotCommitInsideAnotherHandoff() throws Exception {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var original = work.score(1, 70, true);
+        work.consumer.consume(original);
+        var correction = work.score(2, 80, true);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        var atProvider = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var intakeApproachedGate = new CountDownLatch(1);
+        work.beforeSend = () -> {
+            atProvider.countDown();
+            await(finish);
+        };
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var older = executor.submit(() -> work.mail.runDue(1));
+            await(atProvider);
+            observer().beforeSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO result_notice_mail_handoff")) intakeApproachedGate.countDown();
+            };
+            var newer = executor.submit(() -> work.consumer.consume(correction));
+            await(intakeApproachedGate);
+            assertThat(work.consumer.read(correction)).isEmpty();
+            assertThat(newer).isNotDone();
+            assertThat(work.sent).isEmpty();
+            finish.countDown();
+            assertThat(older.get(10, TimeUnit.SECONDS)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+            assertThat(newer.get(10, TimeUnit.SECONDS)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+            assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+            assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                    .satisfiesExactly(first -> assertThat(first).contains("70/100"),
+                            second -> assertThat(second).contains("80/100"));
+        } finally {
+            observer().reset();
+            finish.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ResultNoticeMail.Channel.class)
+    void noticesAccessRevokedAfterReservationStopsTheProviderCall(ResultNoticeMail.Channel channel) throws Exception {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(channel, true);
+        work.forwardDays(1);
+        var event = channel == ResultNoticeMail.Channel.SCORE ? work.score(1, 75, true) : work.certificate(false, null);
+        work.consumer.consume(event);
+        assertThat(work.consumer.read(event)).isPresent();
+
+        assertThat(afterMailReservation(work, () -> {
+            assertThat(work.store.find(event).orElseThrow().state()).isEqualTo(ResultNoticeMail.State.CLAIMED);
+            sql.update("UPDATE result_notice_test_fixture SET visible=false WHERE event_id=UUID_TO_BIN(?)", event.toString());
+        })).containsExactly(ResultNoticeMail.State.CANCELLED);
+        assertThat(work.sent).isEmpty();
+        assertThat(work.consumer.read(event)).isEmpty();
+        assertThat(work.mail.runDue(1)).isEmpty();
+        assertThat(sql.queryForList("SELECT outcome FROM result_notice_mail_attempt WHERE handoff_at IS NULL", String.class))
+                .containsExactly("CANCELLED");
+    }
+
+    @Test void noticesHistoryRetainsTheEventAndVersionForEachConsolidatedSend() {
+        var work = new NoticeMailFixture(fixture(3, 3, 2).attempt());
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var first = work.score(1, 70, true);
+        work.consumer.consume(first);
+        work.outcome = ResultNoticeMail.Outcome.UNKNOWN;
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.UNKNOWN);
+        work.outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
+        assertThat(work.restartedMail().reconcile(first)).isEqualTo(ResultNoticeMail.State.PENDING);
+        var second = work.score(2, 80, true);
+        work.consumer.consume(second);
+        work.forwardDays(1);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        assertThat(work.restartedMail().runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+
+        assertThat(sql.query("""
+                SELECT BIN_TO_UUID(event_id),source_version,outcome FROM result_notice_mail_attempt
+                WHERE mail_id=UUID_TO_BIN(?) AND handoff_at IS NOT NULL ORDER BY claimed_at,claim_id
+                """, (row, index) -> List.of(row.getString(1),row.getString(2),row.getString(3)), first.toString()))
+                .containsExactly(List.of(first.toString(),"1","TEMPORARY_FAILURE"),
+                        List.of(second.toString(),"2","ACCEPTED"));
+        assertThat(work.sent).extracting(ResultNoticeMailGateway.Message::body)
+                .satisfiesExactly(outdated -> assertThat(outdated).contains("70/100"),
+                        current -> assertThat(current).contains("80/100"));
+    }
+
+    private List<ResultNoticeMail.State> afterMailReservation(NoticeMailFixture work, Runnable whileReserved) throws Exception {
+        var committed = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO result_notice_mail_attempt")) {
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override public void afterCommit() { committed.countDown(); await(resume); }
+                        });
+            }
+        };
+        var executor = Executors.newSingleThreadExecutor();
+        var result = executor.submit(() -> work.mail.runDue(1));
+        try {
+            await(committed);
+            try { whileReserved.run(); } finally { resume.countDown(); }
+            return result.get(10, TimeUnit.SECONDS);
+        } finally {
+            observer().reset();
+            resume.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test void noticesNewerScorePreventsRetryAfterOlderUnknownIsResolved() {
@@ -2156,7 +2329,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         try {
             await(reachedHandoff);
             authenticate(secondOperator);
-            assertThat(work.restartedMail().manualRetry(event)).isEqualTo(ResultNoticeMail.State.CLAIMED);
+            assertThat(work.restartedMail().manualRetry(event)).isEqualTo(ResultNoticeMail.State.SENDING);
             assertThat(count("result_notice_manual_mail")).isOne();
         } finally {
             returnOutcome.countDown();
@@ -2268,7 +2441,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         final UUID resultGroup = UUID.randomUUID();
         final UUID certificateGroup = UUID.randomUUID();
         final UUID attempt;
-        final List<Message> sent = new ArrayList<>();
+        final List<Message> sent = new CopyOnWriteArrayList<>();
+        final List<UUID> reconciled = new CopyOnWriteArrayList<>();
         final AtomicReference<Instant> time = new AtomicReference<>(Instant.parse("2026-11-05T12:00:00Z"));
         final Clock clock = new Clock() {
             @Override public ZoneId getZone() { return ZoneOffset.UTC; }
@@ -2281,7 +2455,6 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         final ResultNoticeMailServiceImpl mail;
         ResultNoticeMail.Outcome outcome = ResultNoticeMail.Outcome.TEMPORARY_FAILURE;
         Runnable beforeSend = () -> { };
-        Runnable afterClaimCommit;
         UUID invalidContent;
 
         NoticeMailFixture(UUID attempt) {
@@ -2363,25 +2536,20 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                     fact.event().kind() == ResultNotificationEvent.Kind.CERTIFICATE_REASON_CLARIFIED ? "Eligibility changed" : null));
         }
 
-        @Override public Optional<String> deliveryAddress(Fact fact) {
-            if (afterClaimCommit != null) {
-                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
-                        new org.springframework.transaction.support.TransactionSynchronization() {
-                            @Override public void afterCommit() { afterClaimCommit.run(); }
-                        });
-            }
-            return Optional.of("fixture@example.invalid");
-        }
+        @Override public Optional<String> deliveryAddress(Fact fact) { return Optional.of("fixture@example.invalid"); }
 
         @Override public ResultNoticeMail.Outcome send(UUID claimId, Message message) {
             assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
                     .isActualTransactionActive()).isFalse();
-            sent.add(message);
             beforeSend.run();
+            sent.add(message);
             return outcome;
         }
 
-        @Override public ResultNoticeMail.Outcome reconcile(UUID claimId) { return outcome; }
+        @Override public ResultNoticeMail.Outcome reconcile(UUID claimId) {
+            reconciled.add(claimId);
+            return outcome;
+        }
     }
 
     @Test void eventsRealReleaseIsReadableAfterReconstructionWithoutConsumerAcknowledgement() throws Exception {
