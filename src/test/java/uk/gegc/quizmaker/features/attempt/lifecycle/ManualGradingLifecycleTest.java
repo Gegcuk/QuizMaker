@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.lifecycle;
 
+import java.time.Instant;
 import java.util.UUID;
 import java.util.stream.Stream;
 
@@ -12,7 +13,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.AnswerCollection;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleException;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -22,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.ManualGradingLifecycle.*;
 
 class ManualGradingLifecycleTest {
+    private static final Instant START = Instant.parse("2026-12-04T10:00:00Z");
     private static final UUID FIRST_RESULT = new UUID(0, 1);
     private static final UUID CORRECTED_RESULT = new UUID(0, 2);
     private static final UUID CORRECTION = new UUID(0, 3);
@@ -30,8 +35,8 @@ class ManualGradingLifecycleTest {
     private static final SubmissionRef SUBMISSION = new SubmissionRef(new UUID(0, 6), new UUID(0, 7));
     private static final SubmissionRef OTHER_ATTEMPT = new SubmissionRef(new UUID(0, 8), new UUID(0, 9));
     private static final SubmissionRef OTHER_SUBMISSION = new SubmissionRef(SUBMISSION.attemptId(), new UUID(0, 10));
-    private static final AttemptLifecycle.State SUBMITTED = new AttemptLifecycle.State(AttemptLifecycle.VERSION,
-            AttemptLifecycle.Execution.SUBMITTED, AttemptLifecycle.AnswerCollection.COMPLETE);
+    private static final LifecycleState SUBMITTED = lifecycle(SUBMISSION.attemptId(), Execution.SUBMITTED,
+            AnswerCollection.COMPLETE);
 
     private static final ResultEvidence FIRST = new ResultEvidence(SUBMISSION, FIRST_RESULT, null, null);
     private static final CorrectionEvidence ACCEPTED = new CorrectionEvidence(SUBMISSION, CORRECTION, FIRST_RESULT);
@@ -109,11 +114,33 @@ class ManualGradingLifecycleTest {
 
     @ParameterizedTest
     @CsvSource({"CREATED, NOT_STARTED", "IN_PROGRESS, NOT_STARTED", "IN_PROGRESS, IN_PROGRESS"})
-    void manualGradingRequiresClosedAnswerCollection(AttemptLifecycle.Execution execution,
-                                                     AttemptLifecycle.AnswerCollection answers) {
-        Context beforeSubmission = new Context(new AttemptLifecycle.State(AttemptLifecycle.VERSION, execution, answers),
+    void manualGradingRequiresClosedAnswerCollection(Execution execution, AnswerCollection answers) {
+        Context beforeSubmission = new Context(lifecycle(SUBMISSION.attemptId(), execution, answers),
                 SUBMISSION, Work.MANUAL_PENDING, null);
         assertDenied(state(Phase.NOT_STARTED), Event.BEGIN, beforeSubmission, Reason.SUBMISSION_REQUIRED);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "NOT_STARTED, BEGIN",
+            "PENDING_MANUAL, FINALIZE",
+            "GRADED, ACCEPT_CORRECTION",
+            "CORRECTION_PENDING, APPLY_CORRECTION"
+    })
+    void anotherAttemptsLifecycleCannotAuthorizeAnyGradingTransition(Phase phase, Event event) {
+        State grading = state(phase);
+        Context matching = validContext(event);
+        LifecycleState ownInProgress = lifecycle(SUBMISSION.attemptId(), Execution.IN_PROGRESS,
+                AnswerCollection.IN_PROGRESS);
+        LifecycleState foreignSubmitted = lifecycle(OTHER_ATTEMPT.attemptId(), Execution.SUBMITTED,
+                AnswerCollection.COMPLETE);
+        LifecycleState foreignInProgress = lifecycle(OTHER_ATTEMPT.attemptId(), Execution.IN_PROGRESS,
+                AnswerCollection.IN_PROGRESS);
+
+        assertDenied(grading, event, withLifecycle(matching, ownInProgress), Reason.SUBMISSION_REQUIRED);
+        assertDenied(grading, event, withLifecycle(matching, foreignSubmitted), Reason.WRONG_SUBMISSION);
+        assertDenied(grading, event, withLifecycle(matching, foreignInProgress), Reason.WRONG_SUBMISSION);
+        assertInstanceOf(Allowed.class, evaluate(grading, event, matching));
     }
 
     @ParameterizedTest
@@ -249,6 +276,25 @@ class ManualGradingLifecycleTest {
 
     private static Context context(Work work, Evidence evidence) {
         return new Context(SUBMITTED, SUBMISSION, work, evidence);
+    }
+
+    private static Context withLifecycle(Context context, LifecycleState lifecycle) {
+        return new Context(lifecycle, context.submission(), context.work(), context.evidence());
+    }
+
+    private static LifecycleState lifecycle(UUID attemptId, Execution execution, AnswerCollection answers) {
+        LifecycleState created = LifecycleState.initial(attemptId, START);
+        if (execution == Execution.CREATED) {
+            return created;
+        }
+        LifecycleState started = created.advance(
+                new AttemptLifecycle.State(AttemptLifecycle.VERSION, Execution.IN_PROGRESS, AnswerCollection.NOT_STARTED),
+                START.plusSeconds(1));
+        if (execution == Execution.IN_PROGRESS && answers == AnswerCollection.NOT_STARTED) {
+            return started;
+        }
+        return started.advance(new AttemptLifecycle.State(AttemptLifecycle.VERSION, execution, answers),
+                START.plusSeconds(2));
     }
 
     private static State allow(State state, Event event, Context context, Change change) {

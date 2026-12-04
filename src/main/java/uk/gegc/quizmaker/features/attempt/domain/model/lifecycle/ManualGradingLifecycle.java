@@ -41,10 +41,15 @@ public final class ManualGradingLifecycle {
     }
 
     /**
+     * The lifecycle state carries the identity of the attempt from which it was read.
      * Work describes the required manual decisions over the bound submission. MANUAL_COMPLETE
      * requires current decisions for all required items, including any correction being applied.
      */
-    public record Context(AttemptLifecycle.State attempt, SubmissionRef submission, Work work, Evidence evidence) {}
+    public record Context(LifecycleState attempt, SubmissionRef submission, Work work, Evidence evidence) {
+        @Override public String toString() {
+            return "ManualGradingContext[work=" + work + "]";
+        }
+    }
 
     public sealed interface Evidence permits ResultEvidence, CorrectionEvidence {}
 
@@ -83,10 +88,11 @@ public final class ManualGradingLifecycle {
         if (!validState(state)) {
             return new Denied(Reason.CONTRADICTORY_STATE);
         }
-        if (!state.submission().equals(context.submission())) {
+        if (!state.submission().equals(context.submission())
+                || !context.submission().attemptId().equals(context.attempt().attemptId())) {
             return new Denied(Reason.WRONG_SUBMISSION);
         }
-        if (!context.attempt().terminal()) {
+        if (!context.attempt().state().terminal()) {
             return new Denied(Reason.SUBMISSION_REQUIRED);
         }
         if (context.work() == Work.AUTOMATIC_ONLY) {

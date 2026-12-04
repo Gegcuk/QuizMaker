@@ -5775,9 +5775,11 @@ while preserving their version IDs and source relationships.
 ### Manual grading workflow
 
 A separate internal transition contract belongs to [#618](https://github.com/Gegcuk/QuizMaker/issues/618).
-It uses the existing submitted/closed-attempt state and the exact attempt and submission
-identities. Its callers provide trusted evidence of required manual work and current result
-versions. The automatic-only result path keeps its existing binary contract.
+Callers pass the existing `LifecycleState`, which carries both the attempt ID and its
+execution/answer state. The contract checks that this ID matches the submission's attempt
+before evaluating whether the attempt is submitted. Callers also provide trusted evidence
+of required manual work and current result versions. The automatic-only result path keeps
+its existing binary contract.
 
 | Current phase | Event | Required evidence and next phase |
 | --- | --- | --- |
