@@ -76,6 +76,7 @@ computer's localhost.
 | `24 Nested Learning` | Issue #841: independently runnable private-set structure, shared cycle views, deduplication, paging and ownership |
 | `25 Question translations` | Issue #94: incomplete and complete author versions, exact replay and ownership |
 | `26 Sectioned quiz authoring` | Issue #632: publish, replay and read section revisions with and without cases, check source validation and deny a foreign reader |
+| `27 Rubric authoring` | Issue #636: save and publish rubric versions, replay and read history, reject an incompatible version and deny a foreign reader |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -664,6 +665,51 @@ The local image was
 `sha256:f252265a79aca786a2f79a9ee1d3444e1afc7dea6fecfcbc54e64dd077e1d3e4`
 and its JAR SHA-256 was
 `8ec48911a2d9b11d837bfe0f0cee664cb4c7c184428e581f78e08e0077383aea`.
+
+## Repeatable rubric publication: 27 Rubric authoring
+
+Run the entire **27 Rubric authoring** folder in the desktop Runner with the
+existing **QuizMaker — Local Docker** environment and unshared
+`accessFixtureData` Value. Use **Local**, one iteration, no iteration data,
+and all 29 requests. Apply the response, variable, cookie and logging settings
+from folder 20.
+
+The folder reads API discovery and the live `quizzes`, `questions` and `auth`
+contracts. It creates a unique private quiz and an OPEN question, then publishes
+the base revision. It saves and publishes two rubrics with the same criterion
+identities and different weights. Replaying the first command and reading the
+first publication both return the original acknowledgement. An incompatible
+response version returns the documented 422 and the reader receives 404.
+Cleanup checks the run quiz UUID, owner and title, and the question UUID, text
+marker and association with that quiz. It removes the two mutable resources,
+confirms their absence through the API and logs out both sessions.
+
+On 4 December 2026, two independent desktop runs at 03:28:51 and 03:29:13 UTC
+executed all 29 requests each. Both had 56 passing assertions, one failed
+assertion, no skipped assertions and no script errors. The known
+[D-001](https://github.com/Gegcuk/QuizMaker/issues/938) setup assertion remains
+visible because `createQuiz` documents 200 and returned 201 twice. All rubric
+and cleanup assertions passed. Read-only MySQL counts confirmed that both
+quizzes and questions were soft-deleted, all four sessions were revoked and
+four immutable rubric publications remained, two per run. No publication was
+written for the incompatible drafts.
+[D-001 recheck in #938](https://github.com/Gegcuk/QuizMaker/issues/938#issuecomment-7400164585)
+
+The tested source fingerprint was
+`7ffcf6e5656737483a696203ef13b6e42712a1447a951e7c6798f2cfc798d672`.
+The local application image was
+`sha256:5e17ecc7e356c89d697594d90b19f27e84328260770b995c8f7b9255c495fd62`
+with JAR SHA-256
+`cbde67f37271911e876b58a9c2e35c1ec28d32c5763e2d31d53293c9e7b082bc`.
+
+The review corrections retain the same live paths and schemas. On the rebuilt
+application, two independent direct HTTP smoke runs executed 25 requests each.
+Rubric checks and cleanup passed, with D-001 reproduced in both runs.
+The desktop Runner was unavailable for this rebuild. The 29-request desktop
+results above apply to the original build. The corrected source fingerprint
+was `38925b4f278a4469113b590687706821e1ef080cd43600336cee53dbf2fc346e`.
+The corrected local image was
+`sha256:c8e88dceafbb572d328747e977d94088a1470d0ad79071823fc262682bb060b1`.
 
 ## Prepared users and questions for future scenarios
 
