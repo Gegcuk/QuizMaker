@@ -16,10 +16,12 @@ import uk.gegc.quizmaker.features.question.infra.contract.RubricContractJson;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -73,6 +75,33 @@ class RubricContractTest {
             assertThrows(UnsupportedOperationException.class, () -> rubric.criteria().clear());
             assertThrows(UnsupportedOperationException.class, () -> argumentCriterion.levels().clear());
         }
+    }
+
+    @Test
+    void retainsTheCriteriaSnapshotItValidatedWhenTheInputChanges() {
+        var fullWeight = new Criterion(id(1), 10_000, List.of(new Level(id(16), 10_000)));
+        var partialWeight = new Criterion(id(1), 5000, List.of(new Level(id(16), 5000)));
+        var suppliedCriteria = replacingAfterSnapshot(fullWeight, partialWeight);
+
+        var rubric = rubric(suppliedCriteria);
+
+        assertEquals(partialWeight, suppliedCriteria.get(0));
+        assertEquals(List.of(fullWeight), rubric.criteria());
+        assertEquals(rubric, RubricContractJson.decode(RubricContractJson.encode(rubric)));
+    }
+
+    @Test
+    void retainsTheLevelsSnapshotItValidatedWhenTheInputChanges() {
+        var fullAward = new Level(id(16), 10_000);
+        var partialAward = new Level(id(16), 5000);
+        var suppliedLevels = replacingAfterSnapshot(fullAward, partialAward);
+
+        var criterion = new Criterion(id(1), 10_000, suppliedLevels);
+
+        assertEquals(partialAward, suppliedLevels.get(0));
+        assertEquals(List.of(fullAward), criterion.levels());
+        var rubric = rubric(List.of(criterion));
+        assertEquals(rubric, RubricContractJson.decode(RubricContractJson.encode(rubric)));
     }
 
     @Test
@@ -202,6 +231,18 @@ class RubricContractTest {
 
     private static UUID id(long leastSignificantBits) {
         return new UUID(0, leastSignificantBits);
+    }
+
+    private static <T> List<T> replacingAfterSnapshot(T initial, T replacement) {
+        return new CopyOnWriteArrayList<>(List.of(initial)) {
+            @Override
+            public Iterator<T> iterator() {
+                // This iterator retains the original elements while a later traversal sees the change.
+                Iterator<T> snapshot = super.iterator();
+                set(0, replacement);
+                return snapshot;
+            }
+        };
     }
 
     private static void rejects(Reason reason, Executable invalid) {

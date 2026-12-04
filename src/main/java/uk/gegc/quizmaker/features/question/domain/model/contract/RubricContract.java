@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.question.domain.model.contract;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -20,12 +21,12 @@ public record RubricContract(int version, Unit unit, ContractVersion response, L
         require(version == VERSION, UNSUPPORTED_VERSION);
         require(unit == Unit.QUESTION_MAX_BASIS_POINTS, INVALID_UNIT);
         require(response != null, MISSING_RESPONSE_CONTRACT);
-        require(criteria != null && !criteria.isEmpty() && criteria.size() <= MAX_CRITERIA, INVALID_CRITERION_COUNT);
+        var criteriaSnapshot = boundedSnapshot(criteria, MAX_CRITERIA, INVALID_CRITERION_COUNT);
 
         var criterionIds = new HashSet<UUID>();
         var levelIds = new HashSet<UUID>();
         int totalWeight = 0;
-        for (Criterion criterion : criteria) {
+        for (Criterion criterion : criteriaSnapshot) {
             require(criterion != null, INVALID_CRITERION_ID);
             require(criterionIds.add(criterion.id()), DUPLICATE_CRITERION_ID);
             totalWeight += criterion.weightBasisPoints();
@@ -34,7 +35,7 @@ public record RubricContract(int version, Unit unit, ContractVersion response, L
             }
         }
         require(totalWeight == FULL_WEIGHT, INVALID_TOTAL_WEIGHT);
-        criteria = criteria.stream().sorted(Comparator.comparing(criterion -> criterion.id().toString())).toList();
+        criteria = criteriaSnapshot.stream().sorted(Comparator.comparing(criterion -> criterion.id().toString())).toList();
     }
 
     /** Checks rubric presence and exact version binding. Runtime contract resolution still belongs to #598. */
@@ -62,16 +63,16 @@ public record RubricContract(int version, Unit unit, ContractVersion response, L
         public Criterion {
             require(id != null, INVALID_CRITERION_ID);
             require(weightBasisPoints > 0 && weightBasisPoints <= FULL_WEIGHT, INVALID_WEIGHT);
-            require(levels != null && !levels.isEmpty() && levels.size() <= MAX_LEVELS_PER_CRITERION, INVALID_LEVEL_COUNT);
+            var levelsSnapshot = boundedSnapshot(levels, MAX_LEVELS_PER_CRITERION, INVALID_LEVEL_COUNT);
 
             boolean fullAwardAvailable = false;
-            for (Level level : levels) {
+            for (Level level : levelsSnapshot) {
                 require(level != null, INVALID_LEVEL_ID);
                 require(level.awardBasisPoints() <= weightBasisPoints, INVALID_LEVEL_AWARD);
                 fullAwardAvailable |= level.awardBasisPoints() == weightBasisPoints;
             }
             require(fullAwardAvailable, UNATTAINABLE_CRITERION_WEIGHT);
-            levels = levels.stream().sorted(Comparator.comparing(level -> level.id().toString())).toList();
+            levels = levelsSnapshot.stream().sorted(Comparator.comparing(level -> level.id().toString())).toList();
         }
 
         @Override
@@ -90,6 +91,17 @@ public record RubricContract(int version, Unit unit, ContractVersion response, L
         public String toString() {
             return "RubricLevel[redacted]";
         }
+    }
+
+    private static <T> List<T> boundedSnapshot(List<T> items, int limit, RubricValidationException.Reason invalidCount) {
+        require(items != null, invalidCount);
+        var snapshot = new ArrayList<T>();
+        for (T item : items) {
+            require(snapshot.size() < limit, invalidCount);
+            snapshot.add(item);
+        }
+        require(!snapshot.isEmpty(), invalidCount);
+        return snapshot;
     }
 
     private static void require(boolean valid, RubricValidationException.Reason reason) {
