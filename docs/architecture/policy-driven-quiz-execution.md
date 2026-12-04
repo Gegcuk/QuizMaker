@@ -5749,8 +5749,28 @@ Criterion IDs and level IDs are stable UUIDs, with each kind unique across the r
 UTF-8 JSON orders criteria and levels by their UUID text and uses alphabetical property order.
 The stored format can be identified by the SHA-256 of those exact bytes. Validation rejects unknown
 versions and incomplete, inconsistent or noncanonical evidence. Error paths identify fields
-without including rubric values. Publication, author-facing presentation, grade decisions and
-result finalization belong to later work.
+without including rubric values.
+
+[#636](https://github.com/Gegcuk/QuizMaker/issues/636) provides a separate, online authoring
+publication under `/api/v1/quizzes/{quizId}/questions/{questionId}/rubrics`. The active recorded
+source owner must also own the quiz and hold both `QUIZ_UPDATE` and `QUESTION_UPDATE`. The author
+selects an exact question revision from an ordinary quiz publication. The complete draft has an
+optimistic version and explicitly selects a scoring contract. Publishing requires `question.rubric`
+version 1 and the matching supported response version. The author-only fork preserves the
+source question content and any media retained by its source publication.
+
+One transaction creates the forked question revision and the one immutable publication of its
+draft. The rubric publication references the stored canonical definition and SHA-256. Exact
+replays recheck current ownership and permission and retain the original acknowledgement.
+After saving another draft, the earlier rubric and fork remain available by their exact IDs.
+The fork is not a quiz item or an executable contract binding. Ordinary publication pointers,
+participant disclosure and binary grading remain governed by their existing paths. The
+grader queue [#560](https://github.com/Gegcuk/QuizMaker/issues/560), grade decisions and
+mixed-grading conformance retain their own delivery boundaries.
+
+The migration appends evidence and performs no backfill. Draft and published evidence has no
+cascade from a mutable authoring or user row. After publications exist, recover by forward fix
+while preserving their version IDs and source relationships.
 
 ### Manual grading workflow
 

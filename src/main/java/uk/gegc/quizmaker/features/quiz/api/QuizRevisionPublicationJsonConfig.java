@@ -19,6 +19,8 @@ import org.springframework.http.converter.json.MappingJackson2HttpMessageConvert
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import uk.gegc.quizmaker.features.quiz.api.dto.PublishQuizRevisionRequest;
 import uk.gegc.quizmaker.features.quiz.api.dto.PublishSectionedQuizRequest;
+import uk.gegc.quizmaker.features.quiz.api.QuizRubricAuthoringController.PublishRubricRequest;
+import uk.gegc.quizmaker.features.quiz.api.QuizRubricAuthoringController.SaveRubricDraftRequest;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 
@@ -53,6 +55,9 @@ public class QuizRevisionPublicationJsonConfig implements WebMvcConfigurer {
                 .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail);
         converters.add(0, new PublicationRequestConverter(mapper, validator, PublishQuizRevisionRequest.class));
         converters.add(0, new PublicationRequestConverter(strict, validator, PublishSectionedQuizRequest.class));
+        var rubricMapper = strict.copy().enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
+        converters.add(0, new PublicationRequestConverter(rubricMapper, validator, SaveRubricDraftRequest.class));
+        converters.add(0, new PublicationRequestConverter(rubricMapper, validator, PublishRubricRequest.class));
     }
 
     private static final class PublicationRequestConverter extends MappingJackson2HttpMessageConverter {

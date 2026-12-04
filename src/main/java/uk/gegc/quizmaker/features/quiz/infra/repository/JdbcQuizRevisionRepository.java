@@ -737,6 +737,17 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
 
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void insertRubricQuestion(QuestionRevision revision) {
+        try {
+            jdbc.update(INSERT_QUESTION, questionParameters(revision));
+            insertOptions(List.of(revision));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     private Map<UUID, QuestionRevision> readQuestions(List<UUID> ids) {
         return readQuestions(ids, false);
     }

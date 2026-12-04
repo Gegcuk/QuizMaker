@@ -24027,6 +24027,895 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "27 Rubric authoring",
+      "description": "Issue #636. Checks the quizzes OpenAPI saveAuthorRubricDraft, getCurrentAuthorRubricDraft, publishAuthorRubric and getAuthorRubricPublication operations. Run locally with one iteration and unshared accessFixtureData. Uses a run-owned quiz and OPEN question, preserves published evidence and logs out both prepared users.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const step = Number(pm.info.requestName.slice(5, 7));",
+              "const key = name => 'q636' + name;",
+              "const get = name => pm.variables.get(key(name));",
+              "const set = (name, value) => pm.variables.set(key(name), value);",
+              "const uid = () => pm.variables.replaceIn('{{$guid}}');",
+              "const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);",
+              "const cleanup = 'Q636 90 Verify the run quiz owner and marker';",
+              "",
+              "if (step === 1) {",
+              "    Object.keys(pm.variables.toObject()).filter(name => name.startsWith('q636')).forEach(name => pm.variables.unset(name));",
+              "    let fixture;",
+              "    try {",
+              "        fixture = JSON.parse(pm.environment.get('accessFixtureData'));",
+              "        if (Array.isArray(fixture) && fixture.length === 1) fixture = fixture[0];",
+              "    } catch (_) { /* The setup error below contains no fixture values. */ }",
+              "    if (!fixture || fixture.authorUsername !== 'qmfx_author_a' || fixture.readerUsername !== 'qmfx_reader' ||",
+              "        !uuid(fixture.authorUserId) || !uuid(fixture.readerUserId) || fixture.authorUserId === fixture.readerUserId ||",
+              "        !fixture.authorPassword || !fixture.readerPassword) {",
+              "        pm.execution.setNextRequest(null);",
+              "        throw new Error('Set the existing local, unshared accessFixtureData Value.');",
+              "    }",
+              "    set('AuthorId', fixture.authorUserId);",
+              "    set('ReaderId', fixture.readerUserId);",
+              "    set('AuthorLogin', JSON.stringify({username: fixture.authorUsername, password: fixture.authorPassword}));",
+              "    set('ReaderLogin', JSON.stringify({username: fixture.readerUsername, password: fixture.readerPassword}));",
+              "    const title = 'Local rubric ' + uid();",
+              "    set('Title', title);",
+              "    set('TitleQuery', encodeURIComponent(title));",
+              "    set('QuestionText', 'Explain your sources for ' + title + '.');",
+              "    set('QuizBody', JSON.stringify({title, visibility: 'PRIVATE', estimatedTime: 10, timerDuration: 10}));",
+              "} else if (step < 90 && get('Step') !== step - 1) {",
+              "    pm.execution.setNextRequest(cleanup);",
+              "    pm.execution.skipRequest();",
+              "}",
+              "",
+              "if (step === 8) {",
+              "    const question = JSON.parse(get('OpenExample'));",
+              "    question.questionText = get('QuestionText');",
+              "    question.quizIds = [get('Quiz')];",
+              "    set('QuestionBody', JSON.stringify(question));",
+              "}",
+              "if (step === 9) {",
+              "    set('BaseCommand', JSON.stringify({commandId: uid(), expectedPublicationVersion: 0, questionOrder: [get('Question')]}));",
+              "}",
+              "if (step === 10) {",
+              "    const command = JSON.parse(get('DraftExample'));",
+              "    command.commandId = uid();",
+              "    command.expectedVersion = 0;",
+              "    command.sourceQuizRevisionId = get('Base');",
+              "    command.sourceQuestionRevisionId = get('BaseQuestion');",
+              "    command.rubric.criteria = [6000, 4000].map(weight => ({id: uid(), weightBasisPoints: weight,",
+              "        levels: [{id: uid(), awardBasisPoints: 0}, {id: uid(), awardBasisPoints: weight}]}));",
+              "    set('Draft1Command', JSON.stringify(command));",
+              "}",
+              "if (step === 13 || step === 17) {",
+              "    const command = JSON.parse(get(step === 13 ? 'Draft1Command' : 'Draft2Command'));",
+              "    command.commandId = uid();",
+              "    command.expectedVersion = step === 13 ? 1 : 2;",
+              "    if (step === 13) command.rubric.criteria.forEach(criterion => {",
+              "        criterion.weightBasisPoints = 5000;",
+              "        criterion.levels.find(level => level.awardBasisPoints > 0).awardBasisPoints = 5000;",
+              "    });",
+              "    if (step === 17) command.rubric.response.version += 1;",
+              "    set(step === 13 ? 'Draft2Command' : 'MismatchCommand', JSON.stringify(command));",
+              "}",
+              "if (step === 12 || step === 14 || step === 18) {",
+              "    const version = {12: 1, 14: 2, 18: 3}[step];",
+              "    set('Publish' + version, JSON.stringify({commandId: uid(), draftVersion: version}));",
+              "}",
+              "",
+              "function skipTo(name) {",
+              "    pm.execution.setNextRequest(name);",
+              "    pm.execution.skipRequest();",
+              "}",
+              "if (step === 90 && (!uuid(get('Quiz')) || !get('AuthorToken'))) skipTo('Q636 98 Logout the prepared reader');",
+              "if (step === 91 && (get('SafeQuiz') !== true || !uuid(get('Question')))) skipTo('Q636 94 Delete the guarded run quiz');",
+              "if (step === 92 && get('SafeQuestion') !== true) skipTo('Q636 94 Delete the guarded run quiz');",
+              "if (step === 93 && get('DeletedQuestion') !== true) skipTo('Q636 94 Delete the guarded run quiz');",
+              "if (step === 94 && get('SafeQuiz') !== true) skipTo('Q636 98 Logout the prepared reader');",
+              "if (step === 95 && get('DeletedQuiz') !== true) skipTo('Q636 98 Logout the prepared reader');",
+              "if (step === 98 && !get('ReaderToken')) skipTo('Q636 99 Logout the prepared author and clear run state');",
+              "if (step === 99 && !get('AuthorToken')) {",
+              "    Object.keys(pm.variables.toObject()).filter(name => name.startsWith('q636')).forEach(name => pm.variables.unset(name));",
+              "    skipTo(null);",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const step = Number(pm.info.requestName.slice(5, 7));",
+              "const get = name => pm.variables.get('q636' + name);",
+              "const set = (name, value) => pm.variables.set('q636' + name, value);",
+              "const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);",
+              "let ready = true;",
+              "function check(name, pass, blocks = true) {",
+              "    if (!pass && blocks) ready = false;",
+              "    pm.test(name, () => pm.expect(Boolean(pass)).to.equal(true));",
+              "    return Boolean(pass);",
+              "}",
+              "function status(code, blocks = true) {",
+              "    return check('Response has documented status ' + code, pm.response.code === code, blocks);",
+              "}",
+              "function json() {",
+              "    try { return pm.response.json(); }",
+              "    catch (_) { check('Response is a JSON object', false); return {}; }",
+              "}",
+              "function same(actual, expected) { return JSON.stringify(actual) === JSON.stringify(expected); }",
+              "function asJSON(name) { return JSON.parse(get(name)); }",
+              "function bad(code) {",
+              "    if (status(code)) {",
+              "        const response = json();",
+              "        check('Response is a bounded problem with the documented status',",
+              "            (pm.response.headers.get('Content-Type') || '').startsWith('application/problem+json') &&",
+              "            response.status === code && typeof response.type === 'string' && typeof response.detail === 'string' &&",
+              "            !Object.hasOwn(response, 'rubric') && !Object.hasOwn(response, 'questionRevisionId'));",
+              "    }",
+              "}",
+              "const base = '/api/v1/quizzes/{quizId}/questions/{questionId}/rubrics';",
+              "const routes = [",
+              "    ['/drafts', 'post', 'saveAuthorRubricDraft', 'RubricDraftResponse'],",
+              "    ['/drafts/current', 'get', 'getCurrentAuthorRubricDraft', 'RubricDraftResponse'],",
+              "    ['/publications', 'post', 'publishAuthorRubric', 'RubricPublicationResponse'],",
+              "    ['/publications/{rubricVersionId}', 'get', 'getAuthorRubricPublication', 'RubricPublicationResponse']",
+              "];",
+              "switch (step) {",
+              "case 1:",
+              "    if (status(200)) check('API summary discovers all three contract groups',",
+              "        ['quizzes', 'questions', 'auth'].every(group =>",
+              "            (json().groups || []).some(value => value.specUrl === '/v3/api-docs/' + group)));",
+              "    break;",
+              "case 2:",
+              "    if (status(200)) {",
+              "        const spec = json();",
+              "        check('All four authoring operations have bearer security and named responses',",
+              "            routes.every(([path, method, id, schema]) => {",
+              "                const op = spec.paths?.[base + path]?.[method];",
+              "                return op?.operationId === id && op.security?.some(item => 'bearerAuth' in item) &&",
+              "                    op.responses?.['200']?.content?.['application/json']?.schema?.$ref?.endsWith('/' + schema);",
+              "            }));",
+              "        const draft = spec.paths?.[base + '/drafts']?.post;",
+              "        const publish = spec.paths?.[base + '/publications']?.post;",
+              "        const draftMedia = draft?.requestBody?.content?.['application/json'];",
+              "        const example = draftMedia?.examples?.['Initial OPEN rubric']?.value;",
+              "        if (check('Swagger names both commands, documents conflicts and supplies an OPEN rubric example',",
+              "            draftMedia?.schema?.$ref?.endsWith('/SaveRubricDraftRequest') && !!example &&",
+              "            publish?.requestBody?.content?.['application/json']?.schema?.$ref?.endsWith('/PublishRubricRequest') &&",
+              "            publish?.responses?.['409']?.content?.['application/problem+json']?.schema?.$ref?.endsWith('/ProblemDetail') &&",
+              "            publish?.responses?.['422']?.content?.['application/problem+json']?.schema?.$ref?.endsWith('/ProblemDetail'))) {",
+              "            set('DraftExample', JSON.stringify(example));",
+              "        }",
+              "        const codes = Object.keys(spec.paths?.['/api/v1/quizzes']?.post?.responses || {}).filter(code => /^2\\d\\d$/.test(code));",
+              "        if (check('Swagger declares the setup createQuiz success status', codes.length > 0)) {",
+              "            set('CreateCodes', JSON.stringify(codes.map(Number)));",
+              "        }",
+              "    }",
+              "    break;",
+              "case 3:",
+              "    if (status(200)) {",
+              "        const spec = json();",
+              "        const example = spec.components?.schemas?.OpenCreateQuestionRequestV1?.example;",
+              "        if (check('Swagger supplies an OPEN question example and documented question cleanup',",
+              "            !!example && !!spec.paths?.['/api/v1/questions']?.post?.responses?.['201'] &&",
+              "            !!spec.paths?.['/api/v1/questions/{id}']?.delete?.responses?.['204'])) {",
+              "            set('OpenExample', JSON.stringify(example));",
+              "        }",
+              "    }",
+              "    break;",
+              "case 4:",
+              "    if (status(200)) {",
+              "        const auth = json().paths || {};",
+              "        check('Swagger documents login, identity verification and logout',",
+              "            !!auth['/api/v1/auth/login']?.post?.responses?.['200'] &&",
+              "            !!auth['/api/v1/auth/me']?.get?.responses?.['200'] &&",
+              "            !!auth['/api/v1/auth/logout']?.post?.responses?.['204']);",
+              "    }",
+              "    break;",
+              "case 5:",
+              "case 19:",
+              "    if (status(200)) {",
+              "        const token = json().accessToken;",
+              "        if (check('Login returns an access token', typeof token === 'string' && token.length > 0)) {",
+              "            set(step === 5 ? 'AuthorToken' : 'ReaderToken', token);",
+              "        }",
+              "    }",
+              "    pm.variables.unset(step === 5 ? 'q636AuthorLogin' : 'q636ReaderLogin');",
+              "    break;",
+              "case 6:",
+              "case 20:",
+              "    if (status(200)) check('Session belongs to the prepared persona',",
+              "        json().id === get(step === 6 ? 'AuthorId' : 'ReaderId'));",
+              "    break;",
+              "case 7:",
+              "    check('D-001 createQuiz uses a documented success status', asJSON('CreateCodes').includes(pm.response.code), false);",
+              "    if (check('Setup returned a usable quiz creation response', pm.response.code >= 200 && pm.response.code < 300)) {",
+              "        const quiz = json().quizId;",
+              "        if (check('Setup returns a quiz UUID', uuid(quiz))) set('Quiz', quiz);",
+              "    }",
+              "    break;",
+              "case 8:",
+              "    if (status(201)) {",
+              "        const question = json().questionId;",
+              "        if (check('Setup returns the new question UUID', uuid(question))) set('Question', question);",
+              "    }",
+              "    break;",
+              "case 9:",
+              "    if (status(200)) {",
+              "        const body = json();",
+              "        if (check('Base publication acknowledges exactly the run question',",
+              "            body.quizId === get('Quiz') && body.publicationVersion === 1 && uuid(body.quizRevisionId) &&",
+              "            body.questionRevisionIds?.length === 1 && uuid(body.questionRevisionIds[0]))) {",
+              "            set('Base', body.quizRevisionId);",
+              "            set('BaseQuestion', body.questionRevisionIds[0]);",
+              "        }",
+              "    }",
+              "    break;",
+              "case 10:",
+              "case 13:",
+              "case 17:",
+              "    if (status(200)) {",
+              "        const version = {10: 1, 13: 2, 17: 3}[step];",
+              "        const draft = json();",
+              "        if (check('Saved version acknowledges the exact source and SHA-256 metadata',",
+              "            draft.draftVersion === version && draft.sourceQuizRevisionId === get('Base') &&",
+              "            draft.sourceQuestionRevisionId === get('BaseQuestion') && /^[0-9a-f]{64}$/.test(draft.rubricHash))) {",
+              "            set('Saved' + version, JSON.stringify(draft));",
+              "        }",
+              "    }",
+              "    break;",
+              "case 11:",
+              "    if (status(200)) check('Current draft matches the first acknowledgement', same(json(), asJSON('Saved1')));",
+              "    break;",
+              "case 12:",
+              "case 14:",
+              "    if (status(200)) {",
+              "        const version = step === 12 ? 1 : 2;",
+              "        const publication = json();",
+              "        if (check('Publication binds the entire draft to a distinct immutable question revision',",
+              "            uuid(publication.rubricVersionId) && uuid(publication.questionRevisionId) &&",
+              "            publication.questionRevisionId !== get('BaseQuestion') && same(publication.draft, asJSON('Saved' + version)))) {",
+              "            set('Published' + version, JSON.stringify(publication));",
+              "            set('PublicationId' + version, publication.rubricVersionId);",
+              "            if (version === 2) check('A later edit creates new rubric and question versions and changes the hash',",
+              "                publication.rubricVersionId !== get('PublicationId1') &&",
+              "                publication.questionRevisionId !== asJSON('Published1').questionRevisionId &&",
+              "                publication.draft.rubricHash !== asJSON('Published1').draft.rubricHash);",
+              "        }",
+              "    }",
+              "    break;",
+              "case 15:",
+              "case 16:",
+              "    if (status(200)) check('The first acknowledgement is identical after the later publication',",
+              "        same(json(), asJSON('Published1')));",
+              "    break;",
+              "case 18:",
+              "    bad(422);",
+              "    break;",
+              "case 21:",
+              "    bad(404);",
+              "    break;",
+              "case 90:",
+              "    if (status(200)) {",
+              "        const quiz = json();",
+              "        if (check('Cleanup is authorized only for this run quiz and its verified owner',",
+              "            quiz.id === get('Quiz') && quiz.creatorId === get('AuthorId') && quiz.title === get('Title') &&",
+              "            quiz.visibility === 'PRIVATE')) set('SafeQuiz', true);",
+              "    }",
+              "    break;",
+              "case 91:",
+              "    if (status(200)) {",
+              "        const question = json();",
+              "        if (check('Cleanup question has the exact run UUID and marker and belongs only to the guarded quiz',",
+              "            question.id === get('Question') && question.questionText === get('QuestionText') &&",
+              "            question.quizIds?.length === 1 && question.quizIds[0] === get('Quiz'))) set('SafeQuestion', true);",
+              "    }",
+              "    break;",
+              "case 92:",
+              "    if (status(204)) set('DeletedQuestion', true);",
+              "    break;",
+              "case 93:",
+              "    status(404);",
+              "    break;",
+              "case 94:",
+              "    if (status(204)) set('DeletedQuiz', true);",
+              "    break;",
+              "case 95:",
+              "    if (status(200)) check('The deleted run quiz is absent from the owned search',",
+              "        Array.isArray(json().content) && !json().content.some(quiz => quiz.id === get('Quiz')));",
+              "    break;",
+              "case 98:",
+              "case 99:",
+              "    status(204);",
+              "    if (step === 98) pm.variables.unset('q636ReaderToken');",
+              "    if (step === 99) Object.keys(pm.variables.toObject()).filter(name => name.startsWith('q636'))",
+              "        .forEach(name => pm.variables.unset(name));",
+              "    break;",
+              "}",
+              "if (step < 90) {",
+              "    if (ready) set('Step', step);",
+              "    else pm.execution.setNextRequest('Q636 90 Verify the run quiz owner and marker');",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Q636 01 Read API discovery",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 02 Read the live rubric authoring contract",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 03 Read the live OPEN question setup contract",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/questions"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 04 Read the live session contract",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/auth"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 05 Login the prepared author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636AuthorLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 06 Confirm the prepared author",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 07 Create one disposable private quiz",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636QuizBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 08 Create one disposable OPEN question",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636QuestionBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 09 Publish the exact base question revision",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/publications",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636BaseCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 10 Save the first complete rubric draft",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/drafts",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636Draft1Command}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 11 Read the current author draft",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/drafts/current"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 12 Publish the first rubric and question version",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/publications",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636Publish1}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 13 Save an edit keeping the same criterion identities",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/drafts",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636Draft2Command}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 14 Publish the edited rubric",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/publications",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636Publish2}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 15 Replay the first publication exactly",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/publications",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636Publish1}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 16 Read the immutable first rubric",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/publications/{{q636PublicationId1}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 17 Save a draft with an incompatible response version",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/drafts",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636MismatchCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 18 Reject incompatible rubric publication",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/publications",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636Publish3}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 19 Login the prepared reader",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q636ReaderLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 20 Confirm the prepared reader",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636ReaderToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 21 Deny a reader access to the author rubric",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636ReaderToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}/questions/{{q636Question}}/rubrics/publications/{{q636PublicationId1}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 90 Verify the run quiz owner and marker",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 91 Verify the run OPEN question and its quiz before deletion",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q636Question}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 92 Delete the guarded run question",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q636Question}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 93 Confirm the run question is unavailable",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q636Question}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 94 Delete the guarded run quiz",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q636Quiz}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 95 Confirm the deleted run quiz is absent from owned search",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes?scope=me&size=20&search={{q636TitleQuery}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 98 Logout the prepared reader",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636ReaderToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Q636 99 Logout the prepared author and clear run state",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q636AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

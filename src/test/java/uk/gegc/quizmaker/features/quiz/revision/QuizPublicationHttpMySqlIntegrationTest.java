@@ -49,6 +49,7 @@ import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionTranslationServiceImpl;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.quiz.application.QuizRubricAuthoring;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Command;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -91,6 +92,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String PUBLICATIONS = API + "/{quizId}/publications";
     private static final String SECTIONED = PUBLICATIONS + "/structured";
     private static final String STRUCTURE = PUBLICATIONS + "/{revisionId}/structure";
+    private static final String RUBRICS = API + "/{quizId}/questions/{questionId}/rubrics";
     private static final String CATALOG = "publication_http_" + UUID.randomUUID().toString().replace("-", "");
     private static final String PORT = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
     private static final String ADMIN_USER = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root");
@@ -1020,6 +1022,227 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 .path("version").asInt()).isEqualTo(2);
     }
 
+    @Test
+    void authorRubricKeepsExactHistoryAndLeavesOrdinaryPublicationInPlace() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(owner, 3, QuestionType.OPEN);
+        UUID question = quiz.questions().get(1);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var original = state(quiz.id());
+        var first = rubricDraft(flat, 1, 0, 6000, "question.rubric", "question.open.response");
+        var draftV1 = body(rubricSave(owner, quiz.id(), question, first), 200);
+        assertThat(draftV1.path("draftVersion").asInt()).isOne();
+        assertThat(draftV1.path("rubricHash").asText()).matches("[0-9a-f]{64}");
+        assertThat(body(request(owner, get(RUBRICS + "/drafts/current", quiz.id(), question), null), 200))
+                .isEqualTo(draftV1);
+        var commandV1 = rubricPublication(1);
+        var pubV1 = body(rubricPublish(owner, quiz.id(), question, commandV1), 200);
+        assertThat(pubV1.path("draft")).isEqualTo(draftV1);
+        assertThat(pubV1.path("questionRevisionId")).isNotEqualTo(draftV1.path("sourceQuestionRevisionId"));
+
+        var second = rubricDraft(flat, 1, 1, 5000, "question.rubric", "question.open.response");
+        var draftV2 = body(rubricSave(owner, quiz.id(), question, second), 200);
+        assertThat(body(rubricSave(owner, quiz.id(), question, first), 200)).isEqualTo(draftV1);
+        rubricProblem(rubricPublish(owner, quiz.id(), question, rubricPublication(1)), 409, "DRAFT_CONFLICT");
+        var pubV2 = body(rubricPublish(owner, quiz.id(), question, rubricPublication(2)), 200);
+        assertThat(pubV2.path("draft")).isEqualTo(draftV2);
+        assertThat(pubV2.path("questionRevisionId")).isNotEqualTo(pubV1.path("questionRevisionId"));
+        assertThat(pubV2.path("rubricVersionId")).isNotEqualTo(pubV1.path("rubricVersionId"));
+        assertThat(draftV2.path("rubricHash")).isNotEqualTo(draftV1.path("rubricHash"));
+        assertThat(body(rubricPublish(owner, quiz.id(), question, commandV1), 200)).isEqualTo(pubV1);
+        rubricProblem(rubricPublish(owner, quiz.id(), question, commandV1.deepCopy().put("draftVersion", 2)),
+                409, "COMMAND_CONFLICT");
+        MvcResult historical;
+        var measuredReads = new ArrayList<Wire>();
+        faults.rubricReads = measuredReads;
+        try {
+            historical = request(owner, get(RUBRICS + "/publications/{id}", quiz.id(), question,
+                    uuid(pubV1, "rubricVersionId")), null);
+        } finally {
+            faults.rubricReads = null;
+        }
+        assertThat(historical.getResponse().getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(body(historical, 200)).isEqualTo(pubV1);
+        assertThat(measuredReads).hasSize(1).allSatisfy(read -> {
+            assertThat(read.statements()).isOne();
+            assertThat(read.rows()).isOne();
+        });
+        assertThat(state(quiz.id())).isEqualTo(original);
+        assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isEqualTo(2);
+        assertThat(rubricQuestionRevisions(question)).isEqualTo(3);
+        assertThat(fresh(() -> sql.queryForObject("""
+                SELECT COUNT(*) FROM author_rubric_publications p
+                WHERE p.quiz_id=UUID_TO_BIN(?) AND
+                (EXISTS (SELECT 1 FROM quiz_revision_items i WHERE i.question_revision_id=p.question_revision_id)
+                 OR EXISTS (SELECT 1 FROM question_revision_contract_bindings b WHERE b.question_revision_id=p.question_revision_id))
+                """, Integer.class, quiz.id().toString()))).isZero();
+    }
+
+    @Test
+    void authorRubricRejectsIncompatibleScoringAndCurrentAuthorityDenials() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var other = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var limited = author("QUIZ_UPDATE");
+        var quiz = draft(owner, 1, QuestionType.OPEN);
+        UUID question = quiz.questions().get(0);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var auto = rubricDraft(flat, 0, 0, 6000, "question.open.binary", "question.open.response");
+        expect(rubricSave(null, quiz.id(), question, auto), 401);
+        var denied = rubricProblem(rubricSave(other, quiz.id(), question, auto), 404, "UNAVAILABLE");
+        assertThat(rubricProblem(rubricSave(other, UUID.randomUUID(), question, auto), 404, "UNAVAILABLE"))
+                .isEqualTo(denied);
+        var limitedQuiz = draft(limited, 1, QuestionType.OPEN);
+        var limitedFlat = publishBody(limited, limitedQuiz.id(), UUID.randomUUID(), 0, limitedQuiz.questions());
+        rubricProblem(rubricSave(limited, limitedQuiz.id(), limitedQuiz.questions().get(0),
+                rubricDraft(limitedFlat, 0, 0, 6000, "question.rubric", "question.open.response")), 404, "UNAVAILABLE");
+        rubricProblem(rubricSave(owner, quiz.id(), limitedQuiz.questions().get(0), auto), 404, "UNAVAILABLE");
+        rubricProblem(rubricSave(owner, quiz.id(), question, auto.deepCopy()
+                .put("sourceQuizRevisionId", UUID.randomUUID().toString())), 404, "UNAVAILABLE");
+        rubricProblem(rubricSave(owner, quiz.id(), question, auto.deepCopy().put("unexpected", true)), 400, "INVALID_INPUT");
+        var mint = auto.deepCopy();
+        ((ObjectNode) mint.at("/rubric/criteria/0")).put("weightBasisPoints", 6001);
+        ((ObjectNode) mint.at("/rubric/criteria/0/levels/0")).put("awardBasisPoints", 6001);
+        rubricProblem(rubricSave(owner, quiz.id(), question, mint), 422, "INVALID_CONTENT");
+        body(rubricSave(owner, quiz.id(), question, auto), 200);
+        rubricProblem(rubricPublish(owner, quiz.id(), question, rubricPublication(1)), 422, "INVALID_CONTENT");
+        var mismatch = rubricDraft(flat, 0, 1, 6000, "question.rubric", "question.true-false.response");
+        body(rubricSave(owner, quiz.id(), question, mismatch), 200);
+        rubricProblem(rubricPublish(owner, quiz.id(), question, rubricPublication(2)), 422, "INVALID_CONTENT");
+        assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isZero();
+        assertThat(rubricQuestionRevisions(question)).isOne();
+        var correct = rubricDraft(flat, 0, 2, 6000, "question.rubric", "question.open.response");
+        body(rubricSave(owner, quiz.id(), question, correct), 200);
+        var accepted = body(rubricPublish(owner, quiz.id(), question, rubricPublication(3)), 200);
+        rubricProblem(request(other, get(RUBRICS + "/publications/{id}", quiz.id(), question,
+                uuid(accepted, "rubricVersionId")), null), 404, "UNAVAILABLE");
+    }
+
+    @Test
+    void authorRubricRollsBackTheReachedWriteAndCanReplayACommittedUnknownOutcome() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(owner, 1, QuestionType.OPEN);
+        UUID question = quiz.questions().get(0);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        body(rubricSave(owner, quiz.id(), question, rubricDraft(flat, 0, 0, 6000, "question.rubric", "question.open.response")), 200);
+        var publish = rubricPublication(1);
+        try {
+            faults.rubricMode = FaultMode.ROLLBACK;
+            rubricProblem(rubricPublish(owner, quiz.id(), question, publish), 503, "PERSISTENCE_UNAVAILABLE");
+            assertThat(faults.rubricReached).isTrue();
+            assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isZero();
+            assertThat(rubricQuestionRevisions(question)).isOne();
+            faults.rubricMode = FaultMode.LOSE_ACKNOWLEDGEMENT;
+            faults.rubricReached = false;
+            rubricProblem(rubricPublish(owner, quiz.id(), question, publish), 503, "UNKNOWN_OUTCOME");
+            assertThat(faults.rubricReached).isTrue();
+        } finally {
+            faults.rubricMode = null;
+        }
+        assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isOne();
+        assertThat(rubricQuestionRevisions(question)).isEqualTo(2);
+        var recovered = body(rubricPublish(owner, quiz.id(), question, publish), 200);
+        assertThat(uuid(recovered, "questionRevisionId")).isEqualTo(faults.rubricWrittenRevision);
+    }
+
+    @Test
+    void concurrentRubricPublicationHasOneWinnerAndOneDurableRevision() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(owner, 1, QuestionType.OPEN);
+        UUID question = quiz.questions().get(0);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        body(rubricSave(owner, quiz.id(), question, rubricDraft(flat, 0, 0, 6000, "question.rubric", "question.open.response")), 200);
+        var a = rubricPublication(1);
+        var b = rubricPublication(1);
+        faults.contenders = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var writeA = workers.submit(() -> rubricPublish(owner, quiz.id(), question, a));
+            var writeB = workers.submit(() -> rubricPublish(owner, quiz.id(), question, b));
+            var resultA = writeA.get(90, TimeUnit.SECONDS);
+            var resultB = writeB.get(90, TimeUnit.SECONDS);
+            assertThat(List.of(resultA, resultB)).extracting(result -> result.getResponse().getStatus())
+                    .containsExactlyInAnyOrder(200, 409);
+            boolean aWon = resultA.getResponse().getStatus() == 200;
+            rubricProblem(aWon ? resultB : resultA, 409, "DRAFT_CONFLICT");
+            faults.contenders = null;
+            assertThat(body(rubricPublish(owner, quiz.id(), question, aWon ? a : b), 200))
+                    .isEqualTo(body(aWon ? resultA : resultB, 200));
+        } finally {
+            faults.contenders = null;
+            workers.shutdownNow();
+        }
+        assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isOne();
+        assertThat(rubricQuestionRevisions(question)).isEqualTo(2);
+    }
+
+    @Test
+    void rubricAuthoringHasNamedGroupedContractAndValidExamples() throws Exception {
+        var spec = body(request(null, get("/v3/api-docs/quizzes"), null), 200);
+        var paths = spec.path("paths");
+        assertThat(paths.path(RUBRICS + "/drafts/current").at("/get/operationId").asText()).isEqualTo("getCurrentAuthorRubricDraft");
+        assertThat(paths.path(RUBRICS + "/publications/{rubricVersionId}").at("/get/operationId").asText())
+                .isEqualTo("getAuthorRubricPublication");
+        for (var path : List.of("/drafts", "/publications")) {
+            var operation = paths.path(RUBRICS + path).path("post");
+            assertThat(operation.path("security").get(0).has("bearerAuth")).isTrue();
+            assertThat(operation.at("/responses/422/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/ProblemDetail");
+            var request = operation.at("/requestBody/content/application~1json");
+            assertThat(request.path("examples").size()).isOne();
+            assertThat(matchesFormSchema(spec, request.path("schema"), request.path("examples").elements().next().path("value"), 0))
+                    .isTrue();
+            assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .startsWith("#/components/schemas/Rubric");
+        }
+        var summary = body(request(null, get("/api/v1/api-summary"), null), 200);
+        assertThat(summary.toString()).contains("/v3/api-docs/quizzes");
+        var attempts = body(request(null, get("/v3/api-docs/attempts"), null), 200);
+        assertThat(attempts.path("paths").has(RUBRICS + "/publications")).isFalse();
+    }
+
+    private ObjectNode rubricDraft(JsonNode flat, int questionIndex, long expected, int weight,
+                                   String scoringId, String responseId) {
+        var command = json.createObjectNode().put("commandId", UUID.randomUUID().toString()).put("expectedVersion", expected)
+                .put("sourceQuizRevisionId", flat.path("quizRevisionId").asText())
+                .put("sourceQuestionRevisionId", flat.path("questionRevisionIds").get(questionIndex).asText());
+        command.putObject("scoringContract").put("id", scoringId).put("version", 1);
+        var rubric = command.putObject("rubric").put("version", 1).put("unit", "QUESTION_MAX_BASIS_POINTS");
+        rubric.putObject("response").put("id", responseId).put("version", 1);
+        var criteria = rubric.putArray("criteria");
+        for (int index = 0; index < 2; index++) {
+            int award = index == 0 ? weight : 10_000 - weight;
+            criteria.addObject().put("id", new UUID(0, index + 1).toString()).put("weightBasisPoints", award)
+                    .putArray("levels").addObject().put("id", new UUID(0, index + 3).toString()).put("awardBasisPoints", award);
+        }
+        return command;
+    }
+
+    private ObjectNode rubricPublication(long draftVersion) {
+        return json.createObjectNode().put("commandId", UUID.randomUUID().toString()).put("draftVersion", draftVersion);
+    }
+
+    private MvcResult rubricSave(Persona actor, UUID quiz, UUID question, JsonNode command) throws Exception {
+        return request(actor, post(RUBRICS + "/drafts", quiz, question), command);
+    }
+
+    private MvcResult rubricPublish(Persona actor, UUID quiz, UUID question, JsonNode command) throws Exception {
+        return request(actor, post(RUBRICS + "/publications", quiz, question), command);
+    }
+
+    private JsonNode rubricProblem(MvcResult result, int status, String code) throws Exception {
+        var failure = (ObjectNode) body(result, status);
+        assertThat(result.getResponse().getContentType()).startsWith("application/problem+json");
+        assertThat(failure.path("code").asText()).isEqualTo("AUTHOR_RUBRIC_" + code);
+        assertThat(failure.toString()).doesNotContain("checkpoint", "SQL", "weightBasisPoints");
+        failure.remove(List.of("instance", "timestamp"));
+        return failure;
+    }
+
+    private int rubricQuestionRevisions(UUID question) {
+        return fresh(() -> sql.queryForObject("SELECT COUNT(*) FROM question_revisions WHERE question_id=UUID_TO_BIN(?)",
+                Integer.class, question.toString()));
+    }
+
     private ObjectNode translationCommand(int version) {
         var command = json.createObjectNode().put("commandId", UUID.randomUUID().toString()).put("expectedVersion", version);
         command.putArray("fields");
@@ -1288,6 +1511,10 @@ class QuizPublicationHttpMySqlIntegrationTest {
         volatile FaultMode translationMode;
         volatile CyclicBarrier translationContenders;
         volatile boolean translationReached;
+        volatile FaultMode rubricMode;
+        volatile boolean rubricReached;
+        volatile UUID rubricWrittenRevision;
+        List<Wire> rubricReads;
         boolean sectionRollback;
         boolean sectionReached;
         boolean sectionLostAcknowledgement;
@@ -1295,6 +1522,30 @@ class QuizPublicationHttpMySqlIntegrationTest {
         final Set<Long> gatedThreads = ConcurrentHashMap.newKeySet();
 
         PublicationFaults(JdbcTemplate sql) { this.sql = sql; }
+
+        @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRubricRepository.insertPublication(..))")
+        Object afterRubricWrite(ProceedingJoinPoint call) throws Throwable {
+            Object result = call.proceed();
+            var mode = rubricMode;
+            if (mode == null) return result;
+            var publication = (QuizRubricAuthoring.Published) call.getArgs()[4];
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM author_rubric_publications p
+                    JOIN question_revisions q ON p.question_revision_id=q.id WHERE p.id=UUID_TO_BIN(?)
+                    """, Integer.class, publication.rubricVersionId().toString())).isOne();
+            rubricWrittenRevision = publication.questionRevisionId();
+            if (mode == FaultMode.ROLLBACK) {
+                rubricReached = true;
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached rubric write checkpoint");
+            }
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    rubricReached = true;
+                    throw new IllegalStateException("Lost rubric publication acknowledgement");
+                }
+            });
+            return result;
+        }
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizCaseContentRepository.insert(..))")
         Object afterCaseWrite(ProceedingJoinPoint call) throws Throwable {
@@ -1319,7 +1570,16 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository.findAuthorLayout(..))")
         Object measureLayoutReads(ProceedingJoinPoint call) throws Throwable {
-            if (layoutReads == null) return call.proceed();
+            return measureReads(call, layoutReads);
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRubricRepository.published(..))")
+        Object measureRubricReads(ProceedingJoinPoint call) throws Throwable {
+            return measureReads(call, rubricReads);
+        }
+
+        private Object measureReads(ProceedingJoinPoint call, List<Wire> measurements) throws Throwable {
+            if (measurements == null) return call.proceed();
             long connection = sql.queryForObject("SELECT CONNECTION_ID()", Long.class);
             var observer = admin();
             var before = wire(observer, connection);
@@ -1327,7 +1587,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
             var after = wire(observer, connection);
             var difference = new Wire(after.statements() - before.statements(), after.rows() - before.rows(),
                     after.bytes() - before.bytes());
-            layoutReads.add(difference);
+            measurements.add(difference);
             return result;
         }
 

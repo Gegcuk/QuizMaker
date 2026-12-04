@@ -43,6 +43,9 @@ public interface QuizRevisionRepository {
     boolean containsPublishedQuestion(UUID questionId, UUID questionRevisionId);
     Optional<QuestionRevision> findPublishedQuestion(UUID questionId, UUID questionRevisionId);
 
+    /** Inserts an author-only fork. It is not a quiz item or an executable scoring binding. */
+    void insertRubricQuestion(QuestionRevision revision);
+
     /**
      * Current read of the entire immutable aggregate, joining the caller's transaction.
      * Callers needing exclusive question-contract locks must declare that scope first,
