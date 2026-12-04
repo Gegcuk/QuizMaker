@@ -5731,6 +5731,29 @@ Historical answers must remain gradable after the current code or question draft
 
 ## Manual Grading and Rubrics
 
+### Rubric contract v1
+
+[#559](https://github.com/Gegcuk/QuizMaker/issues/559) defines the internal rubric contract for
+future publication [#636](https://github.com/Gegcuk/QuizMaker/issues/636). The `question.rubric` version
+1 scoring reference requires a rubric with the exact bound response contract ID and version.
+Automatic question revisions use their existing scoring contracts with no rubric. Runtime
+resolution of executable scoring contracts remains with the existing question contract registry.
+
+Weights and level awards use integer `QUESTION_MAX_BASIS_POINTS`. A rubric allocates exactly
+10,000 basis points across its criteria. A criterion with weight 6,000 contributes up to 60% of
+the question maximum. A level awarding 3,500 contributes 3.5 points on a ten-point question or
+7 points on a twenty-point question. Each criterion can award its full weight. The internal
+format bounds a rubric to 64 criteria and 32 levels per criterion.
+
+Criterion IDs and level IDs are stable UUIDs, with each kind unique across the rubric. Canonical
+UTF-8 JSON orders criteria and levels by their UUID text and uses alphabetical property order.
+The stored format can be identified by the SHA-256 of those exact bytes. Validation rejects unknown
+versions and incomplete, inconsistent or noncanonical evidence. Error paths identify fields
+without including rubric values. Publication, author-facing presentation, grade decisions and
+result finalization belong to later work.
+
+### Manual grading workflow
+
 A submitted attempt may contain both automatic and manual items.
 
 Manual grading should support:
