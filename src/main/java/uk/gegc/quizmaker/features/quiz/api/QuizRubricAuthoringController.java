@@ -138,6 +138,11 @@ public class QuizRubricAuthoringController {
                                         @NotNull UUID sourceQuizRevisionId, @NotNull UUID sourceQuestionRevisionId,
                                         @NotNull @Valid RubricContractReference scoringContract,
                                         @NotNull @Valid AuthorRubricDefinition rubric) {
+        @Override
+        public String toString() {
+            return "SaveRubricDraftRequest[redacted]";
+        }
+
         QuizRubricAuthoring.Save command() {
             try {
                 return new QuizRubricAuthoring.Save(commandId, expectedVersion, sourceQuizRevisionId,
@@ -149,7 +154,12 @@ public class QuizRubricAuthoringController {
     }
 
     @Schema(additionalProperties = FALSE)
-    public record PublishRubricRequest(@NotNull UUID commandId, @NotNull @Min(1) Long draftVersion) { }
+    public record PublishRubricRequest(@NotNull UUID commandId, @NotNull @Min(1) Long draftVersion) {
+        @Override
+        public String toString() {
+            return "PublishRubricRequest[redacted]";
+        }
+    }
 
     @Schema(additionalProperties = FALSE)
     public record RubricContractReference(
@@ -180,6 +190,11 @@ public class QuizRubricAuthoringController {
 
     public record RubricDraftResponse(long draftVersion, UUID sourceQuizRevisionId, UUID sourceQuestionRevisionId,
                                       ContractVersion scoringContract, RubricContract rubric, String rubricHash, Instant createdAt) {
+        @Override
+        public String toString() {
+            return "RubricDraftResponse[redacted]";
+        }
+
         static RubricDraftResponse from(QuizRubricAuthoring.Draft draft) {
             return new RubricDraftResponse(draft.version(), draft.sourceQuizRevisionId(), draft.sourceQuestionRevisionId(),
                     draft.scoringContract(), draft.rubric(), draft.rubricHash(), draft.createdAt());
@@ -188,6 +203,11 @@ public class QuizRubricAuthoringController {
 
     public record RubricPublicationResponse(UUID rubricVersionId, UUID questionRevisionId, RubricDraftResponse draft,
                                             Instant publishedAt) {
+        @Override
+        public String toString() {
+            return "RubricPublicationResponse[redacted]";
+        }
+
         static RubricPublicationResponse from(QuizRubricAuthoring.Published publication) {
             return new RubricPublicationResponse(publication.rubricVersionId(), publication.questionRevisionId(),
                     RubricDraftResponse.from(publication.draft()), publication.publishedAt());

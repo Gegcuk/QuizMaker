@@ -702,6 +702,15 @@ The local application image was
 with JAR SHA-256
 `cbde67f37271911e876b58a9c2e35c1ec28d32c5763e2d31d53293c9e7b082bc`.
 
+The review corrections retain the same live paths and schemas. On the rebuilt
+application, two independent direct HTTP smoke runs executed 25 requests each.
+Rubric checks and cleanup passed, with D-001 reproduced in both runs.
+The desktop Runner was unavailable for this rebuild. The 29-request desktop
+results above apply to the original build. The corrected source fingerprint
+was `38925b4f278a4469113b590687706821e1ef080cd43600336cee53dbf2fc346e`.
+The corrected local image was
+`sha256:c8e88dceafbb572d328747e977d94088a1470d0ad79071823fc262682bb060b1`.
+
 ## Prepared users and questions for future scenarios
 
 With the local environment running:

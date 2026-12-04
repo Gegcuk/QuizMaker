@@ -1022,6 +1022,98 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 .path("version").asInt()).isEqualTo(2);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"DEBUG", "TRACE"})
+    void rubricMvcDiagnosticsRedactSuccessfulCommandsAndResponses(String level) throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(owner, 1, QuestionType.OPEN);
+        UUID question = quiz.questions().get(0);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var save = rubricDraft(flat, 0, 0, 6731, "question.rubric", "question.open.response");
+        var publish = rubricPublication(1);
+
+        try (var logs = new DiagnosticCapture("org.springframework.web.servlet.mvc.method.annotation", Level.toLevel(level))) {
+            var saved = body(rubricSave(owner, quiz.id(), question, save), 200);
+            var published = body(rubricPublish(owner, quiz.id(), question, publish), 200);
+            assertThat(published.path("draft")).isEqualTo(saved);
+            assertThat(saved.at("/rubric/criteria/0/levels/0/awardBasisPoints").asInt()).isEqualTo(6731);
+            UUID rubricVersion = uuid(published, "rubricVersionId");
+            UUID questionRevision = uuid(published, "questionRevisionId");
+
+            var diagnostics = logs.text();
+            assertThat(diagnostics).contains("SaveRubricDraftRequest[redacted]", "PublishRubricRequest[redacted]",
+                    "Writing [RubricDraftResponse[redacted]", "Writing [RubricPublicationResponse[redacted]");
+            assertThat(diagnostics).doesNotContain(save.path("commandId").asText(), publish.path("commandId").asText(),
+                    rubricVersion.toString(), questionRevision.toString(), saved.path("rubricHash").asText(),
+                    "awardBasisPoints=6731", "weightBasisPoints=6731", "sourceQuestionRevisionId=");
+        }
+    }
+
+    @Test
+    void rubricJdbcFailureIsSanitizedBeforeTransactionTraceAndRollsBack() throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(owner, 1, QuestionType.OPEN);
+        UUID question = quiz.questions().get(0);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var save = rubricDraft(flat, 0, 0, 6731, "question.rubric", "question.open.response");
+        String privateDriverMessage = "SYNTHETIC_RUBRIC_DRIVER_PAYLOAD";
+        sql.execute("CREATE TABLE rubric_failed_insert_probe (command_id BINARY(16)) ENGINE=MEMORY");
+        try {
+            // A test-only checkpoint survives rollback so the failure cannot pass without reaching the INSERT.
+            sql.execute("""
+                    CREATE TRIGGER rubric_fail_after_draft_insert AFTER INSERT ON author_rubric_drafts
+                    FOR EACH ROW BEGIN
+                        INSERT INTO rubric_failed_insert_probe VALUES (NEW.command_id);
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '%s';
+                    END
+                    """.formatted(privateDriverMessage));
+            try (var logs = new DiagnosticCapture("org.springframework.transaction.interceptor", Level.TRACE)) {
+                var failure = rubricProblem(rubricSave(owner, quiz.id(), question, save), 503, "PERSISTENCE_UNAVAILABLE");
+                assertThat(failure.toString()).doesNotContain(privateDriverMessage);
+                assertThat(logs.text()).contains("JdbcQuizRubricRepository.insertDraft", "Database operation failed")
+                        .doesNotContain(privateDriverMessage);
+            }
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM rubric_failed_insert_probe WHERE command_id=UUID_TO_BIN(?)
+                    """, Integer.class, save.path("commandId").asText()))).isOne();
+            assertThat(fresh(() -> count("author_rubric_drafts", quiz.id()))).isZero();
+        } finally {
+            sql.execute("DROP TRIGGER IF EXISTS rubric_fail_after_draft_insert");
+            sql.execute("DROP TABLE rubric_failed_insert_probe");
+        }
+        assertThat(body(rubricSave(owner, quiz.id(), question, save), 200).path("draftVersion").asInt()).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"json", "hash", "scoring"})
+    void corruptRetainedRubricReturnsAnIntegrityError(String evidence) throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(owner, 1, QuestionType.OPEN);
+        UUID question = quiz.questions().get(0);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var save = rubricDraft(flat, 0, 0, 6000, "question.rubric", "question.open.response");
+        body(rubricSave(owner, quiz.id(), question, save), 200);
+        var publish = rubricPublication(1);
+        var ack = body(rubricPublish(owner, quiz.id(), question, publish), 200);
+        UUID version = uuid(ack, "rubricVersionId");
+        assertThat(body(readRubric(owner, quiz.id(), question, version), 200)).isEqualTo(ack);
+
+        String damage = switch (evidence) {
+            case "json" -> "canonical_rubric='{}'";
+            case "hash" -> "rubric_hash=UNHEX(REPEAT('00',32))";
+            case "scoring" -> "scoring_id='INVALID STORED CONTRACT'";
+            default -> throw new IllegalArgumentException(evidence);
+        };
+        assertThat(sql.update("UPDATE author_rubric_drafts SET " + damage
+                + " WHERE quiz_id=UUID_TO_BIN(?) AND question_id=UUID_TO_BIN(?) AND draft_version=1",
+                quiz.id().toString(), question.toString())).isOne();
+
+        rubricProblem(readRubric(owner, quiz.id(), question, version), 500, "INTERNAL_ERROR");
+        rubricProblem(request(owner, get(RUBRICS + "/drafts/current", quiz.id(), question), null), 500, "INTERNAL_ERROR");
+        rubricProblem(rubricPublish(owner, quiz.id(), question, publish), 500, "INTERNAL_ERROR");
+        assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isOne();
+    }
+
     @Test
     void authorRubricKeepsExactHistoryAndLeavesOrdinaryPublicationInPlace() throws Exception {
         var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
@@ -1227,6 +1319,10 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     private MvcResult rubricPublish(Persona actor, UUID quiz, UUID question, JsonNode command) throws Exception {
         return request(actor, post(RUBRICS + "/publications", quiz, question), command);
+    }
+
+    private MvcResult readRubric(Persona actor, UUID quiz, UUID question, UUID version) throws Exception {
+        return request(actor, get(RUBRICS + "/publications/{id}", quiz, question, version), null);
     }
 
     private JsonNode rubricProblem(MvcResult result, int status, String code) throws Exception {
@@ -1496,6 +1592,48 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private record State(long version, UUID revisionId, int revisions, int receipts) { }
     private record Wire(long statements, long rows, long bytes) { }
     private enum FaultMode { ROLLBACK, LOSE_ACKNOWLEDGEMENT }
+
+    private static final class DiagnosticCapture implements AutoCloseable {
+        private final Logger logger;
+        private final Level previousLevel;
+        private final boolean previousAdditivity;
+        private final ListAppender<ILoggingEvent> events;
+
+        private DiagnosticCapture(String name, Level level) {
+            logger = (Logger) LoggerFactory.getLogger(name);
+            previousLevel = logger.getLevel();
+            previousAdditivity = logger.isAdditive();
+            Thread requestThread = Thread.currentThread();
+            events = new ListAppender<>() {
+                @Override
+                protected void append(ILoggingEvent event) {
+                    if (Thread.currentThread() == requestThread) {
+                        event.prepareForDeferredProcessing();
+                        super.append(event);
+                    }
+                }
+            };
+            events.setContext(logger.getLoggerContext());
+            events.start();
+            logger.addAppender(events);
+            logger.setAdditive(false);
+            logger.setLevel(level);
+        }
+
+        String text() {
+            return events.list.stream().map(event -> event.getFormattedMessage()
+                    + (event.getThrowableProxy() == null ? "" : ThrowableProxyUtil.asString(event.getThrowableProxy())))
+                    .collect(java.util.stream.Collectors.joining("\n"));
+        }
+
+        @Override
+        public void close() {
+            logger.detachAppender(events);
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+            events.stop();
+        }
+    }
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Config {
