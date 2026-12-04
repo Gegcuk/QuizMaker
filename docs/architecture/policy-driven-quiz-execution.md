@@ -8135,15 +8135,23 @@ bound attempt's saved execution state.
 | Saved v2 evidence | Legacy status |
 |---|---|
 | `IN_PROGRESS` | `IN_PROGRESS`, even when a deadline has elapsed and terminal processing is still pending. |
-| `SUBMITTED` with a matching voluntary submission | `COMPLETED`, independently of grading and result release. |
+| `SUBMITTED` with a matching voluntary submission and no expiry receipt | `COMPLETED`, independently of grading and result release. |
 | `CREATED`, committed expiry, or a terminal state without matching submission evidence | Omitted. |
 
-The terminal lookup reads one immutable submission by attempt ID and checks form, quiz
-revision, state version and submitted time. It uses the existing participant read transaction
-at `READ_COMMITTED`. v1 keeps reading its own recorded `AttemptStatus`, including `PAUSED`
-and `ABANDONED`. Ungraded, review and answer-key responses have no compatibility label.
+The terminal lookup uses the existing participant read transaction at `READ_COMMITTED`.
+One statement checks the submission's form, quiz revision, state version and submitted time,
+matches its policy snapshot against the bound trace stream, and checks for an expiry receipt
+by attempt ID. Conflicting evidence leaves the label absent. v1 keeps reading its own recorded
+`AttemptStatus`, including `PAUSED` and `ABANDONED`. Ungraded, review and answer-key responses
+have no compatibility label.
 Consumers continue to use `allowedActions` for commands and `result` for released outcomes.
 The existing v2 participant-view flag retains its default and activation boundary.
+
+`quizmaker.attempt.legacy.status` uses the fixed `version=1` tag with four outcomes.
+`mapped` and `unmappable` describe the compatibility label on assessed v2 details.
+`legacy` counts successful v1 detail reads and v2 reads classified as legacy-only.
+`mixed_authority` counts v2 reads that reach the existing legacy/target collision check.
+Both classification outcomes preserve the existing v2 `404` response.
 
 #### Retained-answer uniqueness and rollout (#848)
 

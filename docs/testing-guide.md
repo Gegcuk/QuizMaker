@@ -2454,11 +2454,15 @@ The submission fixture uses real voluntary submission and system expiry. Verify 
 active, voluntarily submitted and expired detail responses, including an elapsed clock
 before the expiry worker commits. The two- and twelve-item forms exercise one indexed
 submission lookup per terminal read and the same total statement count. Reads leave the
-stored facts intact. A missing match omits the field, and a foreign participant receives
-the standard unavailable response before any submission lookup. The OpenAPI fixtures cover
-the optional field in the full and grouped contracts, and the legacy HTTP fixtures retain
-the original v1 envelope. The local Postman profile does not enable the assessed v2 view or
-provide a public assessed start fixture. Use the HTTP/MySQL tests for this gated workflow.
+stored facts intact. Missing or conflicting evidence omits the field, including a submission
+with another attempt's policy snapshot or a voluntary reason alongside a real expiry receipt.
+The storage-failure test proves that the current request reaches the injected statement exactly
+once. A foreign participant receives the standard unavailable response before any submission
+lookup. The OpenAPI fixtures cover the optional field in the full and grouped contracts. The
+legacy HTTP fixtures preserve the original responses and distinguish `legacy` from
+`mixed_authority` without counting unrelated denials. The local Postman profile does not enable
+the assessed v2 view or provide a public assessed start fixture. Use the HTTP/MySQL tests for
+this gated workflow.
 
 Reserve integration tests for behavior that crosses real boundaries: service transactions, `AFTER_COMMIT` listeners, migration wiring, security configuration, serialization, or asynchronous job orchestration.
 

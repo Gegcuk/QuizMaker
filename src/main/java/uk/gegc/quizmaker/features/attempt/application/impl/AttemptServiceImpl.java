@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.persistence.EntityManager;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -92,6 +93,7 @@ public class AttemptServiceImpl implements AttemptService {
     private final ApplicationEventPublisher eventPublisher;
     private final QuizAnalyticsService quizAnalyticsService;
     private final Clock clock;
+    private final MeterRegistry metrics;
 
     @Override
     public StartAttemptResponse startAttempt(String username, UUID quizId, AttemptMode mode) {
@@ -255,7 +257,9 @@ public class AttemptServiceImpl implements AttemptService {
         Attempt attempt = attemptRepository.findByIdWithAnswersAndQuestion(attemptId)
                 .orElseThrow(() -> new ResourceNotFoundException("Attempt " + attemptId + " not found"));
         enforceOwnership(attempt, username);
-        return attemptMapper.toDetailDto(attempt);
+        var details = attemptMapper.toDetailDto(attempt);
+        LegacyAttemptStatusMetrics.record(metrics, LegacyAttemptStatusMetrics.Outcome.LEGACY);
+        return details;
     }
 
     @Override

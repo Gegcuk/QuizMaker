@@ -21,6 +21,7 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepo
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.Route;
 
 import static uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader.ContentVisibility.*;
+import static uk.gegc.quizmaker.features.attempt.application.impl.LegacyAttemptStatusMetrics.Outcome.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.*;
 
 @Service
@@ -95,10 +96,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
                 && submissions.hasVoluntarySubmission(view.attemptId(), view.formId(), view.quizRevisionId(),
                         view.stateVersion(), view.submittedAt());
         var status = LegacyCompatibility.projectStatus(view.execution(), voluntary);
-        try {
-            metrics.counter("quizmaker.attempt.legacy.status", "version", "1", "outcome",
-                    status.isPresent() ? "mapped" : "unmappable").increment();
-        } catch (RuntimeException ignored) { /* telemetry never changes the view */ }
+        LegacyAttemptStatusMetrics.record(metrics, status.isPresent() ? MAPPED : UNMAPPABLE);
         return status.map(view::withLegacyStatus).orElse(view);
     }
 
@@ -106,6 +104,10 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         if (attemptId == null) throw new AttemptDeliveryException(NOT_FOUND);
         var subject = identity.resolveCurrent(attemptId);
         var route = routes.classify(attemptId, subject.userId());
+        if (route == Route.LEGACY || route == Route.MIXED_AUTHORITY) {
+            LegacyAttemptStatusMetrics.record(metrics, route == Route.LEGACY ? LEGACY : MIXED_AUTHORITY);
+            throw new AttemptDeliveryException(NOT_FOUND);
+        }
         if (route == Route.SECTIONED && allowSections) {
             if (sectionView == null) throw new AttemptDeliveryException(UNAVAILABLE);
             return sectionView.read(attemptId, readbackItemId);

@@ -46,10 +46,13 @@ public class JdbcAttemptSubmissionRepository implements AttemptSubmissionReposit
             long stateVersion, Instant submittedAt) {
         try {
             return !jdbc.query("""
-                    SELECT 1 FROM attempt_submission
-                    WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_id=UUID_TO_BIN(:form)
-                      AND quiz_revision_id=UUID_TO_BIN(:revision) AND state_version=:version
-                      AND submitted_at=:at AND schema_version=1 AND completion_cause='VOLUNTARY'
+                    SELECT 1 FROM attempt_submission s
+                    JOIN attempt_trace_stream t ON t.attempt_id=s.attempt_id AND t.form_id=s.form_id
+                      AND t.policy_snapshot_id=s.policy_snapshot_id AND t.schema_version=1
+                    WHERE s.attempt_id=UUID_TO_BIN(:attempt) AND s.form_id=UUID_TO_BIN(:form)
+                      AND s.quiz_revision_id=UUID_TO_BIN(:revision) AND s.state_version=:version
+                      AND s.submitted_at=:at AND s.schema_version=1 AND s.completion_cause='VOLUNTARY'
+                      AND NOT EXISTS (SELECT 1 FROM attempt_expiry_receipt e WHERE e.attempt_id=s.attempt_id)
                     """, new MapSqlParameterSource("attempt", attemptId.toString())
                     .addValue("form", formId.toString()).addValue("revision", quizRevisionId.toString())
                     .addValue("version", stateVersion).addValue("at", Timestamp.from(submittedAt)),

@@ -7,7 +7,6 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
@@ -49,7 +48,7 @@ public class JdbcAttemptViewRouteRepository implements AttemptViewRouteRepositor
         for (String table : java.util.List.of("attempt_participant_subject", "attempt_lifecycle_state", "attempt_trace_stream")) {
             if (!jdbc.query("SELECT 1 FROM " + table + " WHERE attempt_id=UUID_TO_BIN(:id) FOR SHARE",
                     parameters, (row, index) -> true).isEmpty())
-                throw new AttemptDeliveryException(AttemptDeliveryException.Reason.NOT_FOUND);
+                return Route.MIXED_AUTHORITY;
         }
         return route;
     }
