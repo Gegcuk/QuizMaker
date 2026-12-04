@@ -5774,6 +5774,27 @@ while preserving their version IDs and source relationships.
 
 ### Manual grading workflow
 
+A separate internal transition contract belongs to [#618](https://github.com/Gegcuk/QuizMaker/issues/618).
+Callers pass the existing `LifecycleState`, which carries both the attempt ID and its
+execution/answer state. The contract checks that this ID matches the submission's attempt
+before evaluating whether the attempt is submitted. Callers also provide trusted evidence
+of required manual work and current result versions. The automatic-only result path keeps
+its existing binary contract.
+
+| Current phase | Event | Required evidence and next phase |
+| --- | --- | --- |
+| Not started | Begin | A submitted attempt with required manual decisions outstanding enters pending manual grading. |
+| Pending manual | Finalize | All required current decisions and the first normalized result for this submission are present. Grading becomes complete. |
+| Graded | Accept correction | An authorized, accepted immutable correction references the exact current result. The correction becomes pending and the current result reference is retained. |
+| Correction pending | Apply correction | All required decisions are current and a new result for this submission explicitly supersedes the current result and names the pending correction. The new version becomes current. |
+
+On 4 December 2026 the owner confirmed that a correction is eligible only after the first
+final result. Unknown contract versions, invalid phase/event combinations, missing grade evidence,
+foreign submissions and stale result references fail closed. Supersession uses exact immutable
+result IDs and leaves prior evidence intact. The contract returns a transition decision without
+writing state. Future writers own authorization, transactional revalidation, grade persistence,
+idempotent command receipts, and release. This increment has no HTTP, schema or activation changes.
+
 A submitted attempt may contain both automatic and manual items.
 
 Manual grading should support:
