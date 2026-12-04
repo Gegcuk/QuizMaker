@@ -402,12 +402,19 @@ class BranchingAttemptMySqlIntegrationTest {
         var submitKey = UUID.randomUUID();
         var done = http(mvc, command(path + "/submit", submitKey, submit), 200);
         var repeated = http(mvc, command(path + "/submit", submitKey, submit), 200);
-        assertThat(repeated.path("submissionId")).isEqualTo(done.path("submissionId"));
-        assertThat(repeated.path("replayed").asBoolean()).isTrue();
+        assertThat(done.path("replayed").asBoolean(true)).isFalse();
+        assertThat(repeated).isEqualTo(((com.fasterxml.jackson.databind.node.ObjectNode) done).deepCopy().put("replayed", true));
+        assertThat(done.path("execution").asText()).isEqualTo("SUBMITTED");
+        assertThat(done.path("answerCollection").asText()).isEqualTo("COMPLETE");
+        assertThat(done.path("allowedActions")).isEqualTo(JsonNodeFactory.instance.arrayNode().add("VIEW_ATTEMPT"));
         assertThat(http(mvc, command(nextPath, terminalKey, terminal), 200)).isEqualTo(terminalAck);
         assertThat(count("attempt_branch_decision", "form_id", started.admission().formId())).isEqualTo(3);
         assertThat(count("attempt_submission", "attempt_id", started.attempt())).isOne();
-        assertThat(http(mvc, get(path), 200).has("result")).isFalse();
+        var submittedView = http(mvc, get(path), 200);
+        for (String field : List.of("stateVersion", "execution", "answerCollection", "allowedActions")) {
+            assertThat(done.path(field)).as(field).isEqualTo(submittedView.path(field));
+        }
+        assertThat(submittedView.has("result")).isFalse();
 
         var submissionId = UUID.fromString(done.path("submissionId").asText());
         context.getBean(AutomaticResultService.class).finalizeSubmission(submissionId);
@@ -415,6 +422,7 @@ class BranchingAttemptMySqlIntegrationTest {
         var review = http(mvc, get(path + "/review"), 200);
         assertThat(review.at("/result/items").size()).isEqualTo(2);
         assertThat(review.toString()).doesNotContain(hidden.toString(), "SCORE_IS");
+        assertThat(http(mvc, command(path + "/submit", submitKey, submit), 200)).isEqualTo(repeated);
     }
 
     @Test void foreignParticipantCannotReadAdvanceAnswerOrSubmitTheCommittedPath() throws Exception {

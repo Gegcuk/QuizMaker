@@ -2466,6 +2466,16 @@ this gated workflow.
 
 Reserve integration tests for behavior that crosses real boundaries: service transactions, `AFTER_COMMIT` listeners, migration wiring, security configuration, serialization, or asynchronous job orchestration.
 
+The assessed v2 submit acknowledgement (#617) returns `SUBMITTED`, `COMPLETE`, and
+`VIEW_ATTEMPT` at the saved submission version. The action describes the terminal state.
+The participant view checks current `ATTEMPT_READ` and resource access. The HTTP/MySQL
+tests compare the acknowledgement to the authorized view, verify full exact replay through
+result release, and cover changed input and revoked permissions. The grouped OpenAPI schema
+accepts the original four fields alone and documents the additive fields in its graded example.
+The acknowledgement maps the existing receipt without loading the participant view or adding a query.
+The default local profile keeps assessed submission gated. Use the existing HTTP/MySQL suites
+and `AttemptSubmissionOpenApiTest` and `AttemptSubmissionActivationTest` for this change.
+
 Immutable response acceptance (#543) has a focused suite:
 
 ```bash

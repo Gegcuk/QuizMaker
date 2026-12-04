@@ -44,7 +44,7 @@ public class AttemptSubmissionController {
                     "No caller user, policy, scope, deadline or answer payload is accepted. Use the current optimistic state version and explicitly confirm completion, including unanswered items. " +
                     "The saved require-all setting is authoritative: when enabled, missing answers deny without writes; otherwise omissions remain unanswered. " +
                     "Idempotency-Key is case-sensitive, 1–200 printable ASCII characters without whitespace, scoped to the authenticated user across commands. " +
-                    "Identical retries return the original submission/version after current authorization; changed input or fresh terminal submission conflicts. " +
+                    "Identical retries return the original submission, version, terminal state and advisory actions after current authorization; changed input or fresh terminal submission conflicts. " +
                     "After an unknown outcome, reconcile by resending the exact same command/key; no automatic retries. The response is not a grading or release acknowledgement. " +
                     "No partial writes, offline mutations or new guest/assignment/timing support. Disabled by default until #609; legacy /complete and existing web/iOS contracts are unchanged.",
             parameters = @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true,
@@ -52,7 +52,8 @@ public class AttemptSubmissionController {
             security = @SecurityRequirement(name = "bearerAuth"))
     @ApiResponse(responseCode = "200", description = "Committed submission or identical replay", content = @Content(
             schema = @Schema(implementation = AttemptSubmitAcknowledgement.class), examples = @ExampleObject(value = """
-            {"attemptId":"00000000-0000-0000-0000-000000000001","submissionId":"00000000-0000-0000-0000-000000000002","stateVersion":10,"replayed":false}
+            {"attemptId":"00000000-0000-0000-0000-000000000001","submissionId":"00000000-0000-0000-0000-000000000002",
+             "stateVersion":10,"replayed":false,"execution":"SUBMITTED","answerCollection":"COMPLETE","allowedActions":["VIEW_ATTEMPT"]}
             """)))
     @ApiResponse(responseCode = "400", description = "Malformed request/key", content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))

@@ -80,8 +80,10 @@ class AttemptSubmissionOpenApiTest {
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.submissionId").value(submission.toString())).andExpect(jsonPath("$.stateVersion").value(10))
                 .andReturn().getResponse().getContentAsString();
-        assertThat(json.readTree(result).size()).isEqualTo(4);
-        assertThat(result).doesNotContain("score", "correct", "answer", "exact-key");
+        assertThat(json.readTree(result)).isEqualTo(json.createObjectNode()
+                .put("attemptId", attempt.toString()).put("submissionId", submission.toString())
+                .put("stateVersion", 10).put("replayed", false).put("execution", "SUBMITTED")
+                .put("answerCollection", "COMPLETE").set("allowedActions", json.createArrayNode().add("VIEW_ATTEMPT")));
         var captured = org.mockito.ArgumentCaptor.forClass(uk.gegc.quizmaker.features.attempt.application.AttemptSubmissionService.Command.class);
         verify(responses).submit(captured.capture());
         assertThat(captured.getValue().attemptId()).isEqualTo(attempt);
@@ -100,7 +102,9 @@ class AttemptSubmissionOpenApiTest {
                 .andExpect(status().is(status)).andExpect(content().contentTypeCompatibleWith("application/problem+json"))
                 .andExpect(header().string("Cache-Control", "no-store")).andExpect(jsonPath("$.code").value("SUBMISSION_" + reason))
                 .andReturn().getResponse().getContentAsString();
-        assertThat(json.readTree(result).path("missingFormItemIds")).hasSize(missing.size());
+        var problem = json.readTree(result);
+        assertThat(problem.path("missingFormItemIds")).hasSize(missing.size());
+        for (String field : List.of("execution", "answerCollection", "allowedActions")) assertThat(problem.has(field)).isFalse();
         assertThat(result).doesNotContain("private-key", "Exception", "stackTrace", "Attempt submission rejected");
     }
 
@@ -170,15 +174,24 @@ class AttemptSubmissionOpenApiTest {
             assertThat(schemas.path("AttemptSubmitRequest").path("properties").size()).isEqualTo(2);
             assertThat(schemas.path("AttemptSubmitRequest").path("additionalProperties").booleanValue()).isFalse();
             assertThat(schemas.path("AttemptSubmitRequest").path("required")).hasSize(2);
-            assertThat(schemas.path("AttemptSubmitAcknowledgement").path("properties").size()).isEqualTo(4);
+            var acknowledgement = schemas.path("AttemptSubmitAcknowledgement");
+            var properties = acknowledgement.path("properties");
+            assertThat(properties.size()).isEqualTo(7);
+            assertThat(properties.at("/execution/enum")).isEqualTo(json.createArrayNode().add("SUBMITTED"));
+            assertThat(properties.at("/answerCollection/enum")).isEqualTo(json.createArrayNode().add("COMPLETE"));
+            assertThat(properties.at("/allowedActions/items/enum")).isEqualTo(json.createArrayNode().add("VIEW_ATTEMPT"));
             for (String code : List.of("400", "401", "404", "409", "422", "500", "503"))
                 assertThat(op.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/AttemptSubmitProblem");
             var requestExample = op.at("/requestBody/content/application~1json/example");
             if (requestExample.isMissingNode()) requestExample = op.at("/requestBody/content/application~1json/examples").elements().next().path("value");
-            var responseExample = op.at("/responses/200/content/application~1json/example");
-            if (responseExample.isMissingNode()) responseExample = op.at("/responses/200/content/application~1json/examples").elements().next().path("value");
+            var media = op.at("/responses/200/content/application~1json");
+            var responseExample = media.at("/examples/graded/value");
             assertThat(matchesFormSchema(spec, schemas.path("AttemptSubmitRequest"), requestExample, 0)).isTrue();
-            assertThat(matchesFormSchema(spec, schemas.path("AttemptSubmitAcknowledgement"), responseExample, 0)).isTrue();
+            assertThat(responseExample.size()).isEqualTo(7);
+            assertThat(matchesFormSchema(spec, media.path("schema"), responseExample, 0)).isTrue();
+            var originalResponse = (com.fasterxml.jackson.databind.node.ObjectNode) responseExample.deepCopy();
+            originalResponse.remove(List.of("execution", "answerCollection", "allowedActions"));
+            assertThat(matchesFormSchema(spec, media.path("schema"), originalResponse, 0)).isTrue();
         }
         var matcher = new org.springframework.util.AntPathMatcher();
         assertThat(groups.stream().filter(g -> g.getPathsToMatch().stream().anyMatch(p -> matcher.match(p, PATH)))

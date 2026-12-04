@@ -805,6 +805,8 @@ class AttemptSubmissionMySqlIntegrationTest {
         finish.put("completionConfirmed", true);
         var done = http(mvc, postCommand(path + "/submit", "finish", finish), 200);
         var replay = http(mvc, postCommand(path + "/submit", "finish", finish), 200);
+        assertThat(done.path("activityKind").asText()).isEqualTo("UNGRADED");
+        assertThat(done.size()).isEqualTo(5);
         assertThat(replay.path("completedAt")).isEqualTo(done.path("completedAt"));
         assertThat(replay.path("replayed").asBoolean()).isTrue();
         var terminal = http(mvc, get(path), 200);
@@ -1048,9 +1050,9 @@ class AttemptSubmissionMySqlIntegrationTest {
         }
     }
 
-    @Test void participantHttpKeepsGradedShapesAndFinalization() throws Exception {
+    @Test void participantHttpAcknowledgesGradedSubmissionAndReplaysItsOriginalState() throws Exception {
         var f = fixture(false, 1, 0);
-        var mvc = participantHttp(true);
+        var mvc = assessedParticipantHttp();
         String path = "/api/v2/attempts/" + f.attempt();
         var view = http(mvc, get(path), 200);
         assertThat(view.path("representation").asText()).isEqualTo("POLICY_DRIVEN");
@@ -1064,9 +1066,34 @@ class AttemptSubmissionMySqlIntegrationTest {
         var finish = json.createObjectNode().put("expectedStateVersion", accepted.path("stateVersion").longValue()).put("completionConfirmed", true);
         var done = http(mvc, postCommand(path + "/submit", "graded-submit", finish), 200);
         assertThat(done.path("submissionId").asText()).isNotBlank();
-        assertThat(done.has("activityKind")).isFalse();
+        assertThat(done.path("replayed").asBoolean(true)).isFalse();
+        assertThat(done.path("execution").asText()).isEqualTo("SUBMITTED");
+        assertThat(done.path("answerCollection").asText()).isEqualTo("COMPLETE");
+        assertThat(done.path("allowedActions")).isEqualTo(json.createArrayNode().add("VIEW_ATTEMPT"));
+        var terminal = http(mvc, get(path), 200);
+        assertThat(terminal.has("result")).isFalse();
+        for (String field : List.of("attemptId", "stateVersion", "execution", "answerCollection", "allowedActions")) {
+            assertThat(done.path(field)).as(field).isEqualTo(terminal.path(field));
+        }
+        assertThat(done.size()).isEqualTo(7);
         assertThat(count("attempt_finalization_intent")).isOne();
         assertThat(count("attempt_ungraded_participation")).isZero();
+        var committed = targetSnapshot();
+        var replay = ((ObjectNode) done).deepCopy().put("replayed", true);
+        assertThat(http(mvc, postCommand(path + "/submit", "graded-submit", finish), 200)).isEqualTo(replay);
+        var changed = finish.deepCopy().put("completionConfirmed", false);
+        var conflict = http(mvc, postCommand(path + "/submit", "graded-submit", changed), 409);
+        assertThat(conflict.path("code").asText()).isEqualTo("SUBMISSION_CONFLICT");
+        assertThat(conflict.has("execution")).isFalse();
+
+        revoke(ownerId, "ATTEMPT_READ");
+        http(mvc, get(path), 404);
+        assertThat(http(mvc, postCommand(path + "/submit", "graded-submit", finish), 200)).isEqualTo(replay);
+        revoke(ownerId, "ATTEMPT_CREATE");
+        var denied = http(mvc, postCommand(path + "/submit", "graded-submit", finish), 404);
+        assertThat(denied.path("code").asText()).isEqualTo("SUBMISSION_NOT_FOUND");
+        assertThat(denied.has("allowedActions")).isFalse();
+        assertThat(targetSnapshot()).isEqualTo(committed);
     }
 
     @Test void participantHttpChecksCurrentReadAndWriteAuthorityIndependently() throws Exception {
