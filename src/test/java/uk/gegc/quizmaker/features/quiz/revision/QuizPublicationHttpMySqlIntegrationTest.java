@@ -17,6 +17,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -1112,6 +1113,36 @@ class QuizPublicationHttpMySqlIntegrationTest {
         rubricProblem(request(owner, get(RUBRICS + "/drafts/current", quiz.id(), question), null), 500, "INTERNAL_ERROR");
         rubricProblem(rubricPublish(owner, quiz.id(), question, publish), 500, "INTERNAL_ERROR");
         assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isOne();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"question.rubric, 2", "question.open.binary, 1"})
+    void publishedRubricRejectsChangedScoringContractOnReadAndExactReplay(String scoringId, int scoringVersion) throws Exception {
+        var owner = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(owner, 1, QuestionType.OPEN);
+        UUID question = quiz.questions().get(0);
+        var flat = publishBody(owner, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        body(rubricSave(owner, quiz.id(), question,
+                rubricDraft(flat, 0, 0, 6000, "question.rubric", "question.open.response")), 200);
+        var publish = rubricPublication(1);
+        var ack = body(rubricPublish(owner, quiz.id(), question, publish), 200);
+        UUID version = uuid(ack, "rubricVersionId");
+        assertThat(body(readRubric(owner, quiz.id(), question, version), 200)).isEqualTo(ack);
+        assertThat(body(rubricPublish(owner, quiz.id(), question, publish), 200)).isEqualTo(ack);
+
+        assertThat(sql.update("""
+                UPDATE author_rubric_drafts SET scoring_id=?, scoring_version=?
+                WHERE quiz_id=UUID_TO_BIN(?) AND question_id=UUID_TO_BIN(?) AND draft_version=1
+                """, scoringId, scoringVersion, quiz.id().toString(), question.toString())).isOne();
+        var draft = body(request(owner, get(RUBRICS + "/drafts/current", quiz.id(), question), null), 200);
+        assertThat(draft.at("/scoringContract/id").asText()).isEqualTo(scoringId);
+        assertThat(draft.at("/scoringContract/version").asInt()).isEqualTo(scoringVersion);
+        assertThat(draft.path("rubricHash")).isEqualTo(ack.at("/draft/rubricHash"));
+
+        rubricProblem(readRubric(owner, quiz.id(), question, version), 500, "INTERNAL_ERROR");
+        rubricProblem(rubricPublish(owner, quiz.id(), question, publish), 500, "INTERNAL_ERROR");
+        assertThat(fresh(() -> count("author_rubric_publications", quiz.id()))).isOne();
+        assertThat(rubricQuestionRevisions(question)).isEqualTo(2);
     }
 
     @Test

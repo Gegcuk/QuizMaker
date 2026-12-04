@@ -8,6 +8,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
+import uk.gegc.quizmaker.features.question.domain.model.contract.RubricContract;
 import uk.gegc.quizmaker.features.question.domain.model.contract.RubricValidationException;
 import uk.gegc.quizmaker.features.question.infra.contract.RubricContractJson;
 import uk.gegc.quizmaker.features.quiz.application.QuizRubricAuthoring.Draft;
@@ -159,7 +160,10 @@ public class JdbcQuizRubricRepository implements QuizRubricRepository {
     }
 
     private static Published publication(ResultSet rs) throws SQLException {
-        return new Published(uuid(rs, "rubric_id"), uuid(rs, "question_revision_id"), draft(rs),
+        Draft retained = draft(rs);
+        PublicationException.require(RubricContract.SCORING_CONTRACT.equals(retained.scoringContract()),
+                INVALID_RETAINED_REVISION);
+        return new Published(uuid(rs, "rubric_id"), uuid(rs, "question_revision_id"), retained,
                 rs.getTimestamp("published_at").toInstant());
     }
 
