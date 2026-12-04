@@ -280,6 +280,7 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         assertThat(first.formId()).isEqualTo(started.formId());
         assertThat(first.quizRevisionId()).isEqualTo(started.quizRevisionId());
         assertThat(first.execution()).isEqualTo(AttemptLifecycle.Execution.IN_PROGRESS);
+        assertThat(first.legacyStatus()).isEqualTo(uk.gegc.quizmaker.features.attempt.domain.model.AttemptStatus.IN_PROGRESS);
         assertThat(first.stateVersion()).isEqualTo(1);
         assertThat(first.timing()).isEqualTo(ParticipantAttemptView.Timing.UNTIMED);
         assertThat(first.allowedActions()).extracting(Enum::name).containsExactly("VIEW_ATTEMPT");
@@ -1117,7 +1118,9 @@ class ParticipantAttemptViewMySqlIntegrationTest {
                                                  io.micrometer.core.instrument.MeterRegistry meter) {
         return new ParticipantAttemptViewServiceImpl(context.getBean(AuthenticatedSubjectResolver.class),
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.class),
-                context.getBean(AttemptReadFactsService.class), disclosure, media, manager, meter, context.getBean(Clock.class), false, false, context.getBean(PracticeLanguageProjection.class), null);
+                context.getBean(AttemptReadFactsService.class), disclosure, media, manager, meter, context.getBean(Clock.class),
+                false, false, context.getBean(PracticeLanguageProjection.class), null,
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository.class));
     }
     private void submitStateFixture(UUID id) {
         // Real storage transition only; #529/#556 must separately prove terminal commands and release.
@@ -1205,11 +1208,14 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         var later = new ParticipantAttemptViewServiceImpl(context.getBean(AuthenticatedSubjectResolver.class),
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.class),
                 context.getBean(AttemptReadFactsService.class),context.getBean(ParticipantViewDisclosureReader.class),context.getBean(ParticipantViewMediaReader.class),
-                manager,metrics,Clock.fixed(view.timingDetails().effectiveDeadline(),ZoneOffset.UTC), false, false, context.getBean(PracticeLanguageProjection.class), null);
+                manager,metrics,Clock.fixed(view.timingDetails().effectiveDeadline(),ZoneOffset.UTC), false, false,
+                context.getBean(PracticeLanguageProjection.class), null,
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository.class));
         var expired=(ParticipantAttemptView)later.read(result.attemptId());
         assertThat(expired.timingDetails().expired()).isTrue();
         assertThat(expired.allowedActions()).containsExactly(uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.Type.VIEW_ATTEMPT);
         assertThat(expired.execution()).isEqualTo(uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution.IN_PROGRESS);
+        assertThat(expired.legacyStatus()).isEqualTo(uk.gegc.quizmaker.features.attempt.domain.model.AttemptStatus.IN_PROGRESS);
         var expiredDelivery=new AttemptDeliveryServiceImpl(context.getBean(AttemptReadFactsService.class),manager,metrics,
                 Clock.fixed(view.timingDetails().effectiveDeadline(),ZoneOffset.UTC),
                 context.getBean(PracticeLanguageProjection.class));

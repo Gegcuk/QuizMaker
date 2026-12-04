@@ -1354,7 +1354,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 null, manager, subject, false);
         return new ParticipantAttemptViewServiceImpl(subject, proxy(new JdbcAttemptViewRouteRepository(named)), facts,
                 mock(ParticipantViewDisclosureReader.class),
-                mock(ParticipantViewMediaReader.class), manager, metrics, clock, false, false, null, view);
+                mock(ParticipantViewMediaReader.class), manager, metrics, clock, false, false, null, view,
+                proxy(new uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptSubmissionRepository(named)));
     }
 
     private static NavigationService.NextCommand firstDelivery(SectionFixture fixture, long sectionVersion, long cursorVersion, String key) {

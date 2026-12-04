@@ -1,10 +1,13 @@
 package uk.gegc.quizmaker.features.attempt.domain.model.compatibility;
 
+import uk.gegc.quizmaker.features.attempt.domain.model.AttemptStatus;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.LegacyPracticeMapping;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Inventory vocabulary v1. A classification never grants access or changes an execution binding. */
@@ -82,6 +85,15 @@ public final class LegacyCompatibility {
                     ? Finding.UNKNOWN_VALUE : Finding.ACCESS_UNAVAILABLE;
         }
         return Finding.UNSUPPORTED_MAPPING;
+    }
+
+    /** Participant display only. A terminal state needs matching voluntary submission evidence. */
+    public static Optional<AttemptStatus> projectStatus(Execution execution, boolean voluntarySubmission) {
+        return switch (execution) {
+            case CREATED -> Optional.empty();
+            case IN_PROGRESS -> Optional.of(AttemptStatus.IN_PROGRESS);
+            case SUBMITTED -> voluntarySubmission ? Optional.of(AttemptStatus.COMPLETED) : Optional.empty();
+        };
     }
 
     public enum StartEvidence { PROVEN_ABSENT, COMMITTED_TARGET, UNKNOWN_OR_IN_FLIGHT }

@@ -131,7 +131,7 @@ public class ParticipantAttemptViewOpenApiContractTest {
         when(legacy.getAttemptDetail("user", old.attemptId())).thenReturn(old);
         String body = mvc.perform(get("/api/v1/attempts/{attemptId}", old.attemptId())).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         assertThat(json.readTree(body)).isEqualTo(json.valueToTree(old));
-        assertThat(body).doesNotContain("representation", "stateVersion", "allowedActions", "quizRevisionId", "accessibility");
+        assertThat(body).doesNotContain("representation", "stateVersion", "allowedActions", "quizRevisionId", "accessibility", "legacyStatus");
         verifyNoInteractions(views);
     }
 
@@ -291,9 +291,19 @@ public class ParticipantAttemptViewOpenApiContractTest {
             });
             var examples = op.at("/responses/200/content/application~1json/examples");
             assertThat(examples.fieldNames()).toIterable().containsExactlyInAnyOrder(
-                    "policyDriven", "timedFoundation", "branching", "translatedPractice", "releasedPractice", "sectionedCase");
+                    "policyDriven", "voluntarySubmission", "systemExpiry", "timedFoundation", "branching",
+                    "translatedPractice", "releasedPractice", "sectionedCase");
             assertThat(examples.at("/sectionedCase/value/section/accessibility/instruction").asText()).isEqualTo("SECTION_CONTENT");
             for (var example : examples) assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), example.path("value"), 0)).as("Example %s", example).isTrue();
+            var attemptView = schemas.path("ParticipantAttemptView");
+            assertThat(attemptView.path("required")).noneMatch(field -> field.asText().equals("legacyStatus"));
+            var legacyStatus = attemptView.at("/properties/legacyStatus");
+            assertThat(legacyStatus.path("readOnly").asBoolean()).isTrue();
+            assertThat(legacyStatus.path("enum")).extracting(JsonNode::asText)
+                    .containsExactlyInAnyOrder("IN_PROGRESS", "COMPLETED");
+            assertThat(examples.at("/policyDriven/value/legacyStatus").asText()).isEqualTo("IN_PROGRESS");
+            assertThat(examples.at("/voluntarySubmission/value/legacyStatus").asText()).isEqualTo("COMPLETED");
+            assertThat(examples.at("/systemExpiry/value").has("legacyStatus")).isFalse();
             var value = json.valueToTree(fixture());
             assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), value, 0)).isTrue();
             var open = (com.fasterxml.jackson.databind.node.ObjectNode) value.deepCopy();

@@ -8126,6 +8126,25 @@ answers in independent MySQL transactions for all three modes: one immutable ans
 contribution survive, and subsequent retries keep the existing rejection.
 Inventory does not activate those routes or replace real writer evidence with a target fake.
 
+#### Legacy status on policy-driven attempt details (#619)
+
+`GET /api/v2/attempts/{attemptId}` may include `legacyStatus` on assessed participant
+details after the existing authorization checks. It provides a display label based on the
+bound attempt's saved execution state.
+
+| Saved v2 evidence | Legacy status |
+|---|---|
+| `IN_PROGRESS` | `IN_PROGRESS`, even when a deadline has elapsed and terminal processing is still pending. |
+| `SUBMITTED` with a matching voluntary submission | `COMPLETED`, independently of grading and result release. |
+| `CREATED`, committed expiry, or a terminal state without matching submission evidence | Omitted. |
+
+The terminal lookup reads one immutable submission by attempt ID and checks form, quiz
+revision, state version and submitted time. It uses the existing participant read transaction
+at `READ_COMMITTED`. v1 keeps reading its own recorded `AttemptStatus`, including `PAUSED`
+and `ABANDONED`. Ungraded, review and answer-key responses have no compatibility label.
+Consumers continue to use `allowedActions` for commands and `result` for released outcomes.
+The existing v2 participant-view flag retains its default and activation boundary.
+
 #### Retained-answer uniqueness and rollout (#848)
 
 V106 adds `uq_answers_attempt_question` on `answers(attempt_id, question_id)`; the `Answer` mapping

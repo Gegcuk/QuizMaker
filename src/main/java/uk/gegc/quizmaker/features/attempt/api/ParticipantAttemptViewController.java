@@ -42,6 +42,7 @@ public class ParticipantAttemptViewController {
             + "When branching is enabled, branchProgress contains only the committed delivered path. An authorized translated practice view can include its captured language choices and mark questions displayed in their original language. "
             + "Item accessibility metadata follows the visibility of its enclosing item. Section accessibility metadata identifies delivered or readback content by a stable instruction code and the visible sectionId. "
             + "Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access. "
+            + "Assessed attempt details can include legacyStatus for a saved active state or matching voluntary submission. Expiry and missing matching submission evidence omit this field. Use result for grading and release and allowedActions for command availability. "
             + "TIMED views report the saved deadline and server time without asserting terminal processing. Online only; read-only, no idempotency key, pagination or sorting. Cache-Control: no-store. Disabled by default pending separate activation.")
     @ApiResponse(responseCode = "200", description = "Attempt details returned",
             content = @Content(
@@ -52,9 +53,27 @@ public class ParticipantAttemptViewController {
                              "quizId":"20000000-0000-0000-0000-000000000001","quizRevisionId":"30000000-0000-0000-0000-000000000001",
                              "formId":"40000000-0000-0000-0000-000000000001","stateVersion":1,"policyVersion":1,
                              "execution":"IN_PROGRESS","answerCollection":"NOT_STARTED","startedAt":"2026-11-06T12:00:00Z",
-                             "timing":"UNTIMED","contentVisibility":"VISIBLE","items":[{"id":"50000000-0000-0000-0000-000000000001",
+                             "legacyStatus":"IN_PROGRESS","timing":"UNTIMED","contentVisibility":"VISIBLE","items":[{"id":"50000000-0000-0000-0000-000000000001",
                              "position":0,"type":"TRUE_FALSE","questionText":"Water is a liquid at room temperature.","content":{"kind":"TRUE_FALSE"}}],
                              "allowedActions":["VIEW_ATTEMPT"]}
+                            """),
+                        @ExampleObject(name = "voluntarySubmission", value = """
+                            {"representation":"POLICY_DRIVEN","schemaVersion":1,"attemptId":"10000000-0000-0000-0000-000000000001",
+                             "quizId":"20000000-0000-0000-0000-000000000001","quizRevisionId":"30000000-0000-0000-0000-000000000001",
+                             "formId":"40000000-0000-0000-0000-000000000001","stateVersion":3,"policyVersion":1,
+                             "execution":"SUBMITTED","answerCollection":"COMPLETE","startedAt":"2026-11-06T12:00:00Z",
+                             "submittedAt":"2026-11-06T12:03:00Z","legacyStatus":"COMPLETED","timing":"UNTIMED",
+                             "contentVisibility":"WITHHELD","allowedActions":["VIEW_ATTEMPT"]}
+                            """),
+                        @ExampleObject(name = "systemExpiry", value = """
+                            {"representation":"POLICY_DRIVEN","schemaVersion":1,"attemptId":"10000000-0000-0000-0000-000000000001",
+                             "quizId":"20000000-0000-0000-0000-000000000001","quizRevisionId":"30000000-0000-0000-0000-000000000001",
+                             "formId":"40000000-0000-0000-0000-000000000001","stateVersion":3,"policyVersion":1,
+                             "execution":"SUBMITTED","answerCollection":"COMPLETE","startedAt":"2026-11-06T17:45:00Z",
+                             "submittedAt":"2026-11-06T18:00:00Z","timing":"TIMED",
+                             "timingDetails":{"version":1,"startedAt":"2026-11-06T17:45:00Z","effectiveDeadline":"2026-11-06T18:00:00Z",
+                             "graceSeconds":0,"serverTime":"2026-11-06T18:00:01Z","expired":true},
+                             "contentVisibility":"WITHHELD","allowedActions":["VIEW_ATTEMPT"]}
                             """),
                         @ExampleObject(name = "timedFoundation", value = """
                             {"representation":"POLICY_DRIVEN","schemaVersion":1,"attemptId":"10000000-0000-0000-0000-000000000001",

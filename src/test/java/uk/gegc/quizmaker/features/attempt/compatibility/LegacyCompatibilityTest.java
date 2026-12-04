@@ -5,8 +5,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.CsvSource;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPresetServiceImpl;
+import uk.gegc.quizmaker.features.attempt.domain.model.AttemptStatus;
 import uk.gegc.quizmaker.features.attempt.domain.model.compatibility.LegacyCompatibility;
 import uk.gegc.quizmaker.features.attempt.domain.model.compatibility.LegacyCompatibility.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.*;
 
 import java.util.*;
@@ -16,6 +18,13 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.compatibility.Lega
 import static uk.gegc.quizmaker.features.attempt.domain.model.preset.LegacyPracticeRequest.*;
 
 class LegacyCompatibilityTest {
+    @ParameterizedTest
+    @CsvSource({"CREATED,false,", "IN_PROGRESS,false,IN_PROGRESS", "SUBMITTED,true,COMPLETED", "SUBMITTED,false,"})
+    void targetStatusProjectionRequiresARepresentableExecutionState(Execution execution, boolean voluntary,
+            AttemptStatus expected) {
+        assertThat(projectStatus(execution, voluntary)).isEqualTo(Optional.ofNullable(expected));
+    }
+
     @ParameterizedTest
     @EnumSource(Family.class)
     void historicalRowsNeverBecomeTargetSnapshotsOrWorkingAdapters(Family family) {

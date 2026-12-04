@@ -2444,6 +2444,22 @@ v1 stays on its legacy reader with the participant-view flag absent, false or tr
 requires the flag. Run `./mvnw verify` after these checks for API/family-contract regressions;
 real providers remain excluded.
 
+For the #619 compatibility field, run:
+
+```bash
+./mvnw test '-Dtest=LegacyCompatibilityTest,ParticipantAttemptViewOpenApiContractTest,ParticipantAttemptViewActivationTest,ParticipantViewLegacyHttpIntegrationTest,ParticipantAttemptViewMySqlIntegrationTest,AttemptSubmissionMySqlIntegrationTest#participantDetails*'
+```
+
+The submission fixture uses real voluntary submission and system expiry. Verify the
+active, voluntarily submitted and expired detail responses, including an elapsed clock
+before the expiry worker commits. The two- and twelve-item forms exercise one indexed
+submission lookup per terminal read and the same total statement count. Reads leave the
+stored facts intact. A missing match omits the field, and a foreign participant receives
+the standard unavailable response before any submission lookup. The OpenAPI fixtures cover
+the optional field in the full and grouped contracts, and the legacy HTTP fixtures retain
+the original v1 envelope. The local Postman profile does not enable the assessed v2 view or
+provide a public assessed start fixture. Use the HTTP/MySQL tests for this gated workflow.
+
 Reserve integration tests for behavior that crosses real boundaries: service transactions, `AFTER_COMMIT` listeners, migration wiring, security configuration, serialization, or asynchronous job orchestration.
 
 Immutable response acceptance (#543) has a focused suite:

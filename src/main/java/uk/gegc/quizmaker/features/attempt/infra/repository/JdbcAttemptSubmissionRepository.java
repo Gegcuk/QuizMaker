@@ -4,6 +4,8 @@ import org.springframework.dao.DataAccessException;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.UUID;
 import org.springframework.jdbc.core.namedparam.*;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.*;
@@ -37,6 +39,26 @@ public class JdbcAttemptSubmissionRepository implements AttemptSubmissionReposit
             throw SafeDataAccess.sanitize(failure);
         }
     }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, readOnly = true)
+    public boolean hasVoluntarySubmission(UUID attemptId, UUID formId, UUID quizRevisionId,
+            long stateVersion, Instant submittedAt) {
+        try {
+            return !jdbc.query("""
+                    SELECT 1 FROM attempt_submission
+                    WHERE attempt_id=UUID_TO_BIN(:attempt) AND form_id=UUID_TO_BIN(:form)
+                      AND quiz_revision_id=UUID_TO_BIN(:revision) AND state_version=:version
+                      AND submitted_at=:at AND schema_version=1 AND completion_cause='VOLUNTARY'
+                    """, new MapSqlParameterSource("attempt", attemptId.toString())
+                    .addValue("form", formId.toString()).addValue("revision", quizRevisionId.toString())
+                    .addValue("version", stateVersion).addValue("at", Timestamp.from(submittedAt)),
+                    (row, index) -> true).isEmpty();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     private static MapSqlParameterSource parameters(Submission v) {
         return new MapSqlParameterSource("id", v.id().toString()).addValue("attempt", v.attemptId().toString())
                 .addValue("form", v.formId().toString()).addValue("policy", v.policySnapshotId().toString())
