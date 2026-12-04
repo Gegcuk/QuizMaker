@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.compatibility;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.util.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,6 +36,7 @@ class ParticipantViewLegacyHttpIntegrationTest extends BaseIntegrationTest {
     @Autowired PlatformTransactionManager transactions;
     @Autowired AttemptService attempts;
     @Autowired ParticipantAttemptViewService views;
+    @Autowired MeterRegistry metrics;
     @Autowired AttemptSubjectService subjects;
     @Autowired AttemptStartService starts;
     @Autowired uk.gegc.quizmaker.features.quiz.application.QuizRevisionPublicationService publications;
@@ -169,7 +171,18 @@ class ParticipantViewLegacyHttpIntegrationTest extends BaseIntegrationTest {
 
     @Test void foreignMissingAndAmbiguousRootsDoNotFallBackToLegacy() throws Exception {
         var f = fixture(QuestionType.TRUE_FALSE, 1); var other = fixture(QuestionType.TRUE_FALSE, 1);
-        var id = attempts.startAttempt(f.username(), f.quiz(), AttemptMode.ALL_AT_ONCE).attemptId(); assertDetails(f, id, 0);
+        var id = attempts.startAttempt(f.username(), f.quiz(), AttemptMode.ALL_AT_ONCE).attemptId();
+        var legacy = metrics.counter("quizmaker.attempt.legacy.status", "version", "1", "outcome", "legacy");
+        var mixed = metrics.counter("quizmaker.attempt.legacy.status", "version", "1", "outcome", "mixed_authority");
+        double legacyBefore = legacy.count();
+        double mixedBefore = mixed.count();
+        mockMvc.perform(get("/api/v1/attempts/{id}", id).with(user(f.username())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"))
+                .andExpect(jsonPath("$.legacyStatus").doesNotExist());
+        assertThat(legacy.count()).isEqualTo(legacyBefore + 1);
+        mockMvc.perform(get("/api/v2/attempts/{id}", id).with(user(f.username())))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.legacyStatus").doesNotExist());
+        assertThat(legacy.count()).isEqualTo(legacyBefore + 2);
         mockMvc.perform(get("/api/v1/attempts/{id}", id)).andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/v1/attempts/{id}", id).with(user(other.username())))
                 .andExpect(status().isForbidden());
@@ -178,10 +191,15 @@ class ParticipantViewLegacyHttpIntegrationTest extends BaseIntegrationTest {
         for (var candidate : List.of(id, UUID.randomUUID()))
             mockMvc.perform(get("/api/v2/attempts/{id}", candidate).with(user(other.username())))
                     .andExpect(status().isNotFound()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        assertThat(legacy.count()).isEqualTo(legacyBefore + 2);
+        assertThat(mixed.count()).isEqualTo(mixedBefore);
         // Partial target evidence is deliberately ambiguous, never permission to reinterpret as legacy.
         subjects.bindOrReplay(f.userId(), uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject.authenticated(id, f.userId()));
         mockMvc.perform(get("/api/v2/attempts/{id}", id).with(user(f.username())))
-                .andExpect(status().isNotFound()).andExpect(jsonPath("$.answers").doesNotExist());
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.answers").doesNotExist())
+                .andExpect(jsonPath("$.legacyStatus").doesNotExist());
+        assertThat(mixed.count()).isEqualTo(mixedBefore + 1);
+        assertThat(legacy.count()).isEqualTo(legacyBefore + 2);
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM answers WHERE attempt_id=UUID_TO_BIN(?)", Integer.class, id.toString())).isZero();
     }
 

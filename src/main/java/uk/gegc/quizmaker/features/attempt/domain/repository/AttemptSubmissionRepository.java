@@ -3,10 +3,14 @@ package uk.gegc.quizmaker.features.attempt.domain.repository;
 import java.time.Instant;
 import java.util.UUID;
 
-/** Insert-only retained submission and durable finalization intent; no external dispatch. */
+/** Immutable retained submission and durable finalization intent; no external dispatch. */
 public interface AttemptSubmissionRepository {
     void insert(Submission value);
     void enqueue(Submission value);
+
+    /** Bounded read of evidence matching a previously authorized terminal participant view. */
+    boolean hasVoluntarySubmission(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, Instant submittedAt);
+
     record Submission(UUID id, UUID attemptId, UUID formId, UUID policySnapshotId, UUID quizRevisionId,
                       UUID commandId, long stateVersion, int acceptedCount, int unansweredCount, Instant at, Cause cause) {
         public Submission(UUID id, UUID attemptId, UUID formId, UUID policySnapshotId, UUID quizRevisionId,

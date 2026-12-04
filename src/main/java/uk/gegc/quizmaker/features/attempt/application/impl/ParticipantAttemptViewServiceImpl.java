@@ -13,12 +13,15 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.api.dto.*;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
+import uk.gegc.quizmaker.features.attempt.domain.model.compatibility.LegacyCompatibility;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.Route;
 
 import static uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader.ContentVisibility.*;
+import static uk.gegc.quizmaker.features.attempt.application.impl.LegacyAttemptStatusMetrics.Outcome.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.*;
 
 @Service
@@ -36,19 +39,22 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
     private final boolean submissionEnabled;
     private final PracticeLanguageProjection languages;
     private final SectionParticipantView sectionView;
+    private final AttemptSubmissionRepository submissions;
 
     public ParticipantAttemptViewServiceImpl(AuthenticatedSubjectResolver identity, AttemptViewRouteRepository routes,
             AttemptReadFactsService facts, ParticipantViewDisclosureReader disclosure,
             ParticipantViewMediaReader media, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock,
             @Value("${quizmaker.attempts.response-acceptance-enabled:false}") boolean responsesEnabled,
             @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
-            PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView) {
+            PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView,
+            AttemptSubmissionRepository submissions) {
         this.identity = identity; this.routes = routes; this.facts = facts;
         this.disclosure = disclosure; this.media = media; this.metrics = metrics; this.clock = clock;
         this.responsesEnabled = responsesEnabled;
         this.submissionEnabled = submissionEnabled;
         this.languages = languages;
         this.sectionView = sectionView;
+        this.submissions = submissions;
         transaction = AttemptTransactions.readCommitted(manager); transaction.setReadOnly(true);
     }
 
@@ -60,12 +66,15 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         return read(attemptId, readbackItemId, true);
     }
 
-    private ParticipantAttemptView read(UUID attemptId, UUID readbackItemId, boolean allowSections) {
+    private ParticipantAttemptView read(UUID attemptId, UUID readbackItemId, boolean details) {
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), false);
         Timer.Sample timer = Timer.start(); String outcome = "unavailable";
         try {
             var result = transaction.execute(status -> {
-                try { return readAuthorized(attemptId, readbackItemId, allowSections); }
+                try {
+                    var view = readAuthorized(attemptId, readbackItemId, details);
+                    return details ? withCompatibilityStatus(view) : view;
+                }
                 catch (RuntimeException failure) { throw AttemptReadFailures.translate(failure); }
             });
             if (result.section() == null) outcome = "view";
@@ -81,10 +90,24 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         }
     }
 
+    private ParticipantAttemptView withCompatibilityStatus(ParticipantAttemptView view) {
+        // SUBMITTED includes expiry. The immutable submission row decides whether the old label applies.
+        boolean voluntary = view.execution() == AttemptLifecycle.Execution.SUBMITTED && view.submittedAt() != null
+                && submissions.hasVoluntarySubmission(view.attemptId(), view.formId(), view.quizRevisionId(),
+                        view.stateVersion(), view.submittedAt());
+        var status = LegacyCompatibility.projectStatus(view.execution(), voluntary);
+        LegacyAttemptStatusMetrics.record(metrics, status.isPresent() ? MAPPED : UNMAPPABLE);
+        return status.map(view::withLegacyStatus).orElse(view);
+    }
+
     private ParticipantAttemptView readAuthorized(UUID attemptId, UUID readbackItemId, boolean allowSections) {
         if (attemptId == null) throw new AttemptDeliveryException(NOT_FOUND);
         var subject = identity.resolveCurrent(attemptId);
         var route = routes.classify(attemptId, subject.userId());
+        if (route == Route.LEGACY || route == Route.MIXED_AUTHORITY) {
+            LegacyAttemptStatusMetrics.record(metrics, route == Route.LEGACY ? LEGACY : MIXED_AUTHORITY);
+            throw new AttemptDeliveryException(NOT_FOUND);
+        }
         if (route == Route.SECTIONED && allowSections) {
             if (sectionView == null) throw new AttemptDeliveryException(UNAVAILABLE);
             return sectionView.read(attemptId, readbackItemId);

@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader.ContentVisibility;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantViewMediaReader.Availability;
+import uk.gegc.quizmaker.features.attempt.domain.model.AttemptStatus;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
@@ -37,13 +38,36 @@ public record ParticipantAttemptView(
         @Schema(description = "Absent for UNTIMED; saved overall timing for TIMED. Additive web/iOS field; no client clock authority.") ParticipantAttemptTiming timingDetails,
         @Schema(description = "Present only for a supported branching attempt. Contains committed delivered form items only.") BranchProgress branchProgress,
         @Schema(description = "Captured language selection for an authorized translated practice view. Absent for original-only attempts or when content is withheld.") PracticeLanguage language,
-        @Schema(description = "Present only for a sectioned delivery or closed-item readback.") ParticipantAttemptSection section
+        @Schema(description = "Present only for a sectioned delivery or closed-item readback.") ParticipantAttemptSection section,
+        @Schema(requiredMode = Schema.RequiredMode.NOT_REQUIRED, accessMode = Schema.AccessMode.READ_ONLY,
+                allowableValues = {"IN_PROGRESS", "COMPLETED"},
+                description = "Optional display status on assessed attempt details. IN_PROGRESS follows the saved execution state; COMPLETED requires a recorded voluntary submission. Absent for expiry, unavailable matching evidence, and review responses. Use result for grading and release, and allowedActions for commands.")
+        AttemptStatus legacyStatus
 ) {
     public enum Representation { POLICY_DRIVEN }
     public enum Timing { UNTIMED, TIMED }
     public ParticipantAttemptView {
         items = items == null ? null : List.copyOf(items); allowedActions = List.copyOf(allowedActions);
     }
+    public ParticipantAttemptView(Representation representation, int schemaVersion, UUID attemptId, UUID quizId,
+            UUID quizRevisionId, UUID formId, long stateVersion, int policyVersion, AttemptLifecycle.Execution execution,
+            AttemptLifecycle.AnswerCollection answerCollection, Instant startedAt, Instant submittedAt, Timing timing,
+            ContentVisibility contentVisibility, List<Item> items, List<AttemptCommands.Type> allowedActions,
+            uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView result, NavigationPosition navigation,
+            ParticipantAttemptTiming timingDetails, BranchProgress branchProgress, PracticeLanguage language,
+            ParticipantAttemptSection section) {
+        this(representation, schemaVersion, attemptId, quizId, quizRevisionId, formId, stateVersion, policyVersion,
+                execution, answerCollection, startedAt, submittedAt, timing, contentVisibility, items, allowedActions,
+                result, navigation, timingDetails, branchProgress, language, section, null);
+    }
+
+    public ParticipantAttemptView withLegacyStatus(AttemptStatus status) {
+        return new ParticipantAttemptView(representation, schemaVersion, attemptId, quizId, quizRevisionId, formId,
+                stateVersion, policyVersion, execution, answerCollection, startedAt, submittedAt, timing,
+                contentVisibility, items, allowedActions, result, navigation, timingDetails, branchProgress, language,
+                section, status);
+    }
+
     public ParticipantAttemptView(Representation representation, int schemaVersion, UUID attemptId, UUID quizId,
             UUID quizRevisionId, UUID formId, long stateVersion, int policyVersion, AttemptLifecycle.Execution execution,
             AttemptLifecycle.AnswerCollection answerCollection, Instant startedAt, Instant submittedAt, Timing timing,

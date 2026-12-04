@@ -718,18 +718,32 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private MockMvc participantHttp(boolean enabled) {
+        return participantHttp(enabled, views);
+    }
+
+    private MockMvc participantHttp(boolean enabled, ParticipantAttemptViewService viewReader) {
         var branch = enabled ? Optional.of(participant) : Optional.<UngradedParticipantService>empty();
         var converter = new MappingJackson2HttpMessageConverter();
         converter.getObjectMapper().disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         var converters = new ArrayList<HttpMessageConverter<?>>(List.of(converter));
         new ResponseAcceptanceJsonConfig().extendMessageConverters(converters);
         new AttemptSubmissionJsonConfig().extendMessageConverters(converters);
-        return MockMvcBuilders.standaloneSetup(new ParticipantAttemptViewController(views, branch),
+        return MockMvcBuilders.standaloneSetup(new ParticipantAttemptViewController(viewReader, branch),
                         new ResponseAcceptanceController(responses, json, branch, validator, java.util.Optional.empty()),
                         new AttemptSubmissionController(submissions, branch, validator, java.util.Optional.empty()))
                 .setControllerAdvice(new ParticipantAttemptViewErrorHandler(), new ResponseAcceptanceErrorHandler(),
                         new AttemptSubmissionErrorHandler())
                 .setMessageConverters(converters.toArray(HttpMessageConverter[]::new)).build();
+    }
+
+    private MockMvc assessedParticipantHttp() {
+        var unreleased = new InitialParticipantViewDisclosureReader(facts -> Optional.empty());
+        var reader = new ParticipantAttemptViewServiceImpl(context.getBean(AuthenticatedSubjectResolver.class),
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.class),
+                facts, unreleased, context.getBean(ParticipantViewMediaReader.class), manager, metrics, expiryClock(),
+                false, false, context.getBean(PracticeLanguageProjection.class), null,
+                context.getBean(AttemptSubmissionRepository.class));
+        return participantHttp(true, reader);
     }
 
     private JsonNode http(MockMvc mvc, RequestBuilder request, int expectedStatus) throws Exception {
@@ -2651,6 +2665,130 @@ class AttemptSubmissionMySqlIntegrationTest {
     private Fixture timedFixture(boolean all, int size, int answered) {
         return fixture(all,size,answered,new TimingPolicy(TimingMode.TOTAL_ATTEMPT,Duration.ofMinutes(30),null));
     }
+
+    @Test void participantDetailsProjectVoluntarySubmissionWithOneIndexedReadPerAttempt() throws Exception {
+        var mvc = assessedParticipantHttp();
+        var small = fixture(false, 2, 1);
+        var active = http(mvc, get("/api/v2/attempts/{id}", small.attempt()), 200);
+        assertThat(active.path("execution").asText()).isEqualTo("IN_PROGRESS");
+        assertThat(active.path("legacyStatus").asText()).isEqualTo("IN_PROGRESS");
+        submissions.submit(submit(small, "voluntary-small"));
+        quizId = newQuiz();
+        var large = fixture(false, 12, 1);
+        var completed = submissions.submit(submit(large, "voluntary-large"));
+        var before = targetSnapshot();
+        var statements = new ArrayList<Integer>();
+        for (var fixture : List.of(small, large)) {
+            observer().reset();
+            var details = http(mvc, get("/api/v2/attempts/{id}", fixture.attempt()), 200);
+            assertThat(details.path("execution").asText()).isEqualTo("SUBMITTED");
+            assertThat(details.path("legacyStatus").asText()).isEqualTo("COMPLETED");
+            assertThat(details.has("result")).isFalse();
+            assertThat(observer().selects.stream().filter(AttemptSubmissionMySqlIntegrationTest::compatibilityLookup))
+                    .singleElement().satisfies(statement -> assertThat(statement).doesNotContain("FOR SHARE", "FOR UPDATE"));
+            statements.add(observer().selects.size());
+        }
+        assertThat(statements.get(1)).isEqualTo(statements.get(0));
+        assertThat(targetSnapshot()).isEqualTo(before);
+
+        observer().reset();
+        var reached = new AtomicInteger();
+        observer().beforeSql = (statement, connection) -> {
+            if (compatibilityLookup(statement)) {
+                reached.incrementAndGet();
+                throw new SQLException("private-status-diagnostic", "HY000");
+            }
+        };
+        try {
+            var unavailable = http(mvc, get("/api/v2/attempts/{id}", small.attempt()), 503);
+            assertThat(unavailable.toString()).doesNotContain("legacyStatus", "private-status-diagnostic");
+            assertThat(reached).hasValue(1);
+        } finally {
+            observer().reset();
+        }
+        assertThat(targetSnapshot()).isEqualTo(before);
+
+        // A terminal state with mismatched durable evidence must not receive a legacy label.
+        tx.executeWithoutResult(s -> sql.update("UPDATE attempt_submission SET state_version=? WHERE id=UUID_TO_BIN(?)",
+                completed.stateVersion() + 1, completed.submissionId().toString()));
+        var ambiguous = http(mvc, get("/api/v2/attempts/{id}", large.attempt()), 200);
+        assertThat(ambiguous.path("execution").asText()).isEqualTo("SUBMITTED");
+        assertThat(ambiguous.has("legacyStatus")).isFalse();
+
+        String foreignUser = username + "-foreign";
+        grant(user(foreignUser, false), "ATTEMPT_READ");
+        authenticate(foreignUser);
+        observer().reset();
+        var denied = http(mvc, get("/api/v2/attempts/{id}", small.attempt()), 404);
+        assertThat(denied.has("legacyStatus")).isFalse();
+        assertThat(observer().selects).noneMatch(AttemptSubmissionMySqlIntegrationTest::compatibilityLookup);
+    }
+
+    @Test void participantDetailsOmitLegacyStatusWhenSubmissionReferencesAnotherAttemptsPolicy() throws Exception {
+        var submitted = fixture(false, 2, 1);
+        var completion = submissions.submit(submit(submitted, "submit-with-own-policy"));
+        quizId = newQuiz();
+        var other = fixture(false, 2, 0);
+        var mvc = assessedParticipantHttp();
+
+        var mapped = metrics.counter("quizmaker.attempt.legacy.status", "version", "1", "outcome", "mapped");
+        double mappedBefore = mapped.count();
+        var control = http(mvc, get("/api/v2/attempts/{id}", submitted.attempt()), 200);
+        assertThat(control.path("legacyStatus").asText()).isEqualTo("COMPLETED");
+        assertThat(mapped.count()).isEqualTo(mappedBefore + 1);
+
+        int changed = tx.execute(s -> sql.update("""
+                UPDATE attempt_submission submission
+                JOIN attempt_trace_stream other ON other.attempt_id=UUID_TO_BIN(?)
+                SET submission.policy_snapshot_id=other.policy_snapshot_id
+                WHERE submission.id=UUID_TO_BIN(?) AND submission.policy_snapshot_id<>other.policy_snapshot_id
+                """, other.attempt().toString(), completion.submissionId().toString()));
+        assertThat(changed).isEqualTo(1);
+        var beforeRead = targetSnapshot();
+        var unmappable = metrics.counter("quizmaker.attempt.legacy.status", "version", "1", "outcome", "unmappable");
+        double unmappableBefore = unmappable.count();
+        var details = http(mvc, get("/api/v2/attempts/{id}", submitted.attempt()), 200);
+        ((ObjectNode) control).remove("legacyStatus");
+        assertThat(details).isEqualTo(control);
+        assertThat(unmappable.count()).isEqualTo(unmappableBefore + 1);
+        assertThat(mapped.count()).isEqualTo(mappedBefore + 1);
+        assertThat(targetSnapshot()).isEqualTo(beforeRead);
+    }
+
+    @Test void participantDetailsOmitLegacyStatusAfterCommittedSystemExpiry() throws Exception {
+        var fixture = timedFixture(false, 2, 1);
+        var deadline = effective(fixture.attempt());
+        expiryClock().now = deadline;
+        var mvc = assessedParticipantHttp();
+        var before = http(mvc, get("/api/v2/attempts/{id}", fixture.attempt()), 200);
+        assertThat(before.path("legacyStatus").asText()).isEqualTo("IN_PROGRESS");
+        assertThat(before.at("/timingDetails/expired").asBoolean()).isTrue();
+
+        assertThat(expiry().expire(fixture.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        assertExpiry(fixture.attempt(), deadline, 1, 1);
+        var saved = targetSnapshot();
+        var after = http(mvc, get("/api/v2/attempts/{id}", fixture.attempt()), 200);
+        assertThat(after.path("execution").asText()).isEqualTo("SUBMITTED");
+        assertThat(after.path("submittedAt").asText()).isEqualTo(deadline.toString());
+        assertThat(after.has("legacyStatus")).isFalse();
+        assertThat(targetSnapshot()).isEqualTo(saved);
+
+        int changed = tx.execute(s -> sql.update("""
+                UPDATE attempt_submission SET completion_cause='VOLUNTARY'
+                WHERE attempt_id=UUID_TO_BIN(?) AND completion_cause='EXPIRY'
+                """, fixture.attempt().toString()));
+        assertThat(changed).isEqualTo(1);
+        assertThat(count("attempt_expiry_receipt")).isEqualTo(1);
+        var contradictory = targetSnapshot();
+        assertThat(http(mvc, get("/api/v2/attempts/{id}", fixture.attempt()), 200)).isEqualTo(after);
+        assertThat(targetSnapshot()).isEqualTo(contradictory);
+    }
+
+    private static boolean compatibilityLookup(String statement) {
+        return statement.stripLeading().startsWith("SELECT 1 FROM attempt_submission")
+                && statement.contains("form_id=UUID_TO_BIN");
+    }
+
     private Instant effective(UUID attempt) {
         return tx.execute(s->sql.queryForObject("SELECT effective_deadline FROM attempt_timing WHERE attempt_id=UUID_TO_BIN(?)",
                 java.sql.Timestamp.class,attempt.toString()).toInstant());
