@@ -90,9 +90,14 @@ public final class OfflineReplayContract {
                                   OnlineState current, Instant receivedAt) {
         require(manifest != null && queue != null && commandIndex >= 0
                 && commandIndex < queue.commands().size() && receivedAt != null, INVALID);
-        var header = manifest.header();
         var command = queue.commands().get(commandIndex);
-        if (!header.packageId().equals(queue.packageId()) || !sameScope(header, current)
+        return decide(manifest.header(), manifest.commandTypes().contains(command.type()), queue.packageId(),
+                command, current, receivedAt);
+    }
+
+    public static Decision decide(OfflinePackageContract.Header header, boolean typeAllowed, UUID packageId,
+                                  QueuedCommand command, OnlineState current, Instant receivedAt) {
+        if (!header.packageId().equals(packageId) || !sameScope(header, current)
                 || receivedAt.isBefore(header.issuedAt())) {
             return new Decision(Outcome.RESYNC, ResyncReason.UNAVAILABLE, null);
         }
@@ -102,7 +107,7 @@ public final class OfflineReplayContract {
         }
 
         var cursor = new Cursor(current.nextSequence(), current.lifecycle().rowVersion());
-        if (!manifest.commandTypes().contains(command.type()) || current.identity() == CommandIdentity.CONFLICTING) {
+        if (!typeAllowed || current.identity() == CommandIdentity.CONFLICTING) {
             return new Decision(Outcome.RESYNC, ResyncReason.CONFLICT, cursor);
         }
         if (cursor.stateVersion() < header.issuedStateVersion()) {

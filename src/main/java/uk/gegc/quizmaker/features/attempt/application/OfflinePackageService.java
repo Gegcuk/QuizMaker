@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.application;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Header;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Limits;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageStore.Stored;
 
 /** Internal participant operations. An issue call represents an explicit offline opt-in. */
 public interface OfflinePackageService {
@@ -21,6 +22,13 @@ public interface OfflinePackageService {
 
     /** Reauthorizes the participant and authenticates both the stored bytes and their binding. */
     Package verify(UUID attemptId, UUID packageId, Limits limits);
+
+    /** Internal replay boundary. Must be used in the transaction that owns the command. */
+    DraftReplayScope authorizeDraftReplay(UUID attemptId, UUID packageId, Limits limits, DraftReplayProof previous);
+
+    record DraftReplayProof(Stored binding, boolean draftsAllowed) { }
+
+    record DraftReplayScope(DraftReplayProof proof, AttemptAccessService.Access access) { }
 
     /** Idempotently invalidates the exact package and discards its stored payload. */
     void revoke(UUID attemptId, UUID packageId);

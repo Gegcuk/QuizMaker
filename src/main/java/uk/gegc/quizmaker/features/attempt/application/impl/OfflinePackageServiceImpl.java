@@ -33,6 +33,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessExcep
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 
@@ -119,6 +120,29 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
         });
     }
 
+    @Override public DraftReplayScope authorizeDraftReplay(UUID attemptId, UUID packageId, Limits limits,
+                                                           DraftReplayProof previous) {
+        require(TransactionSynchronizationManager.isActualTransactionActive(), UNAVAILABLE);
+        return execute(() -> {
+            var scope = authorize(attemptId);
+            var writable = access.requireAccess(attemptId, AttemptAccessService.Operation.ANSWER);
+            var stored = requirePackage(attemptId, packageId);
+            requireUsable(scope, stored, now());
+
+            // Issuance never replaces the artifact. Under the package lock, identical metadata
+            // and a usable lifetime allow the request to reuse its own authentication of the bytes.
+            if (previous != null && previous.binding().equals(stored)) return new DraftReplayScope(previous, writable);
+            var policy = snapshots.readCurrent(writable.contentOwnerId(), writable.policySnapshotId()).resolution().policy();
+            require(policy.content().quizRevisionId().equals(writable.quizRevisionId()), STALE_STATE);
+            var bytes = store.readPayload(attemptId, limits.maxPackageBytes())
+                    .orElseThrow(() -> new OfflineContractException(DENIED));
+            authenticate(stored, limits, bytes);
+            boolean draftsAllowed = policy.submission().draftsEnabled()
+                    && policy.answerChange().mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE;
+            return new DraftReplayScope(new DraftReplayProof(stored, draftsAllowed), writable);
+        });
+    }
+
     @Override public void revoke(UUID attemptId, UUID packageId) {
         execute(() -> {
             require(packageId != null, INVALID);
@@ -190,6 +214,11 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
 
         var bytes = store.readPayload(stored.header().attemptId(), limits.maxPackageBytes())
                 .orElseThrow(() -> new OfflineContractException(DENIED));
+        authenticate(stored, limits, bytes);
+        return new Package(stored.header(), bytes);
+    }
+
+    private void authenticate(Stored stored, Limits limits, byte[] bytes) {
         limits.requirePackageBytes(bytes.length);
         int itemCount;
         try {
@@ -203,7 +232,6 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
         }
         require(itemCount > 0, DENIED);
         require(itemCount <= limits.maxItems(), LIMIT);
-        return new Package(stored.header(), bytes);
     }
 
     private <T> T packageOperation(String stage, Supplier<T> work) {

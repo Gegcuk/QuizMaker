@@ -16,6 +16,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseA
 /** Explicit transport-to-frozen-v1 adapter. No display indexes, mutable content or scoring calls. */
 public final class StableResponseNormalizer {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int MAX_TEXT_CODE_POINTS = 10_000;
     private StableResponseNormalizer() { }
 
     public static void validateAcceptedBinding(QuestionRevision q,ResolvedQuestionContracts contracts,JsonNode response) {
@@ -67,7 +68,7 @@ public final class StableResponseNormalizer {
 
     public static ObjectNode canonical(QuestionType type, JsonNode input) {
         require(type != null && input != null && input.isObject(), INVALID_INPUT);
-        bounded(input);
+        validatePayloadLimits(type, input);
         var result = JSON.createObjectNode();
         switch (type) {
             case MCQ_SINGLE -> result.put("selectedOptionId", option(input.path("selectedOptionId")));
@@ -80,9 +81,7 @@ public final class StableResponseNormalizer {
             }
             case OPEN -> {
                 require(input.path("answer").isTextual(), INVALID_INPUT);
-                String answer = input.path("answer").textValue();
-                require(answer.codePointCount(0, answer.length()) <= 10000, INVALID_INPUT);
-                result.put("answer", answer);
+                result.put("answer", input.path("answer").textValue());
             }
             case COMPLIANCE -> {
                 // Order is immaterial, but repeated selections must survive: duplicates score zero.
@@ -111,8 +110,6 @@ public final class StableResponseNormalizer {
                     require(answer.isObject() && answer.path("gapId").isIntegralNumber()
                             && answer.path("gapId").canConvertToInt()
                             && answer.path("answer").isTextual(), INVALID_INPUT);
-                    var text = answer.path("answer").textValue();
-                    require(text.codePointCount(0, text.length()) <= 10000, INVALID_INPUT);
                     if (!ids.add(answer.path("gapId").intValue())) repeatedGap = true;
                 }
                 if (repeatedGap) throw ResponseAcceptanceException.invalidAnswerContent();
@@ -123,6 +120,23 @@ public final class StableResponseNormalizer {
             default -> throw new ResponseAcceptanceException(UNSUPPORTED);
         }
         return result;
+    }
+
+    /** Payload bounds that can be checked before loading the saved question and its response contract. */
+    public static void validatePayloadLimits(QuestionType type, JsonNode input) {
+        bounded(input);
+        switch (type) {
+            case OPEN -> boundedText(input.path("answer"));
+            case FILL_GAP -> input.path("answers").forEach(gap -> boundedText(gap.path("answer")));
+            default -> { }
+        }
+    }
+
+    private static void boundedText(JsonNode value) {
+        if (value.isTextual()) {
+            var text = value.textValue();
+            require(text.codePointCount(0, text.length()) <= MAX_TEXT_CODE_POINTS, INVALID_INPUT);
+        }
     }
 
     public static ObjectNode bind(QuestionRevision question, ResolvedQuestionContracts contracts, ObjectNode stable) {

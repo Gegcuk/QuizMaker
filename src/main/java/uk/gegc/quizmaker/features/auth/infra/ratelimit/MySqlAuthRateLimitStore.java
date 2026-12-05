@@ -10,9 +10,11 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore;
 import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import java.time.Instant;
 import java.time.Clock;
@@ -51,7 +53,7 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
                 || quotas.stream().map(Quota::digest).distinct().count() != quotas.size()) {
             throw new IllegalArgumentException("Expected one to four distinct authentication dimensions");
         }
-        Long result = transaction.execute(status -> {
+        Long result = execute(status -> {
             long wait = evaluate(quotas, consume);
             // Denied traffic must not create attacker-selected bucket rows (key-explosion protection).
             if (wait > 0) status.setRollbackOnly();
@@ -65,12 +67,13 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
                 List<String> expired = jdbc.queryForList("SELECT key_digest FROM auth_rate_limits "
                         + "WHERE expires_at < ? ORDER BY expires_at LIMIT ?", String.class, cutoff, cleanupBatchSize);
                 if (!expired.isEmpty()) {
-                    transaction.executeWithoutResult(status -> {
+                    execute(status -> {
                         // Do not range-delete through the expiry index: that can invert admission's primary/index locks.
                         for (String digest : expired.stream().sorted().toList()) {
                             jdbc.queryForList("SELECT key_digest FROM auth_rate_limits WHERE key_digest = ? FOR UPDATE", digest);
                             jdbc.update("DELETE FROM auth_rate_limits WHERE key_digest = ? AND expires_at < ?", digest, cutoff);
                         }
+                        return null;
                     });
                 }
             } catch (DataAccessException | TransactionException exception) {
@@ -78,6 +81,16 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
             }
         }
         return result;
+    }
+
+    private <T> T execute(TransactionCallback<T> callback) {
+        return transaction.execute(status -> {
+            try {
+                return callback.doInTransaction(status);
+            } catch (DataAccessException failure) {
+                throw SafeDataAccess.sanitize(failure);
+            }
+        });
     }
 
     private long evaluate(List<Quota> quotas, boolean consume) {
@@ -135,11 +148,11 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
             values.sort(Long::compareTo);
             return values;
         }
-        catch (Exception exception) { throw new IllegalStateException("Invalid authentication limiter state", exception); }
+        catch (Exception exception) { throw new IllegalStateException("Invalid authentication limiter state"); }
     }
     private String encode(List<Long> values) {
         try { return mapper.writeValueAsString(values); }
-        catch (Exception exception) { throw new IllegalStateException("Cannot encode authentication limiter state", exception); }
+        catch (Exception exception) { throw new IllegalStateException("Cannot encode authentication limiter state"); }
     }
     private static LocalDateTime utc(Instant value) { return LocalDateTime.ofInstant(value, ZoneOffset.UTC); }
 
