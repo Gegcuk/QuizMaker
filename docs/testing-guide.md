@@ -2470,12 +2470,13 @@ The assessed v2 submit acknowledgement (#617) returns `SUBMITTED`, `COMPLETE`, a
 `VIEW_ATTEMPT` at the saved submission version. The action describes the terminal state.
 The participant view checks current `ATTEMPT_READ` and resource access. The HTTP/MySQL
 tests compare the acknowledgement to the authorized view, verify full exact replay through
-result release, and cover changed input and revoked permissions. The replay tests also corrupt
-the saved version or submission ID and assert `500 SUBMISSION_CORRUPT` without any durable write.
-The grouped OpenAPI schema
-accepts the original four fields alone and documents the additive fields in its graded example.
-First submission maps the existing receipt. An authorized replay uses one indexed read of the
-retained voluntary submission without loading the participant view.
+result release, and cover changed input and revoked permissions. Replay fails with
+`500 SUBMISSION_CORRUPT` when the saved receipt or locked lifecycle disagrees with the submission.
+The tests cover a reopened lifecycle at the same version, a terminal lifecycle at a different
+version, rollback of earlier caller writes, and recovery after restoring the original row.
+The grouped OpenAPI schema accepts the original four fields alone and documents the additive fields
+in its graded example. Replay reuses the existing lifecycle lock and checks the retained submission
+with at most one indexed read.
 The default local profile keeps assessed submission gated. Use the existing HTTP/MySQL suites
 and `AttemptSubmissionOpenApiTest` and `AttemptSubmissionActivationTest` for this change.
 

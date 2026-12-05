@@ -69,6 +69,7 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
                     JsonNodeFactory.instance.objectNode().put("completionConfirmed", command.completionConfirmed())));
             class Invocation {
                 AttemptSubmissionException failure;
+                LifecycleState lockedLifecycle;
                 <T> T checked(java.util.function.Supplier<T> work) {
                     try { return work.get(); }
                     catch (RuntimeException rejected) { failure = translate(rejected); throw failure; }
@@ -79,10 +80,11 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
             try {
                 result = receipts.execute(request, () -> call.checked(() -> {
                     require(answers.lockOwnBinding(subject.userId(), command.attemptId()), NOT_FOUND);
-                    lifecycle.lock(command.attemptId());
+                    call.lockedLifecycle = lifecycle.lock(command.attemptId());
                     return branch ? access.requireBranchAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER)
                             : access.requireAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER);
-                }), id -> call.checked(() -> submitFresh(command, id, receivedAt, branch)), this::verifyReplay);
+                }), id -> call.checked(() -> submitFresh(command, id, receivedAt, branch)),
+                        receipt -> verifyReplay(receipt, call.lockedLifecycle));
             } catch (ReceiptException rejected) {
                 if (call.failure != null && (rejected.reason() == ReceiptException.Reason.ACCESS_DENIED
                         || rejected.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;
@@ -99,9 +101,13 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
             catch (RuntimeException ignored) { /* telemetry cannot alter the transaction outcome */ }
         }
     }
-    private void verifyReplay(CommandReceipt.Stored receipt) {
+    private void verifyReplay(CommandReceipt.Stored receipt, LifecycleState lockedLifecycle) {
         var ack = receipt.acknowledgement();
+        var state = lockedLifecycle.state();
         ReceiptException.require(ack.attemptId().equals(receipt.request().targetId())
+                        && lockedLifecycle.rowVersion() == ack.stateVersion()
+                        && state.execution() == AttemptLifecycle.Execution.SUBMITTED
+                        && state.answers() == AttemptLifecycle.AnswerCollection.COMPLETE
                         && submissions.matchesVoluntaryReceipt(receipt.id(), ack.attemptId(), ack.resultId(), ack.stateVersion()),
                 ReceiptException.Reason.CORRUPT_RECEIPT);
     }

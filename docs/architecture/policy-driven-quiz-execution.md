@@ -4851,9 +4851,10 @@ and `replayed`, plus the optional contract fields `execution`, `answerCollection
 `allowedActions`. A successful assessed submission returns `SUBMITTED`, `COMPLETE` and
 `["VIEW_ATTEMPT"]`. The action describes the original terminal state. A GET still requires current
 `ATTEMPT_READ` and resource access. Result and review disclosure follow their own checks.
-An identical retry first rechecks current authorization, then verifies the receipt's command, attempt,
-submission ID and exact version against the retained voluntary submission inside the receipt
-transaction. A mismatch returns `500 SUBMISSION_CORRUPT`. A matching retry returns the original
+An identical retry first rechecks current authorization. The already locked lifecycle row must be
+`SUBMITTED` with answer collection `COMPLETE` at the receipt's exact version. In the same transaction,
+the server verifies the receipt's command, attempt, submission ID and version against the retained
+voluntary submission. A mismatch returns `500 SUBMISSION_CORRUPT`. A matching retry returns the original
 acknowledgement and version with `replayed: true`. Changed same-key input, a stale
 version or another fresh submission conflicts. Unknown outcomes retain their identity and are
 reconciled by an exact retry; no automatic retry policy is added. RFC 7807 `AttemptSubmitProblem`
