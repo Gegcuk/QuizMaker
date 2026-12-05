@@ -8,6 +8,9 @@ public interface AttemptSubmissionRepository {
     void insert(Submission value);
     void enqueue(Submission value);
 
+    /** Bounded read of the exact voluntary submission referenced by an authorized command replay. */
+    boolean matchesVoluntaryReceipt(UUID commandId, UUID attemptId, UUID submissionId, long stateVersion);
+
     /** Bounded read of evidence matching a previously authorized terminal participant view. */
     boolean hasVoluntarySubmission(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, Instant submittedAt);
 

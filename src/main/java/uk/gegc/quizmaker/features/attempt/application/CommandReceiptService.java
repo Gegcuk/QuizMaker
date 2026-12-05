@@ -29,8 +29,15 @@ public interface CommandReceiptService {
      */
     Result execute(Request request, Authorization authorization, Work work);
 
+    /**
+     * Applies a command-specific read-only check to a committed receipt after authorization,
+     * identity, context and expiry checks, inside the same transaction and before returning replay.
+     */
+    Result execute(Request request, Authorization authorization, Work work, ReplayCheck replayCheck);
+
     @FunctionalInterface interface Authorization { void check(); }
     @FunctionalInterface interface Work { Acknowledgement execute(UUID commandId); }
+    @FunctionalInterface interface ReplayCheck { void check(Stored receipt); }
 
     /**
      * D08 primitive for #699, NOT a scheduler or a hold/erasure authorization service. Requires an

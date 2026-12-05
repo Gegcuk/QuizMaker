@@ -805,6 +805,8 @@ class AttemptSubmissionMySqlIntegrationTest {
         finish.put("completionConfirmed", true);
         var done = http(mvc, postCommand(path + "/submit", "finish", finish), 200);
         var replay = http(mvc, postCommand(path + "/submit", "finish", finish), 200);
+        assertThat(done.path("activityKind").asText()).isEqualTo("UNGRADED");
+        assertThat(done.size()).isEqualTo(5);
         assertThat(replay.path("completedAt")).isEqualTo(done.path("completedAt"));
         assertThat(replay.path("replayed").asBoolean()).isTrue();
         var terminal = http(mvc, get(path), 200);
@@ -1048,9 +1050,9 @@ class AttemptSubmissionMySqlIntegrationTest {
         }
     }
 
-    @Test void participantHttpKeepsGradedShapesAndFinalization() throws Exception {
+    @Test void participantHttpAcknowledgesGradedSubmissionAndReplaysItsOriginalState() throws Exception {
         var f = fixture(false, 1, 0);
-        var mvc = participantHttp(true);
+        var mvc = assessedParticipantHttp();
         String path = "/api/v2/attempts/" + f.attempt();
         var view = http(mvc, get(path), 200);
         assertThat(view.path("representation").asText()).isEqualTo("POLICY_DRIVEN");
@@ -1062,11 +1064,153 @@ class AttemptSubmissionMySqlIntegrationTest {
         assertThat(accepted.path("acceptedResponseId").asText()).isNotBlank();
         assertThat(accepted.has("participationId")).isFalse();
         var finish = json.createObjectNode().put("expectedStateVersion", accepted.path("stateVersion").longValue()).put("completionConfirmed", true);
+        observer().reset();
         var done = http(mvc, postCommand(path + "/submit", "graded-submit", finish), 200);
+        assertThat(observer().selects).noneMatch(AttemptSubmissionMySqlIntegrationTest::submissionReceiptLookup);
         assertThat(done.path("submissionId").asText()).isNotBlank();
-        assertThat(done.has("activityKind")).isFalse();
+        assertThat(done.path("replayed").asBoolean(true)).isFalse();
+        assertThat(done.path("execution").asText()).isEqualTo("SUBMITTED");
+        assertThat(done.path("answerCollection").asText()).isEqualTo("COMPLETE");
+        assertThat(done.path("allowedActions")).isEqualTo(json.createArrayNode().add("VIEW_ATTEMPT"));
+        var terminal = http(mvc, get(path), 200);
+        assertThat(terminal.has("result")).isFalse();
+        for (String field : List.of("attemptId", "stateVersion", "execution", "answerCollection", "allowedActions")) {
+            assertThat(done.path(field)).as(field).isEqualTo(terminal.path(field));
+        }
+        assertThat(done.size()).isEqualTo(7);
         assertThat(count("attempt_finalization_intent")).isOne();
         assertThat(count("attempt_ungraded_participation")).isZero();
+        var committed = targetSnapshot();
+        var replay = ((ObjectNode) done).deepCopy().put("replayed", true);
+        observer().reset();
+        assertThat(http(mvc, postCommand(path + "/submit", "graded-submit", finish), 200)).isEqualTo(replay);
+        assertThat(observer().selects.stream().filter(AttemptSubmissionMySqlIntegrationTest::submissionReceiptLookup))
+                .singleElement().satisfies(statement -> assertThat(statement).doesNotContain("FOR SHARE", "FOR UPDATE"));
+        var changed = finish.deepCopy().put("completionConfirmed", false);
+        var conflict = http(mvc, postCommand(path + "/submit", "graded-submit", changed), 409);
+        assertThat(conflict.path("code").asText()).isEqualTo("SUBMISSION_CONFLICT");
+        assertThat(conflict.has("execution")).isFalse();
+
+        revoke(ownerId, "ATTEMPT_READ");
+        http(mvc, get(path), 404);
+        assertThat(http(mvc, postCommand(path + "/submit", "graded-submit", finish), 200)).isEqualTo(replay);
+        revoke(ownerId, "ATTEMPT_CREATE");
+        var denied = http(mvc, postCommand(path + "/submit", "graded-submit", finish), 404);
+        assertThat(denied.path("code").asText()).isEqualTo("SUBMISSION_NOT_FOUND");
+        assertThat(denied.has("allowedActions")).isFalse();
+        assertThat(targetSnapshot()).isEqualTo(committed);
+    }
+
+    private enum SubmissionReceiptMismatch { EARLIER_VERSION, MISSING_SUBMISSION }
+
+    @ParameterizedTest @EnumSource(SubmissionReceiptMismatch.class)
+    void participantHttpRejectsSubmissionReplayWithInconsistentSavedEvidence(SubmissionReceiptMismatch mismatch) throws Exception {
+        var fixture = fixture(false, 2, 1);
+        var mvc = assessedParticipantHttp();
+        String path = "/api/v2/attempts/" + fixture.attempt();
+        var active = http(mvc, get(path), 200);
+        assertThat(active.path("execution").asText()).isEqualTo("IN_PROGRESS");
+        long activeVersion = active.path("stateVersion").longValue();
+        var body = json.createObjectNode().put("expectedStateVersion", activeVersion).put("completionConfirmed", true);
+        String key = "inconsistent-graded-receipt";
+        var submitted = http(mvc, postCommand(path + "/submit", key, body), 200);
+        assertThat(submitted.path("execution").asText()).isEqualTo("SUBMITTED");
+        assertThat(submitted.path("stateVersion").longValue()).isEqualTo(activeVersion + 1);
+        var replay = ((ObjectNode) submitted).deepCopy().put("replayed", true);
+        assertThat(http(mvc, postCommand(path + "/submit", key, body), 200)).isEqualTo(replay);
+
+        var missingSubmission = UUID.randomUUID();
+        int updated = switch (mismatch) {
+            case EARLIER_VERSION -> sql.update("""
+                    UPDATE attempt_command_receipt SET state_version=?
+                    WHERE attempt_id=UUID_TO_BIN(?) AND operation='SUBMIT_ATTEMPT'
+                    """, activeVersion, fixture.attempt().toString());
+            case MISSING_SUBMISSION -> sql.update("""
+                    UPDATE attempt_command_receipt SET result_id=UUID_TO_BIN(?)
+                    WHERE attempt_id=UUID_TO_BIN(?) AND operation='SUBMIT_ATTEMPT'
+                    """, missingSubmission.toString(), fixture.attempt().toString());
+        };
+        assertThat(updated).isOne();
+        var inconsistent = targetSnapshot();
+        observer().reset();
+        var problem = http(mvc, postCommand(path + "/submit", key, body), 500);
+        assertThat(problem.path("code").asText()).isEqualTo("SUBMISSION_CORRUPT");
+        assertThat(problem.path("missingFormItemIds").isEmpty()).isTrue();
+        for (String field : List.of("submissionId", "stateVersion", "execution", "answerCollection", "allowedActions")) {
+            assertThat(problem.has(field)).as(field).isFalse();
+        }
+        int expectedLookups = mismatch == SubmissionReceiptMismatch.MISSING_SUBMISSION ? 1 : 0;
+        assertThat(observer().selects.stream().filter(AttemptSubmissionMySqlIntegrationTest::submissionReceiptLookup))
+                .hasSize(expectedLookups);
+        var detail = http(mvc, get(path), 200);
+        assertThat(detail.path("stateVersion")).isEqualTo(submitted.path("stateVersion"));
+        assertThat(detail.path("execution")).isEqualTo(submitted.path("execution"));
+
+        revoke(ownerId, "ATTEMPT_CREATE");
+        observer().reset();
+        assertThat(http(mvc, postCommand(path + "/submit", key, body), 404).path("code").asText())
+                .isEqualTo("SUBMISSION_NOT_FOUND");
+        assertThat(observer().selects).noneMatch(AttemptSubmissionMySqlIntegrationTest::submissionReceiptLookup);
+        assertThat(targetSnapshot()).isEqualTo(inconsistent);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"IN_PROGRESS,IN_PROGRESS,0", "SUBMITTED,COMPLETE,1"})
+    void participantHttpRejectsReplayWhenLockedLifecycleDisagrees(String execution, String answers, int versionDelta) throws Exception {
+        var fixture = fixture(false, 2, 1);
+        var mvc = assessedParticipantHttp();
+        var attempt = fixture.attempt().toString();
+        String path = "/api/v2/attempts/" + attempt;
+        String key = "inconsistent-lifecycle";
+        var body = json.createObjectNode().put("expectedStateVersion", fixture.version()).put("completionConfirmed", true);
+        var submitted = http(mvc, postCommand(path + "/submit", key, body), 200);
+        long submittedVersion = submitted.path("stateVersion").longValue();
+        var replay = ((ObjectNode) submitted).deepCopy().put("replayed", true);
+        assertThat(http(mvc, postCommand(path + "/submit", key, body), 200)).isEqualTo(replay);
+        var committed = targetSnapshot();
+
+        var submittedAt = sql.queryForObject("SELECT submitted_at FROM attempt_lifecycle_state WHERE attempt_id=UUID_TO_BIN(?)",
+                LocalDateTime.class, attempt);
+        long inconsistentVersion = submittedVersion + versionDelta;
+        assertThat(sql.update("""
+                UPDATE attempt_lifecycle_state SET execution_state=?, answer_collection_state=?, row_version=?, submitted_at=?
+                WHERE attempt_id=UUID_TO_BIN(?)
+                """, execution, answers, inconsistentVersion, "SUBMITTED".equals(execution) ? submittedAt : null, attempt)).isOne();
+        var inconsistent = targetSnapshot();
+        assertThat(inconsistent.get("attempt_command_receipt")).isEqualTo(committed.get("attempt_command_receipt"));
+        assertThat(inconsistent.get("attempt_submission")).isEqualTo(committed.get("attempt_submission"));
+        var detail = http(mvc, get(path), 200);
+        assertThat(detail.path("execution").asText()).isEqualTo(execution);
+        assertThat(detail.path("stateVersion").longValue()).isEqualTo(inconsistentVersion);
+
+        observer().reset();
+        var problem = http(mvc, postCommand(path + "/submit", key, body), 500);
+        assertThat(problem.path("code").asText()).isEqualTo("SUBMISSION_CORRUPT");
+        assertThat(problem.has("execution")).isFalse();
+        assertThat(observer().selects).noneMatch(AttemptSubmissionMySqlIntegrationTest::submissionReceiptLookup);
+        assertThat(targetSnapshot()).isEqualTo(inconsistent);
+
+        var marker = new Category();
+        marker.setName("submission-replay-rollback-" + UUID.randomUUID());
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> {
+            categories.saveAndFlush(marker);
+            assertThat(categories.findById(marker.getId())).isPresent();
+            reject(submissions, submit(fixture, key), "CORRUPT");
+        })).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
+        assertThat(marker.getId()).isNotNull();
+        assertThat(categories.findById(marker.getId())).isEmpty();
+        assertThat(targetSnapshot()).isEqualTo(inconsistent);
+
+        assertThat(sql.update("""
+                UPDATE attempt_lifecycle_state SET execution_state='SUBMITTED', answer_collection_state='COMPLETE',
+                  row_version=?, submitted_at=? WHERE attempt_id=UUID_TO_BIN(?)
+                """, submittedVersion, submittedAt, attempt)).isOne();
+        assertThat(http(mvc, postCommand(path + "/submit", key, body), 200)).isEqualTo(replay);
+        assertThat(targetSnapshot()).isEqualTo(committed);
+    }
+
+    private static boolean submissionReceiptLookup(String statement) {
+        return statement.stripLeading().startsWith("SELECT 1 FROM attempt_submission") && statement.contains("command_id=UUID_TO_BIN");
     }
 
     @Test void participantHttpChecksCurrentReadAndWriteAuthorityIndependently() throws Exception {
@@ -1306,7 +1450,8 @@ class AttemptSubmissionMySqlIntegrationTest {
                 context.getBean(AcceptedResponseRepository.class), lifecycle,
                 facts, finalizer, terminal, new CommandReceiptServiceImpl(
                         context.getBean(CommandReceiptRepository.class),
-                        manager, context.getBean(Clock.class), metrics), meter, context.getBean(Clock.class), manager);
+                        manager, context.getBean(Clock.class), metrics), context.getBean(AttemptSubmissionRepository.class),
+                meter, context.getBean(Clock.class), manager);
     }
     private void reject(AttemptSubmissionService service, AttemptSubmissionService.Command c, String reason) {
         assertThatThrownBy(() -> service.submit(c)).isInstanceOfSatisfying(
@@ -1556,7 +1701,8 @@ class AttemptSubmissionMySqlIntegrationTest {
         var future = Clock.offset(context.getBean(Clock.class), Duration.ofDays(31));
         var receipts = new CommandReceiptServiceImpl(context.getBean(CommandReceiptRepository.class), manager, future, metrics);
         var later = new AttemptSubmissionServiceImpl(context.getBean(AuthenticatedSubjectResolver.class), access,
-                context.getBean(AcceptedResponseRepository.class), lifecycle, facts, finalizer, terminal, receipts, metrics, context.getBean(Clock.class), manager);
+                context.getBean(AcceptedResponseRepository.class), lifecycle, facts, finalizer, terminal, receipts,
+                context.getBean(AttemptSubmissionRepository.class), metrics, context.getBean(Clock.class), manager);
         reject(later, request, "EXPIRED");
         Integer purged = tx.execute(s -> receipts.purgeExpired(started.attemptId(), result.stateVersion(), 100));
         assertThat(purged).isEqualTo(7);

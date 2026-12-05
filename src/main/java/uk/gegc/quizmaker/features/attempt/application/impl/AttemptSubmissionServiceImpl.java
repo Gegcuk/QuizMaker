@@ -19,6 +19,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.*;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 import static uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException.*;
@@ -35,14 +36,17 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
     private final SubmissionResponseFinalizer finalizer;
     private final AttemptTerminalSubmission terminal;
     private final CommandReceiptService receipts;
+    private final AttemptSubmissionRepository submissions;
     private final MeterRegistry metrics;
     private final java.time.Clock clock;
     public AttemptSubmissionServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
             AcceptedResponseRepository answers, AttemptLifecycleService lifecycle, AttemptReadFactsService facts,
-            SubmissionResponseFinalizer finalizer, AttemptTerminalSubmission terminal, CommandReceiptService receipts, MeterRegistry metrics, java.time.Clock clock, PlatformTransactionManager manager) {
+            SubmissionResponseFinalizer finalizer, AttemptTerminalSubmission terminal, CommandReceiptService receipts,
+            AttemptSubmissionRepository submissions, MeterRegistry metrics, java.time.Clock clock, PlatformTransactionManager manager) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.identity = identity; this.access = access; this.answers = answers; this.lifecycle = lifecycle;
-        this.facts = facts; this.finalizer = finalizer; this.terminal = terminal; this.receipts = receipts; this.metrics = metrics; this.clock = clock;
+        this.facts = facts; this.finalizer = finalizer; this.terminal = terminal; this.receipts = receipts;
+        this.submissions = submissions; this.metrics = metrics; this.clock = clock;
     }
     @Override public Result submit(Command command) { return submit(command, false); }
 
@@ -65,6 +69,7 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
                     JsonNodeFactory.instance.objectNode().put("completionConfirmed", command.completionConfirmed())));
             class Invocation {
                 AttemptSubmissionException failure;
+                LifecycleState lockedLifecycle;
                 <T> T checked(java.util.function.Supplier<T> work) {
                     try { return work.get(); }
                     catch (RuntimeException rejected) { failure = translate(rejected); throw failure; }
@@ -75,10 +80,11 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
             try {
                 result = receipts.execute(request, () -> call.checked(() -> {
                     require(answers.lockOwnBinding(subject.userId(), command.attemptId()), NOT_FOUND);
-                    lifecycle.lock(command.attemptId());
+                    call.lockedLifecycle = lifecycle.lock(command.attemptId());
                     return branch ? access.requireBranchAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER)
                             : access.requireAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER);
-                }), id -> call.checked(() -> submitFresh(command, id, receivedAt, branch)));
+                }), id -> call.checked(() -> submitFresh(command, id, receivedAt, branch)),
+                        receipt -> verifyReplay(receipt, call.lockedLifecycle));
             } catch (ReceiptException rejected) {
                 if (call.failure != null && (rejected.reason() == ReceiptException.Reason.ACCESS_DENIED
                         || rejected.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;
@@ -95,6 +101,17 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
             catch (RuntimeException ignored) { /* telemetry cannot alter the transaction outcome */ }
         }
     }
+    private void verifyReplay(CommandReceipt.Stored receipt, LifecycleState lockedLifecycle) {
+        var ack = receipt.acknowledgement();
+        var state = lockedLifecycle.state();
+        ReceiptException.require(ack.attemptId().equals(receipt.request().targetId())
+                        && lockedLifecycle.rowVersion() == ack.stateVersion()
+                        && state.execution() == AttemptLifecycle.Execution.SUBMITTED
+                        && state.answers() == AttemptLifecycle.AnswerCollection.COMPLETE
+                        && submissions.matchesVoluntaryReceipt(receipt.id(), ack.attemptId(), ack.resultId(), ack.stateVersion()),
+                ReceiptException.Reason.CORRUPT_RECEIPT);
+    }
+
     private CommandReceipt.Acknowledgement submitFresh(Command command, java.util.UUID id, java.time.Instant receivedAt, boolean branch) {
         var saved = facts.read(command.attemptId(), branch ? AttemptReadFactsService.Purpose.BRANCH_SUBMIT : AttemptReadFactsService.Purpose.SUBMIT_ATTEMPT, receivedAt);
         if (branch) ParticipantFormProjector.projectBranch(saved.form(), saved.revision(), saved.order(), saved.contracts());
@@ -127,6 +144,7 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
         if (failure instanceof ReceiptException receipt) return new AttemptSubmissionException(switch (receipt.reason()) {
             case CONFLICT -> CONFLICT; case IN_PROGRESS -> IN_PROGRESS; case RETRYABLE -> RETRYABLE;
             case EXPIRED -> EXPIRED; case UNKNOWN_OUTCOME -> UNKNOWN_OUTCOME; case ACCESS_DENIED -> NOT_FOUND;
+            case CORRUPT_RECEIPT, CONTEXT_UNAVAILABLE -> CORRUPT;
             case INVALID_INPUT -> INVALID_INPUT; case UNSUPPORTED_VERSION -> UNSUPPORTED; default -> UNAVAILABLE;
         });
         if (failure instanceof DataAccessException || failure instanceof TransactionException || failure instanceof DatabaseConflictException)
