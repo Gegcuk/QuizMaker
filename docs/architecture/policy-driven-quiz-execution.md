@@ -7474,6 +7474,78 @@ It may not:
 
 Every replayed command is revalidated after reconnect.
 
+### Offline practice contract v1 (#579)
+
+The issuance boundary supplies explicit opt-in, current participant view authority, the exact
+subject and attempt binding, and the verified saved policy, quiz revision and full participant-safe
+presentation. A candidate requires active untimed personal free practice with a complete flat
+precomputed form, all-at-once delivery and free navigation. Sequential navigation remains online
+because the offline queue has no navigation command.
+
+The form ID, schema version, and each item ID and position must match the saved order. Resolve each
+selected source item against the exact saved revision. A partial presentation, missing source
+evidence, a top-level attachment, or inline media that still needs online authorization makes the
+form ineligible. Images attached to unselected source items do not affect eligibility. Portable
+media needs its own verified delivery path.
+
+The plaintext manifest has three fields: `header`, `form`, and `commandTypes`. The header records
+the manifest version, package/subject/attempt/form IDs, the form schema version, the lifecycle
+version at issuance, the UTC issuance/expiry instants, and the algorithm and key versions. Each
+form item uses `type` to interpret its participant content; item and option arrays preserve their
+saved order. The schema contains no scores, answers, explanations, private references, or capability
+material. The future download media type is `application/vnd.quizmaker.offline-package` and carries
+the encrypted artifact. Keys and integrity metadata for that envelope belong to #580.
+
+Expiry is exclusive and is the earliest of seven days after issuance and any verified attempt or
+capability expiry. The caller supplies positive maximum item and byte limits. There are no package
+size defaults. Count the exact UTF-8 manifest when writing to a provisional sink, then check the
+complete encrypted package size before making it available. The #580 adapter must authenticate the
+bound metadata before replay uses it, verify supported algorithm and key versions, and discard a
+partial artifact on failure. For rotation, keep a decryption key available only for the supported
+package window and approved operational overlap. Retiring a key cannot extend any package lifetime.
+
+Replay validates the full envelope first: version 1, ordered contiguous positive sequence numbers,
+unique command IDs, and D09 ceilings of 500 commands, 5 MiB encoded input, and 32 KiB per textual
+response unless a command's existing contract is stricter. Draft save/delete uses the saved policy's
+draft permission. Confirmed answers and an optional last terminal submit go through their ordinary
+online handlers. A terminal submit carries no answers and retains the online completion check.
+
+Every command reauthorizes the participant and rechecks the package/form binding, server receipt
+time, and current expiry. A fresh command requires the exact next sequence and current lifecycle
+version. A verified repeat of an already committed sequence can return the original receipt while
+authorization and expiry checks still pass. A final-submit replay uses the durable acknowledgement
+for that exact command and offline sequence. Its attempt must be submitted at the same version as
+the acknowledgement, exactly one version after the command's original expected version. Missing
+or inconsistent acknowledgement evidence is stale state. Conflicts, gaps and stale state stop
+replay and request resynchronization. A cursor is returned only after the scope and expiry checks
+pass. The adapters for #581 and #652 own transaction composition, ordinary command payload
+validation, durable receipts, replay cursor updates and stopping on the first denial. #652 must
+preserve the online final-submit handler's verification of the retained voluntary submission
+before returning the original acknowledgement. No partially applied final submit is permitted.
+Issuance, download and command execution are delivered by #580, #651, #581 and #652. Public
+Offline activation is gated by #691.
+
+#### Offline outcome metrics
+
+The consuming adapters record counters at the final outcome of each operation. Emit one
+eligibility sample per evaluation and one issuance sample per issuance request, after commit for a
+new package. For replay, emit one sample per processed command, or one batch rejection if envelope
+validation ends the request before command processing. A forwarding decision alone is not a
+committed command.
+
+| Counter | Allowed `outcome` values |
+|---|---|
+| `quizmaker.attempt.offline.eligibility` | `eligible`, `rejected` |
+| `quizmaker.attempt.offline.issuance` | `issued`, `reused`, `rejected`, `failed` |
+| `quizmaker.attempt.offline.replay` | `applied`, `receipt_returned`, `resync`, `batch_rejected`, `failed` |
+
+Allowed values of `version` are `v1` for a verified supported version and `unknown` for missing,
+unverified, or unsupported versions. Unsupported versions use the reason `unsupported_version`.
+Do not add new tag values for incoming numbers or strings. The only `reason` values are `none`,
+`invalid`, `unsupported_version`, `denied`, `ineligible`, `expired`, `limit`, `sequence_gap`,
+`unavailable`, `conflict`, and `stale_state`. Use `none` for success and `unavailable` for operational
+failures. Do not use identities, content, keys, client input, or exception messages as tags.
+
 ---
 
 ## API Representation Boundaries
