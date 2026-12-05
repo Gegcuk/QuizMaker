@@ -42,6 +42,23 @@ public class JdbcAttemptSubmissionRepository implements AttemptSubmissionReposit
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY, readOnly = true)
+    public boolean matchesVoluntaryReceipt(UUID commandId, UUID attemptId, UUID submissionId, long stateVersion) {
+        try {
+            return !jdbc.query("""
+                    SELECT 1 FROM attempt_submission
+                    WHERE id=UUID_TO_BIN(:submission) AND command_id=UUID_TO_BIN(:command)
+                      AND attempt_id=UUID_TO_BIN(:attempt) AND state_version=:version
+                      AND schema_version=1 AND completion_cause='VOLUNTARY'
+                    """, new MapSqlParameterSource("submission", submissionId.toString())
+                    .addValue("command", commandId.toString()).addValue("attempt", attemptId.toString())
+                    .addValue("version", stateVersion), (row, index) -> true).isEmpty();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, readOnly = true)
     public boolean hasVoluntarySubmission(UUID attemptId, UUID formId, UUID quizRevisionId,
             long stateVersion, Instant submittedAt) {
         try {

@@ -44,7 +44,8 @@ public class AttemptSubmissionController {
                     "No caller user, policy, scope, deadline or answer payload is accepted. Use the current optimistic state version and explicitly confirm completion, including unanswered items. " +
                     "The saved require-all setting is authoritative: when enabled, missing answers deny without writes; otherwise omissions remain unanswered. " +
                     "Idempotency-Key is case-sensitive, 1–200 printable ASCII characters without whitespace, scoped to the authenticated user across commands. " +
-                    "Identical retries return the original submission, version, terminal state and advisory actions after current authorization; changed input or fresh terminal submission conflicts. " +
+                    "For an assessed attempt, an identical retry rechecks current authorization and the recorded voluntary submission before returning the original version, terminal state and advisory actions. " +
+                    "Inconsistent submission evidence returns SUBMISSION_CORRUPT. Changed input or fresh terminal submission conflicts. " +
                     "After an unknown outcome, reconcile by resending the exact same command/key; no automatic retries. The response is not a grading or release acknowledgement. " +
                     "No partial writes, offline mutations or new guest/assignment/timing support. Disabled by default until #609; legacy /complete and existing web/iOS contracts are unchanged.",
             parameters = @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true,
@@ -60,7 +61,8 @@ public class AttemptSubmissionController {
     @ApiResponse(responseCode = "404", description = "Missing or inaccessible attempt", content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))
     @ApiResponse(responseCode = "409", description = "Conflicting key/input, stale version, terminal state, busy command or expired receipt", content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))
     @ApiResponse(responseCode = "422", description = "Incomplete required answers, confirmation required or unsupported saved capability", content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))
-    @ApiResponse(responseCode = "500", description = "Corrupt server evidence; no partial writes", content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))
+    @ApiResponse(responseCode = "500", description = "SUBMISSION_CORRUPT for inconsistent assessed submission evidence, including a mismatched replay receipt. No partial writes.",
+            content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))
     @ApiResponse(responseCode = "503", description = "Unavailable, fully rolled-back retryable conflict or unknown commit outcome; keep command identity", content = @Content(schema = @Schema(implementation = AttemptSubmitProblem.class)))
     public ResponseEntity<?> submit(@PathVariable UUID attemptId,
             WebRequest http,

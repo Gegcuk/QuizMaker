@@ -43,8 +43,13 @@ public class CommandReceiptServiceImpl implements CommandReceiptService {
 
     @Override
     public Result execute(Request request, Authorization authorization, Work work) {
+        return execute(request, authorization, work, receipt -> { });
+    }
+
+    @Override
+    public Result execute(Request request, Authorization authorization, Work work, ReplayCheck replayCheck) {
         return run("execute", write, () -> {
-            require(request != null && authorization != null && work != null, INVALID_INPUT);
+            require(request != null && authorization != null && work != null && replayCheck != null, INVALID_INPUT);
             // Before any protected existence, replay, conflict, expiry or version inspection.
             try { authorization.check(); }
             catch (AttemptTransactionException failure) { throw new AttemptTransactionException(failure.reason()); }
@@ -55,8 +60,10 @@ public class CommandReceiptServiceImpl implements CommandReceiptService {
             var row = repository.reserve(request, candidateId, now);
             require(row.request().equals(request), CONFLICT);
             if (row.committed()) {
-                verify(request, row.acknowledgement());
-                return new Result(new Stored(row.id(), row.request(), row.acknowledgement(), row.recordedAt()), true);
+                var stored = new Stored(row.id(), row.request(), row.acknowledgement(), row.recordedAt());
+                verify(request, stored.acknowledgement());
+                replayCheck.check(stored);
+                return new Result(stored, true);
             }
             // A persisted orphan or reentrant call never becomes an unproved execution lease.
             require(row.id().equals(candidateId), IN_PROGRESS);

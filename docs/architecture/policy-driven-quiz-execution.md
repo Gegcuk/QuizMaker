@@ -4846,9 +4846,15 @@ cascade or cleanup. Receipt expiry does not erase these records. Keep the additi
 application rollback; forward-fix retained target attempts. #664/#699 retain lifecycle/erasure
 ownership, and #603 owns actual intent consumption, automatic scoring and its recovery protocol.
 
-`AttemptSubmitAcknowledgement` contains only `attemptId`, `submissionId`, `stateVersion` and
-`replayed`; submission does not grant result/review disclosure. An identical retry returns the
-original acknowledgement/version after current authorization. Changed same-key input, a stale
+`AttemptSubmitAcknowledgement` contains the original `attemptId`, `submissionId`, `stateVersion`
+and `replayed`, plus the optional contract fields `execution`, `answerCollection` and
+`allowedActions`. A successful assessed submission returns `SUBMITTED`, `COMPLETE` and
+`["VIEW_ATTEMPT"]`. The action describes the original terminal state. A GET still requires current
+`ATTEMPT_READ` and resource access. Result and review disclosure follow their own checks.
+An identical retry first rechecks current authorization, then verifies the receipt's command, attempt,
+submission ID and exact version against the retained voluntary submission inside the receipt
+transaction. A mismatch returns `500 SUBMISSION_CORRUPT`. A matching retry returns the original
+acknowledgement and version with `replayed: true`. Changed same-key input, a stale
 version or another fresh submission conflicts. Unknown outcomes retain their identity and are
 reconciled by an exact retry; no automatic retry policy is added. RFC 7807 `AttemptSubmitProblem`
 documents 400 malformed input/key, 401 authentication, 404 inaccessible attempt, 409 conflict/
