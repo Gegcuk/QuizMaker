@@ -6,15 +6,22 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.IntStream;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.Access;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.Operation;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPolicyResolverImpl;
@@ -22,6 +29,7 @@ import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPresetServiceI
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.*;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageKeys;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineReplayContract;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineReplayContract.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.Type;
@@ -39,6 +47,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResoluti
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshot;
 import uk.gegc.quizmaker.features.attempt.infra.offline.OfflineManifestJson;
+import uk.gegc.quizmaker.features.attempt.infra.offline.AesGcmOfflinePackageCrypto;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
@@ -219,6 +228,100 @@ class OfflinePracticeContractTest {
         assertThat(OfflineManifestJson.write(manifest, new Limits(2, bytes), OutputStream.nullOutputStream())).isEqualTo(bytes);
         rejected(() -> OfflineManifestJson.write(manifest, new Limits(2, bytes - 1), OutputStream.nullOutputStream()), LIMIT);
         rejected(() -> new Limits(2, bytes).requirePackageBytes(bytes + 1), LIMIT);
+    }
+
+    @Test
+    void protectionAuthenticatesTheExactSavedManifestAndEnforcesTheFinalEnvelopeLimit() throws Exception {
+        var keys = new IssuanceKeys();
+        keys.rotateTo(1);
+        var crypto = keys.crypto();
+        var sealer = crypto.active();
+        var manifest = forProtection(sealer.protection());
+        var command = id("issue command");
+        var expected = encode(manifest);
+        var exact = new Limits(LIMITS.maxItems(), expected.length + 28);
+        var encrypted = sealer.seal(manifest, command, exact);
+        assertThat(encrypted).hasSize(expected.length + 28);
+        assertThat(new String(encrypted, StandardCharsets.ISO_8859_1)).doesNotContain("Which word", "Continue?");
+        assertThat(decryptFixture(keys.active().orElseThrow().key(), manifest.header(), command, encrypted))
+                .isEqualTo(expected);
+        crypto.authenticate(manifest.header(), command, encrypted);
+        assertThat(sealer.seal(manifest, command, exact)).isNotEqualTo(encrypted);
+        rejected(() -> sealer.seal(manifest, command, new Limits(LIMITS.maxItems(), exact.maxPackageBytes() - 1)), LIMIT);
+    }
+
+    @Test
+    void protectionRejectsChangedCiphertextAndBindingAndDoesNotFallBackToAnotherKey() throws Exception {
+        var keys = new IssuanceKeys();
+        keys.rotateTo(1);
+        var crypto = keys.crypto();
+        var sealer = crypto.active();
+        var manifest = forProtection(sealer.protection());
+        var command = id("issue command");
+        var encrypted = sealer.seal(manifest, command, LIMITS);
+        var damaged = encrypted.clone();
+        damaged[damaged.length - 1] ^= 1;
+        rejected(() -> crypto.authenticate(manifest.header(), command, damaged), DENIED);
+        rejected(() -> crypto.authenticate(manifest.header(), id("changed command"), encrypted), DENIED);
+        var header = manifest.header();
+        var changedExpiry = new Header(header.version(), header.packageId(), header.subjectId(), header.attemptId(),
+                header.formId(), header.formSchemaVersion(), header.issuedStateVersion(), header.issuedAt(),
+                header.expiresAt().minusSeconds(1), header.protection());
+        rejected(() -> crypto.authenticate(changedExpiry, command, encrypted), DENIED);
+        rejected(() -> crypto.authenticate(forProtection(new Protection(99, 1)).header(), command, encrypted),
+                UNSUPPORTED_VERSION);
+
+        keys.rotateTo(2);
+        crypto.authenticate(manifest.header(), command, encrypted);
+        var newSealer = crypto.active();
+        var newManifest = forProtection(newSealer.protection());
+        var current = newSealer.seal(newManifest, command, LIMITS);
+        crypto.authenticate(newManifest.header(), command, current);
+        rejected(() -> crypto.authenticate(newManifest.header(), command, encrypted), DENIED);
+        keys.readable.remove(1);
+        rejected(() -> crypto.authenticate(manifest.header(), command, encrypted), UNAVAILABLE);
+        crypto.authenticate(newManifest.header(), command, current);
+    }
+
+    private static Manifest forProtection(Protection protection) {
+        return OfflinePackageContract.prepare(PACKAGE_ID, NOW, protection, LIMITS,
+                eligible(), snapshot(), FIXED, SAVED_REVISION, FORM_VIEW);
+    }
+
+    private static byte[] decryptFixture(SecretKey key, Header header, UUID command, byte[] ciphertext) throws Exception {
+        var decoder = Cipher.getInstance("AES/GCM/NoPadding");
+        decoder.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, ciphertext, 0, 12));
+        decoder.updateAAD("quizmaker.offline.issuance.v1".getBytes(StandardCharsets.US_ASCII));
+        var metadata = ByteBuffer.allocate(128);
+        metadata.putInt(1).putInt(1).putInt(1).putInt(1);
+        for (var id : List.of(PACKAGE_ID, SUBJECT, ATTEMPT, FORM, command))
+            metadata.putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
+        metadata.putLong(header.issuedStateVersion());
+        metadata.putLong(NOW.getEpochSecond()).putInt(0);
+        metadata.putLong(NOW.plus(Duration.ofDays(7)).getEpochSecond()).putInt(0);
+        decoder.updateAAD(metadata.array());
+        return decoder.doFinal(ciphertext, 12, ciphertext.length - 12);
+    }
+
+    private static final class IssuanceKeys implements OfflinePackageKeys {
+        private int activeVersion;
+        private final HashMap<Integer, SecretKey> readable = new HashMap<>();
+
+        void rotateTo(int version) throws Exception {
+            var generator = KeyGenerator.getInstance("AES");
+            generator.init(256);
+            readable.put(version, generator.generateKey());
+            activeVersion = version;
+        }
+
+        public Optional<Active> active() { return readable(activeVersion).map(key -> new Active(activeVersion, key)); }
+        public Optional<SecretKey> readable(int version) { return Optional.ofNullable(readable.get(version)); }
+
+        AesGcmOfflinePackageCrypto crypto() {
+            var factory = new StaticListableBeanFactory();
+            factory.addBean("fixtureKeys", this);
+            return new AesGcmOfflinePackageCrypto(factory.getBeanProvider(OfflinePackageKeys.class));
+        }
     }
 
     @Test

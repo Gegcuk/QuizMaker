@@ -7522,8 +7522,42 @@ pass. The adapters for #581 and #652 own transaction composition, ordinary comma
 validation, durable receipts, replay cursor updates and stopping on the first denial. #652 must
 preserve the online final-submit handler's verification of the retained voluntary submission
 before returning the original acknowledgement. No partially applied final submit is permitted.
-Issuance, download and command execution are delivered by #580, #651, #581 and #652. Public
-Offline activation is gated by #691.
+### Protected offline package issuance (#580)
+
+Issuance is an explicit internal participant operation. Before any package lookup, resolve the
+authenticated participant, lock their own attempt binding and the canonical lifecycle root,
+and confirm current view access. Require the committed publication-practice start for the same
+subject and revision. An assignment binding or missing positive start evidence cannot qualify.
+New issuance uses the existing verified saved form and option order, participant-safe projection,
+and captured language. A form whose complete presentation is unavailable or contains nonportable
+stimuli cannot produce a partial package.
+
+There is one issuance per attempt. The same command ID, form, and original expected attempt
+version can return the same package and bytes while current access, active attempt, expiry,
+revocation and cryptographic checks still pass. Another issuance command conflicts while the
+package is usable. Expiry and revocation close issuance for the attempt. Revocation and expiry
+do not modify the underlying attempt, online response commands, or result release.
+
+The Java AES-GCM adapter writes the bounded UTF-8 manifest directly into the encryption sink.
+The v1 stored envelope contains a random 12-byte nonce, ciphertext and a 16-byte authentication
+tag. The tag covers the immutable package binding (including command identity, form and state
+versions, issuance and expiry) and the contents. Issuance authenticates the new envelope using
+the exact recorded key version before persisting it. Installing a new active key does not rewrite
+earlier packages or extend expiry. The
+installation supplies the separate keyring and determines which earlier versions are still
+readable under D19. Missing keyring configuration fails closed.
+
+The JDBC store commits the encrypted payload, its issuance evidence, and a single-use attempt
+marker together. A successful return inside a caller's READ_COMMITTED transaction is provisional
+until that caller commits. Revocation discards the payload. Expired bytes are unavailable even
+before bounded storage maintenance clears them. Detailed issuance metadata is retained until
+package expiry plus 30 days. The remaining marker records only that this attempt already used
+its one issuance and follows the attempt lifecycle. The internal storage operations implement
+the retention boundaries. Scheduling and keyring provisioning belong to operational activation.
+
+#651 owns authorized HTTP download. #581 and #652 own command execution. #691 must prove local
+client consumption, verified key provisioning and rotation, retention execution, and end-to-end
+offline behavior before public activation. The server key is never a client credential.
 
 #### Offline outcome metrics
 
@@ -7538,6 +7572,9 @@ committed command.
 | `quizmaker.attempt.offline.eligibility` | `eligible`, `rejected` |
 | `quizmaker.attempt.offline.issuance` | `issued`, `reused`, `rejected`, `failed` |
 | `quizmaker.attempt.offline.replay` | `applied`, `receipt_returned`, `resync`, `batch_rejected`, `failed` |
+
+The issuer also records verification outcomes (including authentication-tag corruption),
+operational crypto and storage failures, and the committed encrypted byte count.
 
 Allowed values of `version` are `v1` for a verified supported version and `unknown` for missing,
 unverified, or unsupported versions. Unsupported versions use the reason `unsupported_version`.

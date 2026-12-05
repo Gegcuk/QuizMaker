@@ -16,6 +16,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.stream.IntStream;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -75,6 +77,13 @@ import uk.gegc.quizmaker.features.attempt.infra.selection.HmacSelectionSeedSourc
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFixedFormRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFormOptionOrderRepository;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Limits;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageCrypto;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageKeys;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageStore;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
+import uk.gegc.quizmaker.features.attempt.infra.offline.AesGcmOfflinePackageCrypto;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.media.application.SavedImageStorage;
@@ -120,6 +129,9 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
+        OfflinePackageServiceImpl.class, JdbcOfflinePackageStore.class, AesGcmOfflinePackageCrypto.class,
+        AttemptReadFactsServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class,
+        JdbcAcceptedResponseRepository.class, JdbcBranchingRepository.class,
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
         JdbcQuestionSourceScopeRepository.class, PublicationContent.class, RetainedImageServiceImpl.class,
         AppPermissionEvaluator.class, QuestionHandlerFactory.class,
@@ -176,6 +188,15 @@ class AttemptStartMySqlIntegrationTest {
     @EnableMethodSecurity
     static class Config {
         @Bean Clock clock() { return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC); }
+        @Bean OfflinePackageKeys offlineKeys() throws Exception {
+            var generator = KeyGenerator.getInstance("AES");
+            generator.init(256);
+            SecretKey key = generator.generateKey();
+            return new OfflinePackageKeys() {
+                public Optional<Active> active() { return Optional.of(new Active(1, key)); }
+                public Optional<SecretKey> readable(int version) { return version == 1 ? Optional.of(key) : Optional.empty(); }
+            };
+        }
         @Bean SimpleMeterRegistry metrics() { return new SimpleMeterRegistry(); }
         @Bean MediaStorageProperties mediaProperties() { return new MediaStorageProperties(); }
         @Bean ObjectMapper assignmentMapper() { return new ObjectMapper().findAndRegisterModules(); }
@@ -274,6 +295,14 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired QuestionSelectionService selector;
     @Autowired AttemptSubjectService subjects;
     @Autowired AttemptLifecycleService lifecycle;
+    @Autowired OfflinePackageService offline;
+    @Autowired OfflinePackageStore offlineStore;
+    @Autowired OfflinePackageCrypto offlineCrypto;
+    @Autowired OfflinePackageKeys offlineKeys;
+    @Autowired AttemptReadFactsService readFacts;
+    @Autowired AcceptedResponseRepository acceptedResponses;
+    @Autowired AttemptAccessService attemptAccess;
+    @Autowired PracticeLanguageProjection languageProjection;
     @Autowired ExecutionTraceService trace;
     @Autowired Clock clock;
     @Autowired SimpleMeterRegistry metrics;
@@ -2125,6 +2154,273 @@ class AttemptStartMySqlIntegrationTest {
         var plan=sql.queryForMap("EXPLAIN SELECT attempt_id FROM attempt_timing WHERE effective_deadline<=? ORDER BY effective_deadline,attempt_id LIMIT 10",java.sql.Timestamp.from(saved.effectiveDeadline()));
         assertThat(plan.get("key")).isEqualTo("ix_attempt_timing_due");
     }
+
+    private static final Limits OFFLINE_LIMITS = new Limits(30, 64 * 1024);
+
+    @Test void offlineIssuanceUsesTheCommittedFormAndReusesTheExactEncryptedPackage() {
+        grant(ownerId, "ATTEMPT_READ");
+        var revision = prepared();
+        var started = starts.start(command(revision, AnswerOrder.SHUFFLED_PER_ATTEMPT, "offline-first"));
+        var request = offlineCommand(started);
+        var online = targetSnapshot();
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        assertThat(issued.header().formId()).isEqualTo(started.formId());
+        assertThat(issued.header().subjectId()).isEqualTo(ownerId);
+        assertThat(issued.header().issuedStateVersion()).isEqualTo(started.stateVersion());
+        assertThat(issued.header().expiresAt()).isEqualTo(clock.instant().plus(Duration.ofDays(7)));
+        assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+        assertThat(count("attempt_offline_package")).isEqualTo(1);
+        assertThat(targetSnapshot()).isEqualTo(online);
+
+        var reread = offlineAt(clock).issue(request, OFFLINE_LIMITS);
+        assertThat(reread.header()).isEqualTo(issued.header());
+        assertThat(reread.protectedBytes()).isEqualTo(issued.protectedBytes());
+        assertThat(offline.verify(started.attemptId(), issued.header().packageId(), OFFLINE_LIMITS).protectedBytes())
+                .isEqualTo(issued.protectedBytes());
+        offlineRejected(() -> offline.issue(offlineCommand(started), OFFLINE_LIMITS), OfflineContractException.Reason.CONFLICT);
+        offlineRejected(() -> offline.issue(new OfflinePackageService.Command(started.attemptId(), started.formId(),
+                started.stateVersion() + 1, request.commandId()), OFFLINE_LIMITS), OfflineContractException.Reason.CONFLICT);
+
+        sql.update("""
+                DELETE rp FROM role_permissions rp JOIN user_roles ur ON ur.role_id=rp.role_id
+                JOIN permissions p ON p.permission_id=rp.permission_id
+                WHERE ur.user_id=? AND p.permission_name='ATTEMPT_READ'
+                """, bytes(ownerId));
+        offlineRejected(() -> offline.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.DENIED);
+        grant(ownerId, "ATTEMPT_READ");
+        assertThat(offline.issue(request, OFFLINE_LIMITS).header()).isEqualTo(issued.header());
+
+        sql.update("UPDATE attempt_offline_package SET command_id=? WHERE attempt_id=?",
+                bytes(UUID.randomUUID()), bytes(started.attemptId()));
+        offlineRejected(() -> offline.verify(started.attemptId(), issued.header().packageId(), OFFLINE_LIMITS),
+                OfflineContractException.Reason.DENIED);
+    }
+
+    @Test void offlineIssuanceRejectsForeignUntypedStaleAndTimedRequests() {
+        grant(ownerId, "ATTEMPT_READ");
+        var revision = prepared();
+        var roster = publishAssignment(revision, ownerId, personal(),
+                new Availability(clock.instant().minusSeconds(10), clock.instant().plusSeconds(3600)), null);
+        var assigned = starts.startAssignment(assignmentCommand(roster, "offline-assigned"));
+        offlineRejected(() -> offline.issue(offlineCommand(assigned), OFFLINE_LIMITS), OfflineContractException.Reason.INELIGIBLE);
+
+        var started = starts.start(timed(command(revision, AnswerOrder.AUTHORED, "offline-timed"),
+                Duration.ofMinutes(30), null));
+        offlineRejected(() -> offline.issue(offlineCommand(started), OFFLINE_LIMITS), OfflineContractException.Reason.INELIGIBLE);
+        finish(started.attemptId());
+        var eligible = starts.start(command(revision, AnswerOrder.AUTHORED, "offline-access"));
+        var request = offlineCommand(eligible);
+        offlineRejected(() -> offline.issue(new OfflinePackageService.Command(request.attemptId(), UUID.randomUUID(),
+                request.expectedStateVersion(), request.commandId()), OFFLINE_LIMITS), OfflineContractException.Reason.STALE_STATE);
+        offlineRejected(() -> offline.issue(request, new Limits(1, 4096)), OfflineContractException.Reason.LIMIT);
+
+        var other = assignmentParticipant();
+        grant(other.id(), "ATTEMPT_READ", "QUESTION_UPDATE", "QUIZ_MODERATE");
+        authenticate(other.name());
+        offlineRejected(() -> offline.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.DENIED);
+        SecurityContextHolder.clearContext();
+        offlineRejected(() -> offline.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.DENIED);
+        assertThat(count("attempt_offline_package_used")).isZero();
+        assertThat(count("attempt_offline_package")).isZero();
+        authenticate(username);
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        finish(eligible.attemptId());
+        offlineRejected(() -> offline.verify(eligible.attemptId(), issued.header().packageId(), OFFLINE_LIMITS),
+                OfflineContractException.Reason.INELIGIBLE);
+    }
+
+    @Test void offlineStorageFailureAndCallerRollbackLeaveNeitherAuthoritativeWrite() {
+        grant(ownerId, "ATTEMPT_READ");
+        var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-rollback")));
+        var keyring = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        keyring.addBean("offlineKeys", new OfflinePackageKeys() {
+            public Optional<Active> active() { return offlineKeys.active(); }
+            public Optional<SecretKey> readable(int version) { return Optional.empty(); }
+        });
+        var unreadableKey = new AesGcmOfflinePackageCrypto(keyring.getBeanProvider(OfflinePackageKeys.class));
+        offlineRejected(() -> offlineAt(clock, unreadableKey).issue(request, OFFLINE_LIMITS),
+                OfflineContractException.Reason.UNAVAILABLE);
+        assertThat(count("attempt_offline_package_used")).isZero();
+        assertThat(count("attempt_offline_package")).isZero();
+
+        var markerReached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_offline_package_used")) markerReached.set(true);
+        };
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_offline_package (") && markerReached.get())
+                throw new SQLException("Synthetic offline storage failure", "08006");
+        };
+        try (var spring = new RequestLogs(org.springframework.transaction.interceptor.TransactionInterceptor.class, Level.TRACE)) {
+            offlineRejected(() -> offline.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.UNAVAILABLE);
+            assertThat(markerReached).isTrue();
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("JdbcOfflinePackageStore.insert", "Database operation failed"));
+            spring.assertNoDiagnostics("Synthetic offline storage failure", "INSERT INTO attempt_offline_package");
+        } finally {
+            observer().reset();
+        }
+        assertThat(count("attempt_offline_package_used")).isZero();
+        assertThat(count("attempt_offline_package")).isZero();
+        tx.executeWithoutResult(status -> {
+            var returned = offline.issue(request, OFFLINE_LIMITS);
+            assertThat(offline.verify(request.attemptId(), returned.header().packageId(), OFFLINE_LIMITS).header())
+                    .isEqualTo(returned.header());
+            status.setRollbackOnly();
+        });
+        assertThat(count("attempt_offline_package_used")).isZero();
+        assertThat(count("attempt_offline_package")).isZero();
+        assertThat(offline.issue(request, OFFLINE_LIMITS).header().attemptId()).isEqualTo(request.attemptId());
+        assertThat(count("attempt_offline_package")).isEqualTo(1);
+    }
+
+    @Test void offlineRetryReconcilesALostCommitAcknowledgementAfterRestart() {
+        grant(ownerId, "ATTEMPT_READ");
+        var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-lost-ack"));
+        var request = offlineCommand(started);
+        var inserted = new AtomicBoolean();
+        var commitReached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_offline_package (")) inserted.set(true);
+        };
+        observer().afterCommit = connection -> {
+            if (inserted.get() && commitReached.compareAndSet(false, true))
+                throw new SQLException("Synthetic lost offline commit acknowledgement", "08006");
+        };
+        try {
+            offlineRejected(() -> offline.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.UNAVAILABLE);
+            assertThat(commitReached).isTrue();
+        } finally {
+            observer().reset();
+        }
+        var packageId = sql.queryForObject("SELECT BIN_TO_UUID(package_id) FROM attempt_offline_package", String.class);
+        var protectedBytes = sql.queryForObject("SELECT protected_payload FROM attempt_offline_package", byte[].class);
+        var reconciled = offlineAt(clock).issue(request, OFFLINE_LIMITS);
+        assertThat(reconciled.header().packageId()).isEqualTo(UUID.fromString(packageId));
+        assertThat(reconciled.protectedBytes()).isEqualTo(protectedBytes);
+        assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+        assertThat(count("attempt_offline_package")).isEqualTo(1);
+    }
+
+    @Test void concurrentOfflineRetriesAndRevocationUseTheSameAttemptLock() throws Exception {
+        grant(ownerId, "ATTEMPT_READ");
+        var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-race")));
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var inserted = new CountDownLatch(1);
+            var commit = new CountDownLatch(1);
+            var first = pool.submit(() -> offlineAsOwner(() -> tx.execute(status -> {
+                var issued = offline.issue(request, OFFLINE_LIMITS);
+                inserted.countDown();
+                awaitOfflineGate(commit);
+                return issued;
+            })));
+            assertThat(inserted.await(10, TimeUnit.SECONDS)).isTrue();
+            var second = pool.submit(() -> offlineAsOwner(() -> offline.issue(request, OFFLINE_LIMITS)));
+            try { awaitAssignmentLock("attempt_lifecycle_state", second); }
+            finally { commit.countDown(); }
+            var issued = first.get(10, TimeUnit.SECONDS);
+            assertThat(second.get(10, TimeUnit.SECONDS).protectedBytes()).isEqualTo(issued.protectedBytes());
+            assertThat(count("attempt_offline_package")).isEqualTo(1);
+
+            var revoked = new CountDownLatch(1);
+            var commitRevocation = new CountDownLatch(1);
+            var winner = pool.submit(() -> offlineAsOwner(() -> tx.execute(status -> {
+                offline.revoke(request.attemptId(), issued.header().packageId());
+                revoked.countDown();
+                awaitOfflineGate(commitRevocation);
+                return null;
+            })));
+            assertThat(revoked.await(10, TimeUnit.SECONDS)).isTrue();
+            var replay = pool.submit(() -> offlineAsOwner(() -> offline.issue(request, OFFLINE_LIMITS)));
+            try { awaitAssignmentLock("attempt_lifecycle_state", replay); }
+            finally { commitRevocation.countDown(); }
+            winner.get(10, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> replay.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(OfflineContractException.class)
+                    .satisfies(failure -> assertThat(((OfflineContractException) failure.getCause()).reason())
+                            .isEqualTo(OfflineContractException.Reason.DENIED));
+            offline.revoke(request.attemptId(), issued.header().packageId());
+            assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isFalse();
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void offlineExpiryAndRetentionNeverReopenIssuance() {
+        grant(ownerId, "ATTEMPT_READ");
+        var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-expiry"));
+        var request = offlineCommand(started);
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var expiry = issued.header().expiresAt();
+        assertThat(offlineAt(Clock.fixed(expiry.minus(1, java.time.temporal.ChronoUnit.MICROS), ZoneOffset.UTC))
+                .verify(request.attemptId(), issued.header().packageId(), OFFLINE_LIMITS).header()).isEqualTo(issued.header());
+        var expired = offlineAt(Clock.fixed(expiry, ZoneOffset.UTC));
+        offlineRejected(() -> expired.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.EXPIRED);
+        int cleared = tx.execute(status -> offlineStore.clearExpiredPayloads(expiry, 1));
+        assertThat(cleared).isEqualTo(1);
+        assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isFalse();
+        int earlyRemoval = tx.execute(status -> offlineStore.removeExpiredMetadata(expiry.plus(Duration.ofDays(29)), 1));
+        int removal = tx.execute(status -> offlineStore.removeExpiredMetadata(expiry.plus(Duration.ofDays(30)), 1));
+        assertThat(earlyRemoval).isZero();
+        assertThat(removal).isEqualTo(1);
+        assertThat(count("attempt_offline_package")).isZero();
+        assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+        offlineRejected(() -> expired.issue(offlineCommand(started), OFFLINE_LIMITS), OfflineContractException.Reason.EXPIRED);
+    }
+
+    @Test void offlineIssueAndReplayReadsAreBoundedAcrossSavedForms(TestReporter reporter) {
+        grant(ownerId, "ATTEMPT_READ");
+        var issueReads = new ArrayList<Integer>();
+        var retryReads = new ArrayList<Integer>();
+        for (int size : List.of(5, 10, 20)) {
+            quizId = newQuiz();
+            var ids = IntStream.range(0, size).mapToObj(i -> draft(FAMILIES.get(i % FAMILIES.size()))).toList();
+            var revision = publish(0, ids);
+            binding.bind(quizId, revision);
+            var request = offlineCommand(starts.start(command(revision, AnswerOrder.AUTHORED, "offline-rows-" + size)));
+            observer().selects.clear();
+            var issued = offline.issue(request, OFFLINE_LIMITS);
+            issueReads.add(observer().selects.size());
+            observer().selects.clear();
+            assertThat(offline.issue(request, OFFLINE_LIMITS).header()).isEqualTo(issued.header());
+            retryReads.add(observer().selects.size());
+        }
+        assertThat(issueReads).allMatch(n -> n > 0 && n.equals(issueReads.get(0)));
+        assertThat(retryReads).allMatch(n -> n > 0 && n < issueReads.get(0) && n.equals(retryReads.get(0)));
+        reporter.publishEntry("offlineIssueSelects5_10_20", issueReads.toString());
+        reporter.publishEntry("offlineRetrySelects5_10_20", retryReads.toString());
+    }
+
+    private static OfflinePackageService.Command offlineCommand(AttemptStartService.Result started) {
+        return new OfflinePackageService.Command(started.attemptId(), started.formId(), started.stateVersion(), UUID.randomUUID());
+    }
+
+    private OfflinePackageService offlineAt(Clock at) {
+        return offlineAt(at, offlineCrypto);
+    }
+
+    private OfflinePackageService offlineAt(Clock at, OfflinePackageCrypto crypto) {
+        return new OfflinePackageServiceImpl(identity, acceptedResponses, lifecycle, attemptAccess, readFacts,
+                snapshots, languageProjection, offlineStore, crypto, at, metrics, manager);
+    }
+
+    private <T> T offlineAsOwner(Callable<T> action) throws Exception {
+        authenticate(username);
+        try { return action.call(); }
+        finally { SecurityContextHolder.clearContext(); }
+    }
+
+    private static void offlineRejected(Runnable request, OfflineContractException.Reason reason) {
+        assertThatThrownBy(request::run).isInstanceOfSatisfying(OfflineContractException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason)).hasNoCause();
+    }
+
+    private static void awaitOfflineGate(CountDownLatch gate) {
+        try { awaitAssignmentGate(gate); }
+        catch (SQLException failure) { throw new AssertionError(failure); }
+    }
+
     private uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming timingRow(UUID id) {
         return tx.execute(status -> new JdbcAttemptTimingRepository(new NamedParameterJdbcTemplate(source)).read(id).orElseThrow());
     }
