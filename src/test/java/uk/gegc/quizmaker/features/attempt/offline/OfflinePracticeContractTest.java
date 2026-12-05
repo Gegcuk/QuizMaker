@@ -38,8 +38,11 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResoluti
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshot;
 import uk.gegc.quizmaker.features.attempt.infra.offline.OfflineManifestJson;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.*;
@@ -49,16 +52,23 @@ class OfflinePracticeContractTest {
     private static final UUID SUBJECT = id("subject");
     private static final UUID ATTEMPT = id("attempt");
     private static final UUID FORM = id("form");
+    private static final UUID QUIZ = id("quiz");
+    private static final UUID AUTHOR = id("author");
     private static final UUID REVISION = id("revision");
     private static final UUID SNAPSHOT = id("snapshot");
     private static final UUID FIRST_ITEM = id("first");
     private static final UUID SECOND_ITEM = id("second");
+    private static final UUID FIRST_SOURCE = id("first-source");
+    private static final UUID SECOND_SOURCE = id("second-source");
     private static final Instant NOW = Instant.parse("2026-11-10T10:00:00Z");
     private static final Limits LIMITS = new Limits(2, 4096);
     private static final Protection PROTECTION = new Protection(2, 3);
     private static final FixedForm FIXED = new FixedForm(FORM, 1, REVISION, List.of(
-            new FixedForm.Item(FIRST_ITEM, id("first-source"), 0),
-            new FixedForm.Item(SECOND_ITEM, id("second-source"), 3)));
+            new FixedForm.Item(FIRST_ITEM, FIRST_SOURCE, 0),
+            new FixedForm.Item(SECOND_ITEM, SECOND_SOURCE, 3)));
+    private static final QuizRevision.Item FIRST_SOURCE_ITEM = source(FIRST_SOURCE, 0, QuestionType.MCQ_SINGLE, null, null);
+    private static final QuizRevision.Item SECOND_SOURCE_ITEM = source(SECOND_SOURCE, 1, QuestionType.TRUE_FALSE, null, null);
+    private static final QuizRevision SAVED_REVISION = revision(FIRST_SOURCE_ITEM, SECOND_SOURCE_ITEM);
     private static final ParticipantForm FORM_VIEW = new ParticipantForm(FORM, 1, List.of(
             new ParticipantForm.Item(FIRST_ITEM, 0, QuestionType.MCQ_SINGLE, "Which word means café?",
                     new ParticipantContent.Choices(List.of(
@@ -139,6 +149,16 @@ class OfflinePracticeContractTest {
     }
 
     @Test
+    void fullDeliveryDoesNotMakeSequentialNavigationOfflineEligible() {
+        var navigation = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, false, true));
+        var sequential = author(new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(navigation)),
+                new NavigationChoice(navigation));
+        var snapshot = snapshot(FormMode.PRECOMPUTED, List.of(sequential));
+        assertThat(snapshot.resolution().policy().delivery().mode()).isEqualTo(DeliveryMode.ALL_AT_ONCE);
+        rejected(() -> prepare(eligible(), snapshot, FORM_VIEW, LIMITS), INELIGIBLE);
+    }
+
+    @Test
     void privateDraftReplayUsesTheSavedPolicyInsteadOfAnOfflineOverride() {
         var draft = author(new AllowedChoices(Set.of(), Set.of(), Set.of(true)), new DraftsChoice(true));
         var manifest = prepare(eligible(), snapshot(FormMode.PRECOMPUTED, List.of(draft)), FORM_VIEW, LIMITS);
@@ -158,7 +178,33 @@ class OfflinePracticeContractTest {
                 new ParticipantContent.ComplianceStatement(id("text-statement"), "Text", null)));
         var imageForm = new ParticipantForm(FORM, 1, List.of(FORM_VIEW.items().get(0),
                 new ParticipantForm.Item(SECOND_ITEM, 3, QuestionType.COMPLIANCE, "Stimulus", compliance)));
-        rejected(() -> prepare(eligible(), snapshot(), imageForm, LIMITS), INELIGIBLE);
+        var source = revision(FIRST_SOURCE_ITEM, source(SECOND_SOURCE, 1, QuestionType.COMPLIANCE, null, null));
+        rejected(() -> prepare(eligible(), snapshot(), source, imageForm, LIMITS), INELIGIBLE);
+    }
+
+    @Test
+    void detectsTopLevelAttachmentsFromTheSavedSourceEvenWhenTheProjectionIsTextOnly() {
+        var attachment = id("retained-top-level-asset");
+        var assetOnly = source(SECOND_SOURCE, 1, QuestionType.TRUE_FALSE, attachment, null);
+        var urlOnly = source(SECOND_SOURCE, 1, QuestionType.TRUE_FALSE, null, "https://example.test/saved-image.png");
+        for (var selected : List.of(assetOnly, urlOnly)) {
+            var saved = revision(FIRST_SOURCE_ITEM, selected);
+            rejected(() -> prepare(eligible(), snapshot(), saved, FORM_VIEW, LIMITS), INELIGIBLE);
+        }
+        var unselected = source(id("other-source"), 2, QuestionType.TRUE_FALSE, attachment, null);
+        var saved = revision(FIRST_SOURCE_ITEM, SECOND_SOURCE_ITEM, unselected);
+        assertThat(prepare(eligible(), snapshot(), saved, FORM_VIEW, LIMITS).form()).isEqualTo(FORM_VIEW);
+    }
+
+    @Test
+    void rejectsMissingOrMismatchedRevisionEvidenceForTheSelectedItems() {
+        rejected(() -> prepare(eligible(), snapshot(), null, FORM_VIEW, LIMITS), INELIGIBLE);
+        var missing = revision(FIRST_SOURCE_ITEM);
+        rejected(() -> prepare(eligible(), snapshot(), missing, FORM_VIEW, LIMITS), INELIGIBLE);
+        var wrongType = revision(FIRST_SOURCE_ITEM, source(SECOND_SOURCE, 1, QuestionType.OPEN, null, null));
+        rejected(() -> prepare(eligible(), snapshot(), wrongType, FORM_VIEW, LIMITS), INELIGIBLE);
+        var foreign = new QuizRevision(id("other-revision"), QUIZ, AUTHOR, 1, "Other", null, NOW, SAVED_REVISION.items());
+        rejected(() -> prepare(eligible(), snapshot(), foreign, FORM_VIEW, LIMITS), INELIGIBLE);
     }
 
     @Test
@@ -231,6 +277,16 @@ class OfflinePracticeContractTest {
     }
 
     @Test
+    void matchingFinalSubmitReceiptCannotConfirmAnAttemptThatIsStillActive() {
+        var manifest = prepare();
+        var queue = queue(command(Type.SUBMIT_ATTEMPT, 1, 1, null, 0));
+        var active = current(2, 2, CommandIdentity.VERIFIED_IDENTICAL);
+        var decision = OfflineReplayContract.decide(manifest, queue, 0, active, NOW);
+        assertThat(decision).isEqualTo(new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, new Cursor(2, 2)));
+        assertDecision(manifest, queue, current(1, 1, CommandIdentity.FRESH), NOW, Outcome.FORWARD, null);
+    }
+
+    @Test
     void reauthorizesBeforeReturningAnyReceiptAndDoesNotUseClientTime() {
         var manifest = prepare();
         var queue = queue(command(Type.SUBMIT_ANSWER, 1, 1, FIRST_ITEM, 0));
@@ -255,7 +311,13 @@ class OfflinePracticeContractTest {
     private static Manifest prepare() { return prepare(eligible(), snapshot(), FORM_VIEW, LIMITS); }
 
     private static Manifest prepare(Eligibility eligibility, PolicySnapshot snapshot, ParticipantForm form, Limits limits) {
-        return OfflinePackageContract.prepare(PACKAGE_ID, NOW, PROTECTION, limits, eligibility, snapshot, FIXED, form);
+        return prepare(eligibility, snapshot, SAVED_REVISION, form, limits);
+    }
+
+    private static Manifest prepare(Eligibility eligibility, PolicySnapshot snapshot, QuizRevision revision,
+                                    ParticipantForm form, Limits limits) {
+        return OfflinePackageContract.prepare(PACKAGE_ID, NOW, PROTECTION, limits, eligibility, snapshot, FIXED,
+                revision, form);
     }
 
     private static Eligibility eligible() {
@@ -269,8 +331,8 @@ class OfflinePracticeContractTest {
     }
 
     private static Access access(LifecycleState lifecycle) {
-        return new Access(ATTEMPT, Operation.VIEW, id("quiz"), REVISION, FORM, SNAPSHOT, lifecycle.rowVersion(),
-                id("author"), lifecycle, true);
+        return new Access(ATTEMPT, Operation.VIEW, QUIZ, REVISION, FORM, SNAPSHOT, lifecycle.rowVersion(),
+                AUTHOR, lifecycle, true);
     }
 
     private static PolicySnapshot snapshot() { return snapshot(FormMode.PRECOMPUTED, List.of()); }
@@ -288,6 +350,16 @@ class OfflinePracticeContractTest {
 
     private static SourceOverrides author(AllowedChoices allowed, Choice... choices) {
         return new SourceOverrides(OverrideSource.AUTHOR, 1, allowed, List.of(choices));
+    }
+
+    private static QuizRevision revision(QuizRevision.Item... items) {
+        return new QuizRevision(REVISION, QUIZ, AUTHOR, 1, "Practice", null, NOW, List.of(items));
+    }
+
+    private static QuizRevision.Item source(UUID item, int position, QuestionType type, UUID asset, String url) {
+        var question = new QuestionRevision(id(item + "-revision"), id(item + "-question"), 1, type, Difficulty.EASY,
+                "Saved question", "{}", null, null, url, asset, NOW, List.of());
+        return new QuizRevision.Item(item, position, question);
     }
 
     private static byte[] encode(Manifest manifest) {

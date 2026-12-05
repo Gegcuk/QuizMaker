@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.application.offline;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -13,7 +14,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycl
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshot;
+import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.require;
@@ -82,10 +85,10 @@ public final class OfflinePackageContract {
         @Override public String toString() { return "OfflineManifest[itemCount=" + form.items().size() + "]"; }
     }
 
-    /** The caller passes a server-clock instant. Authorization and the current policy are required. */
+    /** The caller supplies current authorization, a server-clock instant and the saved quiz revision. */
     public static Manifest prepare(UUID packageId, Instant issuedAt, Protection protection, Limits limits,
                                    Eligibility eligibility, PolicySnapshot snapshot, FixedForm saved,
-                                   ParticipantForm presentation) {
+                                   QuizRevision revision, ParticipantForm presentation) {
         require(issuedAt != null && limits != null, INVALID);
         require(eligibility != null && eligibility.access() != null && !eligibility.revoked()
                 && eligibility.authenticatedSubjectId() != null
@@ -100,9 +103,11 @@ public final class OfflinePackageContract {
                 && saved.id().equals(access.formId()) && saved.quizRevisionId().equals(access.quizRevisionId()), INELIGIBLE);
         var policy = snapshot.resolution().policy();
         require(supportedPractice(policy, saved), INELIGIBLE);
+        require(revision != null && revision.flat() && saved.quizRevisionId().equals(revision.id())
+                && revision.quizId().equals(access.quizId()) && revision.ownerId().equals(access.contentOwnerId()), INELIGIBLE);
 
         require(saved.items().size() <= limits.maxItems() && presentation.items().size() <= limits.maxItems(), LIMIT);
-        requireMatchingPresentation(saved, presentation);
+        requireMatchingPresentation(saved, revision, presentation);
         var expiry = expiry(issuedAt, eligibility.attemptExpiry(), eligibility.capabilityExpiry());
         var header = new Header(VERSION, packageId, eligibility.attemptSubjectId(), access.attemptId(),
                 saved.id(), saved.schemaVersion(), access.stateVersion(), issuedAt, expiry, protection);
@@ -114,6 +119,7 @@ public final class OfflinePackageContract {
                 && policy.content().formMode() == FormMode.PRECOMPUTED
                 && policy.content().sections() == SectionMode.IMPLICIT_FLAT
                 && policy.delivery().mode() == DeliveryMode.ALL_AT_ONCE
+                && policy.navigation().mode() == NavigationMode.FREE
                 && policy.access().participant() == ParticipantMode.AUTHENTICATED
                 && policy.timing().mode() == TimingMode.NONE
                 && policy.grading().mode() == GradingMode.BINARY
@@ -124,14 +130,26 @@ public final class OfflinePackageContract {
                     });
     }
 
-    private static void requireMatchingPresentation(FixedForm saved, ParticipantForm presentation) {
+    private static void requireMatchingPresentation(FixedForm saved, QuizRevision revision, ParticipantForm presentation) {
         require(saved.id().equals(presentation.id()) && saved.schemaVersion() == presentation.schemaVersion()
                 && saved.items().size() == presentation.items().size(), INELIGIBLE);
+        var selectedSources = new HashMap<UUID, QuestionType>();
         for (int i = 0; i < saved.items().size(); i++) {
             var expected = saved.items().get(i);
             var actual = presentation.items().get(i);
             require(expected.id().equals(actual.id()) && expected.position() == actual.position(), INELIGIBLE);
+            selectedSources.put(expected.sourceItemId(), actual.type());
         }
+        // The public projection carries inline media, but top-level attachments are read separately online.
+        for (var source : revision.items()) {
+            var selectedType = selectedSources.remove(source.id());
+            if (selectedType != null) {
+                var question = source.question();
+                require(question.type() == selectedType && question.attachmentAssetId() == null
+                        && question.attachmentUrl() == null, INELIGIBLE);
+            }
+        }
+        require(selectedSources.isEmpty(), INELIGIBLE);
     }
 
     private static Instant expiry(Instant issuedAt, Optional<Instant> attempt, Optional<Instant> capability) {

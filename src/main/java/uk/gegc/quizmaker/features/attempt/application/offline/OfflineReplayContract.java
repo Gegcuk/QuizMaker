@@ -103,6 +103,9 @@ public final class OfflineReplayContract {
             return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, cursor);
         }
         if (current.identity() == CommandIdentity.VERIFIED_IDENTICAL && command.sequence() < cursor.nextSequence()) {
+            if (command.type() == Type.SUBMIT_ATTEMPT && !current.lifecycle().state().terminal()) {
+                return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, cursor);
+            }
             return new Decision(Outcome.RETURN_RECEIPT, null, null);
         }
         if (current.identity() != CommandIdentity.FRESH || command.sequence() < cursor.nextSequence()) {

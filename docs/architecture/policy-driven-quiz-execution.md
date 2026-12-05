@@ -7477,11 +7477,16 @@ Every replayed command is revalidated after reconnect.
 ### Offline practice contract v1 (#579)
 
 The issuance boundary supplies explicit opt-in, current participant view authority, the exact
-subject and attempt binding, and the verified saved policy and full participant-safe presentation.
-A candidate requires active untimed personal free practice and the complete flat precomputed form.
-The form ID, schema version, and each item ID and position must match the saved order. A partial
-presentation, a legacy attempt without immutable evidence, or a stimulus that still needs online
-media authorization cannot supply a package. Portable media needs its own verified delivery path.
+subject and attempt binding, and the verified saved policy, quiz revision and full participant-safe
+presentation. A candidate requires active untimed personal free practice with a complete flat
+precomputed form, all-at-once delivery and free navigation. Sequential navigation remains online
+because the offline queue has no navigation command.
+
+The form ID, schema version, and each item ID and position must match the saved order. Resolve each
+selected source item against the exact saved revision. A partial presentation, missing source
+evidence, a top-level attachment, or inline media that still needs online authorization makes the
+form ineligible. Images attached to unselected source items do not affect eligibility. Portable
+media needs its own verified delivery path.
 
 The plaintext manifest has three fields: `header`, `form`, and `commandTypes`. The header records
 the manifest version, package/subject/attempt/form IDs, the form schema version, the lifecycle
@@ -7507,13 +7512,35 @@ online handlers. A terminal submit carries no answers and retains the online com
 
 Every command reauthorizes the participant and rechecks the package/form binding, server receipt
 time, and current expiry. A fresh command requires the exact next sequence and current lifecycle
-version. A verified repeat of an already committed sequence can return the original receipt, even
-after its terminal submit, while authorization and expiry checks still pass. Conflicts, gaps and
-stale state stop replay and request resynchronization. A cursor is returned only after the scope and
-expiry checks pass. The adapters for #581 and #652 own transaction composition, ordinary command
-payload validation, durable receipts, replay cursor updates and stopping on the first denial. No
+version. A verified repeat of an already committed sequence can return the original receipt while
+authorization and expiry checks still pass. A terminal-submit receipt additionally requires a
+submitted lifecycle. Conflicts, gaps and stale state, including an attempt still active when a
+terminal receipt is found, stop replay and request resynchronization. A cursor is returned only
+after the scope and expiry checks pass. The adapters for #581 and #652 own transaction composition,
+ordinary command payload validation, durable receipts, replay cursor updates and stopping on the first denial. No
 partially applied final submit is permitted. Issuance, download and command execution are delivered
 by #580, #651, #581 and #652. Public Offline activation is gated by #691.
+
+#### Offline outcome metrics
+
+The consuming adapters record counters at the final outcome of each operation. Emit one
+eligibility sample per evaluation and one issuance sample per issuance request, after commit for a
+new package. For replay, emit one sample per processed command, or one batch rejection if envelope
+validation ends the request before command processing. A forwarding decision alone is not a
+committed command.
+
+| Counter | Allowed `outcome` values |
+|---|---|
+| `quizmaker.attempt.offline.eligibility` | `eligible`, `rejected` |
+| `quizmaker.attempt.offline.issuance` | `issued`, `reused`, `rejected`, `failed` |
+| `quizmaker.attempt.offline.replay` | `applied`, `receipt_returned`, `resync`, `batch_rejected`, `failed` |
+
+Allowed values of `version` are `v1` for a verified supported version and `unknown` for missing,
+unverified, or unsupported versions. Unsupported versions use the reason `unsupported_version`.
+Do not add new tag values for incoming numbers or strings. The only `reason` values are `none`,
+`invalid`, `unsupported_version`, `denied`, `ineligible`, `expired`, `limit`, `sequence_gap`,
+`unavailable`, `conflict`, and `stale_state`. Use `none` for success and `unavailable` for operational
+failures. Do not use identities, content, keys, client input, or exception messages as tags.
 
 ---
 
