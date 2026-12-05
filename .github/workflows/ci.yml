@@ -55,11 +55,10 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      # Keep the baseline until repeated measurements on this runner justify opting in.
+      # Manual worker selections override the repository setting.
       CONTEXT_TEST_WORKERS: ${{ inputs.context_workers || vars.CONTEXT_TEST_WORKERS || '0' }}
       RESOURCE_DIAGNOSTICS: ${{ inputs.resource_diagnostics && 'true' || 'false' }}
-      # Each test fork inherits 2 GiB; Maven's explicit command-line budget overrides it.
-      # Four context forks + Maven permit 9 GiB heap, leaving RAM for native memory/MySQL.
+      # The release gate reduces the test heap in four-worker mode. Maven has its own budget.
       JAVA_TOOL_OPTIONS: '-Xms256m -Xmx2g'
       MAVEN_OPTS: '-Xms128m -Xmx1g -XshowSettings:vm'
       # Fixed fake provider credentials prove that nonblank values cannot opt CI into live calls.
@@ -429,7 +428,10 @@ jobs:
           HOST_PROXY_PID=""
           CONTEXT_PROXY_PIDS=()
           MAVEN_CONTEXT_ARGS=()
+          WORKER_MONITOR_ARGS=()
           VERIFICATION_LOG="${RUNNER_TEMP}/quizmaker-verify.log"
+          WORKER_PROGRESS_DIR="${RUNNER_TEMP}/quizmaker-test-resources/workers"
+          COMPACT_MAVEN_LOG=false
           RESOURCE_MONITOR_PID=""
 
           cleanup_offline_network() {
@@ -465,9 +467,15 @@ jobs:
 
           # One small sample per minute, outside the test namespace and target/clean.
           # Live output survives runner shutdowns that prevent artifact upload.
+          if [ "${CONTEXT_TEST_WORKERS:-0}" != 0 ]; then
+            WORKER_MONITOR_ARGS=(--worker-progress "$WORKER_PROGRESS_DIR"
+              --context-state "${RUNNER_TEMP}/context-resources/resources.json")
+            COMPACT_MAVEN_LOG=true
+          fi
           python3 -u .github/scripts/ci_resource_monitor.py \
             --output "${RUNNER_TEMP}/quizmaker-resources.jsonl" \
-            --workspace "$GITHUB_WORKSPACE" &
+            --workspace "$GITHUB_WORKSPACE" \
+            ${WORKER_MONITOR_ARGS[@]+"${WORKER_MONITOR_ARGS[@]}"} &
           RESOURCE_MONITOR_PID=$!
 
           sudo ip netns delete "$NETNS" 2>/dev/null || true
@@ -507,7 +515,8 @@ jobs:
 
           if [ "$CONTEXT_TEST_WORKERS" != 0 ]; then
             case "$CONTEXT_TEST_WORKERS" in 1|2|4) ;; *) exit 1 ;; esac
-            MAVEN_CONTEXT_ARGS=(-Pcontext-forks "-Dcontext.workers=$CONTEXT_TEST_WORKERS")
+            MAVEN_CONTEXT_ARGS=(-Pcontext-forks "-Dcontext.workers=$CONTEXT_TEST_WORKERS"
+              "-Dquizmaker.tests.progress.directory=$WORKER_PROGRESS_DIR")
             for ((WORKER=1; WORKER<=CONTEXT_TEST_WORKERS; WORKER++)); do
               PORT=$((33900 + WORKER))
               PROXY_PORT=$((13900 + WORKER))
@@ -521,6 +530,9 @@ jobs:
           # This is the canonical release gate: no external route, Maven offline,
           # clean compilation, both Surefire lanes, JaCoCo check, and package.
           set +e
+          if [ "$CONTEXT_TEST_WORKERS" = '4' ]; then
+            export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS/-Xmx2g/-Xmx1536m}"
+          fi
           # sudo may discard -E. Capture the job environment before that boundary, then
           # restore it as the runner without placing secret values in command arguments.
           sudo ip netns exec "$NETNS" \
@@ -531,7 +543,9 @@ jobs:
             -Dquizmaker.tests.resources.directory="${RUNNER_TEMP}/quizmaker-test-resources" \
             ${MAVEN_CONTEXT_ARGS[@]+"${MAVEN_CONTEXT_ARGS[@]}"} \
             -Dorg.slf4j.simpleLogger.showDateTime=true \
-            < <(env -0) 2>&1 | tee "$VERIFICATION_LOG"
+            < <(env -0) 2>&1 | tee "$VERIFICATION_LOG" | {
+              if [ "${COMPACT_MAVEN_LOG:-false}" = true ]; then cat > /dev/null; else cat; fi
+            }
           TEST_EXIT_CODE=${PIPESTATUS[0]}
           set -e
 

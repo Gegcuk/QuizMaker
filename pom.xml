@@ -563,6 +563,11 @@
             <id>context-forks</id>
             <properties>
                 <context.workers>1</context.workers>
+                <context.worker.id>${surefire.forkNumber}</context.worker.id>
+                <context.worker.port>3390${surefire.forkNumber}</context.worker.port>
+                <context.worker.reports>${project.build.directory}/surefire-reports/context</context.worker.reports>
+                <context.worker.temp>surefire</context.worker.temp>
+                <context.exclusive.port>33901</context.exclusive.port>
                 <context.includesFile>${project.basedir}/tools/testing/context-suites.txt</context.includesFile>
                 <context.exclusiveIncludesFile>${project.basedir}/tools/testing/context-exclusive-suites.txt</context.exclusiveIncludesFile>
                 <test></test>
@@ -630,15 +635,16 @@
                                 <configuration>
                                     <includesFile>${context.includesFile}</includesFile>
                                     <excludesFile>${project.basedir}/tools/testing/context-exclusive-excludes.txt</excludesFile>
-                                    <reportsDirectory>${project.build.directory}/surefire-reports/context</reportsDirectory>
+                                    <reportsDirectory>${context.worker.reports}</reportsDirectory>
+                                    <tempDir>${context.worker.temp}</tempDir>
                                     <excludedGroups>real-provider</excludedGroups>
                                     <failIfNoTests>true</failIfNoTests>
                                     <forkCount>${context.workers}</forkCount>
                                     <reuseForks>true</reuseForks>
                                     <runOrder>alphabetical</runOrder>
-                                    <argLine>@{contextArgLine} -Dquizmaker.tests.context-fork=${surefire.forkNumber} -Djdk.attach.allowAttachSelf=true -javaagent:${project.build.directory}/byte-buddy-agent.jar</argLine>
+                                    <argLine>@{contextArgLine} -Dquizmaker.tests.context-fork=${context.worker.id} -Djdk.attach.allowAttachSelf=true -javaagent:${project.build.directory}/byte-buddy-agent.jar</argLine>
                                     <environmentVariables>
-                                        <TEST_MYSQL_PORT>3390${surefire.forkNumber}</TEST_MYSQL_PORT>
+                                        <TEST_MYSQL_PORT>${context.worker.port}</TEST_MYSQL_PORT>
                                     </environmentVariables>
                                     <systemPropertyVariables>
                                         <quizmaker.tests.resources.lane>context</quizmaker.tests.resources.lane>
@@ -663,7 +669,7 @@
                                     <forkCount>1</forkCount>
                                     <reuseForks>true</reuseForks>
                                     <argLine>@{contextExclusiveArgLine} -Dquizmaker.tests.context-fork=1 -Dquizmaker.tests.exclusive-context=true -Djdk.attach.allowAttachSelf=true -javaagent:${project.build.directory}/byte-buddy-agent.jar</argLine>
-                                    <environmentVariables><TEST_MYSQL_PORT>33901</TEST_MYSQL_PORT></environmentVariables>
+                                    <environmentVariables><TEST_MYSQL_PORT>${context.exclusive.port}</TEST_MYSQL_PORT></environmentVariables>
                                     <systemPropertyVariables>
                                         <quizmaker.tests.resources.lane>context-exclusive</quizmaker.tests.resources.lane>
                                         <quizmaker.tests.live-provider>false</quizmaker.tests.live-provider>
@@ -686,7 +692,7 @@
                                 <goals><goal>prepare-agent</goal></goals>
                                 <configuration>
                                     <propertyName>contextArgLine</propertyName>
-                                    <destFile>${project.build.directory}/jacoco-context/${surefire.forkNumber}.exec</destFile>
+                                    <destFile>${project.build.directory}/jacoco-context/${context.worker.id}.exec</destFile>
                                 </configuration>
                             </execution>
                             <execution>
