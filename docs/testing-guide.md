@@ -1,5 +1,18 @@
 # QuizMaker Testing Guide
 
+## Protected offline package issuance (#580)
+
+Run `./mvnw test -Dtest=OfflinePracticeContractTest,AttemptStartMySqlIntegrationTest` with the
+supported JDK and a disposable MySQL instance. The manifest suite verifies the encrypted
+envelope, its final byte limit, binding tampering, version denial, rotation and retirement.
+The MySQL suite issues packages from actual publication and attempt writes, exercises current
+authority and exact replay, observes the lifecycle lock during concurrent issuance and revocation,
+and checks expiry, retention, and rollback after an actual storage write. It also verifies package
+visibility after a real accepted answer, current limits on stored packages, and diagnostic redaction
+in rollback logs. It measures fresh
+issuance and replay reads separately across different persisted publications and form sizes.
+The issue provides an internal service. HTTP download and its Postman coverage belong to #651.
+
 ## Author section API (#632)
 
 Use JDK 17 with disposable MySQL and the offline test environment.

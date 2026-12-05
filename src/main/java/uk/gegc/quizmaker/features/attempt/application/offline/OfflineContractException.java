@@ -1,7 +1,10 @@
 package uk.gegc.quizmaker.features.attempt.application.offline;
 
 public final class OfflineContractException extends RuntimeException {
-    public enum Reason { INVALID, UNSUPPORTED_VERSION, DENIED, INELIGIBLE, EXPIRED, LIMIT, SEQUENCE_GAP }
+    public enum Reason {
+        INVALID, UNSUPPORTED_VERSION, DENIED, INELIGIBLE, EXPIRED, LIMIT, SEQUENCE_GAP,
+        UNAVAILABLE, CONFLICT, STALE_STATE
+    }
 
     private final Reason reason;
 
@@ -12,7 +15,7 @@ public final class OfflineContractException extends RuntimeException {
 
     public Reason reason() { return reason; }
 
-    static void require(boolean valid, Reason reason) {
+    public static void require(boolean valid, Reason reason) {
         if (!valid) throw new OfflineContractException(reason);
     }
 }

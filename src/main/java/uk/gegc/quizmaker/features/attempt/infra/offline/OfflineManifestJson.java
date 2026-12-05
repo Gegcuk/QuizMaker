@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.infra.offline;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -11,17 +12,20 @@ import uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractExc
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Limits;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Manifest;
 
+import static com.fasterxml.jackson.core.JsonToken.*;
+import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.DENIED;
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.INVALID;
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.LIMIT;
+import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.require;
 
-/** Counts the exact compact UTF-8 manifest without holding a plaintext byte array. */
+/** Writes and inspects the bounded v1 manifest without constructing intermediate JSON trees. */
 public final class OfflineManifestJson {
-    private static final ObjectWriter WRITER = JsonMapper.builder()
+    private static final JsonMapper MAPPER = JsonMapper.builder()
             .addModule(new JavaTimeModule())
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
             .enable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
-            .build()
-            .writerFor(Manifest.class);
+            .build();
+    private static final ObjectWriter WRITER = MAPPER.writerFor(Manifest.class);
 
     private OfflineManifestJson() { }
 
@@ -40,6 +44,49 @@ public final class OfflineManifestJson {
             throw new OfflineContractException(output.exceeded ? LIMIT : INVALID);
         }
         return output.written;
+    }
+
+    /** Read only after AEAD verification. Count the actual form items rather than a second count field. */
+    static int authenticatedItemCount(byte[] plaintext) {
+        try (var parser = MAPPER.createParser(plaintext)) {
+            require(parser.nextToken() == START_OBJECT, DENIED);
+            int count = -1;
+            while (parser.nextToken() == FIELD_NAME) {
+                String name = parser.currentName();
+                parser.nextToken();
+                if ("form".equals(name)) {
+                    require(count == -1 && parser.currentToken() == START_OBJECT, DENIED);
+                    count = countFormItems(parser);
+                } else {
+                    parser.skipChildren();
+                }
+            }
+            require(parser.currentToken() == END_OBJECT && parser.nextToken() == null && count > 0, DENIED);
+            return count;
+        } catch (IOException failure) {
+            throw new OfflineContractException(DENIED);
+        }
+    }
+
+    private static int countFormItems(JsonParser parser) throws IOException {
+        int count = -1;
+        while (parser.nextToken() == FIELD_NAME) {
+            String name = parser.currentName();
+            parser.nextToken();
+            if ("items".equals(name)) {
+                require(count == -1 && parser.currentToken() == START_ARRAY, DENIED);
+                count = 0;
+                while (parser.nextToken() == START_OBJECT) {
+                    parser.skipChildren();
+                    count++;
+                }
+                require(parser.currentToken() == END_ARRAY, DENIED);
+            } else {
+                parser.skipChildren();
+            }
+        }
+        require(parser.currentToken() == END_OBJECT && count > 0, DENIED);
+        return count;
     }
 
     private static final class BoundedOutput extends OutputStream {

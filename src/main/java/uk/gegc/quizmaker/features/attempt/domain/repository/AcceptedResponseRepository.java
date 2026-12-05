@@ -10,6 +10,7 @@ import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion
 public interface AcceptedResponseRepository {
     boolean lockOwnBinding(UUID userId, UUID attemptId);
     boolean exists(UUID attemptId, UUID formItemId);
+    boolean hasAcceptedResponse(UUID attemptId);
     /** Bounded authoritative metadata read; no answer payloads or growing derived membership. */
     List<Reference> references(UUID attemptId);
     void insert(Value value);
