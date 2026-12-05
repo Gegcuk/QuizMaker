@@ -2071,16 +2071,16 @@ boundaries in one worker and multiple runs before choosing a memory or schedulin
 
 ### CI JVM memory budget
 
-CI sets `JAVA_TOOL_OPTIONS=-Xms256m -Xmx2g` for forked test JVMs and
-`MAVEN_OPTS=-Xms128m -Xmx1g -XshowSettings:vm` for Maven itself. Maven's explicit
-command-line heap flags override the inherited JVM flags; `MAVEN_OPTS` alone does not
-budget Surefire child JVMs. The safe local launcher reads these same checked-in values
-and adds only its existing IPv4 option, so local verification exercises the CI budgets.
+The CI release gate sets `JAVA_TOOL_OPTIONS=-Xms256m -Xmx1536m` when the effective
+worker count is four. The serial baseline and one- and two-worker modes use the
+job-level `-Xms256m -Xmx2g`. Maven's `-Xms128m -Xmx1g -XshowSettings:vm` from
+`MAVEN_OPTS` takes precedence in the Maven process. Surefire JVMs inherit the test
+heap. The safe local launcher uses the job-level defaults and adds its IPv4 option.
 Maven prints its effective heap settings at startup; each isolated worker's JSON evidence
 records `max_heap_bytes` and `java_version` alongside its PID and database identity.
 
-The four-worker pool permits at most **9 GiB Java heap** concurrently: 1 GiB for Maven
-plus 2 GiB per test JVM. The unit lane and the exclusive fixture run in separate phases;
+The four-worker CI pool permits at most **7 GiB Java heap** concurrently: 1 GiB for Maven
+plus 1536 MiB per test JVM. The unit lane and the exclusive fixture run in separate phases;
 the exclusive JVM does not overlap the four-worker pool. These are heap limits, not RSS
 limits: reserve additional memory for metaspace, code caches, stacks, MySQL and the OS.
 Test inventory, four-worker scheduling, fixture sizes, context cleanup, offline execution,

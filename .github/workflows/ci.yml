@@ -16,10 +16,6 @@ on:
         description: 'Collect detailed test JVM diagnostics and timing summaries'
         type: boolean
         default: false
-      reduce_test_heap:
-        description: 'Use 1536 MiB test JVM heaps for this diagnostic run'
-        type: boolean
-        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -59,11 +55,10 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      # Keep the baseline until repeated measurements on this runner justify opting in.
+      # Manual worker selections override the repository setting.
       CONTEXT_TEST_WORKERS: ${{ inputs.context_workers || vars.CONTEXT_TEST_WORKERS || '0' }}
       RESOURCE_DIAGNOSTICS: ${{ inputs.resource_diagnostics && 'true' || 'false' }}
-      # Each test fork inherits 2 GiB; Maven's explicit command-line budget overrides it.
-      # Four context forks + Maven permit 9 GiB heap, leaving RAM for native memory/MySQL.
+      # The release gate reduces the test heap in four-worker mode. Maven has its own budget.
       JAVA_TOOL_OPTIONS: '-Xms256m -Xmx2g'
       MAVEN_OPTS: '-Xms128m -Xmx1g -XshowSettings:vm'
       # Fixed fake provider credentials prove that nonblank values cannot opt CI into live calls.
@@ -422,8 +417,6 @@ jobs:
             --output "${RUNNER_TEMP}/context-resources"
 
       - name: Verify backend offline release gate
-        env:
-          TEST_JVM_HEAP: ${{ inputs.reduce_test_heap && '1536m' || '2g' }}
         run: |
           set -Eeuo pipefail
           echo "⏳ Waiting 2 seconds before starting tests to ensure database is fully ready..."
@@ -537,7 +530,9 @@ jobs:
           # This is the canonical release gate: no external route, Maven offline,
           # clean compilation, both Surefire lanes, JaCoCo check, and package.
           set +e
-          export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS/-Xmx2g/-Xmx${TEST_JVM_HEAP:-2g}}"
+          if [ "$CONTEXT_TEST_WORKERS" = '4' ]; then
+            export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS/-Xmx2g/-Xmx1536m}"
+          fi
           # sudo may discard -E. Capture the job environment before that boundary, then
           # restore it as the runner without placing secret values in command arguments.
           sudo ip netns exec "$NETNS" \
