@@ -13,6 +13,7 @@ public interface OfflinePackageService {
     record Package(Header header, byte[] protectedBytes) {
         public Package { protectedBytes = protectedBytes.clone(); }
         @Override public byte[] protectedBytes() { return protectedBytes.clone(); }
+        public int protectedSize() { return protectedBytes.length; }
         @Override public String toString() { return "OfflinePackage[redacted]"; }
     }
 

@@ -70,6 +70,7 @@ uk/gegc/quizmaker/features/attempt/api/DraftCommandActivationTest.java
 uk/gegc/quizmaker/features/attempt/api/DraftCommandOpenApiTest.java
 uk/gegc/quizmaker/features/attempt/api/NavigationActivationTest.java
 uk/gegc/quizmaker/features/attempt/api/NavigationOpenApiTest.java
+uk/gegc/quizmaker/features/attempt/api/OfflinePackageDownloadOpenApiContractTest.java
 uk/gegc/quizmaker/features/attempt/api/ParticipantAttemptViewActivationTest.java
 uk/gegc/quizmaker/features/attempt/api/ParticipantAttemptViewOpenApiContractTest.java
 uk/gegc/quizmaker/features/attempt/api/ResponseAcceptanceActivationTest.java
