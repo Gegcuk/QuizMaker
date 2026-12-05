@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -194,15 +195,18 @@ class ResourceMonitorTest(unittest.TestCase):
         end = script.index('sudo ip netns delete "$NETNS" 2>/dev/null || true',
                            script.index("RESOURCE_MONITOR_PID=$!"))
         lifecycle = script[start:end]
-        for mode, exit_code, jvm_diagnostics in (
+        cases = (
             ("real", 0, "false"), ("real", 23, "false"), ("real", 0, "true"), ("real", 23, "true"),
             ("failed", 0, "false"), ("failed", 23, "false"), ("hung", 23, "false"),
-        ):
-            with self.subTest(mode=mode, exit_code=exit_code, jvm_diagnostics=jvm_diagnostics):
-                fixture = self.root / f"{mode}-{exit_code}-{jvm_diagnostics}"
+        )
+        for (mode, exit_code, jvm_diagnostics), workers in product(cases, ("0", "4")):
+            with self.subTest(mode=mode, exit_code=exit_code, jvm_diagnostics=jvm_diagnostics, workers=workers):
+                fixture = self.root / f"{mode}-{exit_code}-{jvm_diagnostics}-{workers}"
                 helper = fixture / ".github/scripts/ci_resource_monitor.py"
                 if mode == "real":
                     contents = HELPER.read_text()
+                    worker_helper = HELPER.with_name("ci_worker_progress.py")
+                    self.write(helper.with_name(worker_helper.name), worker_helper.read_text())
                 else:
                     contents = "import signal, sys, time\n"
                     if mode == "hung":
@@ -214,7 +218,7 @@ class ResourceMonitorTest(unittest.TestCase):
                 self.write(sudo, "#!/bin/sh\nexit 0\n")
                 sudo.chmod(0o700)
                 environment = dict(os.environ, RUNNER_TEMP=str(fixture), GITHUB_WORKSPACE=str(fixture),
-                                   RESOURCE_DIAGNOSTICS=jvm_diagnostics,
+                                   RESOURCE_DIAGNOSTICS=jvm_diagnostics, CONTEXT_TEST_WORKERS=workers,
                                    PATH=str(sudo.parent) + os.pathsep + os.environ["PATH"])
                 command = 'set -Eeuo pipefail\n' + lifecycle + '\n'
                 command += 'printf "fixture-monitor-pid=%s\\n" "$RESOURCE_MONITOR_PID"\n'

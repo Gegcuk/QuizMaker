@@ -18,13 +18,15 @@ public final class ContextWorkerEvidence implements BeforeAllCallback {
     public synchronized void beforeAll(ExtensionContext context) throws Exception {
         String fork = System.getProperty("quizmaker.tests.context-fork");
         if (fork == null) return;
-        if (!fork.matches("[1-4]") || !("3390" + fork).equals(System.getenv("TEST_MYSQL_PORT")))
+        String port = System.getenv("TEST_MYSQL_PORT");
+        int portBase = Integer.getInteger("quizmaker.tests.context-port-base", 33900);
+        if (!fork.matches("[1-4]") || !Integer.toString(portBase + Integer.parseInt(fork)).equals(port))
             throw new IllegalStateException("Context fork " + fork + " is not using its isolated MySQL port: " + System.getenv("TEST_MYSQL_PORT"));
         Path directory = Path.of(Boolean.getBoolean("quizmaker.tests.exclusive-context")
                 ? "target/context-exclusive-worker" : "target/context-workers");
         Files.createDirectories(directory);
         if (!recorded) {
-            try (var connection = DriverManager.getConnection("jdbc:mysql://127.0.0.1:3390" + fork
+            try (var connection = DriverManager.getConnection("jdbc:mysql://127.0.0.1:" + port
                     + "/quizmaker_test?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=5000",
                     System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "bestuser"),
                     System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "bestuser"));

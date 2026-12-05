@@ -80,7 +80,7 @@ class CiEnvironmentTest(unittest.TestCase):
         self.assertEqual(2, result.returncode)
         self.assertNotIn(b"private-command-marker", result.stderr)
 
-    def workflow_command(self, exit_code, resource_diagnostics='false'):
+    def workflow_command(self, exit_code, resource_diagnostics='false', compact='false', context_workers='0'):
         with tempfile.TemporaryDirectory(prefix="quizmaker-ci-environment-") as temporary:
             root = Path(temporary)
             binary = root / "bin"
@@ -112,18 +112,18 @@ class CiEnvironmentTest(unittest.TestCase):
             environment = self.environment(exit_code)
             environment.update({"PATH": str(binary) + os.pathsep + environment['PATH'],
                                 "USER": "fixture", "HOME": str(root), "NETNS": "fixture",
-                                "RUNNER_TEMP": str(root),
-                                "RESOURCE_DIAGNOSTICS": resource_diagnostics,
+                                "RUNNER_TEMP": str(root), "CONTEXT_TEST_WORKERS": context_workers,
+                                "RESOURCE_DIAGNOSTICS": resource_diagnostics, "COMPACT_MAVEN_LOG": compact,
                                 "VERIFICATION_LOG": str(root / "verification.log")})
             lines = verification_script().splitlines()
-            start = next(index for index, line in enumerate(lines) if 'runuser --user "$USER"' in line) - 1
+            start = lines.index("set +e")
             end = next(index for index in range(start, len(lines)) if lines[index] == "set -e")
-            command = "set -Eeuo pipefail\nMAVEN_CONTEXT_ARGS=()\nset +e\n" + "\n".join(lines[start:end+1]) + '\nexit "$TEST_EXIT_CODE"\n'
+            command = "set -Eeuo pipefail\nMAVEN_CONTEXT_ARGS=()\n" + "\n".join(lines[start:end+1]) + '\nexit "$TEST_EXIT_CODE"\n'
             result = subprocess.run(["bash", "-c", command], cwd=root, env=environment, capture_output=True, text=True)
-            return result, environment
+            return result, environment, (root / "verification.log").read_text()
 
     def test_workflow_handoff_restores_jdk_and_job_settings_after_sudo_discards_them(self):
-        result, environment = self.workflow_command(0)
+        result, environment, _ = self.workflow_command(0)
         self.assertEqual(0, result.returncode, result.stderr)
         actual = json.loads(result.stdout)
         self.assertEqual(environment['JAVA_HOME'], actual['environment']['JAVA_HOME'])
@@ -140,13 +140,28 @@ class CiEnvironmentTest(unittest.TestCase):
         self.assertIn('-o', actual['arguments'])
 
     def test_manual_diagnostics_enable_jvm_collection(self):
-        result, _ = self.workflow_command(0, resource_diagnostics='true')
+        result, _, _ = self.workflow_command(0, resource_diagnostics='true')
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn('-Dquizmaker.tests.resources.enabled=true', json.loads(result.stdout)['arguments'])
 
+    def test_workflow_selects_the_test_heap_from_the_worker_count(self):
+        for workers, heap in (('0', '2g'), ('1', '2g'), ('2', '2g'), ('4', '1536m')):
+            with self.subTest(workers=workers):
+                result, environment, _ = self.workflow_command(0, context_workers=workers)
+                self.assertEqual(0, result.returncode, result.stderr)
+                actual = json.loads(result.stdout)['environment']
+                self.assertEqual(f'-Xms256m -Xmx{heap}', actual['JAVA_TOOL_OPTIONS'])
+                self.assertEqual(environment['MAVEN_OPTS'], actual['MAVEN_OPTS'])
+
     def test_workflow_handoff_preserves_maven_failure_status_through_tee(self):
-        result, _ = self.workflow_command(23)
+        result, _, _ = self.workflow_command(23)
         self.assertEqual(23, result.returncode, result.stderr)
+
+    def test_compact_console_preserves_the_maven_log_and_failure(self):
+        result, _, log = self.workflow_command(23, compact='true')
+        self.assertEqual(23, result.returncode, result.stderr)
+        self.assertEqual("", result.stdout)
+        self.assertIn("verify", json.loads(log)["arguments"])
 
     def test_workflow_verification_script_is_valid_bash(self):
         result = subprocess.run(['bash', '-n'], input=verification_script(), capture_output=True, text=True)
