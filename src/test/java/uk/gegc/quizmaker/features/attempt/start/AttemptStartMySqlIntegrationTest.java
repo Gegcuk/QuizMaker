@@ -2286,6 +2286,24 @@ class AttemptStartMySqlIntegrationTest {
         reporter.publishEntry("offlineDownloadSelects5_10_20", selectCounts.toString());
     }
 
+    @Test void offlineDownloadNotFoundConsumesQuotaBeforeTheNextPackageLookup() throws Exception {
+        grant(ownerId, "ATTEMPT_READ");
+        var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "download-missing-quota")));
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var mvc = offlineDownloadMvc(offline, OFFLINE_LIMITS, 1);
+
+        observer().selects.clear();
+        assertMissingPackage(download(mvc, request.attemptId(), UUID.randomUUID(), "bytes=0-"));
+        assertThat(observer().selects).anyMatch(statement -> statement.contains("FROM attempt_offline_package"));
+
+        observer().selects.clear();
+        var throttled = download(mvc, request.attemptId(), issued.header().packageId(), "bytes=0-");
+        assertThat(throttled.getStatus()).isEqualTo(429);
+        assertThat(throttled.getHeader("Retry-After")).isEqualTo("60");
+        assertThat(throttled.getHeader("Content-Disposition")).isNull();
+        assertThat(observer().selects).noneMatch(statement -> statement.contains("FROM attempt_offline_package"));
+    }
+
     @Test void concurrentDownloadAdaptersShareTheAccountQuotaAndKeepOtherAccountsIndependent() throws Exception {
         grant(ownerId, "ATTEMPT_READ");
         var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "download-quota")));

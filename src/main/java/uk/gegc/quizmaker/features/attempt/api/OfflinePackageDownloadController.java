@@ -7,8 +7,10 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import java.io.ByteArrayInputStream;
 import java.util.UUID;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -77,11 +79,11 @@ public class OfflinePackageDownloadController {
             content = @Content(mediaType = PROBLEM_MEDIA_TYPE, schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "503", description = "Package verification or download quota temporarily unavailable",
             content = @Content(mediaType = PROBLEM_MEDIA_TYPE, schema = @Schema(implementation = ProblemDetail.class)))
-    public ResponseEntity<byte[]> download(@PathVariable UUID attemptId, @PathVariable UUID packageId) {
+    public ResponseEntity<InputStreamResource> download(@PathVariable UUID attemptId, @PathVariable UUID packageId) {
         var verified = downloads.download(attemptId, packageId);
         var header = verified.header();
-        // The verified byte array is bounded at the storage boundary. Its converter sends the
-        // full response after verification completes, without MVC's automatic Resource ranges.
+        // MVC logs the resource description and excludes this resource type from automatic byte ranges.
+        var body = new InputStreamResource(new ByteArrayInputStream(verified.protectedBytes()), "Verified offline package");
         return ResponseEntity.ok().contentType(MediaType.parseMediaType(PACKAGE_MEDIA_TYPE))
                 .contentLength(verified.protectedSize())
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
@@ -92,6 +94,6 @@ public class OfflinePackageDownloadController {
                 .header(ALGORITHM_VERSION, Integer.toString(header.protection().algorithmVersion()))
                 .header(KEY_VERSION, Integer.toString(header.protection().keyVersion()))
                 .header(EXPIRES_AT, header.expiresAt().toString())
-                .body(verified.protectedBytes());
+                .body(body);
     }
 }

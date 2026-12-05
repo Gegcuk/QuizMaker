@@ -1,5 +1,9 @@
 package uk.gegc.quizmaker.features.attempt.api;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Instant;
@@ -9,6 +13,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springdoc.core.configuration.SpringDocConfiguration;
 import org.springdoc.core.models.GroupedOpenApi;
 import org.springdoc.core.properties.SpringDocConfigProperties;
@@ -26,6 +32,7 @@ import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor;
 import org.springframework.web.cors.CorsConfigurationSource;
 import uk.gegc.quizmaker.features.attempt.application.OfflinePackageDownloadService;
 import uk.gegc.quizmaker.features.attempt.application.OfflinePackageService;
@@ -109,6 +116,44 @@ class OfflinePackageDownloadOpenApiContractTest {
                     .andExpect(header().string("QuizMaker-Offline-Algorithm-Version", "1"))
                     .andExpect(header().string("QuizMaker-Offline-Key-Version", "7"))
                     .andExpect(header().string("QuizMaker-Offline-Expires-At", expires.toString()));
+        }
+    }
+
+    @ParameterizedTest @WithMockUser
+    @ValueSource(strings = {"DEBUG", "TRACE"})
+    void mvcLogsTheResponseWriteWithoutFormattingTheEncryptedBytes(String level) throws Exception {
+        byte[] marker = {99, -108, 57, 25, -73, 66};
+        byte[] envelope = new byte[512];
+        System.arraycopy(marker, 0, envelope, 0, marker.length);
+        var issued = Instant.parse("2026-12-05T12:00:00Z");
+        var metadata = new Header(1, PACKAGE, UUID.randomUUID(), ATTEMPT, UUID.randomUUID(),
+                1, 4, issued, issued.plusSeconds(60), new Protection(1, 7));
+        when(downloads.download(ATTEMPT, PACKAGE)).thenReturn(new OfflinePackageService.Package(metadata, envelope));
+
+        var logger = (Logger) LoggerFactory.getLogger(HttpEntityMethodProcessor.class);
+        var previousLevel = logger.getLevel();
+        var previousAdditivity = logger.isAdditive();
+        var requestThread = Thread.currentThread();
+        var captured = new ListAppender<ILoggingEvent>() {
+            @Override protected void append(ILoggingEvent event) {
+                if (Thread.currentThread() == requestThread) super.append(event);
+            }
+        };
+        captured.start();
+        logger.addAppender(captured);
+        logger.setAdditive(false);
+        logger.setLevel(Level.toLevel(level));
+        try {
+            mvc.perform(get(PATH, ATTEMPT, PACKAGE).accept(MEDIA))
+                    .andExpect(status().isOk()).andExpect(content().bytes(envelope));
+            var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(messages.stream().filter(message -> message.startsWith("Writing ["))).hasSize(1);
+            assertThat(messages).noneMatch(message -> message.contains("99, -108, 57, 25, -73, 66"));
+        } finally {
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+            logger.detachAppender(captured);
+            captured.stop();
         }
     }
 
