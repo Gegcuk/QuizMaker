@@ -34,6 +34,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycl
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
+import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Acknowledgement;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshot;
@@ -270,20 +271,44 @@ class OfflinePracticeContractTest {
         var manifest = prepare();
         var queue = queue(command(Type.SUBMIT_ATTEMPT, 1, 1, null, 0));
         var terminal = lifecycle(2, Execution.SUBMITTED);
-        assertDecision(manifest, queue, new OnlineState(true, false, SUBJECT, FORM, 1, terminal, 2,
-                CommandIdentity.VERIFIED_IDENTICAL, Optional.empty()), NOW, Outcome.RETURN_RECEIPT, null);
+        assertDecision(manifest, queue, submitReplay(terminal, submitAcknowledgement(ATTEMPT, 2)), NOW,
+                Outcome.RETURN_RECEIPT, null);
         assertDecision(manifest, queue, new OnlineState(true, false, SUBJECT, FORM, 1, terminal, 1,
-                CommandIdentity.FRESH, Optional.empty()), NOW, Outcome.RESYNC, ResyncReason.STALE_STATE);
+                CommandIdentity.FRESH, Optional.empty(), null), NOW, Outcome.RESYNC, ResyncReason.STALE_STATE);
     }
 
     @Test
     void matchingFinalSubmitReceiptCannotConfirmAnAttemptThatIsStillActive() {
         var manifest = prepare();
         var queue = queue(command(Type.SUBMIT_ATTEMPT, 1, 1, null, 0));
-        var active = current(2, 2, CommandIdentity.VERIFIED_IDENTICAL);
+        var active = submitReplay(lifecycle(2, Execution.IN_PROGRESS), submitAcknowledgement(ATTEMPT, 2));
         var decision = OfflineReplayContract.decide(manifest, queue, 0, active, NOW);
         assertThat(decision).isEqualTo(new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, new Cursor(2, 2)));
         assertDecision(manifest, queue, current(1, 1, CommandIdentity.FRESH), NOW, Outcome.FORWARD, null);
+    }
+
+    @Test
+    void matchingFinalSubmitReceiptRequiresTheExactCurrentTerminalVersion() {
+        var manifest = prepare();
+        var queue = queue(command(Type.SUBMIT_ATTEMPT, 1, 1, null, 0));
+        var originalAcknowledgement = submitAcknowledgement(ATTEMPT, 2);
+        for (long terminalVersion : List.of(1L, 3L)) {
+            var state = submitReplay(lifecycle(terminalVersion, Execution.SUBMITTED), originalAcknowledgement);
+            assertThat(OfflineReplayContract.decide(manifest, queue, 0, state, NOW))
+                    .isEqualTo(new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, new Cursor(2, terminalVersion)));
+        }
+    }
+
+    @Test
+    void finalSubmitReplayRequiresAnAcknowledgementForThisAttemptAndTransition() {
+        var manifest = prepare();
+        var queue = queue(command(Type.SUBMIT_ATTEMPT, 1, 1, null, 0));
+        var terminal = lifecycle(2, Execution.SUBMITTED);
+        assertDecision(manifest, queue, submitReplay(terminal, null), NOW, Outcome.RESYNC, ResyncReason.STALE_STATE);
+        assertDecision(manifest, queue, submitReplay(terminal, submitAcknowledgement(id("other-attempt"), 2)), NOW,
+                Outcome.RESYNC, ResyncReason.STALE_STATE);
+        var inconsistent = submitReplay(lifecycle(3, Execution.SUBMITTED), submitAcknowledgement(ATTEMPT, 3));
+        assertDecision(manifest, queue, inconsistent, NOW, Outcome.RESYNC, ResyncReason.STALE_STATE);
     }
 
     @Test
@@ -294,14 +319,14 @@ class OfflinePracticeContractTest {
         assertDecision(manifest, queue, state, manifest.header().expiresAt(), Outcome.RESYNC, ResyncReason.EXPIRED);
         assertDecision(manifest, queue, state, NOW.minusNanos(1), Outcome.RESYNC, ResyncReason.UNAVAILABLE);
         assertDecision(manifest, queue, new OnlineState(true, false, SUBJECT, FORM, 1, state.lifecycle(), 2,
-                CommandIdentity.VERIFIED_IDENTICAL, Optional.of(NOW)), NOW, Outcome.RESYNC, ResyncReason.EXPIRED);
+                CommandIdentity.VERIFIED_IDENTICAL, Optional.of(NOW), null), NOW, Outcome.RESYNC, ResyncReason.EXPIRED);
         var denied = new Decision(Outcome.RESYNC, ResyncReason.UNAVAILABLE, null);
         for (var wrong : List.of(
-                new OnlineState(false, false, SUBJECT, FORM, 1, state.lifecycle(), 2, state.identity(), Optional.empty()),
-                new OnlineState(true, true, SUBJECT, FORM, 1, state.lifecycle(), 2, state.identity(), Optional.empty()),
-                new OnlineState(true, false, id("other-subject"), FORM, 1, state.lifecycle(), 2, state.identity(), Optional.empty()),
-                new OnlineState(true, false, SUBJECT, id("other-form"), 1, state.lifecycle(), 2, state.identity(), Optional.empty()),
-                new OnlineState(true, false, SUBJECT, FORM, 2, state.lifecycle(), 2, state.identity(), Optional.empty()))) {
+                new OnlineState(false, false, SUBJECT, FORM, 1, state.lifecycle(), 2, state.identity(), Optional.empty(), null),
+                new OnlineState(true, true, SUBJECT, FORM, 1, state.lifecycle(), 2, state.identity(), Optional.empty(), null),
+                new OnlineState(true, false, id("other-subject"), FORM, 1, state.lifecycle(), 2, state.identity(), Optional.empty(), null),
+                new OnlineState(true, false, SUBJECT, id("other-form"), 1, state.lifecycle(), 2, state.identity(), Optional.empty(), null),
+                new OnlineState(true, false, SUBJECT, FORM, 2, state.lifecycle(), 2, state.identity(), Optional.empty(), null))) {
             assertThat(OfflineReplayContract.decide(manifest, queue, 0, wrong, NOW)).isEqualTo(denied);
         }
         assertThat(OfflineReplayContract.decide(manifest, new Queue(1, id("other-package"), queue.commands(), 100),
@@ -382,7 +407,16 @@ class OfflinePracticeContractTest {
 
     private static OnlineState current(long version, long sequence, CommandIdentity identity) {
         return new OnlineState(true, false, SUBJECT, FORM, 1, lifecycle(version, Execution.IN_PROGRESS), sequence,
-                identity, Optional.empty());
+                identity, Optional.empty(), null);
+    }
+
+    private static OnlineState submitReplay(LifecycleState lifecycle, Acknowledgement acknowledgement) {
+        return new OnlineState(true, false, SUBJECT, FORM, 1, lifecycle, 2, CommandIdentity.VERIFIED_IDENTICAL,
+                Optional.empty(), acknowledgement);
+    }
+
+    private static Acknowledgement submitAcknowledgement(UUID attempt, long version) {
+        return new Acknowledgement(1, attempt, id("submission"), version);
     }
 
     private static LifecycleState lifecycle(long version, Execution execution) {

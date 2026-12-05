@@ -7513,13 +7513,17 @@ online handlers. A terminal submit carries no answers and retains the online com
 Every command reauthorizes the participant and rechecks the package/form binding, server receipt
 time, and current expiry. A fresh command requires the exact next sequence and current lifecycle
 version. A verified repeat of an already committed sequence can return the original receipt while
-authorization and expiry checks still pass. A terminal-submit receipt additionally requires a
-submitted lifecycle. Conflicts, gaps and stale state, including an attempt still active when a
-terminal receipt is found, stop replay and request resynchronization. A cursor is returned only
-after the scope and expiry checks pass. The adapters for #581 and #652 own transaction composition,
-ordinary command payload validation, durable receipts, replay cursor updates and stopping on the first denial. No
-partially applied final submit is permitted. Issuance, download and command execution are delivered
-by #580, #651, #581 and #652. Public Offline activation is gated by #691.
+authorization and expiry checks still pass. A final-submit replay uses the durable acknowledgement
+for that exact command and offline sequence. Its attempt must be submitted at the same version as
+the acknowledgement, exactly one version after the command's original expected version. Missing
+or inconsistent acknowledgement evidence is stale state. Conflicts, gaps and stale state stop
+replay and request resynchronization. A cursor is returned only after the scope and expiry checks
+pass. The adapters for #581 and #652 own transaction composition, ordinary command payload
+validation, durable receipts, replay cursor updates and stopping on the first denial. #652 must
+preserve the online final-submit handler's verification of the retained voluntary submission
+before returning the original acknowledgement. No partially applied final submit is permitted.
+Issuance, download and command execution are delivered by #580, #651, #581 and #652. Public
+Offline activation is gated by #691.
 
 #### Offline outcome metrics
 

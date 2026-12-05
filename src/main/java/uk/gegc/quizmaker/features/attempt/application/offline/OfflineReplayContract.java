@@ -11,6 +11,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.T
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.CommandIdentity;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
+import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Acknowledgement;
 
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.require;
@@ -64,10 +65,15 @@ public final class OfflineReplayContract {
         }
     }
 
-    /** Current server facts after reauthorization. Receipt lookup uses the exact bound scope. */
+    /**
+     * Current server facts after reauthorization. For an identical final submit, submitAcknowledgement
+     * comes from the durable receipt for this exact command, attempt and offline sequence.
+     * It is absent for other commands or when the authoritative acknowledgement is unavailable.
+     */
     public record OnlineState(boolean authorized, boolean revoked, UUID subjectId, UUID formId,
                               int formSchemaVersion, LifecycleState lifecycle, long nextSequence,
-                              CommandIdentity identity, Optional<Instant> currentExpiry) {
+                              CommandIdentity identity, Optional<Instant> currentExpiry,
+                              Acknowledgement submitAcknowledgement) {
         @Override public String toString() { return "OfflineOnlineState[redacted]"; }
     }
 
@@ -103,7 +109,7 @@ public final class OfflineReplayContract {
             return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, cursor);
         }
         if (current.identity() == CommandIdentity.VERIFIED_IDENTICAL && command.sequence() < cursor.nextSequence()) {
-            if (command.type() == Type.SUBMIT_ATTEMPT && !current.lifecycle().state().terminal()) {
+            if (command.type() == Type.SUBMIT_ATTEMPT && !matchesTerminalAcknowledgement(command, current)) {
                 return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, cursor);
             }
             return new Decision(Outcome.RETURN_RECEIPT, null, null);
@@ -119,6 +125,15 @@ public final class OfflineReplayContract {
             return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, cursor);
         }
         return new Decision(Outcome.FORWARD, null, null);
+    }
+
+    private static boolean matchesTerminalAcknowledgement(QueuedCommand command, OnlineState current) {
+        var lifecycle = current.lifecycle();
+        var acknowledgement = current.submitAcknowledgement();
+        return lifecycle.state().terminal() && acknowledgement != null
+                && acknowledgement.attemptId().equals(lifecycle.attemptId())
+                && acknowledgement.stateVersion() == lifecycle.rowVersion()
+                && acknowledgement.stateVersion() - 1 == command.expectedStateVersion();
     }
 
     private static boolean sameScope(OfflinePackageContract.Header header, OnlineState current) {
