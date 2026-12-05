@@ -7599,8 +7599,9 @@ The existing verifier separately records corrupt envelopes.
 `offline` OpenAPI group. It requires an authenticated bound participant with current
 `ATTEMPT_READ`, `ATTEMPT_CREATE` and the quiz authority required by the ordinary draft path.
 The saved policy must permit ordinary private drafts. The request contains versioned
-`SAVE_DRAFT` and `DELETE_DRAFT` commands and follows the D09 size limits. Malformed or
-structurally invalid queues fail before command processing.
+`SAVE_DRAFT` and `DELETE_DRAFT` commands and follows the D09 size limits. The existing
+per-response byte limit and the 10,000 Unicode code point limit for each `OPEN` answer and
+`FILL_GAP` entry are checked for the whole queue before command processing.
 
 Each command owns one READ COMMITTED transaction. Under the current attempt and package
 locks, the server checks authority, scope, expiry, sequence and lifecycle before invoking
@@ -7624,6 +7625,9 @@ parsing the body, using a dedicated account digest namespace. The quota is indep
 downloads. A denied request receives `429` with `Retry-After`; an unavailable quota store
 produces `503` before command processing. Installations sharing one quota use the same signing
 material. Key provisioning, operational limits and public activation belong to #691.
+Operational SQL failures in the replay sequence and quota stores discard driver diagnostics
+before their transaction boundaries handle the failure. Replay records bounded `reason` tags,
+including `expired` for package expiry and `unavailable` for an operational failure.
 
 #### Offline outcome metrics
 

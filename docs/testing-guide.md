@@ -13,9 +13,12 @@ canonical draft commands and durable receipts. It verifies that a valid prefix r
 committed when the next command conflicts, that a restarted service returns the original
 receipt, and that a failure after inserting the sequence rolls back both the draft and its
 evidence. It checks current package access, the shared replay quota, actual READ COMMITTED
-and one bounded payload read across multiple commands. The replay path adds indexed JDBC
-reads. MVC tests check authentication, input limits, progress disclosure, grouped schemas
-and discovery. Finish with the standard four-worker clean verification.
+and one bounded payload read across multiple commands. It also checks the 10,000/10,001
+Unicode code point boundary with a second draft in the queue, JDBC failure redaction at the
+sequence and quota transaction boundaries, and the expiry reason at the recorded package
+deadline. The replay path uses indexed JDBC reads. MVC tests check authentication, input
+limits, progress disclosure, grouped schemas and discovery. Finish with the standard
+four-worker clean verification.
 
 The default local Postman stack has no offline issuance and key fixture. MVC exercises the
 HTTP contract and real MySQL exercises the canonical storage integration. The enabled

@@ -25,6 +25,7 @@ import uk.gegc.quizmaker.features.attempt.application.OfflineDraftReplayService;
 import uk.gegc.quizmaker.features.attempt.application.OfflinePackageService;
 import uk.gegc.quizmaker.features.attempt.application.OfflinePackageService.DraftReplayProof;
 import uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService;
+import uk.gegc.quizmaker.features.attempt.application.StableResponseNormalizer;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Limits;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineReplayContract;
@@ -36,6 +37,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.T
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.DraftCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.CommandIdentity;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
+import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException;
 import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore;
 import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
@@ -103,8 +105,14 @@ public class OfflineDraftReplayServiceImpl implements OfflineDraftReplayService 
             subject = admit(request.attemptId());
             batch = request.readBatch().get();
             queue = validate(request.packageId(), batch);
+        } catch (Failure failure) {
+            record("batch_rejected", metricReason(failure.reason()));
+            throw failure;
+        } catch (RateLimitExceededException failure) {
+            record("batch_rejected", "denied");
+            throw failure;
         } catch (RuntimeException failure) {
-            record("batch_rejected");
+            record("batch_rejected", "unavailable");
             throw failure;
         }
 
@@ -118,14 +126,14 @@ public class OfflineDraftReplayServiceImpl implements OfflineDraftReplayService 
                 previous = transaction.execute(status -> apply(request, subject, command, draft, proof));
             } catch (Failure stopped) {
                 var progress = stopped.progress();
-                record(progress == null ? "failed" : "resync");
+                record(progress == null ? "failed" : "resync", metricReason(stopped.reason()));
                 throw new Failure(stopped.reason(), progress == null ? null : new Result(receipts, progress.cursor()));
             } catch (RuntimeException failure) {
-                record("failed");
+                record("failed", "unavailable");
                 throw new Failure(FAILED);
             }
             receipts.add(previous.receipt());
-            record(previous.receipt().replayed() ? "receipt_returned" : "applied");
+            record(previous.receipt().replayed() ? "receipt_returned" : "applied", "none");
         }
         return new Result(receipts, previous.cursor());
     }
@@ -199,7 +207,15 @@ public class OfflineDraftReplayServiceImpl implements OfflineDraftReplayService 
                     draft.formItemId(), draft.expectedStateVersion(), textBytes));
         }
         try {
-            return new Queue(batch.version(), packageId, commands, batch.bodyBytes());
+            var queue = new Queue(batch.version(), packageId, commands, batch.bodyBytes());
+            for (var draft : batch.commands()) {
+                if (draft.type() == Type.SAVE_DRAFT) {
+                    StableResponseNormalizer.validatePayloadLimits(draft.questionType(), draft.response());
+                }
+            }
+            return queue;
+        } catch (ResponseAcceptanceException invalid) {
+            throw new Failure(INVALID);
         } catch (OfflineContractException invalid) {
             throw new Failure(switch (invalid.reason()) {
                 case LIMIT -> LIMIT;
@@ -266,8 +282,21 @@ public class OfflineDraftReplayServiceImpl implements OfflineDraftReplayService 
         return new Failure(reason, cursor == null ? null : new Result(List.of(), cursor));
     }
 
-    private void record(String outcome) {
-        try { metrics.counter(METRIC, "outcome", outcome).increment(); }
+    private static String metricReason(Reason reason) {
+        return switch (reason) {
+            case MALFORMED, INVALID -> "invalid";
+            case LIMIT -> "limit";
+            case UNAUTHENTICATED, UNAVAILABLE -> "denied";
+            case EXPIRED -> "expired";
+            case CONFLICT -> "conflict";
+            case SEQUENCE_GAP -> "sequence_gap";
+            case STALE -> "stale_state";
+            case FAILED -> "unavailable";
+        };
+    }
+
+    private void record(String outcome, String reason) {
+        try { metrics.counter(METRIC, "outcome", outcome, "reason", reason).increment(); }
         catch (RuntimeException ignored) { /* Telemetry is independent of replay. */ }
     }
 

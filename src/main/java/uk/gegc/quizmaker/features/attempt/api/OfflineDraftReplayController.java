@@ -62,6 +62,8 @@ public class OfflineDraftReplayController {
             security = @SecurityRequirement(name = "bearerAuth"), description = "Requires the bound authenticated participant, "
             + "current ATTEMPT_READ and ATTEMPT_CREATE, current quiz authority and a saved policy permitting private drafts. "
             + "Send version 1, at most 500 contiguous positive sequences, up to 5 MiB JSON and 32 KiB per text value. "
+            + "The entire queue must satisfy the existing response limits before any command runs, including "
+            + "10,000 Unicode code points per OPEN answer or FILL_GAP entry and 65,536 UTF-8 bytes per response. "
             + "Fresh commands start at the next sequence; exact retries reuse sequence, commandId and canonical draft input. "
             + "Each command commits independently. Processing stops on the first denial or conflict. Authorized progress "
             + "may include preceding receipts and the next sequence/current attempt version. Later commands stay queued. "
