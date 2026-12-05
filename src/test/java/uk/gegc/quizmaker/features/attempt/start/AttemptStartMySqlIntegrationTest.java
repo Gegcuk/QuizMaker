@@ -35,11 +35,14 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.*;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.*;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.*;
@@ -55,6 +58,8 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
+import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadController;
+import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.FixedFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
@@ -83,8 +88,11 @@ import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageCont
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageCrypto;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageKeys;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageStore;
+import uk.gegc.quizmaker.features.attempt.config.OfflinePackageDownloadProperties;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.infra.offline.AesGcmOfflinePackageCrypto;
+import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
+import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.media.application.SavedImageStorage;
@@ -2159,6 +2167,185 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private static final Limits OFFLINE_LIMITS = new Limits(30, 64 * 1024);
+
+    @Test void offlineDownloadServesExactBytesOnlyWhileCurrentAccessAndIntegrityHold() throws Exception {
+        grant(ownerId, "ATTEMPT_READ");
+        var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "download")));
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var packageId = issued.header().packageId();
+        var mvc = offlineDownloadMvc(offline, OFFLINE_LIMITS, 20);
+        var first = download(mvc, request.attemptId(), packageId, "bytes=5-");
+        assertThat(first.getStatus()).isEqualTo(200);
+        assertThat(first.getContentAsByteArray()).isEqualTo(issued.protectedBytes());
+        assertThat(first.getHeader("QuizMaker-Offline-Expires-At")).isEqualTo(issued.header().expiresAt().toString());
+        assertThat(first.getHeader("Content-Range")).isNull();
+        var missing = download(mvc, request.attemptId(), UUID.randomUUID(), "bytes=5-");
+        assertMissingPackage(missing);
+        var expired = offlineAt(Clock.fixed(issued.header().expiresAt(), ZoneOffset.UTC));
+        assertMissingPackage(download(offlineDownloadMvc(expired, OFFLINE_LIMITS, 20), request.attemptId(), packageId, "bytes=5-"));
+        assertMissingPackage(download(offlineDownloadMvc(offline, new Limits(30, first.getContentAsByteArray().length - 1), 20),
+                request.attemptId(), packageId, "bytes=5-"));
+
+        String foreign = "download-peer-" + UUID.randomUUID().toString().substring(0, 10);
+        grant(user(foreign, true), "ATTEMPT_READ");
+        authenticate(foreign);
+        assertMissingPackage(download(mvc, request.attemptId(), packageId, "bytes=5-"));
+        authenticate(username);
+        sql.update("""
+                DELETE rp FROM role_permissions rp JOIN user_roles ur ON ur.role_id=rp.role_id
+                JOIN permissions p ON p.permission_id=rp.permission_id
+                WHERE ur.user_id=? AND p.permission_name='ATTEMPT_READ'
+                """, bytes(ownerId));
+        assertMissingPackage(download(mvc, request.attemptId(), packageId, "bytes=5-"));
+        grant(ownerId, "ATTEMPT_READ");
+
+        var corrupted = issued.protectedBytes();
+        corrupted[corrupted.length - 1] ^= 1;
+        sql.update("UPDATE attempt_offline_package SET protected_payload=? WHERE attempt_id=?", corrupted, bytes(request.attemptId()));
+        assertMissingPackage(download(mvc, request.attemptId(), packageId, "bytes=5-"));
+        sql.update("UPDATE attempt_offline_package SET protected_payload=? WHERE attempt_id=?",
+                issued.protectedBytes(), bytes(request.attemptId()));
+        var retry = download(mvc, request.attemptId(), packageId, "bytes=0-");
+        assertThat(retry.getStatus()).isEqualTo(200);
+        assertThat(retry.getContentAsByteArray()).isEqualTo(first.getContentAsByteArray());
+        assertThat(count("attempt_offline_package")).isEqualTo(1);
+        var state = tx.execute(status -> lifecycle.lock(request.attemptId()));
+        assertThat(state.rowVersion()).isEqualTo(request.expectedStateVersion());
+        offline.revoke(request.attemptId(), packageId);
+        assertMissingPackage(download(mvc, request.attemptId(), packageId, "bytes=5-"));
+    }
+
+    @Test void offlineDownloadFailsBeforeWritingBytesWhenTheStoredPayloadReadFails() throws Exception {
+        grant(ownerId, "ATTEMPT_READ");
+        var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "download-storage")));
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var mvc = offlineDownloadMvc(offline, OFFLINE_LIMITS, 20);
+        var reached = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("OCTET_LENGTH(protected_payload)")) {
+                reached.set(true);
+                throw new SQLException("Synthetic unreadable payload", "08006");
+            }
+        };
+        try {
+            var response = download(mvc, request.attemptId(), issued.header().packageId(), "bytes=0-");
+            assertThat(reached).isTrue();
+            assertThat(response.getStatus()).isEqualTo(503);
+            assertThat(response.getHeader("Content-Disposition")).isNull();
+            assertThat(response.getContentAsString()).contains("Offline download is temporarily unavailable")
+                    .doesNotContain("Synthetic", "OCTET_LENGTH");
+        } finally { observer().beforeSql = null; }
+        var retry = download(mvc, request.attemptId(), issued.header().packageId(), "bytes=0-");
+        assertThat(retry.getStatus()).isEqualTo(200);
+        assertThat(retry.getContentAsByteArray()).isEqualTo(issued.protectedBytes());
+    }
+
+    @Test void offlineDownloadDoesNotLookUpThePackageWhenQuotaStorageIsUnavailable() throws Exception {
+        grant(ownerId, "ATTEMPT_READ");
+        var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "download-quota-fault")));
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var mvc = offlineDownloadMvc(offline, OFFLINE_LIMITS, 20);
+        var reached = new AtomicBoolean();
+        observer().selects.clear();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO auth_rate_limits")) {
+                reached.set(true);
+                throw new SQLException("Synthetic quota store failure", "08006");
+            }
+        };
+        try {
+            var response = download(mvc, request.attemptId(), issued.header().packageId(), "bytes=0-");
+            assertThat(reached).isTrue();
+            assertThat(response.getStatus()).isEqualTo(503);
+            assertThat(response.getHeader("Content-Disposition")).isNull();
+            assertThat(observer().selects).noneMatch(statement -> statement.contains("FROM attempt_offline_package"));
+        } finally { observer().beforeSql = null; }
+        assertThat(download(mvc, request.attemptId(), issued.header().packageId(), "bytes=0-").getStatus()).isEqualTo(200);
+    }
+
+    @Test void offlineDownloadReadsOneBoundedPayloadAcrossSavedFormSizes(TestReporter reporter) throws Exception {
+        grant(ownerId, "ATTEMPT_READ");
+        var mvc = offlineDownloadMvc(offline, OFFLINE_LIMITS, 20);
+        var selectCounts = new ArrayList<Integer>();
+        for (int size : List.of(5, 10, 20)) {
+            quizId = newQuiz();
+            var ids = IntStream.range(0, size).mapToObj(index -> draft(FAMILIES.get(index % FAMILIES.size()))).toList();
+            var revision = publish(0, ids);
+            binding.bind(quizId, revision);
+            var request = offlineCommand(starts.start(command(revision, AnswerOrder.AUTHORED, "download-rows-" + size)));
+            var issued = offline.issue(request, OFFLINE_LIMITS);
+            observer().selects.clear();
+            var response = download(mvc, request.attemptId(), issued.header().packageId(), "bytes=0-");
+            assertThat(response.getStatus()).isEqualTo(200);
+            assertThat(response.getContentAsByteArray()).isEqualTo(issued.protectedBytes());
+            assertThat(observer().selects).filteredOn(statement -> statement.contains("OCTET_LENGTH(protected_payload)"))
+                    .singleElement().asString().contains("attempt_id=UUID_TO_BIN(?)");
+            selectCounts.add(observer().selects.size());
+        }
+        assertThat(selectCounts).allMatch(count -> count > 0 && count.equals(selectCounts.get(0)));
+        reporter.publishEntry("offlineDownloadSelects5_10_20", selectCounts.toString());
+    }
+
+    @Test void concurrentDownloadAdaptersShareTheAccountQuotaAndKeepOtherAccountsIndependent() throws Exception {
+        grant(ownerId, "ATTEMPT_READ");
+        var request = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "download-quota")));
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var first = offlineDownloadMvc(offline, OFFLINE_LIMITS, 1);
+        var second = offlineDownloadMvc(offline, OFFLINE_LIMITS, 1);
+        var ready = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            Callable<MockHttpServletResponse> requestOnFirst = () -> offlineAsOwner(() -> {
+                ready.await(10, TimeUnit.SECONDS);
+                return download(first, request.attemptId(), issued.header().packageId(), "bytes=0-");
+            });
+            var firstResult = pool.submit(requestOnFirst);
+            var secondResult = pool.submit(() -> offlineAsOwner(() -> {
+                ready.await(10, TimeUnit.SECONDS);
+                return download(second, request.attemptId(), issued.header().packageId(), "bytes=0-");
+            }));
+            var results = List.of(firstResult.get(25, TimeUnit.SECONDS), secondResult.get(25, TimeUnit.SECONDS));
+            assertThat(results).extracting(MockHttpServletResponse::getStatus).containsExactlyInAnyOrder(200, 429);
+            assertThat(results.stream().filter(response -> response.getStatus() == 200).findFirst().orElseThrow()
+                    .getContentAsByteArray()).isEqualTo(issued.protectedBytes());
+            assertThat(results.stream().filter(response -> response.getStatus() == 429).findFirst().orElseThrow()
+                    .getHeader("Retry-After")).isEqualTo("60");
+        } finally { pool.shutdownNow(); }
+
+        String peer = "download-peer-" + UUID.randomUUID().toString().substring(0, 10);
+        ownerId = user(peer, true);
+        grant(ownerId, "ATTEMPT_READ");
+        authenticate(peer);
+        quizId = newQuiz();
+        var peerRequest = offlineCommand(starts.start(command(prepared(), AnswerOrder.AUTHORED, "peer-download")));
+        var peerIssued = offline.issue(peerRequest, OFFLINE_LIMITS);
+        var peerDownload = download(second, peerRequest.attemptId(), peerIssued.header().packageId(), "bytes=0-");
+        assertThat(peerDownload.getStatus()).isEqualTo(200);
+        assertThat(peerDownload.getContentAsByteArray()).isEqualTo(peerIssued.protectedBytes());
+    }
+
+    private MockMvc offlineDownloadMvc(OfflinePackageService packages, Limits limits, int requests) {
+        var auth = new AuthRateLimitProperties();
+        auth.setKeySecret("test-only-offline-download-quota-signing-material");
+        var store = new MySqlAuthRateLimitStore(sql, JSON, manager, auth, clock);
+        var settings = new OfflinePackageDownloadProperties(limits.maxItems(), Math.toIntExact(limits.maxPackageBytes()), requests, 60);
+        var service = new OfflinePackageDownloadServiceImpl(packages, identity, store, metrics, settings, auth);
+        return MockMvcBuilders.standaloneSetup(new OfflinePackageDownloadController(service))
+                .setControllerAdvice(new OfflinePackageDownloadErrorHandler()).build();
+    }
+
+    private static MockHttpServletResponse download(MockMvc mvc, UUID attemptId, UUID packageId, String range) throws Exception {
+        return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/api/v2/attempts/{attemptId}/offline-packages/{packageId}", attemptId, packageId).header("Range", range))
+                .andReturn().getResponse();
+    }
+
+    private static void assertMissingPackage(MockHttpServletResponse response) throws Exception {
+        assertThat(response.getStatus()).isEqualTo(404);
+        assertThat(response.getHeader("Content-Disposition")).isNull();
+        assertThat(response.getHeader("QuizMaker-Offline-Expires-At")).isNull();
+        assertThat(JSON.readTree(response.getContentAsString()).path("detail").asText()).isEqualTo("Offline package is unavailable");
+    }
 
     @Test void offlineIssuanceUsesTheCommittedFormAndReusesTheExactEncryptedPackage() {
         grant(ownerId, "ATTEMPT_READ");

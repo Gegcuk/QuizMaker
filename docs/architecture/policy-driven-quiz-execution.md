@@ -7559,9 +7559,39 @@ package expiry plus 30 days. The remaining marker records only that this attempt
 its one issuance and follows the attempt lifecycle. The internal storage operations implement
 the retention boundaries. Scheduling and keyring provisioning belong to operational activation.
 
-#651 owns authorized HTTP download. #581 and #652 own command execution. #691 must prove local
-client consumption, verified key provisioning and rotation, retention execution, and end-to-end
-offline behavior before public activation. The server key is never a client credential.
+#581 and #652 own command execution. #691 must prove local client consumption, verified key
+provisioning and rotation, retention execution, and end-to-end offline behavior before public
+activation. The server key is never a client credential.
+
+### Authorized offline package download (#651)
+
+`GET /api/v2/attempts/{attemptId}/offline-packages/{packageId}` requires bearer authentication,
+the existing participant `ATTEMPT_READ` authority and current access to that exact package and
+attempt. Authenticate the complete stored envelope and its binding in the existing participant
+verification transaction before returning any file bytes. The response writes the bounded encrypted
+payload after verification ends. It does not keep a database transaction open while the recipient
+reads the response. An authorized download returns the original envelope and its recorded metadata.
+The envelope carries its authentication tag. Downloads use `Cache-Control: private, no-store`,
+an invariant attachment name, and the exact encrypted length. A `Range` request returns the full
+file with `200`; repeat the same GET to restart an interrupted transfer. The download does not
+change the package or extend its expiry.
+
+Wrong, unknown, revoked, stale, expired, ineligible, unsupported, oversized or corrupt packages
+share `404`. Authentication failures use the existing `401` boundary. Store or verification
+outages produce a generic `503`. The authorized account shares one download quota across
+instances. A committed permit consumes quota before package lookup, including on attempts that
+later return `404` or an operational error. A throttled request receives `429` with `Retry-After`.
+If quota storage is unavailable the download fails closed. The quota uses a separate digest
+namespace in the existing atomic store and does not consume authentication quotas.
+
+`quizmaker.attempts.offline-download.enabled` is off by default. An enabled installation supplies
+`max-items`, `max-package-bytes`, `requests-per-window`, and `window-seconds` under
+`quizmaker.attempts.offline-download`. Use the same authentication limiter key on every instance.
+Provisioning and public rollout belong to #691. A cross-origin web deployment must expose the
+four `QuizMaker-Offline-*` metadata headers to its allowed client origins. The bounded download
+metrics cover authorization outcomes, preparation duration and authorized bytes. A successful
+authorization records bytes prepared for the response, not bytes acknowledged by the client.
+The existing verifier separately records corrupt envelopes.
 
 #### Offline outcome metrics
 

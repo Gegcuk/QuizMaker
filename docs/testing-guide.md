@@ -1,5 +1,19 @@
 # QuizMaker Testing Guide
 
+## Authorized offline package download (#651)
+
+Use JDK 17, the offline test environment, and a disposable MySQL instance. Start with
+`./mvnw test -Dtest=OfflinePackageDownloadOpenApiContractTest,OfflinePracticeContractTest,AttemptStartMySqlIntegrationTest`.
+The MVC contract checks the binary response, authentication, errors, headers, and discovery in
+`attempts-v2`. The MySQL fixture issues a package through the actual publication, start, and crypto
+services and downloads it through the HTTP adapter. It compares exact bytes after a retry, tests
+current permission, a second account, expiry, limits, corruption and revocation, and injects a
+reached JDBC payload-read fault before a successful retry. It measures the read path with 5, 10,
+and 20 saved items and proves two independent adapters share one atomic account quota while a
+second account can still download. Apply the existing four-worker clean verification after the
+scoped checks. The ordinary local Postman stack does not have an offline issuance or key fixture.
+Public activation and end-to-end client consumption remain under #691.
+
 ## Protected offline package issuance (#580)
 
 Run `./mvnw test -Dtest=OfflinePracticeContractTest,AttemptStartMySqlIntegrationTest` with the
