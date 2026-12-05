@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.shared.api.docs;
 import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentPublishController;
+import uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties;
 import uk.gegc.quizmaker.shared.api.dto.ApiGroupSummary;
 import uk.gegc.quizmaker.shared.api.dto.ApiSummary;
 
@@ -116,7 +117,7 @@ public class ApiDocumentationService {
 
     private final List<ApiGroupSummary> visibleGroups;
 
-    public ApiDocumentationService() { this(false, "false", "false"); }
+    public ApiDocumentationService() { this(false, "false", "false", false); }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ApiDocumentationService(
@@ -124,11 +125,16 @@ public class ApiDocumentationService {
             @org.springframework.beans.factory.annotation.Value("${"
                     + AssignmentDraftController.ENABLED_PROPERTY + ":false}") String assignmentDraftsEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
-                    + AssignmentPublishController.ENABLED_PROPERTY + ":false}") String assignmentPublicationEnabled
+                    + AssignmentPublishController.ENABLED_PROPERTY + ":false}") String assignmentPublicationEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + OfflineDraftReplayProperties.ENABLED + ":false}") boolean offlineDraftReplayEnabled
     ) {
         var groups = new java.util.ArrayList<>(GROUPS);
         if (learningEnabled) {
             groups.add(ApiGroupSummary.of("learning", "Learning", "Enroll and resume fixed personal study sessions", "📚", 3));
+        }
+        if (offlineDraftReplayEnabled) {
+            groups.add(ApiGroupSummary.of("offline", "Offline Practice", "Replay private offline draft commands", "📥", 1));
         }
         if ("true".equalsIgnoreCase(assignmentDraftsEnabled)) {
             var description = "Create, replace and read private assignment drafts";

@@ -7593,6 +7593,38 @@ metrics cover authorization outcomes, preparation duration and authorized bytes.
 authorization records bytes prepared for the response, not bytes acknowledged by the client.
 The existing verifier separately records corrupt envelopes.
 
+### Offline draft replay (#581)
+
+`POST /api/v2/attempts/{attemptId}/offline-packages/{packageId}/draft-replay` belongs to the
+`offline` OpenAPI group. It requires an authenticated bound participant with current
+`ATTEMPT_READ`, `ATTEMPT_CREATE` and the quiz authority required by the ordinary draft path.
+The saved policy must permit ordinary private drafts. The request contains versioned
+`SAVE_DRAFT` and `DELETE_DRAFT` commands and follows the D09 size limits. Malformed or
+structurally invalid queues fail before command processing.
+
+Each command owns one READ COMMITTED transaction. Under the current attempt and package
+locks, the server checks authority, scope, expiry, sequence and lifecycle before invoking
+the ordinary draft handler. The request authenticates the bounded stored artifact once and
+checks its immutable binding and current revocation and expiry per command. V157 binds the
+package sequence and command UUID to the existing command identity. Changes to a draft, its
+canonical receipt and its sequence commit together. Deleting expired package metadata removes
+its sequence bindings through the foreign key. Canonical receipt retention follows D08.
+
+On conflict, receipts for commands that already committed remain valid. An authorized
+response can carry those receipts and the next sequence and current attempt version. A denied,
+revoked or expired package, or a terminal attempt, does not expose progress. An exact retry returns the canonical
+original draft version and status, after fresh access checks. When the outcome is unknown,
+the client repeats the same queue and the same command UUIDs. Accepted responses and terminal
+submission belong to #652.
+
+`quizmaker.attempts.offline-draft-replay.enabled` defaults to off. An enabled installation
+supplies `max-items`, `max-package-bytes`, `requests-per-window` and `window-seconds` under
+`quizmaker.attempts.offline-draft-replay`. The existing atomic quota store admits requests before
+parsing the body, using a dedicated account digest namespace. The quota is independent of package
+downloads. A denied request receives `429` with `Retry-After`; an unavailable quota store
+produces `503` before command processing. Installations sharing one quota use the same signing
+material. Key provisioning, operational limits and public activation belong to #691.
+
 #### Offline outcome metrics
 
 The consuming adapters record counters at the final outcome of each operation. Emit one

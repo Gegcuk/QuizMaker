@@ -1,5 +1,26 @@
 # QuizMaker Testing Guide
 
+## Offline draft replay (#581)
+
+On JDK 17 with a disposable MySQL server and the offline test environment, run:
+
+```sh
+./mvnw -o test -Dtest=OfflineDraftReplayOpenApiContractTest,OfflinePracticeContractTest,DraftCommandMySqlIntegrationTest
+```
+
+The MySQL suite uses real publication, draft-enabled start, encrypted package issuance,
+canonical draft commands and durable receipts. It verifies that a valid prefix remains
+committed when the next command conflicts, that a restarted service returns the original
+receipt, and that a failure after inserting the sequence rolls back both the draft and its
+evidence. It checks current package access, the shared replay quota, actual READ COMMITTED
+and one bounded payload read across multiple commands. The replay path adds indexed JDBC
+reads. MVC tests check authentication, input limits, progress disclosure, grouped schemas
+and discovery. Finish with the standard four-worker clean verification.
+
+The default local Postman stack has no offline issuance and key fixture. MVC exercises the
+HTTP contract and real MySQL exercises the canonical storage integration. The enabled
+end-to-end client scenario and provisioning remain under #691.
+
 ## Authorized offline package download (#651)
 
 Use JDK 17, the offline test environment, and a disposable MySQL instance. Start with
