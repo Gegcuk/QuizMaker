@@ -138,7 +138,7 @@ def cleanup(state_path):
     write_json(state_path.with_name('cleanup.json'), {'run_id': run_id, 'complete': True})
 
 
-def prepare(workers, output, image):
+def prepare(workers, output, image, port_base=33900):
     output.mkdir(parents=True, exist_ok=False)
     state_path = output / 'resources.json'
     run_id = uuid.uuid4().hex
@@ -149,12 +149,12 @@ def prepare(workers, output, image):
     image_id = command(['docker', 'image', 'inspect', image, '--format', '{{.Id}}'])
     for index in range(1, workers + 1):
         with socket.socket() as probe:
-            probe.bind(('127.0.0.1', 33900 + index))
+            probe.bind(('127.0.0.1', port_base + index))
         name = f'qm-context-{run_id}-{index}'
         state['containers'].append(name)
         write_json(state_path, state)  # Record ownership before a possibly interrupted create.
         command(['docker', 'run', '-d', '--name', name, '--label', f'{LABEL}={run_id}',
-                 '-p', f'127.0.0.1:{33900 + index}:3306',
+                 '-p', f'127.0.0.1:{port_base + index}:3306',
                  '-e', 'MYSQL_ROOT_PASSWORD=root', '-e', 'MYSQL_DATABASE=quizmaker_test',
                  '-e', 'MYSQL_USER=bestuser', '-e', 'MYSQL_PASSWORD=bestuser', image_id])
     servers = []
@@ -177,11 +177,11 @@ def prepare(workers, output, image):
 
 
 @contextmanager
-def databases(workers, output, image):
+def databases(workers, output, image, port_base=33900):
     if output.exists():
         raise ValueError('Database state directory already exists')
     try:
-        yield prepare(workers, output, image)
+        yield prepare(workers, output, image, port_base)
     finally:
         state = output / 'resources.json'
         if state.exists():

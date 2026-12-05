@@ -164,7 +164,7 @@ def emit(record, output):
         pass  # Lost diagnostic storage must not interfere with verification.
 
 
-def monitor(output, workspace, interval):
+def monitor(output, workspace, interval, workers=None):
     stopped = threading.Event()
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: stopped.set())
@@ -176,6 +176,11 @@ def monitor(output, workspace, interval):
         except Exception:
             record = {"unavailable": ["snapshot"]}  # Never expose exception text or paths.
         emit(dict(record, event=event, sequence=sequence), output)
+        if workers is not None:
+            try:
+                workers.sample()
+            except Exception:
+                print('[ci-progress] unavailable', flush=True)
         if event == "stop":
             return
         sequence += 1
@@ -187,11 +192,17 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--interval-seconds", type=int, default=60)
+    parser.add_argument("--worker-progress", type=Path)
+    parser.add_argument("--context-state", type=Path)
     args = parser.parse_args()
     if args.interval_seconds < 1:
         parser.error("interval must be positive")
     try:
-        monitor(args.output, args.workspace, args.interval_seconds)
+        workers = None
+        if args.worker_progress and args.context_state:
+            from ci_worker_progress import WorkerMonitor
+            workers = WorkerMonitor(args.worker_progress, args.context_state)
+        monitor(args.output, args.workspace, args.interval_seconds, workers)
     except (OSError, ValueError):
         # Diagnostic failures neither print sensitive context nor set the build status.
         pass

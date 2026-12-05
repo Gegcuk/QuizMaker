@@ -106,8 +106,10 @@ class MavenVerificationContractTest {
         assertThat(textOfDescendant(contexts, "reuseForks")).isEqualTo("true");
         assertThat(textOfDescendant(contexts, "excludedGroups")).isEqualTo("real-provider");
         assertThat(textOfDescendant(contexts, "configurationParameters")).contains("junit.jupiter.execution.parallel.enabled=false");
-        assertThat(textOfDescendant(contexts, "TEST_MYSQL_PORT")).isEqualTo("3390${surefire.forkNumber}");
-        assertThat(textOfDescendant(contexts, "argLine")).contains("@{contextArgLine}", "-Dquizmaker.tests.context-fork=${surefire.forkNumber}");
+        assertThat(textOfDescendant(contexts, "TEST_MYSQL_PORT")).isEqualTo("${context.worker.port}");
+        assertThat(textOfDescendant(contexts, "argLine")).contains("@{contextArgLine}", "-Dquizmaker.tests.context-fork=${context.worker.id}");
+        assertThat(textOfDescendant(profile, "context.worker.id")).isEqualTo("${surefire.forkNumber}");
+        assertThat(textOfDescendant(profile, "context.worker.port")).isEqualTo("3390${surefire.forkNumber}");
         assertThat(textOfDescendant(contexts, "excludesFile")).endsWith("/tools/testing/context-exclusive-excludes.txt");
         Element exclusive = findElementWithDirectChildText(profile, "execution", "id", "tests-context-exclusive").orElseThrow();
         assertThat(textOfDescendant(exclusive, "phase")).isEqualTo("test");
@@ -119,7 +121,8 @@ class MavenVerificationContractTest {
         assertThat(textOfDescendant(exclusive, "forkCount")).isEqualTo("1");
         assertThat(textOfDescendant(exclusive, "excludedGroups")).isEqualTo("real-provider");
         assertThat(textOfDescendant(exclusive, "configurationParameters")).contains("junit.jupiter.execution.parallel.enabled=false");
-        assertThat(textOfDescendant(exclusive, "TEST_MYSQL_PORT")).isEqualTo("33901");
+        assertThat(textOfDescendant(exclusive, "TEST_MYSQL_PORT")).isEqualTo("${context.exclusive.port}");
+        assertThat(textOfDescendant(profile, "context.exclusive.port")).isEqualTo("33901");
         assertThat(textOfDescendant(exclusive, "argLine"))
                 .contains("@{contextExclusiveArgLine}", "-Dquizmaker.tests.context-fork=1", "-Dquizmaker.tests.exclusive-context=true");
         Element exclusiveAgent = findElementWithDirectChildText(profile, "execution", "id", "prepare-exclusive-context-agent").orElseThrow();

@@ -2890,6 +2890,35 @@ Anna's attempt completion must still prove that Boris can write independently an
 rollback undoes every participating write. Preserve legacy old-REPEATABLE_READ tests; v2 has
 explicit RC participation and unsupported-isolation refusal tests.
 
+### Live worker progress and fixed-plan diagnostics
+
+With isolated context workers, the verification step keeps the detailed Maven output in the
+existing log artifact. Actions emits a compact progress record each minute while workers are
+active. Each record identifies the worker, current class and method, phase, completed top-level
+classes and seconds since progress. The worker also marks Spring context shutdown.
+
+After six minutes without a new event from a live worker, capture a sanitized JVM thread snapshot
+and MySQL lock and transaction summaries from that worker's disposable database. Capture once per
+unchanged event. Evidence includes thread states and stack method names, the blocker and waiter
+thread IDs, pending metadata lock count, and transaction ages and states. The step keeps its Maven
+exit status. The snapshots are included in the existing CI resource diagnostics artifact.
+
+To compare an experimental fixed plan with an earlier successful local four-worker full verify:
+
+~~~bash
+python3 -B tools/testing/fixed_context_diagnostics.py \
+  --baseline /private/tmp/quizmaker-full-verify/verify \
+  --output /private/tmp/quizmaker-fixed-context
+~~~
+
+Use a fresh output directory and the JDK 17 and disposable MySQL setup from the existing launcher.
+The experiment uses ports 34001 through 34004 by default. It assigns every pool class once using
+saved Surefire durations, with ties resolved consistently by suite name and worker number. One JVM
+per list runs against its own database. The fast and exclusive lanes use the existing suite
+selection. The output records the planned order, checks it against the executed worker lists,
+compares the test case inventory and outcomes with the baseline, and runs the existing JaCoCo
+threshold check. The ordinary CI workflow uses its existing Surefire scheduler.
+
 ### Writing suites that remain reliable with multiple workers
 
 Surefire assigns whole classes dynamically to available JVMs; there is no fixed class-to-worker
