@@ -10,7 +10,8 @@ public interface OfflinePackageCrypto {
     /** Pins the active protection version for this issuance, including during rotation. */
     Sealer active();
 
-    void authenticate(Header header, UUID commandId, byte[] protectedBytes);
+    /** Returns the item count from the authenticated manifest. Never returns plaintext. */
+    int authenticate(Header header, UUID commandId, byte[] protectedBytes);
 
     interface Sealer {
         Protection protection();

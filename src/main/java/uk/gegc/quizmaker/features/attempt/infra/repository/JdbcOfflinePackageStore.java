@@ -69,9 +69,13 @@ public class JdbcOfflinePackageStore implements OfflinePackageStore {
 
     @Override public Optional<byte[]> readPayload(UUID attemptId, long maxBytes) {
         return query("""
-                SELECT protected_payload FROM attempt_offline_package
-                WHERE attempt_id=UUID_TO_BIN(:attempt) AND OCTET_LENGTH(protected_payload) <= :maxBytes
-                """, attempt(attemptId).addValue("maxBytes", maxBytes), (row, index) -> row.getBytes(1))
+                SELECT CASE WHEN OCTET_LENGTH(protected_payload) <= :maxBytes THEN protected_payload END payload,
+                       OCTET_LENGTH(protected_payload) > :maxBytes over_limit
+                FROM attempt_offline_package WHERE attempt_id=UUID_TO_BIN(:attempt) AND payload_available=TRUE
+                """, attempt(attemptId).addValue("maxBytes", maxBytes), (row, index) -> {
+            require(!row.getBoolean("over_limit"), LIMIT);
+            return row.getBytes("payload");
+        })
                 .stream().findFirst();
     }
 

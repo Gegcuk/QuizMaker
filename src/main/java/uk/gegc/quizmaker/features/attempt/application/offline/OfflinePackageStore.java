@@ -15,6 +15,7 @@ public interface OfflinePackageStore {
 
     boolean used(UUID attemptId);
     Optional<Stored> lockPackage(UUID attemptId);
+    /** Returns no payload for an absent package and rejects an oversized payload before transferring its bytes. */
     Optional<byte[]> readPayload(UUID attemptId, long maxBytes);
     void insert(Stored row, byte[] bytes);
     void revoke(UUID attemptId, Instant revokedAt);

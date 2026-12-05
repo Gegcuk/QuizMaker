@@ -245,7 +245,7 @@ class OfflinePracticeContractTest {
         assertThat(new String(encrypted, StandardCharsets.ISO_8859_1)).doesNotContain("Which word", "Continue?");
         assertThat(decryptFixture(keys.active().orElseThrow().key(), manifest.header(), command, encrypted))
                 .isEqualTo(expected);
-        crypto.authenticate(manifest.header(), command, encrypted);
+        assertThat(crypto.authenticate(manifest.header(), command, encrypted)).isEqualTo(2);
         assertThat(sealer.seal(manifest, command, exact)).isNotEqualTo(encrypted);
         rejected(() -> sealer.seal(manifest, command, new Limits(LIMITS.maxItems(), exact.maxPackageBytes() - 1)), LIMIT);
     }

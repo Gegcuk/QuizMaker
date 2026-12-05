@@ -36,6 +36,13 @@ public class JdbcAcceptedResponseRepository implements AcceptedResponseRepositor
                 """, Map.of("attempt", attemptId.toString(), "item", formItemId.toString()), (row, n) -> true).isEmpty();
         } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
+    @Override public boolean hasAcceptedResponse(UUID attemptId) {
+        // The attempt prefix of uq_accepted_attempt_item allows this read to stop at the first row.
+        try { return !jdbc.query("""
+                SELECT 1 FROM attempt_accepted_response WHERE attempt_id=UUID_TO_BIN(:attempt) LIMIT 1
+                """, Map.of("attempt", attemptId.toString()), (row, n) -> true).isEmpty();
+        } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
     @Override public void insert(Value v) {
         try { jdbc.update("""
                 INSERT INTO attempt_accepted_response (id,schema_version,attempt_id,form_id,form_item_id,

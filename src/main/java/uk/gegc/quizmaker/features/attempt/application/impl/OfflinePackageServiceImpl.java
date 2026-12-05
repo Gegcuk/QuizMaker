@@ -87,7 +87,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
                     requireUsable(scope, stored, now());
                     require(stored.commandId().equals(command.commandId())
                             && stored.header().issuedStateVersion() == command.expectedStateVersion(), CONFLICT);
-                    var result = authenticated(stored, limits);
+                    var result = authenticated(scope, stored, limits);
                     observation.eligible();
                     observation.afterCompletion("reused", 0);
                     return result;
@@ -115,7 +115,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
             var scope = authorize(attemptId);
             var stored = requirePackage(attemptId, packageId);
             requireUsable(scope, stored, now());
-            return authenticated(stored, limits);
+            return authenticated(scope, stored, limits);
         });
     }
 
@@ -150,7 +150,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
             var bytes = sealer.seal(manifest, command.commandId(), limits);
             limits.requirePackageBytes(bytes.length);
             // A provisioned active key must also resolve through its recorded verification version.
-            crypto.authenticate(manifest.header(), command.commandId(), bytes);
+            require(crypto.authenticate(manifest.header(), command.commandId(), bytes) == manifest.form().items().size(), DENIED);
             return bytes;
         });
         var stored = new Stored(manifest.header(), command.commandId(), false);
@@ -179,11 +179,21 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
                 .orElseThrow(() -> new OfflineContractException(DENIED));
     }
 
-    private Package authenticated(Stored stored, Limits limits) {
+    private Package authenticated(Scope scope, Stored stored, Limits limits) {
+        var granted = scope.access();
+        var policy = snapshots.readCurrent(granted.contentOwnerId(), granted.policySnapshotId()).resolution().policy();
+        require(policy.content().quizRevisionId().equals(granted.quizRevisionId()), STALE_STATE);
+        // Issuance authenticated a complete fixed form. Under the lifecycle lock, any accepted
+        // response makes that same full form undisclosable when accepted items cannot be revisited.
+        if (!policy.navigation().acceptedRevisit())
+            require(!responses.hasAcceptedResponse(granted.attemptId()), INELIGIBLE);
+
         var bytes = store.readPayload(stored.header().attemptId(), limits.maxPackageBytes())
                 .orElseThrow(() -> new OfflineContractException(DENIED));
+        limits.requirePackageBytes(bytes.length);
+        int itemCount;
         try {
-            crypto.authenticate(stored.header(), stored.commandId(), bytes);
+            itemCount = crypto.authenticate(stored.header(), stored.commandId(), bytes);
             record("verification", "verified", "v1", "none");
         } catch (RuntimeException failure) {
             var reason = failure instanceof OfflineContractException known ? known.reason() : UNAVAILABLE;
@@ -191,6 +201,8 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
                     reason == UNSUPPORTED_VERSION ? "unknown" : "v1", reason.name().toLowerCase(Locale.ROOT));
             throw failure;
         }
+        require(itemCount > 0, DENIED);
+        require(itemCount <= limits.maxItems(), LIMIT);
         return new Package(stored.header(), bytes);
     }
 
@@ -233,7 +245,8 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
     }
 
     private static RuntimeException bounded(RuntimeException failure) {
-        if (failure instanceof OfflineContractException || failure instanceof AttemptTransactionException) return failure;
+        if (failure instanceof OfflineContractException rejected) return new OfflineContractException(rejected.reason());
+        if (failure instanceof AttemptTransactionException composition) return new AttemptTransactionException(composition.reason());
         if (failure instanceof SubjectResolutionException identity) {
             return new OfflineContractException(identity.reason() == SubjectResolutionException.Reason.UNAVAILABLE
                     ? UNAVAILABLE : DENIED);

@@ -79,7 +79,7 @@ public final class AesGcmOfflinePackageCrypto implements OfflinePackageCrypto {
         };
     }
 
-    @Override public void authenticate(Header header, UUID commandId, byte[] protectedBytes) {
+    @Override public int authenticate(Header header, UUID commandId, byte[] protectedBytes) {
         require(header.protection().algorithmVersion() == ALGORITHM_VERSION, UNSUPPORTED_VERSION);
         require(protectedBytes.length > ENVELOPE_OVERHEAD, DENIED);
         var key = keyring().readable(header.protection().keyVersion())
@@ -88,7 +88,8 @@ public final class AesGcmOfflinePackageCrypto implements OfflinePackageCrypto {
         try {
             var cipher = cipher(Cipher.DECRYPT_MODE, key, nonce, header, commandId);
             byte[] plaintext = cipher.doFinal(protectedBytes, NONCE_BYTES, protectedBytes.length - NONCE_BYTES);
-            Arrays.fill(plaintext, (byte) 0);
+            try { return OfflineManifestJson.authenticatedItemCount(plaintext); }
+            finally { Arrays.fill(plaintext, (byte) 0); }
         } catch (AEADBadTagException badTag) {
             throw new OfflineContractException(DENIED);
         } catch (GeneralSecurityException failure) {

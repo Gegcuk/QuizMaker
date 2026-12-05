@@ -7534,7 +7534,11 @@ stimuli cannot produce a partial package.
 
 There is one issuance per attempt. The same command ID, form, and original expected attempt
 version can return the same package and bytes while current access, active attempt, expiry,
-revocation and cryptographic checks still pass. Another issuance command conflicts while the
+revocation, visibility, limits and cryptographic checks still pass. If the saved policy hides
+accepted items, a committed accepted answer prevents returning the full package. When revisits
+are allowed, later answers do not change the exact replay. Both replay and verification apply
+current byte and item limits. The store bounds transferred ciphertext and the authenticated
+manifest supplies the actual item count. Another issuance command conflicts while the
 package is usable. Expiry and revocation close issuance for the attempt. Revocation and expiry
 do not modify the underlying attempt, online response commands, or result release.
 

@@ -78,6 +78,7 @@ import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFixedFormRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFormOptionOrderRepository;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Limits;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageCrypto;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageKeys;
@@ -131,6 +132,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
 @Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
         OfflinePackageServiceImpl.class, JdbcOfflinePackageStore.class, AesGcmOfflinePackageCrypto.class,
         AttemptReadFactsServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class,
+        ResponseAcceptanceServiceImpl.class,
         JdbcAcceptedResponseRepository.class, JdbcBranchingRepository.class,
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
         JdbcQuestionSourceScopeRepository.class, PublicationContent.class, RetainedImageServiceImpl.class,
@@ -301,6 +303,7 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired OfflinePackageKeys offlineKeys;
     @Autowired AttemptReadFactsService readFacts;
     @Autowired AcceptedResponseRepository acceptedResponses;
+    @Autowired ResponseAcceptanceService responseAcceptance;
     @Autowired AttemptAccessService attemptAccess;
     @Autowired PracticeLanguageProjection languageProjection;
     @Autowired ExecutionTraceService trace;
@@ -309,7 +312,7 @@ class AttemptStartMySqlIntegrationTest {
     static final ObjectMapper JSON = new ObjectMapper();
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_assignment_start_binding", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+    static final List<String> TARGET_TABLES = List.of("attempt_accepted_response", "attempt_assignment_start_binding", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     StartDataSource observer() { return (StartDataSource) source; }
@@ -2194,6 +2197,102 @@ class AttemptStartMySqlIntegrationTest {
                 bytes(UUID.randomUUID()), bytes(started.attemptId()));
         offlineRejected(() -> offline.verify(started.attemptId(), issued.header().packageId(), OFFLINE_LIMITS),
                 OfflineContractException.Reason.DENIED);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void offlineReplayAndVerificationHonorVisibilityAfterARealAcceptedAnswer(boolean allowAcceptedRevisit) {
+        grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var revision = prepared();
+        var original = command(revision, AnswerOrder.AUTHORED, "offline-visibility");
+        var started = starts.start(new AttemptStartService.Command(original.version(), original.quizId(), original.content(),
+                original.publicationVersion(), original.key(), original.preset(), original.context(), original.legacyMode(),
+                original.answerOrder(), false, new NavigationPolicy(NavigationMode.FREE,
+                        new NavigationRules(1, false, allowAcceptedRevisit))));
+        var request = offlineCommand(started);
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var packageId = issued.header().packageId();
+        assertThat(offline.issue(request, OFFLINE_LIMITS).protectedBytes()).isEqualTo(issued.protectedBytes());
+        assertThat(offline.verify(started.attemptId(), packageId, OFFLINE_LIMITS).protectedBytes())
+                .isEqualTo(issued.protectedBytes());
+
+        var before = tx.execute(status -> readFacts.read(started.attemptId(), AttemptReadFactsService.Purpose.ACTIVE_DELIVERY));
+        var source = before.revision().items().stream().filter(item -> item.question().type() == QuestionType.TRUE_FALSE)
+                .findFirst().orElseThrow().id();
+        var item = before.form().items().stream().filter(candidate -> candidate.sourceItemId().equals(source))
+                .findFirst().orElseThrow().id();
+        assertThat(before.visible(item)).isTrue();
+        var accepted = responseAcceptance.accept(new ResponseAcceptanceService.Command(started.attemptId(), item,
+                started.stateVersion(), CommandReceipt.Key.from("offline-visibility-answer"), QuestionType.TRUE_FALSE,
+                JSON.createObjectNode().put("answer", true)));
+        assertThat(accepted.replayed()).isFalse();
+        var after = tx.execute(status -> readFacts.read(started.attemptId(), AttemptReadFactsService.Purpose.ACTIVE_DELIVERY));
+        assertThat(after.access().stateVersion()).isGreaterThan(issued.header().issuedStateVersion());
+        assertThat(after.visible(item)).isEqualTo(allowAcceptedRevisit);
+
+        observer().selects.clear();
+        if (allowAcceptedRevisit) {
+            assertThat(offline.issue(request, OFFLINE_LIMITS).protectedBytes()).isEqualTo(issued.protectedBytes());
+            assertThat(offline.verify(started.attemptId(), packageId, OFFLINE_LIMITS).protectedBytes())
+                    .isEqualTo(issued.protectedBytes());
+        } else {
+            offlineRejected(() -> offline.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.INELIGIBLE);
+            offlineRejected(() -> offline.verify(started.attemptId(), packageId, OFFLINE_LIMITS),
+                    OfflineContractException.Reason.INELIGIBLE);
+            assertThat(observer().selects).noneMatch(statement -> statement.contains("protected_payload"));
+        }
+        assertThat(count("attempt_offline_package")).isEqualTo(1);
+        assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+    }
+
+    @Test void offlineStoredPackageAppliesCurrentItemAndByteCapsToReplayAndVerification() {
+        grant(ownerId, "ATTEMPT_READ");
+        var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-current-caps"));
+        var request = offlineCommand(started);
+        offlineRejected(() -> offline.issue(request, new Limits(4, OFFLINE_LIMITS.maxPackageBytes())),
+                OfflineContractException.Reason.LIMIT);
+        assertThat(count("attempt_offline_package")).isZero();
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        var packageId = issued.header().packageId();
+        int byteCount = issued.protectedBytes().length;
+
+        for (var tooSmall : List.of(new Limits(4, byteCount), new Limits(5, byteCount - 1))) {
+            offlineRejected(() -> offline.issue(request, tooSmall), OfflineContractException.Reason.LIMIT);
+            offlineRejected(() -> offline.verify(started.attemptId(), packageId, tooSmall), OfflineContractException.Reason.LIMIT);
+        }
+        var exact = new Limits(5, byteCount);
+        assertThat(offline.issue(request, exact).protectedBytes()).isEqualTo(issued.protectedBytes());
+        assertThat(offline.verify(started.attemptId(), packageId, exact).protectedBytes()).isEqualTo(issued.protectedBytes());
+        assertThat(count("attempt_offline_package")).isEqualTo(1);
+    }
+
+    @Test void offlineClearsNestedAdapterDiagnosticsBeforeTheTransactionLogsRollback() {
+        grant(ownerId, "ATTEMPT_READ");
+        var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-diagnostic"));
+        var request = offlineCommand(started);
+        var issued = offline.issue(request, OFFLINE_LIMITS);
+        String nested = "Synthetic offline adapter nested diagnostic";
+        String suppressed = "Synthetic offline adapter suppressed diagnostic";
+        var failingCrypto = new OfflinePackageCrypto() {
+            @Override public Sealer active() { return offlineCrypto.active(); }
+            @Override public int authenticate(OfflinePackageContract.Header header, UUID commandId, byte[] protectedBytes) {
+                var failure = new OfflineContractException(OfflineContractException.Reason.UNAVAILABLE);
+                failure.initCause(new IllegalStateException(nested));
+                failure.addSuppressed(new IllegalArgumentException(suppressed));
+                throw failure;
+            }
+        };
+        var service = offlineAt(clock, failingCrypto);
+        try (var spring = new RequestLogs(TransactionTemplate.class, Level.DEBUG)) {
+            assertThatThrownBy(() -> service.verify(started.attemptId(), issued.header().packageId(), OFFLINE_LIMITS))
+                    .isInstanceOfSatisfying(OfflineContractException.class, failure -> {
+                        assertThat(failure.reason()).isEqualTo(OfflineContractException.Reason.UNAVAILABLE);
+                        assertThat(failure.getSuppressed()).isEmpty();
+                    }).hasNoCause();
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("Initiating transaction rollback on application exception"));
+            spring.assertNoDiagnostics(nested, suppressed);
+        }
+        assertThat(offline.issue(request, OFFLINE_LIMITS).protectedBytes()).isEqualTo(issued.protectedBytes());
     }
 
     @Test void offlineIssuanceRejectsForeignUntypedStaleAndTimedRequests() {
