@@ -82,8 +82,11 @@ public class OfflineDraftReplayController {
     @ApiResponse(responseCode = "404", description = "Absent, inaccessible, ineligible or revoked package", content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "409", description = "Sequence gap, stale version, forbidden action or command conflict", content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "410", description = "Authorized package expired", content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
-    @ApiResponse(responseCode = "413", description = "Body, command count or text limit exceeded", content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
-    @ApiResponse(responseCode = "422", description = "Unsupported or invalid draft command", content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
+    @ApiResponse(responseCode = "413", description = "Request exceeds a replay envelope limit of 5 MiB of JSON, 500 commands, "
+            + "or 32 KiB of UTF-8 per text value.", content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
+    @ApiResponse(responseCode = "422", description = "Unsupported or invalid draft command. Within the replay envelope limits, "
+            + "this includes exceeding 10,000 Unicode code points per OPEN answer or FILL_GAP entry, or 65,536 UTF-8 bytes per response.",
+            content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "429", description = "Account replay quota exceeded", headers = @Header(name = "Retry-After", schema = @Schema(type = "integer")), content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "503", description = "Service unavailable or unknown command outcome", content = @Content(mediaType = PROBLEM_JSON, schema = @Schema(implementation = Problem.class)))
     public ResponseEntity<OfflineDraftReplayResponse> replay(@PathVariable UUID attemptId, @PathVariable UUID packageId,

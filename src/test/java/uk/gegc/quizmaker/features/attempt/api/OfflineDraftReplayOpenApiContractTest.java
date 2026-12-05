@@ -125,6 +125,11 @@ class OfflineDraftReplayOpenApiContractTest {
             assertThat(operation.at("/responses/" + code + "/content/application~1problem+json/schema/$ref").asText())
                     .isEqualTo("#/components/schemas/OfflineDraftReplayProblem");
         }
+        assertThat(operation.at("/responses/413/description").asText())
+                .contains("5 MiB of JSON", "500 commands", "32 KiB of UTF-8 per text value");
+        assertThat(operation.at("/responses/422/description").asText())
+                .contains("Within the replay envelope limits", "10,000 Unicode code points per OPEN answer or FILL_GAP entry",
+                        "65,536 UTF-8 bytes per response");
         var example = operation.at("/requestBody/content/application~1json/example");
         assertThat(example.isObject()).isTrue();
         when(replay.replay(any())).thenAnswer(invocation -> {
