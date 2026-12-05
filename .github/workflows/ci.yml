@@ -16,6 +16,10 @@ on:
         description: 'Collect detailed test JVM diagnostics and timing summaries'
         type: boolean
         default: false
+      reduce_test_heap:
+        description: 'Use 1536 MiB test JVM heaps for this diagnostic run'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -418,6 +422,8 @@ jobs:
             --output "${RUNNER_TEMP}/context-resources"
 
       - name: Verify backend offline release gate
+        env:
+          TEST_JVM_HEAP: ${{ inputs.reduce_test_heap && '1536m' || '2g' }}
         run: |
           set -Eeuo pipefail
           echo "⏳ Waiting 2 seconds before starting tests to ensure database is fully ready..."
@@ -531,6 +537,7 @@ jobs:
           # This is the canonical release gate: no external route, Maven offline,
           # clean compilation, both Surefire lanes, JaCoCo check, and package.
           set +e
+          export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS/-Xmx2g/-Xmx${TEST_JVM_HEAP:-2g}}"
           # sudo may discard -E. Capture the job environment before that boundary, then
           # restore it as the runner without placing secret values in command arguments.
           sudo ip netns exec "$NETNS" \

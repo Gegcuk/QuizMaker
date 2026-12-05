@@ -80,7 +80,7 @@ class CiEnvironmentTest(unittest.TestCase):
         self.assertEqual(2, result.returncode)
         self.assertNotIn(b"private-command-marker", result.stderr)
 
-    def workflow_command(self, exit_code, resource_diagnostics='false', compact='false'):
+    def workflow_command(self, exit_code, resource_diagnostics='false', compact='false', test_jvm_heap=None):
         with tempfile.TemporaryDirectory(prefix="quizmaker-ci-environment-") as temporary:
             root = Path(temporary)
             binary = root / "bin"
@@ -115,10 +115,12 @@ class CiEnvironmentTest(unittest.TestCase):
                                 "RUNNER_TEMP": str(root),
                                 "RESOURCE_DIAGNOSTICS": resource_diagnostics, "COMPACT_MAVEN_LOG": compact,
                                 "VERIFICATION_LOG": str(root / "verification.log")})
+            if test_jvm_heap is not None:
+                environment['TEST_JVM_HEAP'] = test_jvm_heap
             lines = verification_script().splitlines()
-            start = next(index for index, line in enumerate(lines) if 'runuser --user "$USER"' in line) - 1
+            start = lines.index("set +e")
             end = next(index for index in range(start, len(lines)) if lines[index] == "set -e")
-            command = "set -Eeuo pipefail\nMAVEN_CONTEXT_ARGS=()\nset +e\n" + "\n".join(lines[start:end+1]) + '\nexit "$TEST_EXIT_CODE"\n'
+            command = "set -Eeuo pipefail\nMAVEN_CONTEXT_ARGS=()\n" + "\n".join(lines[start:end+1]) + '\nexit "$TEST_EXIT_CODE"\n'
             result = subprocess.run(["bash", "-c", command], cwd=root, env=environment, capture_output=True, text=True)
             return result, environment, (root / "verification.log").read_text()
 
@@ -143,6 +145,13 @@ class CiEnvironmentTest(unittest.TestCase):
         result, _, _ = self.workflow_command(0, resource_diagnostics='true')
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn('-Dquizmaker.tests.resources.enabled=true', json.loads(result.stdout)['arguments'])
+
+    def test_manual_heap_diagnostic_keeps_mavens_separate_budget(self):
+        result, environment, _ = self.workflow_command(0, test_jvm_heap='1536m')
+        self.assertEqual(0, result.returncode, result.stderr)
+        actual = json.loads(result.stdout)['environment']
+        self.assertEqual('-Xms256m -Xmx1536m', actual['JAVA_TOOL_OPTIONS'])
+        self.assertEqual(environment['MAVEN_OPTS'], actual['MAVEN_OPTS'])
 
     def test_workflow_handoff_preserves_maven_failure_status_through_tee(self):
         result, _, _ = self.workflow_command(23)
