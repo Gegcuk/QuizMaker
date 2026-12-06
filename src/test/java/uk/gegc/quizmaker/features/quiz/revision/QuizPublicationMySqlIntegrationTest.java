@@ -776,6 +776,102 @@ class QuizPublicationMySqlIntegrationTest {
         rejectAdmission(() -> restarted.leave(session.id(), leave, grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
     }
 
+    @Test void liveMembershipReconnectsForTwoAccountsCompleteIndependentlyInTheSameSession() throws Exception {
+        var session = openTwoSeatLobby();
+        String firstAccount = "pub-first";
+        String secondAccount = "pub-second";
+        var firstGrant = invite(session, firstAccount);
+        var secondGrant = invite(session, secondAccount);
+        authenticateLive(firstAccount);
+        var firstJoin = admission.join(session.id(), UUID.randomUUID(), firstGrant.credential());
+        authenticateLive(secondAccount);
+        var secondJoin = admission.join(session.id(), UUID.randomUUID(), secondGrant.credential());
+
+        Gate firstReconnected = new Gate();
+        try (var workers = new TestWorkers()) {
+            var first = workers.executor.submit(() -> {
+                authenticateLive(firstAccount);
+                try {
+                    return rc().execute(status -> {
+                        var result = membership.reconnect(session.id(), firstGrant.credential());
+                        firstReconnected.entered.countDown();
+                        awaitLiveMembershipTestGate(firstReconnected.release, 40);
+                        return result;
+                    });
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            try {
+                awaitLiveMembershipTestGate(firstReconnected.entered, 15);
+                var second = workers.executor.submit(() -> {
+                    authenticateLive(secondAccount);
+                    try { return membership.reconnect(session.id(), secondGrant.credential()); }
+                    finally { SecurityContextHolder.clearContext(); }
+                });
+                assertThat(second.get(15, TimeUnit.SECONDS))
+                        .isEqualTo(new LiveMembershipService.ActiveMembership(secondJoin.id(), secondJoin.admittedAt(), 0));
+                assertThat(first.isDone()).isFalse();
+            } finally {
+                firstReconnected.release.countDown();
+            }
+            assertThat(first.get(15, TimeUnit.SECONDS))
+                    .isEqualTo(new LiveMembershipService.ActiveMembership(firstJoin.id(), firstJoin.admittedAt(), 0));
+        }
+        assertThat(count("live_memberships")).isEqualTo(2);
+        assertThat(endedMemberships()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveMembershipRejectsUnsupportedPersistedVersionsForActiveAndTerminalReceipts(boolean ended) {
+        var session = openTwoSeatLobby();
+        String participant = "pub-invited";
+        var grant = invite(session, participant);
+        authenticateLive(participant);
+        UUID join = UUID.randomUUID();
+        var joined = admission.join(session.id(), join, grant.credential());
+        var active = new LiveMembershipService.ActiveMembership(joined.id(), joined.admittedAt(), 0);
+        assertThat(membership.reconnect(session.id(), grant.credential())).isEqualTo(active);
+        var removal = membershipCommand();
+        authenticateLive(username);
+        var terminal = ended ? membership.remove(quizId, session.id(), joined.id(), removal) : null;
+        int originalVersion = ended ? 1 : 0;
+        String changeVersion = "UPDATE live_memberships SET membership_version=? WHERE id=UUID_TO_BIN(?)";
+
+        // This isolated schema stands in for a newer migration admitting versions the old application cannot read.
+        sql.execute("ALTER TABLE live_memberships ALTER CHECK ck_live_membership_lifecycle NOT ENFORCED");
+        try {
+            for (int version : new int[]{2, 1 - originalVersion}) {
+                assertThat(sql.update(changeVersion, version, joined.id().toString())).isOne();
+                authenticateLive(participant);
+                assertMembershipUnavailable(() -> membership.reconnect(session.id(), grant.credential()));
+                assertMembershipUnavailable(() -> admission.join(session.id(), join, grant.credential()));
+                assertMembershipUnavailable(() -> membership.leave(session.id(), membershipCommand(), grant.credential()));
+                authenticateLive(username);
+                assertMembershipUnavailable(() -> membership.remove(quizId, session.id(), joined.id(), removal));
+                assertThat(sql.queryForObject("SELECT membership_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
+                        Integer.class, joined.id().toString())).isEqualTo(version);
+            }
+        } finally {
+            sql.update(changeVersion, originalVersion, joined.id().toString());
+            sql.execute("ALTER TABLE live_memberships ALTER CHECK ck_live_membership_lifecycle ENFORCED");
+        }
+
+        if (ended) {
+            assertThat(membership.remove(quizId, session.id(), joined.id(), removal)).isEqualTo(terminal);
+            authenticateLive(participant);
+            rejectAdmission(() -> membership.reconnect(session.id(), grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        } else {
+            authenticateLive(participant);
+            assertThat(membership.reconnect(session.id(), grant.credential())).isEqualTo(active);
+            assertThat(admission.join(session.id(), join, grant.credential())).isEqualTo(joined);
+        }
+        assertThat(count("live_memberships")).isOne();
+    }
+
+    private static void assertMembershipUnavailable(Runnable operation) {
+        rejectAdmission(operation, LiveAdmissionException.Reason.UNAVAILABLE);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void liveMembershipReconnectAndRemoveSerializeInBothOrders(boolean removeFirst) throws Exception {
@@ -795,13 +891,13 @@ class QuizPublicationMySqlIntegrationTest {
                     return rc().execute(status -> {
                         var result = (removeFirst ? removal : reconnect).get();
                         acquired.entered.countDown();
-                        awaitLiveMembershipTestGate(acquired.release);
+                        awaitLiveMembershipTestGate(acquired.release, 15);
                         return result;
                     });
                 } finally { SecurityContextHolder.clearContext(); }
             });
             try {
-                awaitLiveMembershipTestGate(acquired.entered);
+                awaitLiveMembershipTestGate(acquired.entered, 12);
                 var contender = new CountDownLatch(1);
                 faults.membershipLockAttempt = contender;
                 var second = workers.executor.submit(() -> {
@@ -810,8 +906,8 @@ class QuizPublicationMySqlIntegrationTest {
                     catch (LiveAdmissionException failure) { return failure.reason(); }
                     finally { SecurityContextHolder.clearContext(); }
                 });
-                awaitLiveMembershipTestGate(contender);
-                awaitLiveSessionRowWait();
+                awaitLiveMembershipTestGate(contender, 12);
+                awaitLiveSessionRowWait(removeFirst ? "S" : "X", removeFirst ? "X" : "S");
                 acquired.release.countDown();
                 var firstResult = first.get(15, TimeUnit.SECONDS);
                 var secondResult = second.get(15, TimeUnit.SECONDS);
@@ -841,16 +937,16 @@ class QuizPublicationMySqlIntegrationTest {
         }
     }
 
-    private static void awaitLiveMembershipTestGate(CountDownLatch gate) {
+    private static void awaitLiveMembershipTestGate(CountDownLatch gate, long timeoutSeconds) {
         try {
-            assertThat(gate.await(12, TimeUnit.SECONDS)).isTrue();
+            assertThat(gate.await(timeoutSeconds, TimeUnit.SECONDS)).isTrue();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new AssertionError(interrupted);
         }
     }
 
-    private void awaitLiveSessionRowWait() throws InterruptedException {
+    private void awaitLiveSessionRowWait(String requestedMode, String heldMode) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
         do {
             boolean waiting = Boolean.TRUE.equals(sql.queryForObject("""
@@ -858,9 +954,13 @@ class QuizPublicationMySqlIntegrationTest {
                         SELECT 1 FROM performance_schema.data_lock_waits waits
                         JOIN performance_schema.data_locks locks
                           ON waits.REQUESTING_ENGINE_LOCK_ID=locks.ENGINE_LOCK_ID
+                        JOIN performance_schema.data_locks holder
+                          ON waits.BLOCKING_ENGINE_LOCK_ID=holder.ENGINE_LOCK_ID
                         WHERE locks.OBJECT_SCHEMA=? AND locks.OBJECT_NAME='live_sessions'
+                          AND SUBSTRING_INDEX(locks.LOCK_MODE, ',', 1)=?
+                          AND SUBSTRING_INDEX(holder.LOCK_MODE, ',', 1)=?
                     )
-                    """, Boolean.class, SCHEMA));
+                    """, Boolean.class, SCHEMA, requestedMode, heldMode));
             if (waiting) return;
             Thread.sleep(25);
         } while (System.nanoTime() < deadline);

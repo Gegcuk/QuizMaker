@@ -7,7 +7,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 
 public interface LiveAdmissionRepository {
-    Optional<Lobby> lockLobby(UUID sessionId);
+    Optional<Lobby> lockLobby(UUID sessionId, LobbyLock lock);
 
     boolean insertGrantIfUnexpired(UUID id, UUID sessionId, UUID participantId, byte[] digest, Instant expiresAt);
 
@@ -25,11 +25,16 @@ public interface LiveAdmissionRepository {
 
     void insertMembership(UUID sessionId, UUID participantId, Receipt receipt);
 
+    enum LobbyLock { SHARED, EXCLUSIVE }
+
     record Lobby(State state, int capacity, Instant createdAt) { }
 
     record Grant(UUID id, Instant expiresAt, Instant revokedAt, Instant checkedAt) { }
 
-    record Receipt(UUID id, UUID grantId, UUID commandId, Instant admittedAt, Termination termination) { }
+    record Receipt(UUID id, UUID grantId, UUID commandId, Instant admittedAt, int version, Termination termination) {
+        public static final int ADMITTED_VERSION = 0;
+        public static final int ENDED_VERSION = 1;
+    }
 
     record Termination(UUID commandId, UUID actorId, LiveMembershipEnd reason, Instant endedAt) { }
 }

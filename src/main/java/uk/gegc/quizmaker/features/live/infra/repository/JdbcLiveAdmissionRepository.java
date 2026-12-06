@@ -11,16 +11,20 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
+import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.UNAVAILABLE;
+
 @Repository
 public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     private static final String MEMBERSHIP = """
             SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(grant_id) grant_id, BIN_TO_UUID(command_id) command_id,
-                   admitted_at, terminal_kind, BIN_TO_UUID(terminal_command_id) terminal_command_id,
+                   admitted_at, membership_version, terminal_kind, BIN_TO_UUID(participant_id) participant_id,
+                   BIN_TO_UUID(terminal_command_id) terminal_command_id,
                    BIN_TO_UUID(terminal_actor_id) terminal_actor_id, terminal_at
             FROM live_memberships WHERE session_id=UUID_TO_BIN(?) AND
             """;
@@ -31,11 +35,15 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     }
 
     @Override
-    public Optional<Lobby> lockLobby(UUID sessionId) {
+    public Optional<Lobby> lockLobby(UUID sessionId, LobbyLock lock) {
+        String clause = switch (lock) {
+            case SHARED -> "FOR SHARE";
+            case EXCLUSIVE -> "FOR UPDATE";
+        };
         return find("""
                 SELECT started_at, capacity, created_at FROM live_sessions
-                WHERE id=UUID_TO_BIN(?) FOR UPDATE
-                """, (row, index) -> new Lobby(
+                WHERE id=UUID_TO_BIN(?)
+                """ + clause, (row, index) -> new Lobby(
                 row.getObject("started_at") == null ? State.CREATED : State.STARTED,
                 row.getInt("capacity"), instant(row, "created_at")), sessionId.toString());
     }
@@ -96,11 +104,34 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     }
 
     private static Receipt membership(ResultSet row, int index) throws SQLException {
-        String reason = row.getString("terminal_kind");
-        Termination termination = reason == null ? null : new Termination(id(row, "terminal_command_id"),
-                id(row, "terminal_actor_id"), LiveMembershipEnd.valueOf(reason), instant(row, "terminal_at"));
-        return new Receipt(id(row, "id"), id(row, "grant_id"), id(row, "command_id"),
-                instant(row, "admitted_at"), termination);
+        int version = row.getInt("membership_version");
+        if (row.wasNull()) throw new LiveAdmissionException(UNAVAILABLE);
+        var admittedAt = instant(row, "admitted_at");
+        var termination = readTermination(row, version, admittedAt);
+        return new Receipt(id(row, "id"), id(row, "grant_id"), id(row, "command_id"), admittedAt, version, termination);
+    }
+
+    private static Termination readTermination(ResultSet row, int version, Instant admittedAt) throws SQLException {
+        String kind = row.getString("terminal_kind");
+        String command = row.getString("terminal_command_id");
+        String actor = row.getString("terminal_actor_id");
+        Instant endedAt = instant(row, "terminal_at");
+        if (version == Receipt.ADMITTED_VERSION && kind == null && command == null && actor == null && endedAt == null) {
+            return null;
+        }
+        if (version != Receipt.ENDED_VERSION || kind == null || command == null || actor == null
+                || endedAt == null || endedAt.isBefore(admittedAt)) {
+            throw new LiveAdmissionException(UNAVAILABLE);
+        }
+        var reason = switch (kind) {
+            case "LEFT" -> LiveMembershipEnd.LEFT;
+            case "REMOVED" -> LiveMembershipEnd.REMOVED;
+            default -> throw new LiveAdmissionException(UNAVAILABLE);
+        };
+        if (reason == LiveMembershipEnd.LEFT && !actor.equals(row.getString("participant_id"))) {
+            throw new LiveAdmissionException(UNAVAILABLE);
+        }
+        return new Termination(UUID.fromString(command), UUID.fromString(actor), reason, endedAt);
     }
 
     @Override
