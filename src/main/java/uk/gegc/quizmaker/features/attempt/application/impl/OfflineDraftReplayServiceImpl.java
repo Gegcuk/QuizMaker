@@ -3,16 +3,12 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
@@ -56,10 +52,8 @@ public class OfflineDraftReplayServiceImpl implements OfflineDraftReplayService 
     private final DraftCommandService drafts;
     private final OfflineReplaySequenceStore sequences;
     private final AuthenticatedSubjectResolver subjects;
-    private final AuthRateLimitStore quotas;
-    private final OfflineDraftReplayProperties settings;
+    private final OfflineReplayQuota quota;
     private final Limits limits;
-    private final SecretKeySpec quotaKey;
     private final TransactionTemplate transaction;
     private final Clock clock;
     private final MeterRegistry metrics;
@@ -72,11 +66,8 @@ public class OfflineDraftReplayServiceImpl implements OfflineDraftReplayService 
         this.drafts = drafts;
         this.sequences = sequences;
         this.subjects = subjects;
-        this.quotas = quotas;
-        this.settings = settings;
+        this.quota = new OfflineReplayQuota(quotas, auth, QUOTA_DIMENSION, settings.requestsPerWindow(), settings.windowSeconds());
         this.limits = new Limits(settings.maxItems(), settings.maxPackageBytes());
-        var installationKey = new SecretKeySpec(auth.getKeySecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256");
-        this.quotaKey = new SecretKeySpec(hmac(installationKey, "quizmaker:attempt-offline-draft-replay:v1"), "HmacSHA256");
         this.transaction = AttemptTransactions.readCommitted(manager);
         this.clock = clock;
         this.metrics = metrics;
@@ -247,25 +238,12 @@ public class OfflineDraftReplayServiceImpl implements OfflineDraftReplayService 
         }
         long retryAfter;
         try {
-            String digest = HexFormat.of().formatHex(hmac(quotaKey, subject.toString()));
-            var quota = new AuthRateLimitStore.Quota(digest, QUOTA_DIMENSION, settings.requestsPerWindow(),
-                    Duration.ofSeconds(settings.windowSeconds()), true);
-            retryAfter = quotas.admit(List.of(quota), true);
+            retryAfter = quota.admit(subject);
         } catch (RuntimeException failure) {
             throw new Failure(FAILED);
         }
         if (retryAfter > 0) throw new RateLimitExceededException("Offline draft replay quota exceeded", retryAfter);
         return subject;
-    }
-
-    private static byte[] hmac(SecretKeySpec key, String value) {
-        try {
-            var mac = Mac.getInstance("HmacSHA256");
-            mac.init(key);
-            return mac.doFinal(value.getBytes(StandardCharsets.UTF_8));
-        } catch (GeneralSecurityException unavailable) {
-            throw new IllegalStateException("Offline replay limiter digest unavailable");
-        }
     }
 
     private static Reason reason(ResyncReason rejected) {

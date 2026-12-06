@@ -143,6 +143,8 @@ uk/gegc/quizmaker/features/attempt/api/NavigationOpenApiTest.java
 uk/gegc/quizmaker/features/attempt/api/NavigationOpenApiTest$*.java
 uk/gegc/quizmaker/features/attempt/api/OfflineDraftReplayOpenApiContractTest.java
 uk/gegc/quizmaker/features/attempt/api/OfflineDraftReplayOpenApiContractTest$*.java
+uk/gegc/quizmaker/features/attempt/api/OfflineFinalReplayOpenApiContractTest.java
+uk/gegc/quizmaker/features/attempt/api/OfflineFinalReplayOpenApiContractTest$*.java
 uk/gegc/quizmaker/features/attempt/api/OfflinePackageDownloadOpenApiContractTest.java
 uk/gegc/quizmaker/features/attempt/api/OfflinePackageDownloadOpenApiContractTest$*.java
 uk/gegc/quizmaker/features/attempt/api/ParticipantAttemptViewActivationTest.java

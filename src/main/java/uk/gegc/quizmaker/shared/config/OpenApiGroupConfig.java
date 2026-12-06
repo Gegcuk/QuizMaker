@@ -92,16 +92,26 @@ public class OpenApiGroupConfig {
                 .group("attempts-v2")
                 .displayName("Policy-driven Attempts")
                 .pathsToMatch("/api/v2/attempts/**")
-                .pathsToExclude(uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayController.PATH)
+                .pathsToExclude(uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayController.PATH,
+                        uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayController.PATH)
                 .build();
     }
 
     @Bean
-    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
-            name = uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties.ENABLED, havingValue = "true")
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
+            "${" + uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties.ENABLED + ":false} or ${"
+                    + uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties.ENABLED + ":false}")
     public GroupedOpenApi offlinePracticeGroup() {
         return GroupedOpenApi.builder().group("offline").displayName("Offline Practice")
-                .pathsToMatch(uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayController.PATH).build();
+                .pathsToMatch(uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayController.PATH,
+                        uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayController.PATH).build();
+    }
+
+    @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
+            name = uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties.ENABLED, havingValue = "true")
+    public org.springdoc.core.customizers.GlobalOpenApiCustomizer offlineFinalReplayOpenApi() {
+        return new uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayOpenApi();
     }
 
     @Bean
