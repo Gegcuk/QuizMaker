@@ -7398,6 +7398,35 @@ Implementation preparation requires a precise transition table with dated exampl
 
 Live execution is a separate bounded context.
 
+### Internal individual session lifecycle (#582)
+
+`LiveSessionService` creates, starts and reads a host's session. Each operation checks
+the current authenticated account, current quiz ownership and `QUIZ_UPDATE`. Reads and
+retries also require the recorded host. Missing and unauthorized sessions share the
+same bounded failure.
+
+Live binds the exact published, nonempty flat quiz revision selected by the host.
+The revision supplies the authored item order. Publishing a newer version leaves
+the earlier binding intact. The Live session stores configuration v1 for individual
+mode: capacity defaults to 100 within 2–500, and round duration defaults to 30 seconds
+within 5–300, per A38/R11. The caller supplies the effective settings at creation.
+
+The host and create command identify one creation. Reusing that command with the same
+quiz, revision and settings returns the original creation acknowledgement, even after
+start. The first valid start advances session version 0 to 1 and stores its command
+identity and server time in the same MySQL write. Retry the identical command after
+an unknown outcome. Changed create data, a stale expected version or another start
+command after start returns a conflict. The caller receives a committed result on
+return from a service-owned transaction. Results that join an outer transaction stay
+provisional until the caller commits.
+
+The additive Live table owns session state and references the published revision.
+Ordinary attempts and Learning keep independent storage and execution. Later slices
+own admission (#583), rounds (#585), transport and individual activation (#671).
+Team activation also requires #584/#654. The internal service has no HTTP entry point.
+
+### Live orchestration
+
 ```text
 LiveSession
 ├── host

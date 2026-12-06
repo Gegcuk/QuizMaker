@@ -1,5 +1,22 @@
 # QuizMaker Testing Guide
 
+## Internal individual Live session (#582)
+
+On JDK 17 with an isolated MySQL 8.4 instance and the offline test environment, run:
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest#live*'
+```
+
+The fixture exercises real authoring and publication, Spring services and the Live
+schema. It covers exact command replay after subsequent edits and service recreation,
+denials after permission revocation and ownership changes, rejection of unpublished
+revisions, competing commands, rollback after each reached write, retry, and independent
+Attempt and Learning stores. The SQL check measures a host read across multiple Live
+sessions and two distinct publications with different numbers of items. Finish with
+the standard four-worker clean verification. Postman coverage begins when an owning
+issue adds a public Live operation.
+
 ## Offline accepted-response and final-submit replay (#652)
 
 On JDK 17, use the fake provider environment and a disposable MySQL instance:

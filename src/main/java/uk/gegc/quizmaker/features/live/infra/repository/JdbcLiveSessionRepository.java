@@ -1,0 +1,129 @@
+package uk.gegc.quizmaker.features.live.infra.repository;
+
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Supplier;
+
+import static uk.gegc.quizmaker.features.live.domain.model.LiveSessionException.Reason.CONFLICT;
+import static uk.gegc.quizmaker.features.live.domain.model.LiveSessionException.Reason.UNAVAILABLE;
+
+@Repository
+public class JdbcLiveSessionRepository implements LiveSessionRepository {
+    private static final String COLUMNS = """
+            SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(host_id) host_id, BIN_TO_UUID(quiz_id) quiz_id,
+                   BIN_TO_UUID(revision_id) revision_id, mode, config_version, capacity, round_seconds,
+                   state_version, created_at, started_at, BIN_TO_UUID(start_command_id) start_command_id
+            FROM live_sessions
+            """;
+    private static final String BY_CREATE = COLUMNS
+            + "WHERE host_id=UUID_TO_BIN(:host) AND create_command_id=UUID_TO_BIN(:command)";
+    private static final String BY_SESSION = COLUMNS
+            + "WHERE id=UUID_TO_BIN(:id) AND quiz_id=UUID_TO_BIN(:quiz) AND host_id=UUID_TO_BIN(:host)";
+
+    private final NamedParameterJdbcTemplate sql;
+
+    public JdbcLiveSessionRepository(NamedParameterJdbcTemplate sql) {
+        this.sql = sql;
+    }
+
+    @Override
+    public Optional<LiveSession> findCreated(UUID hostId, UUID commandId) {
+        return find(BY_CREATE, createKey(hostId, commandId)).map(StartState::session);
+    }
+
+    @Override
+    public LiveSession insertOrFindCreated(LiveSession candidate, UUID commandId) {
+        // The host/command unique key arbitrates concurrent creates. The winner's fields are immutable.
+        safe(() -> sql.update("""
+                INSERT INTO live_sessions (id, host_id, quiz_id, revision_id, create_command_id,
+                    mode, config_version, capacity, round_seconds, created_at)
+                VALUES (UUID_TO_BIN(:id), UUID_TO_BIN(:host), UUID_TO_BIN(:quiz), UUID_TO_BIN(:revision),
+                    UUID_TO_BIN(:command), :mode, :format, :capacity, :roundSeconds, :created)
+                ON DUPLICATE KEY UPDATE id=id
+                """, Map.of("id", candidate.id().toString(), "host", candidate.hostId().toString(),
+                "quiz", candidate.quizId().toString(), "revision", candidate.revisionId().toString(),
+                "command", commandId.toString(), "mode", candidate.settings().mode().name(),
+                "format", LiveSession.Settings.VERSION, "capacity", candidate.settings().capacity(),
+                "roundSeconds", candidate.settings().roundSeconds(), "created", utc(candidate.createdAt()))));
+        return find(BY_CREATE + " FOR UPDATE", createKey(candidate.hostId(), commandId))
+                .map(StartState::session).orElseThrow(() -> new LiveSessionException(UNAVAILABLE));
+    }
+
+    @Override
+    public Optional<LiveSession> read(UUID quizId, UUID sessionId, UUID hostId) {
+        return find(BY_SESSION, sessionKey(quizId, sessionId, hostId)).map(StartState::session);
+    }
+
+    @Override
+    public Optional<StartState> lockForStart(UUID quizId, UUID sessionId, UUID hostId) {
+        return find(BY_SESSION + " FOR UPDATE", sessionKey(quizId, sessionId, hostId));
+    }
+
+    @Override
+    public void start(LiveSession current, UUID commandId, Instant startedAt) {
+        int count = safe(() -> sql.update("""
+                UPDATE live_sessions SET state_version=1, start_command_id=UUID_TO_BIN(:command), started_at=:started
+                WHERE id=UUID_TO_BIN(:id) AND quiz_id=UUID_TO_BIN(:quiz) AND host_id=UUID_TO_BIN(:host)
+                  AND state_version=0
+                """, Map.of("id", current.id().toString(), "quiz", current.quizId().toString(),
+                "host", current.hostId().toString(), "command", commandId.toString(), "started", utc(startedAt))));
+        if (count != 1) throw new LiveSessionException(CONFLICT);
+    }
+
+    private Optional<StartState> find(String query, Map<String, String> key) {
+        return safe(() -> sql.query(query, key, (row, index) -> mapped(row))).stream().findFirst();
+    }
+
+    private static StartState mapped(ResultSet row) throws SQLException {
+        if (row.getInt("config_version") != LiveSession.Settings.VERSION
+                || !LiveSession.Mode.INDIVIDUAL.name().equals(row.getString("mode"))) {
+            throw new LiveSessionException(UNAVAILABLE);
+        }
+        var settings = new LiveSession.Settings(row.getInt("capacity"), row.getInt("round_seconds"));
+        var started = row.getObject("started_at", LocalDateTime.class);
+        var session = new LiveSession(id(row, "id"), id(row, "host_id"), id(row, "quiz_id"),
+                id(row, "revision_id"), settings, row.getLong("state_version"),
+                row.getObject("created_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
+                started == null ? null : started.toInstant(ZoneOffset.UTC));
+        return new StartState(session, id(row, "start_command_id"));
+    }
+
+    private static UUID id(ResultSet row, String column) throws SQLException {
+        String value = row.getString(column);
+        return value == null ? null : UUID.fromString(value);
+    }
+
+    private static LocalDateTime utc(Instant time) {
+        return LocalDateTime.ofInstant(time, ZoneOffset.UTC);
+    }
+
+    private static Map<String, String> createKey(UUID host, UUID command) {
+        return Map.of("host", host.toString(), "command", command.toString());
+    }
+
+    private static Map<String, String> sessionKey(UUID quiz, UUID session, UUID host) {
+        return Map.of("quiz", quiz.toString(), "id", session.toString(), "host", host.toString());
+    }
+
+    private static <T> T safe(Supplier<T> operation) {
+        try {
+            return operation.get();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+}
