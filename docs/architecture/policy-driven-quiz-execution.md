@@ -7414,11 +7414,16 @@ within 5–300, per A38/R11. The caller supplies the effective settings at creat
 The host and create command identify one creation. Reusing that command with the same
 quiz, revision and settings returns the original creation acknowledgement, even after
 start. The first valid start advances session version 0 to 1 and stores its command
-identity and server time in the same MySQL write. Retry the identical command after
-an unknown outcome. Changed create data, a stale expected version or another start
-command after start returns a conflict. The caller receives a committed result on
-return from a service-owned transaction. Results that join an outer transaction stay
-provisional until the caller commits.
+identity and server time in the same MySQL write. If a host instance's clock is behind
+the saved creation time, start records the creation time. Retry the identical command
+after an unknown outcome. Changed create data, a stale expected version or another
+start command after start returns a conflict.
+
+Live opens or joins a `READ_COMMITTED` transaction. With `DEFAULT`, it checks the
+caller's enlisted JDBC connection. Incompatible or unknown isolation and write
+commands in a read-only transaction are rejected before resource lookup. Callers
+establish transaction settings before work begins. A service-owned transaction commits
+before return, and an outer transaction retains ownership of commit and rollback.
 
 The additive Live table owns session state and references the published revision.
 Ordinary attempts and Learning keep independent storage and execution. Later slices

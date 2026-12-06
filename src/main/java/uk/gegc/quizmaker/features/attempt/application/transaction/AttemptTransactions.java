@@ -1,14 +1,12 @@
 package uk.gegc.quizmaker.features.attempt.application.transaction;
 
-import javax.sql.DataSource;
 import org.springframework.jdbc.datasource.ConnectionHolder;
-import org.springframework.jdbc.datasource.DataSourceTransactionManager;
-import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.shared.transaction.EnlistedJdbcConnection;
 import static uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException.Reason.*;
 
 /**
@@ -46,11 +44,8 @@ public final class AttemptTransactions {
         // DEFAULT is not proof of RC. Inspect only the enlisted connection, never a second one.
         ConnectionHolder proof;
         try {
-            DataSource source = manager instanceof JpaTransactionManager jpa ? jpa.getDataSource()
-                    : manager instanceof DataSourceTransactionManager jdbc ? jdbc.getDataSource() : null;
-            if (source == null || !TransactionSynchronizationManager.isSynchronizationActive()
-                    || !(TransactionSynchronizationManager.getResource(source) instanceof ConnectionHolder holder))
-                throw new AttemptTransactionException(UNRESOLVABLE_ISOLATION);
+            ConnectionHolder holder = EnlistedJdbcConnection.find(manager)
+                    .orElseThrow(() -> new AttemptTransactionException(UNRESOLVABLE_ISOLATION));
             var validated = TransactionSynchronizationManager.getResource(VALIDATED);
             if (validated == holder) return;
             if (validated != null) throw new AttemptTransactionException(UNRESOLVABLE_ISOLATION);

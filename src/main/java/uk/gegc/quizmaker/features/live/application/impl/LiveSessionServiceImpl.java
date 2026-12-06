@@ -14,7 +14,9 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
+import uk.gegc.quizmaker.shared.transaction.EnlistedJdbcConnection;
 
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -51,7 +53,7 @@ public class LiveSessionServiceImpl implements LiveSessionService {
                 || command.commandId() == null || command.settings() == null) {
             throw new LiveSessionException(INVALID);
         }
-        return execute("create", () -> {
+        return execute("create", true, () -> {
             UUID host = host(command.quizId());
             var saved = sessions.findCreated(host, command.commandId()).orElse(null);
             if (saved != null) return created(saved, command, "replayed");
@@ -71,7 +73,7 @@ public class LiveSessionServiceImpl implements LiveSessionService {
                 || command.commandId() == null || command.expectedVersion() < CREATED_VERSION) {
             throw new LiveSessionException(INVALID);
         }
-        return execute("start", () -> {
+        return execute("start", true, () -> {
             var saved = sessions.lockForStart(command.quizId(), command.sessionId(), host(command.quizId()))
                     .orElseThrow(() -> new LiveSessionException(NOT_FOUND));
             var session = saved.session();
@@ -80,7 +82,8 @@ public class LiveSessionServiceImpl implements LiveSessionService {
                 if (!command.commandId().equals(saved.commandId())) throw new LiveSessionException(CONFLICT);
                 return new Outcome(session, "replayed");
             }
-            Instant startedAt = now();
+            Instant currentTime = now();
+            Instant startedAt = currentTime.isBefore(session.createdAt()) ? session.createdAt() : currentTime;
             sessions.start(session, command.commandId(), startedAt);
             return new Outcome(new LiveSession(session.id(), session.hostId(), session.quizId(), session.revisionId(),
                     session.settings(), STARTED_VERSION, session.createdAt(), startedAt), "started");
@@ -90,7 +93,7 @@ public class LiveSessionServiceImpl implements LiveSessionService {
     @Override
     public LiveSession read(UUID quizId, UUID sessionId) {
         if (quizId == null || sessionId == null) throw new LiveSessionException(INVALID);
-        return execute("read", () -> new Outcome(sessions.read(quizId, sessionId, host(quizId))
+        return execute("read", false, () -> new Outcome(sessions.read(quizId, sessionId, host(quizId))
                 .orElseThrow(() -> new LiveSessionException(NOT_FOUND)), "read"));
     }
 
@@ -112,8 +115,9 @@ public class LiveSessionServiceImpl implements LiveSessionService {
         return clock.instant().truncatedTo(ChronoUnit.MICROS);
     }
 
-    private LiveSession execute(String operation, Supplier<Outcome> work) {
+    private LiveSession execute(String operation, boolean write, Supplier<Outcome> work) {
         try {
+            requireCompatibleTransaction(write);
             Outcome result = transaction.execute(status -> {
                 var outcome = work.get();
                 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -130,6 +134,27 @@ public class LiveSessionServiceImpl implements LiveSessionService {
         } catch (DataAccessException | TransactionException failure) {
             record(operation, "unavailable", null);
             throw new LiveSessionException(UNAVAILABLE);
+        }
+    }
+
+    private void requireCompatibleTransaction(boolean write) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) return;
+        if ((write && TransactionSynchronizationManager.isCurrentTransactionReadOnly()) || !isReadCommitted()) {
+            throw new LiveSessionException(UNSUPPORTED_TRANSACTION);
+        }
+    }
+
+    private boolean isReadCommitted() {
+        Integer declared = TransactionSynchronizationManager.getCurrentTransactionIsolationLevel();
+        if (declared != null) return declared == TransactionDefinition.ISOLATION_READ_COMMITTED;
+        // DEFAULT inherits the enlisted connection's isolation. A second connection
+        // cannot establish the characteristics of the caller's snapshot.
+        try {
+            var connection = EnlistedJdbcConnection.find(transaction.getTransactionManager()).orElse(null);
+            return connection != null
+                    && connection.getConnection().getTransactionIsolation() == TransactionDefinition.ISOLATION_READ_COMMITTED;
+        } catch (SQLException | RuntimeException unavailable) {
+            return false;
         }
     }
 

@@ -1,7 +1,7 @@
 package uk.gegc.quizmaker.features.live.domain.model;
 
 public final class LiveSessionException extends RuntimeException {
-    public enum Reason { INVALID, NOT_FOUND, UNSUPPORTED_CONTENT, CONFLICT, UNAVAILABLE }
+    public enum Reason { INVALID, NOT_FOUND, UNSUPPORTED_CONTENT, UNSUPPORTED_TRANSACTION, CONFLICT, UNAVAILABLE }
 
     private final Reason reason;
 

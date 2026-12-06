@@ -12,10 +12,13 @@ The fixture exercises real authoring and publication, Spring services and the Li
 schema. It covers exact command replay after subsequent edits and service recreation,
 denials after permission revocation and ownership changes, rejection of unpublished
 revisions, competing commands, rollback after each reached write, retry, and independent
-Attempt and Learning stores. The SQL check measures a host read across multiple Live
-sessions and two distinct publications with different numbers of items. Finish with
-the standard four-worker clean verification. Postman coverage begins when an owning
-issue adds a public Live operation.
+Attempt and Learning stores. Two connections reproduce the earlier stale snapshot and
+verify rejection under explicit and default `REPEATABLE READ`. Under `READ COMMITTED`,
+replay and reads observe the same peer commit and the caller can roll back its own
+changes. A second service clock exercises start times on both sides of creation. The SQL
+check measures a host read across multiple Live sessions and two distinct publications
+with different numbers of items. Finish with the standard four-worker clean verification.
+Postman coverage begins when an owning issue adds a public Live operation.
 
 ## Offline accepted-response and final-submit replay (#652)
 
