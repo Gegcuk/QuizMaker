@@ -3,6 +3,7 @@
 
 import copy
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ DEFINITIONS = ROOT / 'postman/fixtures'
 STATE_PATH = ROOT / 'server/local/fixtures.private.json'
 DATA_PATH = ROOT / 'postman/data/Personas.private.json'
 ACCESS_DATA_PATH = ROOT / 'postman/data/Access.private.json'
+LIVE_DATA_PATH = ROOT / 'postman/data/LiveAdmission.private.json'
 BASE_URL = 'http://127.0.0.1:8080'
 APP = 'quizmaker-postman-app-1'
 MYSQL = 'quizmaker-postman-mysql-1'
@@ -282,8 +284,80 @@ def access_data(state):
     return [row]
 
 
+def prepare_live_admission(groups, state, owner, token):
+    require(not LIVE_DATA_PATH.exists(), 'Clean up the previous Live admission fixture first.')
+    operation = api('GET', '/v3/api-docs/live')['paths']['/api/v2/live/sessions/{sessionId}/join']['post']
+    require(operation['operationId'] == 'joinLiveSession', 'The enabled Live admission OpenAPI operation is required.')
+    group = next(group for group in groups if group['key'] == 'java-basics')
+    source = state['sets'][group['key']]
+    marker = str(uuid.uuid4())
+    title = 'Local Live admission ' + marker
+    quiz = api('POST', '/api/v1/quizzes', {**group['quiz'], 'title': title}, token, expected=201)
+    quiz_id = quiz['quizId']
+    run = {'sessionId': str(uuid.uuid4()), 'quizId': quiz_id, 'hostId': owner['id'], 'marker': marker}
+    save_private(LIVE_DATA_PATH, run)
+    base = '/api/v1/quizzes/' + quiz_id
+    questions = list(source['questions'].values())
+    for question in questions:
+        api('POST', base + '/questions/' + question, token=token, expected=204)
+    publication = api('POST', base + '/publications', {
+        'commandId': str(uuid.uuid4()), 'expectedPublicationVersion': 0, 'questionOrder': questions
+    }, token)
+    sid, host, qid, rid, command = [identifier(value) for value in
+                                     (run['sessionId'], owner['id'], quiz_id, publication['quizRevisionId'], marker)]
+    # Only the unreachable HTTP setup is synthetic. The join, receipt and quota paths run through the application.
+    statements = [f"""INSERT INTO live_sessions
+        (id,host_id,quiz_id,revision_id,create_command_id,mode,config_version,capacity,round_seconds,created_at)
+        VALUES ({sid},{host},{qid},{rid},{command},'INDIVIDUAL',1,2,30,UTC_TIMESTAMP(6));"""]
+    grants = {}
+    for role, persona in [('reader', 'reader'), ('authorB', 'author_b'), ('moderator', 'moderator')]:
+        credential = secrets.token_urlsafe(32)
+        grants[role] = credential
+        digest = hashlib.sha256(credential.encode('ascii')).hexdigest()
+        grant_id = identifier(str(uuid.uuid4()))
+        participant = identifier(state['users'][persona]['id'])
+        statements.append(f"""INSERT INTO live_join_grants
+            (id,session_id,participant_id,credential_digest,expires_at)
+            VALUES ({grant_id},{sid},{participant},UNHEX('{digest}'),UTC_TIMESTAMP(6) + INTERVAL 1 HOUR);""")
+    sql('START TRANSACTION;\n' + '\n'.join(statements) + '\nCOMMIT;')
+    save_private(LIVE_DATA_PATH, {**run, 'grants': grants})
+    print('Live fixture ready. Use the unshared local Value from postman/data/LiveAdmission.private.json.')
+
+
+def cleanup_live_admission(owner, token):
+    require(LIVE_DATA_PATH.is_file() and LIVE_DATA_PATH.stat().st_mode & 0o077 == 0,
+            'Expected private Live fixture state with mode 600.')
+    run = json.loads(LIVE_DATA_PATH.read_text())
+    sid, host, qid, marker = [identifier(run[key]) for key in ('sessionId', 'hostId', 'quizId', 'marker')]
+    require(run['hostId'] == owner['id'], 'Live fixture owner differs from the prepared author.')
+    title = text_literal('Local Live admission ' + str(uuid.UUID(run['marker'])))
+    draft = f'quiz_id={qid} AND creator_id={host} AND title={title}'
+    active = single(sql(f'SELECT is_deleted FROM quizzes WHERE {draft};'), 'Live fixture draft')
+    require(active in ('0', '1'), 'Live fixture draft UUID, owner or marker does not match.')
+    match = f'id={sid} AND quiz_id={qid} AND host_id={host} AND create_command_id={marker}'
+    session_exists = sql(f'SELECT COUNT(*) FROM live_sessions WHERE id={sid};') == ['1']
+    if session_exists:
+        require(sql(f'SELECT COUNT(*) FROM live_sessions WHERE {match};') == ['1'],
+                'Live fixture session UUID, owner or marker does not match.')
+    _, members, remaining = sql(f"""START TRANSACTION;
+        SELECT COUNT(*) FROM live_sessions WHERE {match} FOR UPDATE;
+        SELECT COUNT(*) FROM live_memberships WHERE session_id IN (SELECT id FROM live_sessions WHERE {match});
+        DELETE FROM live_memberships WHERE session_id IN (SELECT id FROM live_sessions WHERE {match});
+        DELETE FROM live_join_grants WHERE session_id IN (SELECT id FROM live_sessions WHERE {match});
+        DELETE FROM live_sessions WHERE {match};
+        SELECT COUNT(*) FROM live_sessions WHERE id={sid};
+        COMMIT;""")
+    require(remaining == '0', 'Live fixture session cleanup did not complete.')
+    if active == '0':
+        api('DELETE', '/api/v1/quizzes/' + run['quizId'], token=token, expected=204)
+    require(sql(f'SELECT is_deleted FROM quizzes WHERE {draft};') == ['1'], 'Live fixture draft cleanup did not complete.')
+    LIVE_DATA_PATH.unlink()
+    print(f'Live fixture cleanup verified. Removed run session, grants and {int(members)} memberships.')
+
+
 def main():
-    require(len(sys.argv) == 1, 'This tool accepts no target/database/credential arguments.')
+    mode = sys.argv[1:]
+    require(mode in ([], ['live-prepare'], ['live-cleanup']), 'Unsupported local fixture operation.')
     lock_path = ROOT / 'server/local/fixtures.lock'
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(descriptor, 'w') as lock:
@@ -294,6 +368,18 @@ def main():
         check_target()
         personas, groups = load_definitions()
         state = load_state(personas)
+        if mode:
+            require(STATE_PATH.is_file() and ACCESS_DATA_PATH.is_file(), 'Prepare the standard local fixtures first.')
+            owner = state['users']['author_a']
+            token = login(owner)
+            try:
+                if mode == ['live-prepare']:
+                    prepare_live_admission(groups, state, owner, token)
+                else:
+                    cleanup_live_admission(owner, token)
+            finally:
+                api('POST', '/api/v1/auth/logout', token=token, expected=204)
+            return
         tokens = {}
         try:
             for persona in personas:

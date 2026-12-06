@@ -1,5 +1,24 @@
 # QuizMaker Testing Guide
 
+## Individual Live admission (#583)
+
+Run the focused contract, quota and MySQL tests with JDK 17, the offline test
+environment and a disposable MySQL database:
+
+```bash
+./mvnw -o test '-Dtest=LiveAdmissionOpenApiContractTest,LiveJoinQuotaTest,QuizPublicationMySqlIntegrationTest#liveAdmission*'
+```
+
+The real MySQL suite creates sessions and issues grants through the Live application
+services. It covers last-seat contention between distinct accounts, a duplicate command
+from concurrent workers, stable replay through a newly created service, loss of grant
+authority, rejection after start, rollback after a reached insert and caller-owned
+transaction behavior. The bounded count uses the session/account index and scans at most
+the session's occupied seats. Admission reads scalar JDBC rows and does not traverse
+JPA relationships. HTTP tests cover security before command execution, typed conflict
+and throttling, schema discovery, and the disabled route. Use the canonical four-worker
+full verification gate before handoff.
+
 ## Internal individual Live session (#582)
 
 On JDK 17 with an isolated MySQL 8.4 instance and the offline test environment, run:

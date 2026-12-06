@@ -173,6 +173,7 @@
     "uk.gegc.quizmaker.features.learning.api.LearningPlanOpenApiTest",
     "uk.gegc.quizmaker.features.learning.api.LearningSessionOpenApiTest",
     "uk.gegc.quizmaker.features.learning.api.LearningSetOpenApiTest",
+    "uk.gegc.quizmaker.features.live.api.LiveAdmissionOpenApiContractTest",
     "uk.gegc.quizmaker.features.media.api.MediaControllerTest",
     "uk.gegc.quizmaker.features.media.api.MediaRestoreContractTest",
     "uk.gegc.quizmaker.features.media.application.RetainedImageMySqlIntegrationTest",

@@ -89,9 +89,13 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.*;
 import uk.gegc.quizmaker.features.auth.infra.security.UserDetailsServiceImpl;
 import uk.gegc.quizmaker.features.live.application.LiveSessionService;
+import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
+import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveSessionServiceImpl;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveAdmissionRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveSessionRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizLiveSourceServiceImpl;
@@ -139,7 +143,8 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         uk.gegc.quizmaker.features.question.config.BaselineQuestionContractConfig.class,
         uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository.class,
         FixedFormServiceImpl.class, JdbcFixedFormRepository.class, LiveSessionServiceImpl.class,
-        JdbcLiveSessionRepository.class, QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
+        JdbcLiveSessionRepository.class, LiveAdmissionServiceImpl.class, JdbcLiveAdmissionRepository.class,
+        QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         QuizPublicationMySqlIntegrationTest.Config.class})
 class QuizPublicationMySqlIntegrationTest {
     static final String SCHEMA = "publication_" + UUID.randomUUID().toString().replace("-", "");
@@ -200,6 +205,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired MediaAssetService library;
     @Autowired FixedFormService forms;
     @Autowired LiveSessionService live;
+    @Autowired LiveAdmissionService admission;
     @Autowired QuizLiveSourceService liveContent;
     @Autowired QuizRepository quizzes;
     @Autowired QuestionRepository questions;
@@ -239,7 +245,8 @@ class QuizPublicationMySqlIntegrationTest {
         tx.executeWithoutResult(status -> {
             // Owned schema only, in FK order. All durability assertions run before cleanup.
             sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
-            for (String table : List.of("live_sessions", "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
+            for (String table : List.of("live_memberships", "live_join_grants", "live_sessions",
+                    "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
                     "learning_session_response", "learning_session_start", "learning_cycle_session", "learning_review_event", "learning_fsrs_state",
                     "learning_schedule_receipt", "learning_schedule_cycle", "learning_schedule_slot", "learning_form_option", "learning_form_item", "learning_form", "learning_session_create_receipt",
                     "learning_session", "question_revision_contract_bindings", "attempt_form_item", "attempt_form", "quiz_publication_receipts", "quiz_publication_heads",
@@ -537,6 +544,170 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(started.startedAt()).isEqualTo(created.createdAt().plusSeconds(Math.max(0, offsetSeconds)));
         assertThat(live.read(quizId, created.id())).isEqualTo(started);
         assertThat(live.start(start)).isEqualTo(started);
+    }
+
+    @Test void liveAdmissionLastSeatHasOneWinnerAndExactReplaySurvivesARecreatedService() throws Exception {
+        var session = openTwoSeatLobby();
+        String first = "pub-first", second = "pub-second", third = "pub-third";
+        var firstGrant = invite(session, first);
+        var secondGrant = invite(session, second);
+        var thirdGrant = invite(session, third);
+        UUID firstCommand = UUID.randomUUID(), secondCommand = UUID.randomUUID(), thirdCommand = UUID.randomUUID();
+        authenticateLive(first);
+        var firstAck = admission.join(session.id(), firstCommand, firstGrant.credential());
+
+        faults.admissionContenders = new CyclicBarrier(2);
+        try (var workers = new TestWorkers()) {
+            var a = workers.executor.submit(() -> attemptJoin(second, session, secondCommand, secondGrant));
+            var b = workers.executor.submit(() -> attemptJoin(third, session, thirdCommand, thirdGrant));
+            var secondOutcome = a.get(15, TimeUnit.SECONDS);
+            var thirdOutcome = b.get(15, TimeUnit.SECONDS);
+            assertThat(List.of(secondOutcome, thirdOutcome))
+                    .filteredOn(LiveAdmissionService.Membership.class::isInstance).hasSize(1);
+            assertThat(List.of(secondOutcome, thirdOutcome)).contains(LiveAdmissionException.Reason.FULL);
+            faults.admissionContenders = null;
+
+            boolean secondWon = secondOutcome instanceof LiveAdmissionService.Membership;
+            authenticateLive(secondWon ? second : third);
+            var replay = beans.createBean(LiveAdmissionServiceImpl.class).join(session.id(),
+                    secondWon ? secondCommand : thirdCommand, (secondWon ? secondGrant : thirdGrant).credential());
+            assertThat(replay).isEqualTo(secondWon ? secondOutcome : thirdOutcome);
+            authenticateLive(first);
+            assertThat(admission.join(session.id(), firstCommand, firstGrant.credential())).isEqualTo(firstAck);
+        }
+        assertThat(count("live_memberships")).isEqualTo(2);
+        assertThat(count("live_sessions")).isOne();
+        assertThat(count("attempts")).isZero();
+        assertThat(count("learning_session")).isZero();
+    }
+
+    @Test void liveAdmissionRevalidatesScopedGrantsBeforeAllMembershipOutcomes() {
+        var session = openTwoSeatLobby();
+        var grant = invite(session, "pub-invited");
+        var otherGrant = invite(session, "pub-other");
+        var expiredGrant = invite(session, "pub-expired");
+        var otherSession = live.create(new LiveSessionService.Create(quizId, session.revisionId(),
+                UUID.randomUUID(), session.settings()));
+        UUID command = UUID.randomUUID();
+        authenticateLive("pub-other");
+        rejectAdmission(() -> admission.join(session.id(), command, grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        rejectAdmission(() -> admission.issue(quizId, session.id(), "pub-other", clock.instant().plusSeconds(60)),
+                LiveAdmissionException.Reason.NOT_FOUND);
+        rejectAdmission(() -> admission.revoke(quizId, session.id(), grant.id()), LiveAdmissionException.Reason.NOT_FOUND);
+        authenticateLive("pub-expired");
+        // Exercise the exact persisted expiry boundary on a grant created through the issuer.
+        int expiryReached = sql.update("UPDATE live_join_grants SET expires_at=? WHERE id=UUID_TO_BIN(?)",
+                java.sql.Timestamp.from(clock.instant()), expiredGrant.id().toString());
+        assertThat(expiryReached).isOne();
+        rejectAdmission(() -> admission.join(session.id(), command, expiredGrant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        authenticateLive("pub-invited");
+        rejectAdmission(() -> admission.join(otherSession.id(), command, grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        rejectAdmission(() -> admission.join(session.id(), command, "invalid"), LiveAdmissionException.Reason.NOT_FOUND);
+        SecurityContextHolder.clearContext();
+        rejectAdmission(() -> admission.join(session.id(), command, grant.credential()), LiveAdmissionException.Reason.UNAUTHENTICATED);
+        assertThat(count("live_memberships")).isZero();
+
+        authenticateLive("pub-invited");
+        var acknowledgement = admission.join(session.id(), command, grant.credential());
+        rejectAdmission(() -> admission.join(session.id(), UUID.randomUUID(), grant.credential()),
+                LiveAdmissionException.Reason.COMMAND_CONFLICT);
+        authenticateLive(username);
+        live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), session.version()));
+        authenticateLive("pub-other");
+        rejectAdmission(() -> admission.join(session.id(), command, otherGrant.credential()), LiveAdmissionException.Reason.CLOSED);
+        authenticateLive("pub-invited");
+        assertThat(admission.join(session.id(), command, grant.credential())).isEqualTo(acknowledgement);
+
+        authenticateLive(username);
+        admission.revoke(quizId, session.id(), grant.id());
+        admission.revoke(quizId, session.id(), grant.id());
+        authenticateLive("pub-invited");
+        rejectAdmission(() -> admission.join(session.id(), command, grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        assertThat(count("live_memberships")).isOne();
+        assertThat(sql.queryForObject("SELECT LENGTH(credential_digest) FROM live_join_grants WHERE id=UUID_TO_BIN(?)",
+                Integer.class, grant.id().toString())).isEqualTo(32);
+    }
+
+    @Test void liveAdmissionConcurrentIdenticalCommandsForOneParticipantUseOneSeat() throws Exception {
+        var session = openTwoSeatLobby();
+        var grant = invite(session, "pub-invited");
+        UUID command = UUID.randomUUID();
+        var contenders = new CyclicBarrier(2);
+        try (var workers = new TestWorkers()) {
+            Callable<Object> sameCommand = () -> {
+                contenders.await(10, TimeUnit.SECONDS);
+                return attemptJoin("pub-invited", session, command, grant);
+            };
+            var first = workers.executor.submit(sameCommand);
+            var second = workers.executor.submit(sameCommand);
+            var acknowledgement = first.get(15, TimeUnit.SECONDS);
+            assertThat(acknowledgement).isInstanceOf(LiveAdmissionService.Membership.class)
+                    .isEqualTo(second.get(15, TimeUnit.SECONDS));
+        }
+        assertThat(count("live_memberships")).isOne();
+    }
+
+    @Test void liveAdmissionRollsBackReachedWriteAndPreservesOuterTransactionOwnership() {
+        var session = openTwoSeatLobby();
+        var grant = invite(session, "pub-invited");
+        UUID command = UUID.randomUUID();
+        authenticateLive("pub-invited");
+
+        faults.failAdmission = true;
+        rejectAdmission(() -> admission.join(session.id(), command, grant.credential()), LiveAdmissionException.Reason.UNAVAILABLE);
+        assertThat(faults.reached).isTrue();
+        assertThat(count("live_memberships")).isZero();
+        faults.failAdmission = false;
+
+        var outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        outer.executeWithoutResult(status -> {
+            assertThat(measure(() -> rejectAdmission(() -> admission.join(session.id(), command, grant.credential()),
+                    LiveAdmissionException.Reason.UNSUPPORTED_TRANSACTION))).isZero();
+        });
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        outer.executeWithoutResult(status -> {
+            admission.join(session.id(), command, grant.credential());
+            assertThat(count("live_memberships")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(count("live_memberships")).isZero();
+        assertThat(admission.join(session.id(), command, grant.credential())).isNotNull();
+        assertThat(count("live_memberships")).isOne();
+    }
+
+    private LiveSession openTwoSeatLobby() {
+        var create = prepareLiveCreate();
+        return live.create(new LiveSessionService.Create(quizId, create.revisionId(), create.commandId(),
+                new LiveSession.Settings(2, 30)));
+    }
+
+    private LiveAdmissionService.IssuedGrant invite(LiveSession session, String account) {
+        user(account, false);
+        authenticateLive(username);
+        return admission.issue(quizId, session.id(), account, clock.instant().plusSeconds(60));
+    }
+
+    private Object attemptJoin(String account, LiveSession session, UUID command, LiveAdmissionService.IssuedGrant grant) {
+        authenticateLive(account);
+        try { return admission.join(session.id(), command, grant.credential()); }
+        catch (LiveAdmissionException failure) { return failure.reason(); }
+        finally { SecurityContextHolder.clearContext(); }
+    }
+
+    private static void rejectAdmission(Runnable attempt, LiveAdmissionException.Reason expected) {
+        assertThatThrownBy(attempt::run).isInstanceOfSatisfying(LiveAdmissionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(expected));
+    }
+
+    private static final class TestWorkers implements AutoCloseable {
+        private final ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        @Override
+        public void close() throws InterruptedException {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     private long liveVersion(UUID sessionId) {
@@ -2389,9 +2560,24 @@ class QuizPublicationMySqlIntegrationTest {
         volatile boolean shortPublicationLockWait;
         volatile String liveOperation, liveFailure;
         volatile CyclicBarrier liveContenders;
+        volatile CyclicBarrier admissionContenders;
+        volatile boolean failAdmission;
         final Set<Long> gated = ConcurrentHashMap.newKeySet();
         Faults(JdbcTemplate sql) { this.sql = sql; }
-        void reset() { fail = null; loseAcknowledgement = false; failConfirmation = false; shortPublicationLockWait = false; reached.set(false); contenders = null; afterOwnedQuiz = null; holdPublication = null; beforeQuestions = null; gated.clear(); liveOperation = null; liveFailure = null; liveContenders = null; }
+        void reset() { fail = null; loseAcknowledgement = false; failConfirmation = false; shortPublicationLockWait = false; reached.set(false); contenders = null; afterOwnedQuiz = null; holdPublication = null; beforeQuestions = null; gated.clear(); liveOperation = null; liveFailure = null; liveContenders = null; admissionContenders = null; failAdmission = false; }
+        @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository.*(..))")
+        Object admission(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
+            String method = call.getSignature().getName();
+            var barrier = admissionContenders;
+            if (method.equals("lockLobby") && barrier != null) barrier.await(10, TimeUnit.SECONDS);
+            Object result = call.proceed();
+            if (method.equals("insertMembership") && failAdmission) {
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM live_memberships", Long.class)).isOne();
+                reached.set(true);
+                throw new org.springframework.dao.CannotAcquireLockException("Reached Live membership write");
+            }
+            return result;
+        }
         @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository.*(..))")
         Object live(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
             String method = call.getSignature().getName();

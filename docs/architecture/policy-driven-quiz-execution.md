@@ -7430,6 +7430,31 @@ Ordinary attempts and Learning keep independent storage and execution. Later sli
 own admission (#583), rounds (#585), transport and individual activation (#671).
 Team activation also requires #584/#654. The internal service has no HTTP entry point.
 
+### Individual lobby admission (#583)
+
+The current host can issue or revoke a grant through the Live application service.
+An issued grant names one active account and one session, expires at an explicitly
+provided instant and is stored as an SHA-256 digest of a random 256-bit credential.
+The grant does not provide general account identity or authorize another session.
+Admission resolves the participant from current authentication and checks the exact
+grant, its expiry and revocation before disclosing any session-specific outcome.
+
+Admission and host start lock the same Live session row. A fresh join may write
+only in the individual lobby before start. An indexed count of committed memberships
+under that lock applies the fixed session capacity. The membership row also stores
+the original command and acknowledgement time. The unique session/account key
+permits only one seat per account. A retry with the same command and current grant
+returns that acknowledgement even when the lobby is full or has started. A different
+command or grant cannot replace the stored acknowledgement. Revocation prevents use
+of the grant and retains past membership. Removal and reconnect are owned by #653.
+
+`POST /api/v2/live/sessions/{sessionId}/join` is opt-in and documented in the
+`live` OpenAPI group when enabled. The request sends the grant in `X-Live-Join-Grant`
+and a command UUID in JSON. The request quota uses the shared durable store in a
+Live-specific namespace and requires explicit configuration. Individual late admission
+requires the actual round boundary from #585. Short-code exchange, roster and
+guest admission are separate integrations. Public availability is gated by #671.
+
 ### Live orchestration
 
 ```text

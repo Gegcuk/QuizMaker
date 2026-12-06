@@ -24916,6 +24916,938 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "28 Live admission",
+      "description": "Local #583 admission through the live OpenAPI contract. Prepare a fresh private two-seat lobby with the existing fixture helper. Run one iteration with unshared environment values and then clean up the verified run with the same helper. The helper seeds the internal host steps. The application handles all join requests and receipts.",
+      "item": [
+        {
+          "name": "01 Discover the Live OpenAPI group",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const identities = ['reader', 'authorB', 'moderator'];",
+                  "let ready = false;",
+                  "try {",
+                  "    const fixture = JSON.parse(pm.environment.get('liveAdmissionFixture'));",
+                  "    const [accounts] = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "    if (!uuid.test(fixture.sessionId) || !uuid.test(fixture.marker) ||",
+                  "            !identities.every(role => accounts[role + 'Username'] && accounts[role + 'Password'] &&",
+                  "               /^[A-Za-z0-9_-]{43}$/.test(fixture.grants[role]))) throw new Error('Invalid fixture');",
+                  "    pm.variables.set('liveSessionId', fixture.sessionId);",
+                  "    for (const role of identities) {",
+                  "        const prefix = 'live' + role;",
+                  "        pm.variables.set(prefix + 'Login', JSON.stringify({",
+                  "            username: accounts[role + 'Username'], password: accounts[role + 'Password']",
+                  "        }));",
+                  "        pm.variables.set(prefix + 'Grant', fixture.grants[role]);",
+                  "        pm.variables.set(prefix + 'Command', JSON.stringify({commandId: pm.variables.replaceIn('{{$guid}}')}));",
+                  "    }",
+                  "    pm.variables.set('liveNegativeCommand', JSON.stringify({commandId: pm.variables.replaceIn('{{$guid}}')}));",
+                  "    pm.variables.set('liveChangedCommand', JSON.stringify({commandId: pm.variables.replaceIn('{{$guid}}')}));",
+                  "    ready = true;",
+                  "} catch (_) {",
+                  "    pm.test('Fresh local Live fixture and unshared account values are available', () => {",
+                  "        throw new Error('Prepare the local Live fixture and select the local environment.');",
+                  "    });",
+                  "}",
+                  "if (ready) pm.variables.set('liveFixtureReady', true);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live is listed in API discovery', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "description": "Find the operation group on the running local build.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "02 Read the Live join contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live Swagger names the secured join operation and its replay schema', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const join = spec.paths[\"/api/v2/live/sessions/{sessionId}/join\"].post;",
+                  "    pm.expect(join.operationId).to.equal('joinLiveSession');",
+                  "    pm.expect(join.security.some(s => Object.hasOwn(s, 'bearerAuth'))).to.equal(true);",
+                  "    pm.expect(join.parameters.some(p => p.name === \"X-Live-Join-Grant\" && p.in === 'header' && p.required)).to.equal(true);",
+                  "    pm.expect(join.requestBody.content['application/json'].schema.$ref).to.equal(\"#/components/schemas/LiveJoinRequest\");",
+                  "    pm.expect(join.responses['200'].content['application/json'].schema.$ref).to.equal(\"#/components/schemas/LiveJoinAcknowledgement\");",
+                  "    pm.expect(Object.keys(join.responses)).to.include.members(['200', '401', '404', '409']);",
+                  "    const schema = spec.components.schemas.LiveJoinAcknowledgement;",
+                  "    pm.expect(schema.required).to.have.members(['membershipId', 'admittedAt']);",
+                  "    pm.variables.set('liveAckSchema', JSON.stringify(schema));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "description": "Read joinLiveSession and the named request and receipt schemas before executing the scenario.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "03 Join requires authentication",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"liveFixtureReady\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Anonymous join returns the documented ProblemDetail\", () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(401);",
+                  "    pm.expect(problem.code).to.equal(undefined);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{livereaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveSessionId}}/join",
+            "description": "Check the documented bearer requirement.",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveNegativeCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04 Login reader",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"liveFixtureReady\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Prepared reader login returns a session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (!token || typeof token !== 'string') throw new Error('Missing access credential.');",
+                  "    pm.variables.set('livereaderToken', token);",
+                  "});",
+                  "pm.variables.unset('livereaderLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Use an existing prepared account and retain its bearer value only for this run.",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{livereaderLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "05 Login second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"liveFixtureReady\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Prepared second participant login returns a session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (!token || typeof token !== 'string') throw new Error('Missing access credential.');",
+                  "    pm.variables.set('liveauthorBToken', token);",
+                  "});",
+                  "pm.variables.unset('liveauthorBLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Use an existing prepared account and retain its bearer value only for this run.",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveauthorBLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "06 Login third participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"liveFixtureReady\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Prepared third participant login returns a session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (!token || typeof token !== 'string') throw new Error('Missing access credential.');",
+                  "    pm.variables.set('livemoderatorToken', token);",
+                  "});",
+                  "pm.variables.unset('livemoderatorLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Use an existing prepared account and retain its bearer value only for this run.",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{livemoderatorLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "07 Reject a grant for another account",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"liveauthorBToken\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Wrong account receives a non-enumerating 404\", () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(404);",
+                  "    pm.expect(problem.code).to.equal(undefined);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{livereaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveSessionId}}/join",
+            "description": "The authenticated second participant presents the reader's grant and receives the same unavailable response.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveNegativeCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "08 Admit the reader",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"livereaderToken\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"First join commits a named, minimal acknowledgement\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get('liveAckSchema')));",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(Object.keys(receipt).sort()).to.eql(['admittedAt', 'membershipId']);",
+                  "    pm.variables.set('liveFirstAck', JSON.stringify(receipt));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{livereaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveSessionId}}/join",
+            "description": "Save the first seat and its receipt.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{livereaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{livereaderCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "09 Admit the second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"liveauthorBToken\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Last seat has its own membership\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get('liveAckSchema')));",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(Object.keys(receipt).sort()).to.eql(['admittedAt', 'membershipId']);",
+                  "    pm.expect(receipt.membershipId).not.to.equal(JSON.parse(pm.variables.get('liveFirstAck')).membershipId);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveauthorBGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveSessionId}}/join",
+            "description": "Allocate the last seat to a different account.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveauthorBCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "10 Deny the third valid grant at capacity",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"livemoderatorToken\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A valid third participant receives a FULL conflict\", () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(409);",
+                  "    pm.expect(problem.code).to.equal(\"FULL\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{livemoderatorGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveSessionId}}/join",
+            "description": "Exercise the documented typed conflict under a valid grant.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{livemoderatorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{livemoderatorCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "11 Replay the reader command exactly after capacity",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"livereaderToken\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Exact replay returns the original membership and admission time\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get('liveAckSchema')));",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(Object.keys(receipt).sort()).to.eql(['admittedAt', 'membershipId']);",
+                  "    pm.expect(receipt).to.eql(JSON.parse(pm.variables.get('liveFirstAck')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{livereaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveSessionId}}/join",
+            "description": "Use the original session, header and command body.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{livereaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{livereaderCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "12 Reject a new command for the admitted reader",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"livereaderToken\", \"liveAckSchema\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A new command receives COMMAND_CONFLICT\", () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(409);",
+                  "    pm.expect(problem.code).to.equal(\"COMMAND_CONFLICT\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{livereaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveSessionId}}/join",
+            "description": "Check that a fresh command cannot allocate another seat.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{livereaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveChangedCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "13 Logout reader",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"livereaderToken\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Reader logout returns 204 and no body', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "    pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('livereaderToken');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Revoke only this run's session and clear transient values.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{livereaderToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "14 Logout second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"liveauthorBToken\"].every(key => pm.variables.get(key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Second participant logout returns 204 and no body', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "    pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('liveauthorBToken');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Revoke only this run's session and clear transient values.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "15 Logout third participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('livemoderatorToken')) {",
+                  "",
+                  "const roles = ['reader', 'authorB', 'moderator'];",
+                  "for (const role of roles) {",
+                  "    for (const suffix of ['Login', 'Grant', 'Command', 'Token']) pm.variables.unset('live' + role + suffix);",
+                  "}",
+                  "for (const key of ['liveSessionId', 'liveFixtureReady', 'liveNegativeCommand', 'liveChangedCommand',",
+                  "        'liveAckSchema', 'liveFirstAck']) pm.variables.unset(key);",
+                  "",
+                  "            pm.execution.skipRequest();",
+                  "        }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Third participant logout returns 204 and no body', () => {",
+                  "        pm.response.to.have.status(204);",
+                  "        pm.expect(pm.response.text()).to.equal('');",
+                  "    });",
+                  "    pm.variables.unset('livemoderatorToken');",
+                  "",
+                  "const roles = ['reader', 'authorB', 'moderator'];",
+                  "for (const role of roles) {",
+                  "    for (const suffix of ['Login', 'Grant', 'Command', 'Token']) pm.variables.unset('live' + role + suffix);",
+                  "}",
+                  "for (const key of ['liveSessionId', 'liveFixtureReady', 'liveNegativeCommand', 'liveChangedCommand',",
+                  "        'liveAckSchema', 'liveFirstAck']) pm.variables.unset(key);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Revoke only this run's session and clear transient values.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{livemoderatorToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
