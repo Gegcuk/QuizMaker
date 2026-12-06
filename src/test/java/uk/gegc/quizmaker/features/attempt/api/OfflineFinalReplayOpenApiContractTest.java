@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.api;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -130,12 +131,37 @@ class OfflineFinalReplayOpenApiContractTest {
         assertThat(getJson("/api/v1/api-summary").path("groups").findValuesAsText("specUrl")).contains("/v3/api-docs/offline");
         var example = operation.at("/requestBody/content/application~1json/example");
         assertThat(example.isObject()).isTrue();
+        var requestSchema = operation.at("/requestBody/content/application~1json/schema");
+        assertThat(AttemptOpenApiSchema.matches(offline, requestSchema, example)).isTrue();
         when(replay.replay(any())).thenAnswer(invocation -> {
             assertThat(invocation.<Request>getArgument(0).readBatch().get().commands()).extracting(Command::type)
                     .containsExactly(Type.SUBMIT_ANSWER, Type.SUBMIT_ATTEMPT);
             return new Result(List.of(), new Progress(3, 2, Execution.SUBMITTED));
         });
         expectStatus(example.toString(), 200);
+    }
+
+    @Test @WithMockUser void commandSchemasAreClosedConcreteObjectsAndRejectInvalidQueues() throws Exception {
+        var offline = getJson("/v3/api-docs/offline");
+        var requestSchema = offline.path("paths").path(PATH).at("/post/requestBody/content/application~1json/schema");
+        for (String name : List.of("OfflineAcceptResponse", "OfflineSubmitAttempt")) {
+            var command = offline.path("components").path("schemas").path(name);
+            assertThat(command.path("type").asText()).isEqualTo("object");
+            assertThat(command.has("allOf")).isFalse();
+            assertThat(command.path("additionalProperties").isBoolean()).isTrue();
+            assertThat(command.path("additionalProperties").asBoolean()).isFalse();
+            assertThat(command.path("properties").has("commandId")).isTrue();
+            assertThat(command.path("properties").has("sequence")).isTrue();
+        }
+        var request = (ObjectNode) json.readTree(QUEUE);
+        assertThat(AttemptOpenApiSchema.matches(offline, requestSchema, request)).isTrue();
+        ((ObjectNode) request.at("/commands/1")).set("response", request.at("/commands/0/response"));
+        assertThat(AttemptOpenApiSchema.matches(offline, requestSchema, request)).isFalse();
+        ((ObjectNode) request.at("/commands/1")).remove("response");
+        ((ObjectNode) request.at("/commands/0")).put("sequence", 0);
+        assertThat(AttemptOpenApiSchema.matches(offline, requestSchema, request)).isFalse();
+        request.putArray("commands");
+        assertThat(AttemptOpenApiSchema.matches(offline, requestSchema, request)).isFalse();
     }
 
     @Test void staysOffByDefault() {

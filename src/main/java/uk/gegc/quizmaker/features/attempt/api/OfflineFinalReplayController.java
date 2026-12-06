@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.api;
 
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.exc.InvalidTypeIdException;
 import io.swagger.v3.oas.annotations.Operation;
@@ -42,7 +44,7 @@ public class OfflineFinalReplayController {
 
     public OfflineFinalReplayController(OfflineFinalReplayService replay, ObjectMapper mapper, Validator validator) {
         this.replay = replay;
-        this.json = OfflineReplayJson.strictMapper(mapper);
+        this.json = OfflineReplayJson.strictMapper(mapper).addMixIn(OfflineFinalReplayRequest.Command.class, CommandJson.class);
         this.validator = validator;
     }
 
@@ -70,7 +72,7 @@ public class OfflineFinalReplayController {
     @ApiResponse(responseCode = "400", description = "Malformed identifiers or JSON", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "404", description = "Absent, inaccessible, ineligible or revoked package or attempt", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
-    @ApiResponse(responseCode = "409", description = "Sequence gap, stale or terminal execution, or command conflict", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
+    @ApiResponse(responseCode = "409", description = "Sequence gap, stale or terminal execution, command conflict, or missing exact-submit evidence", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "410", description = "Authorized package expired", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "413", description = "Queue exceeds 5 MiB JSON, 500 commands, or 32 KiB UTF-8 per text value",
             content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
@@ -79,7 +81,7 @@ public class OfflineFinalReplayController {
             content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
     @ApiResponse(responseCode = "429", description = "Account final replay quota exceeded",
             headers = @Header(name = "Retry-After", schema = @Schema(type = "integer")), content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
-    @ApiResponse(responseCode = "503", description = "Service unavailable or unknown command outcome", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
+    @ApiResponse(responseCode = "503", description = "Service unavailable, corrupt evidence during first submit, or unknown command outcome", content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = Problem.class)))
     public ResponseEntity<OfflineFinalReplayResponse> replay(@PathVariable UUID attemptId, @PathVariable UUID packageId,
                                                              HttpServletRequest request) {
         var result = replay.replay(new Request(attemptId, packageId, () -> readBatch(request)));
@@ -114,4 +116,10 @@ public class OfflineFinalReplayController {
         return new Command(submit.version(), submit.sequence(), submit.commandId(), submit.expectedStateVersion(),
                 Type.SUBMIT_ATTEMPT, null, null, null, submit.completionConfirmed());
     }
+
+    // Keep Jackson dispatch local so OpenAPI publishes closed command objects without inheritance.
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.EXISTING_PROPERTY, property = "type")
+    @JsonSubTypes({@JsonSubTypes.Type(value = OfflineFinalReplayRequest.Answer.class, name = "SUBMIT_ANSWER"),
+            @JsonSubTypes.Type(value = OfflineFinalReplayRequest.Submit.class, name = "SUBMIT_ATTEMPT")})
+    private interface CommandJson { }
 }

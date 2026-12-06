@@ -108,9 +108,12 @@ public class OfflineFinalReplayServiceImpl implements OfflineFinalReplayService 
             throw new Failure(FAILED);
         }
 
-        var receipts = new ArrayList<Receipt>(queue.commands().size());
+        int size = queue.commands().size();
+        try { metrics.summary(METRIC + ".batch-size").record(size); }
+        catch (RuntimeException ignored) { /* Telemetry cannot change the outcome. */ }
+        var receipts = new ArrayList<Receipt>(size);
         Step last = null;
-        for (int index = 0; index < queue.commands().size(); index++) {
+        for (int index = 0; index < size; index++) {
             var queued = queue.commands().get(index);
             var command = batch.commands().get(index);
             Stored proof = last == null ? null : last.binding();
@@ -151,7 +154,7 @@ public class OfflineFinalReplayServiceImpl implements OfflineFinalReplayService 
             boolean replay = decision.outcome() == Outcome.RETURN_RECEIPT;
             boolean submit = command.type() == Type.SUBMIT_ATTEMPT;
             if (replay && submit && !lifecycle.state().terminal()) throw stopped(CONFLICT, progress);
-            var receipt = execute(request.attemptId(), command, progress);
+            var receipt = execute(request.attemptId(), command, replay, progress);
             if (receipt.replayed() != replay) throw stopped(CONFLICT, progress);
             if (replay && submit && !OfflineReplayContract.matchesSubmittedVersion(queued, lifecycle,
                     request.attemptId(), receipt.stateVersion())) throw stopped(STALE, progress);
@@ -174,7 +177,7 @@ public class OfflineFinalReplayServiceImpl implements OfflineFinalReplayService 
         }
     }
 
-    private Receipt execute(UUID attemptId, Command command, Progress progress) {
+    private Receipt execute(UUID attemptId, Command command, boolean replay, Progress progress) {
         var key = Key.from(command.commandId().toString());
         try {
             if (command.type() == Type.SUBMIT_ANSWER) {
@@ -202,7 +205,8 @@ public class OfflineFinalReplayServiceImpl implements OfflineFinalReplayService 
                 case NOT_FOUND -> new Failure(UNAVAILABLE);
                 case INVALID_INPUT, UNSUPPORTED, INCOMPLETE, CONFIRMATION_REQUIRED -> stopped(INVALID, progress);
                 case CONFLICT, IN_PROGRESS -> stopped(CONFLICT, progress);
-                case STALE, INACTIVE, EXPIRED, CORRUPT -> stopped(STALE, progress);
+                case STALE, INACTIVE, EXPIRED -> stopped(STALE, progress);
+                case CORRUPT -> replay ? stopped(STALE, progress) : new Failure(FAILED);
                 default -> new Failure(FAILED);
             };
         }

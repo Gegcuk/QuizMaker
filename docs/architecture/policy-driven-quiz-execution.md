@@ -7652,7 +7652,9 @@ The online handlers still validate the saved response contract, allowed actions,
 expected version and completion. A submitted attempt permits recovery of bound
 receipts under current access and package expiry. Final-submit recovery also requires
 the existing canonical proof of voluntary submission and the exact submitted version.
-An unknown outcome can be reconciled by retrying the same queue. Receipts contain
+Missing or inconsistent proof during exact recovery returns `409`. Corrupt server evidence
+encountered during first submission returns `503` after rollback. An unknown outcome can be
+reconciled by retrying the same queue. Receipts contain
 identities, versions and the replay indicator, without answers, grades or disclosure data.
 
 `quizmaker.attempts.offline-final-replay.enabled` defaults to off. When enabled,
@@ -7661,8 +7663,9 @@ under `quizmaker.attempts.offline-final-replay`. A separate durable per-account 
 is admitted before body parsing. Instances share the quota store and key. Quota
 exhaustion returns `429` and `Retry-After`. An unavailable quota store stops processing.
 The `quizmaker.attempt.offline.final-replay` counter and duration timer use bounded
-outcomes without account identifiers or response content. Provisioning and public
-activation remain under #691.
+outcomes without account identifiers or response content. The `.batch-size` summary records
+one command count per validated request, including a queue stopped on its first command.
+Provisioning and public activation remain under #691.
 
 #### Offline outcome metrics
 

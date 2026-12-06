@@ -787,6 +787,76 @@ class DraftCommandMySqlIntegrationTest {
         assertThat(targetSnapshot()).isEqualTo(before);
     }
 
+    @Test void freshSubmitWithCorruptAcceptedEvidenceFailsAsServerErrorAndSameQueueCanRetryAfterRepair() throws Exception {
+        var fixture = offlineFixture();
+        var replay = finalReplay(sequences, 20, replayQuotaProperties());
+        var start = fixture.attempt().start();
+        var answer = queuedAnswer(fixture, 1, true);
+        long version = replay.replay(finalBatch(fixture, answer)).cursor().stateVersion();
+        var submit = queuedSubmit(2, version, true);
+        var queue = finalQueueJson(submit);
+        var savedContract = sql.queryForObject("""
+                SELECT response_contract_id FROM attempt_accepted_response WHERE attempt_id=UUID_TO_BIN(?)
+                """, String.class, start.attemptId().toString());
+        var replaceContract = "UPDATE attempt_accepted_response SET response_contract_id=? WHERE attempt_id=UUID_TO_BIN(?)";
+        assertThat(sql.update(replaceContract, "unrecognized-contract", start.attemptId().toString())).isEqualTo(1);
+
+        var online = new AttemptSubmissionService.Command(start.attemptId(), version, true,
+                CommandReceipt.Key.from(submit.commandId().toString()));
+        assertThatThrownBy(() -> submissions.submit(online)).isInstanceOfSatisfying(
+                uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException.class,
+                denied -> assertThat(denied.reason().name()).isEqualTo("CORRUPT"));
+        var before = targetSnapshot();
+        try (var validators = jakarta.validation.Validation.buildDefaultValidatorFactory()) {
+            var http = finalReplayHttp(replay, validators.getValidator());
+            var failed = postFinalQueue(http, fixture, queue);
+            assertThat(failed.getStatus()).isEqualTo(503);
+            var problem = json.readTree(failed.getContentAsByteArray());
+            assertThat(problem.path("code").asText()).isEqualTo("FAILED");
+            assertThat(problem.has("progress")).isFalse();
+            assertThat(targetSnapshot()).isEqualTo(before);
+            assertThat(count("attempt_submission")).isZero();
+            assertThat(count("attempt_offline_replay_sequence")).isEqualTo(1);
+
+            assertThat(sql.update(replaceContract, savedContract, start.attemptId().toString())).isEqualTo(1);
+            var repaired = postFinalQueue(http, fixture, queue);
+            assertThat(repaired.getStatus()).isEqualTo(200);
+            var receipt = json.readTree(repaired.getContentAsByteArray()).at("/receipts/0");
+            assertThat(receipt.path("commandId").asText()).isEqualTo(submit.commandId().toString());
+            assertThat(receipt.path("replayed").asBoolean()).isFalse();
+        }
+        assertThat(count("attempt_submission")).isEqualTo(1);
+        assertThat(count("attempt_offline_replay_sequence")).isEqualTo(2);
+    }
+
+    @Test void finalReplayMeasuresOnlyValidatedQueuesOnceEvenWhenFirstCommandStops() {
+        var fixture = offlineFixture();
+        var replay = finalReplay(sequences, 20, replayQuotaProperties());
+        var existing = metrics.find("quizmaker.attempt.offline.final-replay.batch-size").summary();
+        long samples = existing == null ? 0 : existing.count();
+        double commands = existing == null ? 0 : existing.totalAmount();
+        long version = fixture.attempt().start().stateVersion();
+        var answer = queuedAnswer(fixture, 2, true);
+
+        finalReplayRejected(replay, finalBatch(fixture, answer, queuedSubmit(3, version, true)),
+                OfflineFinalReplayService.Reason.SEQUENCE_GAP, failure -> {
+                    assertThat(failure.progress().receipts()).isEmpty();
+                    assertThat(failure.progress().cursor().nextSequence()).isEqualTo(1);
+                });
+        assertThat(count("attempt_accepted_response")).isZero();
+        var measured = metrics.get("quizmaker.attempt.offline.final-replay.batch-size").summary();
+        assertThat(measured.count()).isEqualTo(samples + 1);
+        assertThat(measured.totalAmount()).isEqualTo(commands + 2);
+
+        finalReplayRejected(replay, finalBatch(fixture, answer, queuedSubmit(4, version, true)),
+                OfflineFinalReplayService.Reason.SEQUENCE_GAP, failure -> assertThat(failure.progress()).isNull());
+        assertThat(measured.count()).isEqualTo(samples + 1);
+
+        assertThat(replay.replay(finalBatch(fixture, queuedAnswer(fixture, 1, true))).receipts()).hasSize(1);
+        assertThat(measured.count()).isEqualTo(samples + 2);
+        assertThat(measured.totalAmount()).isEqualTo(commands + 3);
+    }
+
     @Test void concurrentOnlineAndOfflineSubmitCommitOnlyOneTerminalOutcome() throws Exception {
         var fixture = offlineFixture();
         var replay = finalReplay(sequences, 20, replayQuotaProperties());

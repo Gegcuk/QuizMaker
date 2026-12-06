@@ -109,7 +109,7 @@ class DraftCommandOpenApiTest {
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"));
         for (String url : List.of("/v3/api-docs", "/v3/api-docs/attempts-v2")) {
             var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
-            assertThat(matchesFormSchema(spec, spec.at("/components/schemas/SaveDraftRequest"), body, 0)).as(url).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, spec.at("/components/schemas/SaveDraftRequest"), body)).as(url).isTrue();
         }
         var captured = org.mockito.ArgumentCaptor.forClass(uk.gegc.quizmaker.features.attempt.application.DraftCommandService.Command.class);
         verify(drafts).execute(captured.capture()); assertThat(captured.getValue().type()).isEqualTo(QuestionType.MATCHING);
@@ -127,7 +127,7 @@ class DraftCommandOpenApiTest {
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"));
         for (String url : List.of("/v3/api-docs", "/v3/api-docs/attempts-v2")) {
             var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
-            assertThat(matchesFormSchema(spec, spec.at("/components/schemas/SaveDraftRequest"), body, 0)).as(url).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, spec.at("/components/schemas/SaveDraftRequest"), body)).as(url).isTrue();
         }
         var captured = org.mockito.ArgumentCaptor.forClass(uk.gegc.quizmaker.features.attempt.application.DraftCommandService.Command.class);
         verify(drafts).execute(captured.capture()); assertThat(captured.getValue().type()).isEqualTo(QuestionType.COMPLIANCE);
@@ -148,9 +148,9 @@ class DraftCommandOpenApiTest {
         assertThat(result).doesNotContain("answer", "correct", "score", "explanation");
         for (String url : List.of("/v3/api-docs", "/v3/api-docs/attempts-v2")) {
             var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
-            assertThat(matchesFormSchema(spec, spec.at("/components/schemas/SaveDraftRequest"), body, 0))
+            assertThat(AttemptOpenApiSchema.matches(spec, spec.at("/components/schemas/SaveDraftRequest"), body))
                     .as("OPEN request accepted by HTTP must match %s", url).isTrue();
-            assertThat(matchesFormSchema(spec, spec.at("/components/schemas/DraftCommandAcknowledgement"), json.readTree(result), 0)).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, spec.at("/components/schemas/DraftCommandAcknowledgement"), json.readTree(result))).isTrue();
         }
         var captured = org.mockito.ArgumentCaptor.forClass(uk.gegc.quizmaker.features.attempt.application.DraftCommandService.Command.class);
         verify(drafts).execute(captured.capture());
@@ -243,7 +243,7 @@ class DraftCommandOpenApiTest {
                     assertThat(op.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
                 var example = op.at("/responses/200/content/application~1json/example");
                 if (example.isMissingNode()) example = op.at("/responses/200/content/application~1json/examples").elements().next().path("value");
-                assertThat(matchesFormSchema(spec, schemas.path("DraftCommandAcknowledgement"), example, 0)).isTrue();
+                assertThat(AttemptOpenApiSchema.matches(spec, schemas.path("DraftCommandAcknowledgement"), example)).isTrue();
                 assertThat(example.path("status").asText()).isEqualTo(method.equals("put") ? "PRESENT" : "DELETED");
                 assertThat(op.path("parameters").findValuesAsText("name")).contains("attemptId", "formItemId", "Idempotency-Key");
             }
@@ -256,7 +256,7 @@ class DraftCommandOpenApiTest {
                 assertThat(editable.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
             var editableExample = editableSuccess.path("example");
             if (editableExample.isMissingNode()) editableExample = editableSuccess.path("examples").elements().next().path("value");
-            assertThat(matchesFormSchema(spec, schemas.path("EditableResponseView"), editableExample, 0)).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, schemas.path("EditableResponseView"), editableExample)).isTrue();
             assertThat(schemas.at("/EditableResponseItem/properties/response/oneOf")).hasSize(8);
             assertThat(schemas.at("/SaveDraftRequest/properties/intent/enum").isArray()).isTrue();
             var put = spec.path("paths").path(PATH).path("put");
@@ -266,7 +266,7 @@ class DraftCommandOpenApiTest {
                     .contains("#/components/schemas/ConfirmedOpenAnswer");
             var example = put.at("/requestBody/content/application~1json/example");
             if (example.isMissingNode()) example = put.at("/requestBody/content/application~1json/examples").elements().next().path("value");
-            assertThat(matchesFormSchema(spec, schemas.path("SaveDraftRequest"), example, 0)).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, schemas.path("SaveDraftRequest"), example)).isTrue();
             assertThat(spec.path("paths").path(PATH).path("delete").has("requestBody")).isFalse();
         }
         var matcher = new org.springframework.util.AntPathMatcher();
@@ -275,48 +275,6 @@ class DraftCommandOpenApiTest {
         var summary = json.readTree(mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
         assertThat(summary.path("groups").findValuesAsText("specUrl")).contains("/v3/api-docs/attempts-v2");
     }
-    /** The response's schema keywords, including exclusive unions and a recursive-schema guard. */
-    private static boolean matchesFormSchema(JsonNode spec, JsonNode schema, JsonNode value, int depth) {
-        if (depth > 20 || schema.isMissingNode() || value.isNull()) return false;
-        if (schema.has("$ref")) return matchesFormSchema(spec, spec.at(schema.path("$ref").asText().substring(1)), value, depth + 1);
-        for (var part : schema.path("allOf")) if (!matchesFormSchema(spec, part, value, depth + 1)) return false;
-        if (schema.has("oneOf")) {
-            int matches = 0;
-            for (var part : schema.path("oneOf")) if (matchesFormSchema(spec, part, value, depth + 1)) matches++;
-            if (matches != 1) return false;
-        }
-        if (schema.has("type") && !switch (schema.path("type").asText()) {
-            case "object" -> value.isObject();
-            case "array" -> value.isArray();
-            case "string" -> value.isTextual();
-            case "integer" -> value.isIntegralNumber();
-            case "boolean" -> value.isBoolean();
-            default -> throw new AssertionError("Add validation for the new response schema type");
-        }) return false;
-        if (schema.has("enum")) {
-            boolean found = false;
-            for (var allowed : schema.path("enum")) if (allowed.equals(value)) found = true;
-            if (!found) return false;
-        }
-        if (schema.has("maxLength") && value.textValue().codePointCount(0, value.textValue().length()) > schema.path("maxLength").intValue()) return false;
-        if (schema.has("maxItems") && value.size() > schema.path("maxItems").intValue()) return false;
-        if (schema.has("minimum") && value.decimalValue().compareTo(schema.path("minimum").decimalValue()) < 0) return false;
-        if (schema.has("maximum") && value.decimalValue().compareTo(schema.path("maximum").decimalValue()) > 0) return false;
-        if ("uuid".equals(schema.path("format").asText())) {
-            try { if (!UUID.fromString(value.asText()).toString().equals(value.asText())) return false; }
-            catch (IllegalArgumentException invalid) { return false; }
-        }
-        for (var required : schema.path("required")) if (!value.has(required.asText())) return false;
-        var fields = schema.path("properties").fields();
-        while (fields.hasNext()) {
-            var field = fields.next();
-            if (value.has(field.getKey()) && !matchesFormSchema(spec, field.getValue(), value.path(field.getKey()), depth + 1)) return false;
-        }
-        if (schema.has("items")) for (var item : value)
-            if (!matchesFormSchema(spec, schema.path("items"), item, depth + 1)) return false;
-        return true;
-    }
-
     @Test @WithMockUser void targetRouteHasNoLegacyV1Alias() throws Exception {
         String retired = PATH.replace("/api/v2/", "/api/v1/");
         for (String specPath : List.of("/v3/api-docs", "/v3/api-docs/attempts")) {
