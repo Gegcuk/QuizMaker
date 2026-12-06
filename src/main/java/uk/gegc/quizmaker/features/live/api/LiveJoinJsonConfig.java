@@ -23,12 +23,14 @@ import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionExceptio
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = LiveJoinProperties.ENABLED, havingValue = "true")
 class LiveJoinJsonConfig implements WebMvcConfigurer {
+    private final ObjectMapper mapper;
+
+    LiveJoinJsonConfig(ObjectMapper mapper) {
+        this.mapper = mapper;
+    }
+
     @Override
     public void extendMessageConverters(List<HttpMessageConverter<?>> converters) {
-        var mapper = converters.stream().filter(MappingJackson2HttpMessageConverter.class::isInstance)
-                .map(MappingJackson2HttpMessageConverter.class::cast)
-                .map(MappingJackson2HttpMessageConverter::getObjectMapper)
-                .findFirst().orElseThrow();
         converters.add(0, new JoinCommandConverter(mapper.copy()
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)));

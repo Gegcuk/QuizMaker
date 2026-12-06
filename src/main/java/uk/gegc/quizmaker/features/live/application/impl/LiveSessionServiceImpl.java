@@ -20,13 +20,11 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Supplier;
 
 import static uk.gegc.quizmaker.features.live.domain.model.LiveSession.CREATED_VERSION;
-import static uk.gegc.quizmaker.features.live.domain.model.LiveSession.STARTED_VERSION;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveSessionException.Reason.*;
 
 @Service
@@ -61,7 +59,7 @@ public class LiveSessionServiceImpl implements LiveSessionService {
                 throw new LiveSessionException(UNSUPPORTED_CONTENT);
             }
             var candidate = new LiveSession(UUID.randomUUID(), host, command.quizId(), command.revisionId(),
-                    command.settings(), CREATED_VERSION, now(), null);
+                    command.settings(), CREATED_VERSION, sessions.currentTime(), null);
             saved = sessions.insertOrFindCreated(candidate, command.commandId());
             return created(saved, command, saved.id().equals(candidate.id()) ? "created" : "replayed");
         });
@@ -82,11 +80,7 @@ public class LiveSessionServiceImpl implements LiveSessionService {
                 if (!command.commandId().equals(saved.commandId())) throw new LiveSessionException(CONFLICT);
                 return new Outcome(session, "replayed");
             }
-            Instant currentTime = now();
-            Instant startedAt = currentTime.isBefore(session.createdAt()) ? session.createdAt() : currentTime;
-            sessions.start(session, command.commandId(), startedAt);
-            return new Outcome(new LiveSession(session.id(), session.hostId(), session.quizId(), session.revisionId(),
-                    session.settings(), STARTED_VERSION, session.createdAt(), startedAt), "started");
+            return new Outcome(sessions.start(session, command.commandId()), "started");
         });
     }
 
@@ -109,10 +103,6 @@ public class LiveSessionServiceImpl implements LiveSessionService {
         // The create acknowledgement is fixed even if the session has started since it was saved.
         return new Outcome(new LiveSession(saved.id(), saved.hostId(), saved.quizId(), saved.revisionId(),
                 saved.settings(), CREATED_VERSION, saved.createdAt(), null), outcome);
-    }
-
-    private Instant now() {
-        return clock.instant().truncatedTo(ChronoUnit.MICROS);
     }
 
     private LiveSession execute(String operation, boolean write, Supplier<Outcome> work) {

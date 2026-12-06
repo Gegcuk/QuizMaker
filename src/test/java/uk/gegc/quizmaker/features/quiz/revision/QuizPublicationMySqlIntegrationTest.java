@@ -26,6 +26,7 @@ import org.springframework.test.context.*;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.*;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -281,12 +282,13 @@ class QuizPublicationMySqlIntegrationTest {
         int learningSessions = count("learning_session"), learningForms = count("learning_form");
 
         authenticateLive(username);
+        Instant beforeCreate = databaseTime();
         var created = live.create(create);
         assertThat(created.hostId()).isEqualTo(ownerId);
         assertThat(created.state()).isEqualTo(LiveSession.State.CREATED);
         assertThat(created.version()).isZero();
         assertThat(created.settings()).isEqualTo(settings);
-        assertThat(created.createdAt()).isEqualTo(clock.instant());
+        assertThat(created.createdAt()).isBetween(beforeCreate, databaseTime());
 
         authenticate(username);
         edit(first, "Version B question");
@@ -295,10 +297,11 @@ class QuizPublicationMySqlIntegrationTest {
 
         authenticateLive(username);
         var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+        Instant beforeStart = databaseTime();
         var started = live.start(start);
         assertThat(started.state()).isEqualTo(LiveSession.State.STARTED);
         assertThat(started.version()).isEqualTo(1);
-        assertThat(started.startedAt()).isEqualTo(clock.instant());
+        assertThat(started.startedAt()).isBetween(beforeStart, databaseTime());
 
         var restarted = restartedLive();
         assertThat(restarted.read(quizId, created.id())).isEqualTo(started);
@@ -545,18 +548,48 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(longs = {-3, 3})
-    void liveSessionPersistsStartTimeAtOrAfterCreationAcrossServerClocks(long offsetSeconds) {
+    @ValueSource(longs = {-120, 120})
+    void liveTimelineKeepsAdmissionBetweenCreationAndStartAcrossServerClocks(long offsetSeconds) {
         var create = prepareLiveCreate();
-        var created = live.create(create);
+        Instant beforeCreate = databaseTime();
+        var repository = new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource));
+        var creator = new LiveSessionServiceImpl(liveContent, repository, transactions,
+                Clock.fixed(beforeCreate.plusSeconds(offsetSeconds), ZoneOffset.UTC), metrics);
+        var starter = new LiveSessionServiceImpl(liveContent, repository, transactions,
+                Clock.fixed(beforeCreate.minusSeconds(offsetSeconds), ZoneOffset.UTC), metrics);
+        var created = creator.create(create);
+        assertThat(created.createdAt()).isBetween(beforeCreate, databaseTime());
+        var grant = invite(created, "pub-skew");
+        authenticateLive("pub-skew");
+        UUID command = UUID.randomUUID();
+        var receipt = admission.join(created.id(), command, grant.credential());
+        assertThat(receipt.admittedAt()).isAfterOrEqualTo(created.createdAt()).isBefore(grant.expiresAt());
+
+        authenticateLive(username);
         var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
-        var peerClock = Clock.offset(clock, Duration.ofSeconds(offsetSeconds));
-        var peer = new LiveSessionServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
-                transactions, peerClock, metrics);
-        var started = peer.start(start);
-        assertThat(started.startedAt()).isEqualTo(created.createdAt().plusSeconds(Math.max(0, offsetSeconds)));
+        var started = starter.start(start);
+        assertThat(started.startedAt()).isBetween(receipt.admittedAt(), databaseTime());
         assertThat(live.read(quizId, created.id())).isEqualTo(started);
         assertThat(live.start(start)).isEqualTo(started);
+        authenticateLive("pub-skew");
+        assertThat(admission.join(created.id(), command, grant.credential())).isEqualTo(receipt);
+    }
+
+    @Test void liveStartHonorsTheLatestPersistedAdmissionWhenDatabaseTimeIsBehind() {
+        var lobby = openTwoSeatLobby();
+        var first = invite(lobby, "pub-first");
+        var second = invite(lobby, "pub-second");
+        authenticateLive("pub-first");
+        admission.join(lobby.id(), UUID.randomUUID(), first.credential());
+        authenticateLive("pub-second");
+        var latest = admission.join(lobby.id(), UUID.randomUUID(), second.credential());
+        Instant later = databaseTime().plusSeconds(30);
+        // Model a persisted admission from before the database clock stepped back.
+        assertThat(sql.update("UPDATE live_memberships SET admitted_at=? WHERE id=UUID_TO_BIN(?)",
+                LocalDateTime.ofInstant(later, ZoneOffset.UTC), latest.id().toString())).isOne();
+        authenticateLive(username);
+        var started = live.start(new LiveSessionService.Start(quizId, lobby.id(), UUID.randomUUID(), lobby.version()));
+        assertThat(started.startedAt()).isEqualTo(later);
     }
 
     @Test void liveAdmissionLastSeatHasOneWinnerAndExactReplaySurvivesARecreatedService() throws Exception {
@@ -695,6 +728,29 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(occupancySamples()).isEqualTo(observations + 1);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveAdmissionDenialRollsBackEarlierWorkInAJoinedTransaction(boolean revoked) {
+        var lobby = openTwoSeatLobby();
+        var grant = invite(lobby, "pub-invited");
+        var withdrawn = admission.issue(quizId, lobby.id(), "pub-invited", databaseTime().plusSeconds(60));
+        admission.revoke(quizId, lobby.id(), withdrawn.id());
+        authenticateLive("pub-invited");
+        long observations = occupancySamples();
+        var outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        assertThatThrownBy(() -> outer.executeWithoutResult(status -> {
+            admission.join(lobby.id(), UUID.randomUUID(), grant.credential());
+            assertThat(count("live_memberships")).isOne();
+            rejectAdmission(() -> admission.join(lobby.id(), UUID.randomUUID(), revoked ? withdrawn.credential() : null),
+                    LiveAdmissionException.Reason.NOT_FOUND);
+            assertThat(status.isRollbackOnly()).isTrue();
+        })).isInstanceOf(UnexpectedRollbackException.class);
+        assertThat(count("live_memberships")).isZero();
+        assertThat(quotaCharges()).isEqualTo(2);
+        assertThat(occupancySamples()).isEqualTo(observations);
+    }
+
     @Test void liveAdmissionStandaloneRequestsNeverHoldTwoConnectionsAndObserveCommittedCapacity() throws Exception {
         var session = openTwoSeatLobby();
         var first = invite(session, "pub-first");
@@ -728,23 +784,25 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(ratio.count()).isEqualTo(samples + 2);
     }
 
-    @Test void liveAdmissionUsesDatabaseExpiryAndNeverRecordsAJoinBeforeCreation() {
-        var create = prepareLiveCreate();
+    @Test void liveAdmissionUsesDatabaseExpiryAndHandlesLegacyFutureDatedLobbies() {
+        var session = live.create(prepareLiveCreate());
         Instant databaseNow = databaseTime();
-        var fastHost = new LiveSessionServiceImpl(liveContent,
-                new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
-                transactions, Clock.fixed(databaseNow.plusSeconds(120), ZoneOffset.UTC), metrics);
-        var session = fastHost.create(create);
-        assertThat(session.createdAt()).isAfter(databaseTime());
+        Instant legacyCreatedAt = databaseNow.plusSeconds(120);
+        assertThat(sql.update("UPDATE live_sessions SET created_at=? WHERE id=UUID_TO_BIN(?)",
+                LocalDateTime.ofInstant(legacyCreatedAt, ZoneOffset.UTC), session.id().toString())).isOne();
         user("pub-clock", false);
         rejectAdmission(() -> admission.issue(quizId, session.id(), "pub-clock", databaseNow.minusSeconds(1)),
                 LiveAdmissionException.Reason.INVALID);
         assertThat(count("live_join_grants")).isZero();
+        var tooShort = admission.issue(quizId, session.id(), "pub-clock", legacyCreatedAt);
         var grant = admission.issue(quizId, session.id(), "pub-clock", databaseNow.plusSeconds(180));
         authenticateLive("pub-clock");
+        rejectAdmission(() -> admission.join(session.id(), UUID.randomUUID(), tooShort.credential()),
+                LiveAdmissionException.Reason.NOT_FOUND);
+        assertThat(count("live_memberships")).isZero();
         UUID command = UUID.randomUUID();
         var receipt = admission.join(session.id(), command, grant.credential());
-        assertThat(receipt.admittedAt()).isEqualTo(session.createdAt());
+        assertThat(receipt.admittedAt()).isEqualTo(legacyCreatedAt).isBefore(grant.expiresAt());
         var secondReplica = beans.createBean(LiveAdmissionServiceImpl.class);
         assertThat(secondReplica.join(session.id(), command, grant.credential())).isEqualTo(receipt);
         assertThat(count("live_memberships")).isOne();

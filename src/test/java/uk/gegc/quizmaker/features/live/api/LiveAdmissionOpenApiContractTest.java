@@ -18,10 +18,15 @@ import org.springdoc.core.properties.SpringDocConfigProperties;
 import org.springdoc.webmvc.core.configuration.MultipleOpenApiSupportConfiguration;
 import org.springdoc.webmvc.core.configuration.SpringDocWebMvcConfiguration;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.http.HttpMessageConvertersAutoConfiguration;
+import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
+import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -29,7 +34,9 @@ import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.method.HandlerMethod;
+import uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionMetricsService;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.auth.infra.security.CustomOAuth2UserService;
@@ -51,6 +58,7 @@ import uk.gegc.quizmaker.shared.util.TrustedProxyUtil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.containsString;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -133,6 +141,34 @@ class LiveAdmissionOpenApiContractTest {
                         .contentType(MediaType.APPLICATION_JSON).content(BODY + trailing))
                 .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
         verifyNoInteractions(admissions);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void joinJsonIsIndependentOfTheAttemptResponseAcceptanceFlag(boolean responseAcceptanceEnabled) {
+        var service = mock(LiveAdmissionService.class);
+        when(service.join(SESSION, COMMAND, GRANT)).thenReturn(
+                new LiveAdmissionService.Membership(UUID.randomUUID(), Instant.EPOCH));
+        String forwardCompatibleBody = "{\"commandId\":\"" + COMMAND + "\",\"clientVersion\":1}";
+        new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class,
+                        HttpMessageConvertersAutoConfiguration.class, WebMvcAutoConfiguration.class))
+                .withUserConfiguration(ResponseAcceptanceJsonConfig.class, LiveJoinJsonConfig.class,
+                        LiveAdmissionController.class, LiveAdmissionErrorHandler.class)
+                .withPropertyValues(LiveJoinProperties.ENABLED + "=true",
+                        "quizmaker.attempts.response-acceptance-enabled=" + responseAcceptanceEnabled)
+                .withBean(LiveAdmissionService.class, () -> service)
+                .run(context -> {
+                    assertThat(context.containsBean("responseAcceptanceJsonConfig")).isEqualTo(responseAcceptanceEnabled);
+                    var api = MockMvcBuilders.webAppContextSetup(context).build();
+                    api.perform(post(PATH, SESSION).header(GRANT_HEADER, GRANT)
+                                    .contentType(MediaType.APPLICATION_JSON).content(forwardCompatibleBody))
+                            .andExpect(status().isOk());
+                    api.perform(post(PATH, SESSION).header(GRANT_HEADER, GRANT)
+                                    .contentType(MediaType.APPLICATION_JSON).content(forwardCompatibleBody + " {}"))
+                            .andExpect(status().isBadRequest());
+                    verify(service).join(SESSION, COMMAND, GRANT);
+                });
     }
 
     @Test void aBrowserFromAnAllowedOriginCanSendTheGrantHeader() throws Exception {

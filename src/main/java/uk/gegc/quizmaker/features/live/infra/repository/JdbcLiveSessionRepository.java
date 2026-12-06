@@ -41,6 +41,12 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
     }
 
     @Override
+    public Instant currentTime() {
+        return safe(() -> sql.getJdbcOperations().queryForObject("SELECT UTC_TIMESTAMP(6)", LocalDateTime.class))
+                .toInstant(ZoneOffset.UTC);
+    }
+
+    @Override
     public Optional<LiveSession> findCreated(UUID hostId, UUID commandId) {
         return find(BY_CREATE, createKey(hostId, commandId)).map(StartState::session);
     }
@@ -74,14 +80,21 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
     }
 
     @Override
-    public void start(LiveSession current, UUID commandId, Instant startedAt) {
+    public LiveSession start(LiveSession current, UUID commandId) {
+        // Join and start hold the same lobby lock. Bound the timestamp by the already committed timeline.
         int count = safe(() -> sql.update("""
-                UPDATE live_sessions SET state_version=1, start_command_id=UUID_TO_BIN(:command), started_at=:started
+                UPDATE live_sessions
+                SET state_version=1, start_command_id=UUID_TO_BIN(:command),
+                    started_at=GREATEST(UTC_TIMESTAMP(6), created_at, COALESCE((
+                        SELECT MAX(admitted_at) FROM live_memberships WHERE session_id=UUID_TO_BIN(:id)
+                    ), created_at))
                 WHERE id=UUID_TO_BIN(:id) AND quiz_id=UUID_TO_BIN(:quiz) AND host_id=UUID_TO_BIN(:host)
                   AND state_version=0
                 """, Map.of("id", current.id().toString(), "quiz", current.quizId().toString(),
-                "host", current.hostId().toString(), "command", commandId.toString(), "started", utc(startedAt))));
+                "host", current.hostId().toString(), "command", commandId.toString())));
         if (count != 1) throw new LiveSessionException(CONFLICT);
+        return read(current.quizId(), current.id(), current.hostId())
+                .orElseThrow(() -> new LiveSessionException(UNAVAILABLE));
     }
 
     private Optional<StartState> find(String query, Map<String, String> key) {

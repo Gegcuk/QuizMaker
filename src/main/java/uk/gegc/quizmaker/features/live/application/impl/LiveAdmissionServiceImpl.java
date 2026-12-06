@@ -100,20 +100,26 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
     public Membership join(UUID sessionId, UUID commandId, String credential) {
         if (sessionId == null || commandId == null) throw new LiveAdmissionException(INVALID);
         return observe("join", () -> {
-            String username = participantUsername();
-            UUID meteredParticipant = admitQuota(username);
-            if (credential == null || credential.length() != 43 || !CREDENTIAL.matcher(credential).matches()) {
-                throw new LiveAdmissionException(NOT_FOUND);
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                // Participate before validation so a caught denial marks the caller's transaction rollback-only.
+                return transaction.execute(status -> joinLocked(sessionId, commandId, prepareJoin(credential)));
             }
-            byte[] credentialDigest = digest(credential);
-            return transaction.execute(status -> joinLocked(sessionId, commandId, credentialDigest,
-                    username, meteredParticipant));
+            // A standalone request releases its account lookup and quota connections before locking the lobby.
+            var prepared = prepareJoin(credential);
+            return transaction.execute(status -> joinLocked(sessionId, commandId, prepared));
         });
     }
 
+    private PreparedJoin prepareJoin(String credential) {
+        String username = participantUsername();
+        UUID participant = admitQuota(username);
+        if (credential == null || credential.length() != 43 || !CREDENTIAL.matcher(credential).matches()) {
+            throw new LiveAdmissionException(NOT_FOUND);
+        }
+        return new PreparedJoin(username, participant, digest(credential));
+    }
+
     private UUID admitQuota(String username) {
-        // For a standalone request the lookup and independently committed quota both release
-        // their connections before the membership transaction starts.
         var limiter = quota.getIfAvailable();
         if (limiter == null) return null;
         UUID participant = users.findActiveUserId(username)
@@ -122,16 +128,15 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
         return participant;
     }
 
-    private Membership joinLocked(UUID sessionId, UUID commandId, byte[] credentialDigest, String username,
-                                  UUID meteredParticipant) {
-        UUID participant = users.lockActiveUserId(username)
+    private Membership joinLocked(UUID sessionId, UUID commandId, PreparedJoin prepared) {
+        UUID participant = users.lockActiveUserId(prepared.username())
                 .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
-        if (meteredParticipant != null && !meteredParticipant.equals(participant)) {
+        if (prepared.meteredParticipant() != null && !prepared.meteredParticipant().equals(participant)) {
             throw new LiveAdmissionException(NOT_FOUND);
         }
         var lobby = admissions.lockLobby(sessionId).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
         // Read the MySQL clock after taking the lobby lock, including after any wait.
-        var grant = admissions.grant(sessionId, participant, credentialDigest)
+        var grant = admissions.grant(sessionId, participant, prepared.credentialDigest())
                 .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
         if (grant.revokedAt() != null || !grant.expiresAt().isAfter(grant.checkedAt())) {
             throw new LiveAdmissionException(NOT_FOUND);
@@ -145,10 +150,12 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
             recordAfterCommit("join", "replayed");
             return new Membership(existing.id(), existing.admittedAt());
         }
+        Instant admittedAt = grant.checkedAt().isBefore(lobby.createdAt()) ? lobby.createdAt() : grant.checkedAt();
+        // Older lobbies may have creation timestamps from a JVM clock ahead of MySQL.
+        if (!grant.expiresAt().isAfter(admittedAt)) throw new LiveAdmissionException(NOT_FOUND);
         if (lobby.state() != State.CREATED) throw new LiveAdmissionException(CLOSED);
         int occupied = admissions.occupiedSeats(sessionId);
         if (occupied >= lobby.capacity()) throw new LiveAdmissionException(FULL);
-        Instant admittedAt = grant.checkedAt().isBefore(lobby.createdAt()) ? lobby.createdAt() : grant.checkedAt();
         var receipt = new Receipt(UUID.randomUUID(), grant.id(), commandId, admittedAt);
         admissions.insertMembership(sessionId, participant, receipt);
         afterCommit(() -> {
@@ -248,4 +255,6 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
             throw new LiveAdmissionException(UNAVAILABLE);
         }
     }
+
+    private record PreparedJoin(String username, UUID meteredParticipant, byte[] credentialDigest) { }
 }

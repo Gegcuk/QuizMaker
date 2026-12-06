@@ -7,6 +7,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface LiveSessionRepository {
+    Instant currentTime();
+
     Optional<LiveSession> findCreated(UUID hostId, UUID commandId);
 
     LiveSession insertOrFindCreated(LiveSession candidate, UUID commandId);
@@ -15,7 +17,7 @@ public interface LiveSessionRepository {
 
     Optional<StartState> lockForStart(UUID quizId, UUID sessionId, UUID hostId);
 
-    void start(LiveSession current, UUID commandId, Instant startedAt);
+    LiveSession start(LiveSession current, UUID commandId);
 
     record StartState(LiveSession session, UUID commandId) { }
 }
