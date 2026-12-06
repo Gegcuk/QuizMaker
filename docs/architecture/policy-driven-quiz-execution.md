@@ -7492,10 +7492,20 @@ One immutable row records each transition, with a unique session/version and
 session/command pair. The same row provides current state, the exact receipt
 and a versioned event source. Replaying a command checks the same operation and
 input and, for host commands, revalidates current authority. Another command
-for a stale version conflicts. Readers see committed events under READ COMMITTED.
-A joined operation and its event still roll back together if the caller aborts.
-V160 extends existing sessions additively. A started session without transitions
-is READY. Retained transitions follow the Live execution evidence lifecycle.
+for a stale version conflicts. Readers validate the stored event format before
+using it for current state or replay. The audit reason must be well-formed
+Unicode and is preserved exactly for comparison with a retry. Readers see
+committed events under READ COMMITTED. If a service-owned commit has an
+unknown outcome, it returns UNAVAILABLE. The caller can repeat the identical
+command to recover the saved result or apply it once if the commit did not
+succeed. A joined operation and its event still roll back together if the
+caller aborts. V160 extends existing sessions additively. A started session
+without transitions is READY. Retained transitions follow the Live execution
+evidence lifecycle.
+
+The phase-age metric measures time since the persisted opening or closure on
+committed reads and new transitions. It uses only phase and format tags.
+Replays of older receipts and rolled-back transactions do not report age.
 
 The internal result contains the current round's identity and timing, without
 question text, options, answer keys, audit reason or future item IDs. The

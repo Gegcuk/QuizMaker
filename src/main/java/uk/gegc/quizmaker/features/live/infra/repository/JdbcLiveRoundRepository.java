@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.live.infra.repository;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Round;
@@ -19,9 +20,11 @@ import java.util.UUID;
 
 @Repository
 public class JdbcLiveRoundRepository implements LiveRoundRepository {
+    private static final int EVENT_VERSION = 1;
     private static final String COLUMNS = """
             SELECT BIN_TO_UUID(session_id) session_id, BIN_TO_UUID(revision_id) revision_id,
-                   state_version, BIN_TO_UUID(command_id) command_id, operation, BIN_TO_UUID(actor_id) actor_id,
+                   event_version, state_version, BIN_TO_UUID(command_id) command_id, operation,
+                   BIN_TO_UUID(actor_id) actor_id,
                    phase, round_number, BIN_TO_UUID(item_id) item_id, item_position, opened_at, deadline, closed_at,
             """;
 
@@ -56,9 +59,10 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
             sql.update("""
                     INSERT INTO live_round_transitions (
                         session_id, revision_id, state_version, command_id, operation, actor_id,
-                        audit_reason, phase, round_number, item_id, item_position, opened_at, deadline, closed_at
+                        audit_reason, phase, round_number, item_id, item_position, opened_at, deadline, closed_at,
+                        event_version
                     ) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), ?, UUID_TO_BIN(?), ?, UUID_TO_BIN(?),
-                              ?, ?, ?, UUID_TO_BIN(?), ?, ?, ?, ?)
+                              ?, ?, ?, UUID_TO_BIN(?), ?, ?, ?, ?, ?)
                     """, statement -> {
                 statement.setString(1, progress.sessionId().toString());
                 statement.setString(2, transition.revisionId().toString());
@@ -74,6 +78,7 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
                 statement.setObject(12, utc(round.openedAt()));
                 statement.setObject(13, utc(round.deadline()));
                 statement.setObject(14, utc(round.closedAt()));
+                statement.setInt(15, EVENT_VERSION);
             });
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
@@ -89,6 +94,9 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
     }
 
     private static Transition map(ResultSet row) throws SQLException {
+        if (row.getInt("event_version") != EVENT_VERSION) {
+            throw new LiveRoundException(LiveRoundException.Reason.UNSUPPORTED_EVENT_VERSION);
+        }
         var round = new Round(row.getInt("round_number"), uuid(row, "item_id"),
                 instant(row, "opened_at"), instant(row, "deadline"), instant(row, "closed_at"));
         var progress = new LiveRoundProgress(uuid(row, "session_id"), row.getLong("state_version"),

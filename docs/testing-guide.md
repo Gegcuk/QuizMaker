@@ -6,7 +6,7 @@ Run the existing publication integration fixture with JDK 17, the offline test
 environment and a disposable MySQL database:
 
 ```bash
-./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest#live*,LiveAdmissionOpenApiContractTest,LiveJoinQuotaTest'
+./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest,LiveAdmissionOpenApiContractTest,LiveJoinQuotaTest'
 ```
 
 The fixture uses real publication, admission-compatible sessions and V160. It
@@ -17,9 +17,13 @@ rollback, checks that a separate connection cannot observe an uncommitted
 transition, and proves that a second session on the same publication makes
 progress while the first holds its lock. The read test compares statement and
 returned-row counts across short and longer publications. State and item reads
-are scalar JDBC queries, without JPA relationship traversal. Finish with the standard
-four-worker clean verification. The existing Postman scenario covers admission;
-round progression is exercised through the internal application services.
+are scalar JDBC queries, without JPA relationship traversal. Additional tests
+lose the acknowledgement before and after a real commit, reject an unknown
+event version on read, replay and write, and verify exact replay for a valid
+Unicode audit reason. Phase-age observations use stored times and require a
+committed transaction. Finish with the standard four-worker clean verification.
+The existing Postman scenario covers admission. Round progression is exercised
+through the internal application services.
 
 ## Individual Live admission (#583)
 

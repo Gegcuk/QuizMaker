@@ -79,6 +79,7 @@ import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import uk.gegc.quizmaker.shared.security.AccessPolicy;
 import uk.gegc.quizmaker.shared.security.NoOpMembershipResolver;
+import uk.gegc.quizmaker.shared.transaction.SafeJpaTransactionManager;
 
 import javax.sql.DataSource;
 import java.lang.reflect.*;
@@ -979,6 +980,144 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(count("live_round_transitions")).isOne();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveRoundsCommitFailureHasABoundedResultAndExactRetry(boolean committedBeforeDisconnect) {
+        var session = startedLiveRoundSession();
+        var open = roundCommand(session, 1);
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        var service = restartedRounds(manager, clock, new SimpleMeterRegistry());
+        var fault = new RoundCommitFault(open.commandId(), committedBeforeDisconnect, new AtomicBoolean());
+        CountingSource.roundCommitFault.set(fault);
+        try {
+            rejectRound(() -> service.openNext(open), LiveRoundException.Reason.UNAVAILABLE);
+        } finally {
+            CountingSource.roundCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        assertThat(count("live_round_transitions")).isEqualTo(committedBeforeDisconnect ? 1 : 0);
+        var fresh = restartedRounds();
+        var observed = fresh.read(quizId, session.id());
+        assertThat(observed.phase()).isEqualTo(committedBeforeDisconnect ? Phase.OPEN : Phase.READY);
+        var retried = fresh.openNext(open);
+        assertThat(retried.phase()).isEqualTo(Phase.OPEN);
+        assertThat(retried.version()).isEqualTo(2);
+        if (committedBeforeDisconnect) assertThat(retried).isEqualTo(observed);
+        assertThat(fresh.openNext(open)).isEqualTo(retried);
+        assertThat(count("live_round_transitions")).isOne();
+    }
+
+    @Test void liveRoundsUnknownEventVersionBlocksReadReplayAndNewTransitions() {
+        var session = startedLiveRoundSession();
+        var open = roundCommand(session, 1);
+        var opened = rounds.openNext(open);
+        var close = roundCommand(session, 2);
+        assertThat(rounds.read(quizId, session.id())).isEqualTo(opened);
+        assertThat(rounds.openNext(open)).isEqualTo(opened);
+        // This suite owns its schema. Allow a future writer to persist v2 without disabling other checks.
+        sql.execute("""
+                ALTER TABLE live_round_transitions DROP CHECK ck_live_round_version,
+                ADD CONSTRAINT ck_test_round_version CHECK (
+                    event_version IN (1,2) AND state_version>=2 AND round_number>=1 AND item_position>=0
+                )
+                """);
+        try {
+            setRoundEventVersion(open, 2);
+            var restarted = restartedRounds();
+            rejectRound(() -> restarted.read(quizId, session.id()), LiveRoundException.Reason.UNSUPPORTED_EVENT_VERSION);
+            rejectRound(() -> restarted.openNext(open), LiveRoundException.Reason.UNSUPPORTED_EVENT_VERSION);
+            rejectRound(() -> restarted.forceClose(close, "Projector replacement"),
+                    LiveRoundException.Reason.UNSUPPORTED_EVENT_VERSION);
+            rejectRound(() -> restarted.closeDue(session.id(), UUID.randomUUID(), 2),
+                    LiveRoundException.Reason.UNSUPPORTED_EVENT_VERSION);
+            assertThat(count("live_round_transitions")).isOne();
+            assertThat(sql.queryForObject("""
+                    SELECT event_version FROM live_round_transitions
+                    WHERE session_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
+                    """, Integer.class, session.id().toString(), open.commandId().toString())).isEqualTo(2);
+        } finally {
+            sql.update("UPDATE live_round_transitions SET event_version=1 WHERE event_version=2");
+            sql.execute("""
+                    ALTER TABLE live_round_transitions DROP CHECK ck_test_round_version,
+                    ADD CONSTRAINT ck_live_round_version CHECK (
+                        event_version=1 AND state_version>=2 AND round_number>=1 AND item_position>=0
+                    )
+                    """);
+        }
+        assertThat(restartedRounds().openNext(open)).isEqualTo(opened);
+        assertThat(restartedRounds().forceClose(close, "Projector replacement").phase()).isEqualTo(Phase.FINISHED);
+        assertThat(count("live_round_transitions")).isEqualTo(2);
+    }
+
+    @Test void liveRoundsForceCloseRejectsBrokenUtf16AndReplaysTheExactValidReason() {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        var close = roundCommand(session, 2);
+        int television = 0x1F4FA;
+        rejectRound(() -> rounds.forceClose(close, "Projector " + Character.highSurrogate(television)),
+                LiveRoundException.Reason.INVALID);
+        rejectRound(() -> rounds.forceClose(close, "Projector " + Character.lowSurrogate(television)),
+                LiveRoundException.Reason.INVALID);
+        assertThat(restartedRounds().read(quizId, session.id())).isEqualTo(opened);
+        assertThat(count("live_round_transitions")).isOne();
+
+        String reason = "Projector " + Character.toString(television);
+        var closed = rounds.forceClose(close, reason);
+        assertThat(closed.phase()).isEqualTo(Phase.FINISHED);
+        assertThat(sql.queryForObject("""
+                SELECT audit_reason FROM live_round_transitions
+                WHERE session_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
+                """, String.class, session.id().toString(), close.commandId().toString())).isEqualTo(reason);
+        assertThat(restartedRounds().forceClose(close, reason)).isEqualTo(closed);
+        assertThat(count("live_round_transitions")).isEqualTo(2);
+    }
+
+    @Test void liveRoundsPhaseAgeUsesPersistedPhaseTimeAndObservesOnlyCommittedState() {
+        var session = startedLiveRoundSession();
+        var open = roundCommand(session, 1);
+        var opened = rounds.openNext(open);
+        var openedAt = opened.round().openedAt();
+        var roundMetrics = new SimpleMeterRegistry();
+        try {
+            var reader = restartedRounds(transactions, Clock.fixed(openedAt.plusMillis(7500), ZoneOffset.UTC),
+                    roundMetrics);
+            rc().executeWithoutResult(status -> {
+                assertThat(reader.read(quizId, session.id())).isEqualTo(opened);
+                assertThat(roundMetrics.find("quizmaker.live.round.phase.age.seconds").meters()).isEmpty();
+                status.setRollbackOnly();
+            });
+            assertThat(roundMetrics.find("quizmaker.live.round.phase.age.seconds").meters()).isEmpty();
+            assertThat(reader.read(quizId, session.id())).isEqualTo(opened);
+            var openAge = roundMetrics.get("quizmaker.live.round.phase.age.seconds")
+                    .tags("phase", "open", "format", "1").summary();
+            assertThat(openAge.count()).isOne();
+            assertThat(openAge.totalAmount()).isEqualTo(7.5);
+
+            var close = roundCommand(session, 2);
+            var closeTime = openedAt.plusSeconds(4);
+            var finishedAge = roundMetrics.find("quizmaker.live.round.phase.age.seconds").tag("phase", "finished");
+            rc().executeWithoutResult(status -> {
+                var closed = reader.forceClose(close, "Projector replacement");
+                assertThat(closed.phase()).isEqualTo(Phase.FINISHED);
+                assertThat(finishedAge.meters()).isEmpty();
+                status.setRollbackOnly();
+            });
+            assertThat(finishedAge.meters()).isEmpty();
+            var closed = atLiveTime(closeTime, () -> reader.forceClose(close, "Projector replacement"));
+            assertThat(closed.round().closedAt()).isEqualTo(closeTime);
+            assertThat(finishedAge.summary().totalAmount()).isEqualTo(3.5);
+            assertThat(finishedAge.summary().count()).isOne();
+            assertThat(reader.openNext(open)).isEqualTo(opened);
+            assertThat(openAge.count()).isOne();
+            assertThat(reader.forceClose(close, "Projector replacement")).isEqualTo(closed);
+            assertThat(finishedAge.summary().count()).isOne();
+        } finally {
+            roundMetrics.close();
+        }
+    }
+
     @Test void liveRoundsRejectIncompatibleTransactionsAndUseIndependentSessionLocks() throws Exception {
         var first = startedLiveRoundSession();
         var second = startLiveRoundSession(first.revisionId());
@@ -1072,8 +1211,20 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveRoundServiceImpl restartedRounds() {
+        return restartedRounds(transactions, clock, metrics);
+    }
+
+    private LiveRoundServiceImpl restartedRounds(PlatformTransactionManager manager, Clock phaseClock,
+                                                 SimpleMeterRegistry roundMetrics) {
         return new LiveRoundServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
-                new JdbcLiveRoundRepository(new JdbcTemplate(dataSource)), transactions, metrics);
+                new JdbcLiveRoundRepository(new JdbcTemplate(dataSource)), manager, phaseClock, roundMetrics);
+    }
+
+    private void setRoundEventVersion(LiveRoundService.Command command, int version) {
+        assertThat(sql.update("""
+                UPDATE live_round_transitions SET event_version=?
+                WHERE session_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
+                """, version, command.sessionId().toString(), command.commandId().toString())).isOne();
     }
 
     private TransactionTemplate rc() {
@@ -3143,8 +3294,27 @@ class QuizPublicationMySqlIntegrationTest {
             peak = Math.max(peak, ++active);
         }
     }
+    record RoundCommitFault(UUID commandId, boolean committedBeforeDisconnect, AtomicBoolean reached) {
+        void disconnect(Connection connection) throws SQLException {
+            try (var statement = connection.prepareStatement("""
+                    SELECT COUNT(*) FROM live_round_transitions WHERE command_id=UUID_TO_BIN(?)
+                    """)) {
+                statement.setString(1, commandId.toString());
+                try (var rows = statement.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isOne();
+                }
+            }
+            if (committedBeforeDisconnect) connection.commit();
+            else connection.rollback();
+            reached.set(true);
+            throw new SQLTransientConnectionException("Test lost Live commit acknowledgement", "08006");
+        }
+    }
+
     static class CountingSource extends DelegatingDataSource {
         static final ThreadLocal<ConnectionUsage> connectionUsage = new ThreadLocal<>();
+        static final ThreadLocal<RoundCommitFault> roundCommitFault = new ThreadLocal<>();
         static volatile boolean enabled; static final AtomicInteger calls = new AtomicInteger();
         static volatile boolean failQuestionRead;
         static final AtomicInteger failedQuestionReads = new AtomicInteger();
@@ -3159,6 +3329,10 @@ class QuizPublicationMySqlIntegrationTest {
             if (usage != null) usage.open();
             var closed = usage == null ? null : new AtomicBoolean();
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class[]{Connection.class}, (proxy, method, args) -> {
+                var fault = roundCommitFault.get();
+                if (fault != null && method.getName().equals("commit") && !fault.reached().get()) {
+                    fault.disconnect(target);
+                }
                 if (usage != null && method.getName().equals("close") && closed.compareAndSet(false, true)) {
                     try { return invoke(target, method, args); }
                     finally { usage.active--; }

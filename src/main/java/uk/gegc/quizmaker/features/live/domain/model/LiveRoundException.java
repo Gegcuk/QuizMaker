@@ -1,7 +1,9 @@
 package uk.gegc.quizmaker.features.live.domain.model;
 
 public final class LiveRoundException extends RuntimeException {
-    public enum Reason { INVALID, NOT_FOUND, CONFLICT, NOT_DUE, UNSUPPORTED_TRANSACTION, UNAVAILABLE }
+    public enum Reason {
+        INVALID, NOT_FOUND, CONFLICT, NOT_DUE, UNSUPPORTED_EVENT_VERSION, UNSUPPORTED_TRANSACTION, UNAVAILABLE
+    }
 
     private final Reason reason;
 

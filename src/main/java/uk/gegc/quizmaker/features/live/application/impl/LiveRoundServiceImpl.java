@@ -24,6 +24,8 @@ import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.shared.transaction.EnlistedJdbcConnection;
 
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
@@ -40,16 +42,18 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
     private final LiveSessionRepository sessions;
     private final LiveRoundRepository rounds;
     private final TransactionTemplate transaction;
+    private final Clock clock;
     private final MeterRegistry metrics;
 
     public LiveRoundServiceImpl(QuizLiveSourceService source, LiveSessionRepository sessions,
                                 LiveRoundRepository rounds, PlatformTransactionManager manager,
-                                MeterRegistry metrics) {
+                                Clock clock, MeterRegistry metrics) {
         this.source = source;
         this.sessions = sessions;
         this.rounds = rounds;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.clock = clock;
         this.metrics = metrics;
     }
 
@@ -80,7 +84,9 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
     @Override
     public LiveRoundProgress forceClose(Command command, String reason) {
         if (reason == null || reason.length() > MAX_REASON_LENGTH * 2
-                || reason.isBlank() || reason.codePointCount(0, reason.length()) > MAX_REASON_LENGTH) {
+                || reason.isBlank() || reason.codePointCount(0, reason.length()) > MAX_REASON_LENGTH
+                || reason.codePoints().anyMatch(point -> point >= Character.MIN_SURROGATE
+                        && point <= Character.MAX_SURROGATE)) {
             throw new LiveRoundException(INVALID);
         }
         return hostCommand(command, Operation.FORCE_CLOSE, reason);
@@ -185,7 +191,7 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
                     TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                         @Override
                         public void afterCommit() {
-                            record(operation, outcome.metric());
+                            record(operation, outcome.metric(), outcome.progress());
                         }
                     });
                     return outcome.progress();
@@ -194,10 +200,11 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
                 }
             });
         } catch (LiveRoundException failure) {
-            record(operation, failure.reason().name().toLowerCase(Locale.ROOT));
+            record(operation, failure.reason().name().toLowerCase(Locale.ROOT), null);
             throw failure;
-        } catch (TransactionException failure) {
-            record(operation, "unavailable");
+        } catch (DataAccessException | TransactionException failure) {
+            // The transaction manager can translate a commit failure after the callback returns.
+            record(operation, "unavailable", null);
             throw new LiveRoundException(UNAVAILABLE);
         }
     }
@@ -221,10 +228,16 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
         }
     }
 
-    private void record(String operation, String outcome) {
+    private void record(String operation, String outcome, LiveRoundProgress progress) {
         try {
             metrics.counter("quizmaker.live.round", "operation", operation, "outcome", outcome, "format", "1")
                     .increment();
+            if (progress == null || progress.round() == null || outcome.equals("replayed")) return;
+            var round = progress.round();
+            Instant enteredAt = progress.phase() == Phase.OPEN ? round.openedAt() : round.closedAt();
+            double ageSeconds = Math.max(0, Duration.between(enteredAt, clock.instant()).toMillis()) / 1_000.0;
+            metrics.summary("quizmaker.live.round.phase.age.seconds", "phase",
+                    progress.phase().name().toLowerCase(Locale.ROOT), "format", "1").record(ageSeconds);
         } catch (RuntimeException ignored) {
             // Telemetry is independent of the authoritative transition.
         }
