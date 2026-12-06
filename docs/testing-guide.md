@@ -1,5 +1,26 @@
 # QuizMaker Testing Guide
 
+## Internal individual Live rounds (#585)
+
+Run the existing publication integration fixture with JDK 17, the offline test
+environment and a disposable MySQL database:
+
+```bash
+./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest#live*,LiveAdmissionOpenApiContractTest,LiveJoinQuotaTest'
+```
+
+The fixture uses real publication, admission-compatible sessions and V160. It
+verifies authored order after republication, replay through a recreated service,
+current host authority, force-close audit evidence, preserved deadline and a
+host/system race at the same version. It observes the reached append before
+rollback, checks that a separate connection cannot observe an uncommitted
+transition, and proves that a second session on the same publication makes
+progress while the first holds its lock. The read test compares statement and
+returned-row counts across short and longer publications. State and item reads
+are scalar JDBC queries, without JPA relationship traversal. Finish with the standard
+four-worker clean verification. The existing Postman scenario covers admission;
+round progression is exercised through the internal application services.
+
 ## Individual Live admission (#583)
 
 Run the focused contract, quota and MySQL tests with JDK 17, the offline test

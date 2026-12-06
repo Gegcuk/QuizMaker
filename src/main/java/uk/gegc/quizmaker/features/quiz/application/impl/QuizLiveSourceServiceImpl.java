@@ -44,4 +44,10 @@ public class QuizLiveSourceServiceImpl implements QuizLiveSourceService {
     public boolean hasPublishedFlatContent(UUID quizId, UUID revisionId) {
         return source.hasPublishedFlatContent(quizId, revisionId);
     }
+
+    @Override
+    public Optional<Item> nextItem(UUID quizId, UUID revisionId, int afterPosition) {
+        return source.nextPublishedFlatItem(quizId, revisionId, afterPosition)
+                .map(item -> new Item(item.id(), item.position()));
+    }
 }
