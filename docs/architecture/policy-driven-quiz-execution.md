@@ -7637,7 +7637,8 @@ including `expired` for package expiry and `unavailable` for an operational fail
 an optional final `SUBMIT_ATTEMPT` with `completionConfirmed` and no answers. Both
 replay routes use one sequence per package, with the limits and encodings from D09
 and the existing online answer limits. The server validates the whole queue's shape
-and limits before invoking any command.
+and limits before invoking any command. The offline replay schema rejects unknown
+fields in answers, including inside `FILL_GAP` and `MATCHING` entries.
 
 Each command rechecks the locked package, saved binding, current access and server
 expiry. The request authenticates the immutable encrypted artifact once and does not

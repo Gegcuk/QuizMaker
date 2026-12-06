@@ -17,7 +17,9 @@ retry after repairing corrupt evidence on first submit, plus one size sample per
 queue. The replay adapter uses the existing indexed JDBC reads and checks that a multi-command
 request reads the payload once. MVC covers the bounded JSON and ProblemDetail responses, auth,
 group discovery, and the default-disabled route. The contract test validates the published
-request example against the generated schema. Finish with the standard four-worker clean verification.
+request example against the generated schema and checks HTTP and schema agreement on
+unknown fields for all eight offline response types, including nested gap and match entries.
+Finish with the standard four-worker clean verification.
 
 The default local Postman stack has no offline issuance and key fixture. Local test
 keys are supplied only within the isolated MySQL test. The enabled end-to-end client

@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.api;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
@@ -164,6 +165,70 @@ class OfflineFinalReplayOpenApiContractTest {
         assertThat(AttemptOpenApiSchema.matches(offline, requestSchema, request)).isFalse();
     }
 
+    @Test @WithMockUser void groupedAndFullSchemasRejectUnknownResponseFieldsExactlyLikeHttp() throws Exception {
+        var specs = List.of(getJson("/v3/api-docs/offline"), getJson("/v3/api-docs"));
+        when(replay.replay(any())).thenAnswer(invocation -> {
+            invocation.<Request>getArgument(0).readBatch().get();
+            return new Result(List.of(), new Progress(3, 3, Execution.SUBMITTED));
+        });
+        var option = "00000000-0000-0000-0000-000000000010";
+        var right = "00000000-0000-0000-0000-000000000011";
+        var responses = List.of(
+                """
+                {"type":"TRUE_FALSE","answer":true}
+                """,
+                """
+                {"type":"MCQ_SINGLE","selectedOptionId":"%s"}
+                """.formatted(option),
+                """
+                {"type":"MCQ_MULTI","selectedOptionIds":["%s"]}
+                """.formatted(option),
+                """
+                {"type":"OPEN","answer":"Paris"}
+                """,
+                """
+                {"type":"ORDERING","orderedItemIds":["%s"]}
+                """.formatted(option),
+                """
+                {"type":"COMPLIANCE","selectedStatementIds":["%s"]}
+                """.formatted(option),
+                """
+                {"type":"FILL_GAP","answers":[{"gapId":1,"answer":"Paris"}]}
+                """,
+                """
+                {"type":"MATCHING","matches":[{"leftId":"%s","rightId":"%s"}]}
+                """.formatted(option, right));
+
+        for (String payload : responses) {
+            var response = json.readTree(payload);
+            var type = response.path("type").asText();
+            var request = (ObjectNode) json.readTree(QUEUE);
+            ((ObjectNode) request.at("/commands/0")).set("response", response);
+            expectStatus(request.toString(), 200);
+            for (var spec : specs) {
+                assertThat(AttemptOpenApiSchema.matches(spec, finalReplayRequestSchema(spec), request))
+                        .as("%s valid response", type).isTrue();
+            }
+            rejectAdditionalResponseField(specs, request, "/commands/0/response", type);
+            if (response.has("answers")) rejectAdditionalResponseField(specs, request, "/commands/0/response/answers/0", type);
+            if (response.has("matches")) rejectAdditionalResponseField(specs, request, "/commands/0/response/matches/0", type);
+        }
+    }
+
+    private void rejectAdditionalResponseField(List<JsonNode> specs, ObjectNode request, String path, String type) throws Exception {
+        var invalid = request.deepCopy();
+        ((ObjectNode) invalid.at(path)).put("clientNote", "local only");
+        expectStatus(invalid.toString(), 400);
+        for (var spec : specs) {
+            assertThat(AttemptOpenApiSchema.matches(spec, finalReplayRequestSchema(spec), invalid))
+                    .as("%s unknown field at %s", type, path).isFalse();
+        }
+    }
+
+    private static JsonNode finalReplayRequestSchema(JsonNode spec) {
+        return spec.path("paths").path(PATH).at("/post/requestBody/content/application~1json/schema");
+    }
+
     @Test void staysOffByDefault() {
         new ApplicationContextRunner().withUserConfiguration(OfflineFinalReplayController.class, OfflineFinalReplayServiceImpl.class,
                         OpenApiGroupConfig.class, ApiDocumentationService.class)
@@ -172,7 +237,7 @@ class OfflineFinalReplayOpenApiContractTest {
                         .doesNotHaveBean("offlinePracticeGroup"));
     }
 
-    private com.fasterxml.jackson.databind.JsonNode getJson(String path) throws Exception {
+    private JsonNode getJson(String path) throws Exception {
         return json.readTree(mvc.perform(get(path)).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
     }
 

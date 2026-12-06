@@ -108,6 +108,13 @@ public class OpenApiGroupConfig {
     }
 
     @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
+            name = uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties.ENABLED, havingValue = "true")
+    public org.springdoc.core.customizers.GlobalOpenApiCustomizer offlineFinalReplayOpenApi() {
+        return new uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayOpenApi();
+    }
+
+    @Bean
     public GroupedOpenApi repetitionGroup() {
         return GroupedOpenApi.builder()
                 .group("repetition")

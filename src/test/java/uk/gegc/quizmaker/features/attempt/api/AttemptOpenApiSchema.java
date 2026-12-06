@@ -48,6 +48,10 @@ final class AttemptOpenApiSchema {
             var names = value.fieldNames();
             while (names.hasNext()) if (!properties.has(names.next())) return false;
         }
+        if (schema.path("unevaluatedProperties").isBoolean() && !schema.path("unevaluatedProperties").booleanValue()) {
+            var names = value.fieldNames();
+            while (names.hasNext()) if (!declaresProperty(spec, schema, names.next(), depth)) return false;
+        }
         var fields = properties.fields();
         while (fields.hasNext()) {
             var field = fields.next();
@@ -56,5 +60,15 @@ final class AttemptOpenApiSchema {
         if (schema.has("items")) for (var item : value)
             if (!matches(spec, schema.path("items"), item, depth + 1)) return false;
         return true;
+    }
+
+    /** Follows the conjunctive schemas used to close a response or array entry around a shared model. */
+    private static boolean declaresProperty(JsonNode spec, JsonNode schema, String name, int depth) {
+        if (depth > 20 || schema.isMissingNode()) return false;
+        if (schema.path("properties").has(name)) return true;
+        if (schema.has("$ref") && declaresProperty(spec, spec.at(schema.path("$ref").asText().substring(1)), name, depth + 1))
+            return true;
+        for (var part : schema.path("allOf")) if (declaresProperty(spec, part, name, depth + 1)) return true;
+        return false;
     }
 }
