@@ -45,8 +45,10 @@ import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthenticationSucces
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthorizationRequestContextRepository;
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2LoginAuthorizationRequestResolver;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
+import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.CorsConfig;
@@ -68,14 +70,17 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 
-@WebMvcTest(controllers = {LiveAdmissionController.class, ApiDiscoveryController.class})
-@TestPropertySource(properties = LiveJoinProperties.ENABLED + "=true")
-@Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveJoinJsonConfig.class,
+@WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, ApiDiscoveryController.class})
+@TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true"})
+@Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class, LiveJoinJsonConfig.class,
         OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, LiveAdmissionOpenApiContractTest.DocConfig.class})
 class LiveAdmissionOpenApiContractTest {
     private static final String PATH = LiveAdmissionController.PREFIX + "/{sessionId}/join";
+    private static final String RECONNECT = LiveAdmissionController.PREFIX + "/{sessionId}/reconnect";
+    private static final String LEAVE = LiveAdmissionController.PREFIX + "/{sessionId}/leave";
+    private static final String REMOVE = LiveAdmissionController.PREFIX + "/{sessionId}/memberships/{membershipId}/remove";
     private static final String GRANT = "A".repeat(43);
     private static final UUID SESSION = UUID.randomUUID();
     private static final UUID COMMAND = UUID.randomUUID();
@@ -88,6 +93,7 @@ class LiveAdmissionOpenApiContractTest {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @MockitoBean LiveAdmissionService admissions;
+    @MockitoBean LiveMembershipService memberships;
     @MockitoBean AuthSessionService authSessions;
     @MockitoBean AuthSessionMetricsService authMetrics;
     @MockitoBean TrustedProxyUtil proxy;
@@ -110,6 +116,66 @@ class LiveAdmissionOpenApiContractTest {
         mvc.perform(post(PATH, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content(BODY))
                 .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
         verifyNoInteractions(admissions);
+    }
+
+    @Test void membershipRoutesRequireExplicitActivationAndAuthentication() throws Exception {
+        new ApplicationContextRunner().withUserConfiguration(LiveMembershipController.class)
+                .withPropertyValues(LiveJoinProperties.ENABLED + "=true")
+                .withBean(LiveMembershipService.class, () -> memberships)
+                .run(context -> assertThat(context).doesNotHaveBean(LiveMembershipController.class));
+        mvc.perform(post(RECONNECT, SESSION).header(GRANT_HEADER, GRANT))
+                .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        mvc.perform(post(REMOVE, SESSION, UUID.randomUUID()).contentType(MediaType.APPLICATION_JSON).content(BODY))
+                .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        verifyNoInteractions(memberships);
+    }
+
+    @Test @WithMockUser void reconnectReturnsOnlyMembershipFactsAndDuplicateHeadersAreDenied() throws Exception {
+        UUID id = UUID.randomUUID();
+        when(memberships.reconnect(SESSION, GRANT)).thenReturn(new LiveMembershipService.ActiveMembership(id, Instant.EPOCH, 0));
+        when(memberships.reconnect(SESSION, null)).thenThrow(new LiveAdmissionException(LiveAdmissionException.Reason.NOT_FOUND));
+        mvc.perform(post(RECONNECT, SESSION).header(GRANT_HEADER, GRANT)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", containsString("no-store")))
+                .andExpect(content().json("""
+                        {"membershipId":"%s","admittedAt":"1970-01-01T00:00:00Z","version":0}
+                        """.formatted(id), org.springframework.test.json.JsonCompareMode.STRICT));
+        mvc.perform(post(RECONNECT, SESSION).header(GRANT_HEADER, GRANT, GRANT)).andExpect(status().isNotFound())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.instance").value(RECONNECT.replace("{sessionId}", SESSION.toString())))
+                .andExpect(jsonPath("$.code").doesNotExist());
+    }
+
+    @Test @WithMockUser void membershipCommandsValidatePayloadsAndUseTheTypedConflict() throws Exception {
+        String valid = """
+                {"commandId":"%s","expectedVersion":0}
+                """.formatted(COMMAND);
+        mvc.perform(post(LEAVE, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content(valid + " {}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(LEAVE, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content(BODY))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(LEAVE, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON)
+                        .content(valid.replace("\"expectedVersion\":0", "\"expectedVersion\":0.25")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(LEAVE, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON)
+                        .content(valid.replace("\"expectedVersion\":0", "\"expectedVersion\":-1")))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(memberships);
+
+        var command = new LiveMembershipService.Command(COMMAND, 0);
+        UUID id = UUID.randomUUID();
+        when(memberships.leave(SESSION, command, GRANT))
+                .thenReturn(new LiveMembershipService.EndedMembership(id, 1, LiveMembershipEnd.LEFT, Instant.EPOCH));
+        mvc.perform(post(LEAVE, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content(valid))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.membershipId").value(id.toString()))
+                .andExpect(jsonPath("$.state").value("LEFT")).andExpect(jsonPath("$.version").value(1));
+
+        UUID quiz = UUID.randomUUID();
+        when(memberships.remove(quiz, SESSION, id, command))
+                .thenThrow(new LiveAdmissionException(LiveAdmissionException.Reason.COMMAND_CONFLICT));
+        mvc.perform(post(REMOVE, SESSION, id).contentType(MediaType.APPLICATION_JSON).content("""
+                        {"commandId":"%s","expectedVersion":0,"quizId":"%s"}
+                        """.formatted(COMMAND, quiz)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("COMMAND_CONFLICT"));
     }
 
     @Test @WithMockUser void safeAcknowledgementDoesNotRevealGrantOrAccount() throws Exception {
@@ -234,15 +300,15 @@ class LiveAdmissionOpenApiContractTest {
                 .andExpect(status().isTooManyRequests()).andExpect(header().string("Retry-After", "9"));
     }
 
-    @Test void discoveryAndGroupDescribeTheSameSingleBoundedOperation() throws Exception {
+    @Test void discoveryAndGroupDescribeTheSameLiveOperations() throws Exception {
         mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
-                .andExpect(jsonPath("$.groups[*].group", hasItem("live")));
+                .andExpect(jsonPath("$.groups[?(@.group == 'live')].specUrl", hasItem("/v3/api-docs/live")));
         var grouped = json.readTree(mvc.perform(get("/v3/api-docs/live")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         var all = json.readTree(mvc.perform(get("/v3/api-docs")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         var paths = grouped.path("paths");
-        assertThat(paths.size()).isOne();
+        assertThat(paths.size()).isEqualTo(4);
         var operation = paths.path(PATH).path("post");
         assertThat(operation.path("operationId").asText()).isEqualTo("joinLiveSession");
         assertThat(all.path("paths").path(PATH).path("post").path("operationId").asText()).isEqualTo("joinLiveSession");
@@ -258,5 +324,27 @@ class LiveAdmissionOpenApiContractTest {
                 .path("schema").path("$ref").asText()).endsWith("/LiveJoinAcknowledgement");
         assertThat(operation.path("responses").path("409").path("content").path("application/problem+json")
                 .path("schema").path("$ref").asText()).endsWith("/LiveJoinConflict");
+        for (String path : List.of(RECONNECT, LEAVE, REMOVE)) {
+            var lifecycle = paths.path(path).path("post");
+            assertThat(lifecycle.path("operationId").asText()).isNotBlank()
+                    .isEqualTo(all.path("paths").path(path).path("post").path("operationId").asText());
+            assertThat(lifecycle.path("security").get(0).has("bearerAuth")).isTrue();
+            for (String response : List.of("400", "401", "404", "503")) {
+                assertThat(lifecycle.path("responses").path(response).path("content").has("application/problem+json"))
+                        .as("%s %s", path, response).isTrue();
+            }
+            assertThat(lifecycle.path("responses").path("200").path("content").path("application/json")
+                    .path("schema").path("$ref").asText()).endsWith(path.equals(RECONNECT)
+                            ? "/LiveReconnectAcknowledgement" : "/LiveMembershipEndAcknowledgement");
+        }
+        var schemas = grouped.path("components").path("schemas");
+        for (String problemType : List.of("LiveMembershipProblem", "LiveMembershipConflict")) {
+            assertThat(schemas.path(problemType).path("properties").path("instance").path("format").asText())
+                    .isEqualTo("uri-reference");
+        }
+        for (String requestType : List.of("LiveLeaveRequest", "LiveRemoveRequest")) {
+            assertThat(schemas.path(requestType).path("properties").path("expectedVersion").path("minimum").asInt(-1))
+                    .isZero();
+        }
     }
 }

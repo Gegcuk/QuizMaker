@@ -95,6 +95,7 @@ import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
 import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
 import uk.gegc.quizmaker.features.live.application.LiveSessionService;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
+import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundExpiry;
 import uk.gegc.quizmaker.features.live.application.LiveRoundService;
 import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
@@ -104,6 +105,7 @@ import uk.gegc.quizmaker.features.live.application.impl.LiveSessionServiceImpl;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
@@ -228,6 +230,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired FixedFormService forms;
     @Autowired LiveSessionService live;
     @Autowired LiveAdmissionService admission;
+    @Autowired LiveMembershipService membership;
     @Autowired LiveRoundService rounds;
     @Autowired LiveRoundExpiry expiry;
     @Autowired QuizLiveSourceService liveContent;
@@ -702,6 +705,174 @@ class QuizPublicationMySqlIntegrationTest {
                     .isEqualTo(second.get(15, TimeUnit.SECONDS));
         }
         assertThat(count("live_memberships")).isOne();
+    }
+
+    @Test void liveMembershipRequiresTheOriginalCurrentGrantAndStopsAtSessionEnd() {
+        var session = openTwoSeatLobby();
+        String participant = "pub-invited";
+        var grant = invite(session, participant);
+        var different = admission.issue(quizId, session.id(), participant, grant.expiresAt());
+        rejectAdmission(() -> membership.reconnect(session.id(), grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        authenticateLive(participant);
+        rejectAdmission(() -> membership.reconnect(session.id(), grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        var joined = admission.join(session.id(), UUID.randomUUID(), grant.credential());
+        var active = new LiveMembershipService.ActiveMembership(joined.id(), joined.admittedAt(), 0);
+        assertThat(membership.reconnect(session.id(), grant.credential())).isEqualTo(active);
+        rejectAdmission(() -> membership.reconnect(session.id(), different.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        rejectAdmission(() -> membership.reconnect(UUID.randomUUID(), grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        rejectAdmission(() -> atLiveTime(grant.expiresAt(), () -> membership.reconnect(session.id(), grant.credential())),
+                LiveAdmissionException.Reason.NOT_FOUND);
+        assertThat(atLiveTime(grant.expiresAt().minusNanos(1_000),
+                () -> membership.reconnect(session.id(), grant.credential()))).isEqualTo(active);
+        rejectAdmission(() -> membership.remove(quizId, session.id(), joined.id(), membershipCommand()),
+                LiveAdmissionException.Reason.NOT_FOUND);
+
+        authenticateLive(username);
+        live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
+        var opened = rounds.openNext(roundCommand(session, 1));
+        authenticateLive(participant);
+        assertThat(membership.reconnect(session.id(), grant.credential())).isEqualTo(active);
+        authenticateLive(username);
+        assertThat(atLiveTime(opened.round().deadline(), () -> rounds.closeDue(roundCommand(session, 2))).phase())
+                .isEqualTo(Phase.FINISHED);
+        authenticateLive(participant);
+        rejectAdmission(() -> membership.reconnect(session.id(), grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        assertThat(count("live_memberships")).isOne();
+        assertThat(endedMemberships()).isZero();
+    }
+
+    @Test void liveMembershipLeaveRollsBackTheReachedWriteAndReplaysAfterRecreation() {
+        var session = openTwoSeatLobby();
+        String participant = "pub-invited";
+        var grant = invite(session, participant);
+        authenticateLive(participant);
+        UUID join = UUID.randomUUID();
+        var joined = admission.join(session.id(), join, grant.credential());
+        var leave = membershipCommand();
+        rejectAdmission(() -> membership.leave(session.id(), new LiveMembershipService.Command(leave.commandId(), 1),
+                grant.credential()), LiveAdmissionException.Reason.COMMAND_CONFLICT);
+        faults.failMembershipEnd = true;
+        rejectAdmission(() -> membership.leave(session.id(), leave, grant.credential()), LiveAdmissionException.Reason.UNAVAILABLE);
+        assertThat(faults.reached).isTrue();
+        assertThat(endedMemberships()).isZero();
+        assertThat(membership.reconnect(session.id(), grant.credential()).membershipId()).isEqualTo(joined.id());
+        faults.failMembershipEnd = false;
+
+        var ended = membership.leave(session.id(), leave, grant.credential());
+        assertThat(ended.membershipId()).isEqualTo(joined.id());
+        assertThat(ended.state()).isEqualTo(LiveMembershipEnd.LEFT);
+        assertThat(ended.version()).isEqualTo(1);
+        var restarted = beans.createBean(LiveAdmissionServiceImpl.class);
+        assertThat(restarted.leave(session.id(), leave, grant.credential())).isEqualTo(ended);
+        rejectAdmission(() -> restarted.leave(session.id(), membershipCommand(), grant.credential()),
+                LiveAdmissionException.Reason.COMMAND_CONFLICT);
+        rejectAdmission(() -> restarted.join(session.id(), join, grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        rejectAdmission(() -> restarted.reconnect(session.id(), grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+        assertThat(count("live_memberships")).isOne();
+        assertThat(endedMemberships()).isOne();
+        authenticateLive(username);
+        admission.revoke(quizId, session.id(), grant.id());
+        authenticateLive(participant);
+        rejectAdmission(() -> restarted.leave(session.id(), leave, grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveMembershipReconnectAndRemoveSerializeInBothOrders(boolean removeFirst) throws Exception {
+        var session = openTwoSeatLobby();
+        String account = "pub-invited";
+        var grant = invite(session, account);
+        authenticateLive(account);
+        var joined = admission.join(session.id(), UUID.randomUUID(), grant.credential());
+        var remove = membershipCommand();
+        Supplier<?> reconnect = () -> membership.reconnect(session.id(), grant.credential());
+        Supplier<?> removal = () -> membership.remove(quizId, session.id(), joined.id(), remove);
+        Gate acquired = new Gate();
+        try (var workers = new TestWorkers()) {
+            var first = workers.executor.submit(() -> {
+                authenticateLive(removeFirst ? username : account);
+                try {
+                    return rc().execute(status -> {
+                        var result = (removeFirst ? removal : reconnect).get();
+                        acquired.entered.countDown();
+                        awaitLiveMembershipTestGate(acquired.release);
+                        return result;
+                    });
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            try {
+                awaitLiveMembershipTestGate(acquired.entered);
+                var contender = new CountDownLatch(1);
+                faults.membershipLockAttempt = contender;
+                var second = workers.executor.submit(() -> {
+                    authenticateLive(removeFirst ? account : username);
+                    try { return (removeFirst ? reconnect : removal).get(); }
+                    catch (LiveAdmissionException failure) { return failure.reason(); }
+                    finally { SecurityContextHolder.clearContext(); }
+                });
+                awaitLiveMembershipTestGate(contender);
+                awaitLiveSessionRowWait();
+                acquired.release.countDown();
+                var firstResult = first.get(15, TimeUnit.SECONDS);
+                var secondResult = second.get(15, TimeUnit.SECONDS);
+                var restarted = beans.createBean(LiveAdmissionServiceImpl.class);
+                authenticateLive(username);
+                var ended = restarted.remove(quizId, session.id(), joined.id(), remove);
+                assertThat(ended.state()).isEqualTo(LiveMembershipEnd.REMOVED);
+                if (removeFirst) {
+                    assertThat(firstResult).isEqualTo(ended);
+                    assertThat(secondResult).isEqualTo(LiveAdmissionException.Reason.NOT_FOUND);
+                } else {
+                    assertThat(firstResult).isEqualTo(new LiveMembershipService.ActiveMembership(joined.id(), joined.admittedAt(), 0));
+                    assertThat(secondResult).isEqualTo(ended);
+                }
+                authenticateLive(account);
+                rejectAdmission(() -> restarted.remove(quizId, session.id(), joined.id(), remove),
+                        LiveAdmissionException.Reason.NOT_FOUND);
+                rejectAdmission(() -> restarted.reconnect(session.id(), grant.credential()), LiveAdmissionException.Reason.NOT_FOUND);
+                rejectAdmission(() -> restarted.leave(session.id(), membershipCommand(), grant.credential()),
+                        LiveAdmissionException.Reason.NOT_FOUND);
+                assertThat(count("live_memberships")).isOne();
+                assertThat(endedMemberships()).isOne();
+            } finally {
+                acquired.release.countDown();
+                faults.membershipLockAttempt = null;
+            }
+        }
+    }
+
+    private static void awaitLiveMembershipTestGate(CountDownLatch gate) {
+        try {
+            assertThat(gate.await(12, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
+    private void awaitLiveSessionRowWait() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        do {
+            boolean waiting = Boolean.TRUE.equals(sql.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM performance_schema.data_lock_waits waits
+                        JOIN performance_schema.data_locks locks
+                          ON waits.REQUESTING_ENGINE_LOCK_ID=locks.ENGINE_LOCK_ID
+                        WHERE locks.OBJECT_SCHEMA=? AND locks.OBJECT_NAME='live_sessions'
+                    )
+                    """, Boolean.class, SCHEMA));
+            if (waiting) return;
+            Thread.sleep(25);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("The competing operation did not reach the InnoDB Live session row lock");
+    }
+
+    private static LiveMembershipService.Command membershipCommand() {
+        return new LiveMembershipService.Command(UUID.randomUUID(), 0);
+    }
+
+    private int endedMemberships() {
+        return sql.queryForObject("SELECT COUNT(*) FROM live_memberships WHERE membership_version=1", Integer.class);
     }
 
     @Test void liveAdmissionRollsBackReachedWriteAndPreservesOuterTransactionOwnership() {
@@ -3168,6 +3339,8 @@ class QuizPublicationMySqlIntegrationTest {
         volatile CyclicBarrier liveContenders;
         volatile CyclicBarrier admissionContenders;
         volatile boolean failAdmission;
+        volatile boolean failMembershipEnd;
+        volatile CountDownLatch membershipLockAttempt;
         volatile boolean failRoundAppend;
         volatile CyclicBarrier roundLockContenders;
         final AtomicInteger roundLockAttempts = new AtomicInteger();
@@ -3178,6 +3351,7 @@ class QuizPublicationMySqlIntegrationTest {
             reached.set(false); contenders = null; afterOwnedQuiz = null; holdPublication = null;
             beforeQuestions = null; gated.clear(); liveOperation = null; liveFailure = null; liveContenders = null;
             admissionContenders = null; failAdmission = false; failRoundAppend = false;
+            failMembershipEnd = false; membershipLockAttempt = null;
             roundLockContenders = null; roundLockAttempts.set(0);
         }
 
@@ -3201,11 +3375,19 @@ class QuizPublicationMySqlIntegrationTest {
             String method = call.getSignature().getName();
             var barrier = admissionContenders;
             if (method.equals("lockLobby") && barrier != null) barrier.await(10, TimeUnit.SECONDS);
+            var membershipAttempt = membershipLockAttempt;
+            if (method.equals("lockLobby") && membershipAttempt != null) membershipAttempt.countDown();
             Object result = call.proceed();
             if (method.equals("insertMembership") && failAdmission) {
                 assertThat(sql.queryForObject("SELECT COUNT(*) FROM live_memberships", Long.class)).isOne();
                 reached.set(true);
                 throw new org.springframework.dao.CannotAcquireLockException("Reached Live membership write");
+            }
+            if (method.equals("endMembership") && failMembershipEnd) {
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM live_memberships WHERE membership_version=1", Integer.class))
+                        .isOne();
+                reached.set(true);
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached Live terminal membership write");
             }
             return result;
         }
@@ -3214,6 +3396,8 @@ class QuizPublicationMySqlIntegrationTest {
             String method = call.getSignature().getName();
             var barrier = liveContenders;
             if (method.equals(liveOperation) && barrier != null) barrier.await(10, TimeUnit.SECONDS);
+            var membershipAttempt = membershipLockAttempt;
+            if (method.equals("lockForStart") && membershipAttempt != null) membershipAttempt.countDown();
             var roundBarrier = roundLockContenders;
             if (roundBarrier != null && (method.equals("lockForStart") || method.equals("lockForRoundExpiry"))) {
                 roundLockAttempts.incrementAndGet();

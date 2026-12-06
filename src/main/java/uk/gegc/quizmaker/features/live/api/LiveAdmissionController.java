@@ -52,7 +52,8 @@ public class LiveAdmissionController {
                     An account or session ID alone confers no access. A fresh command can join only before start.
                     On an unknown outcome retry the same session, full body and grant. An exact retry returns the stored
                     membership and time even if the lobby has filled or started, while the same grant and account
-                    remain current. A different command or grant cannot create a second membership for the account.
+                    remain current and the participant has not left or been removed. A different command or grant
+                    cannot create a second membership for the account.
                     The account quota is shared across replicas on the same store and key. This route is opt-in and
                     adds no offline, team, or guest support. Web and iOS clients send the grant only in the header.
                     """,
@@ -79,12 +80,16 @@ public class LiveAdmissionController {
             content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = ProblemDetail.class)))
     public ResponseEntity<LiveJoinAcknowledgement> join(@PathVariable UUID sessionId,
             @Valid @RequestBody LiveJoinRequest request, HttpServletRequest http) {
+        var membership = service.join(sessionId, request.commandId(), grantHeader(http));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(new LiveJoinAcknowledgement(membership.id(), membership.admittedAt()));
+    }
+
+    static String grantHeader(HttpServletRequest http) {
         // MVC can log resolved controller arguments at TRACE.
         var grants = http.getHeaders(GRANT_HEADER);
         String grant = grants.hasMoreElements() ? grants.nextElement() : null;
-        var membership = service.join(sessionId, request.commandId(), grants.hasMoreElements() ? null : grant);
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
-                .body(new LiveJoinAcknowledgement(membership.id(), membership.admittedAt()));
+        return grants.hasMoreElements() ? null : grant;
     }
 
     public record LiveJoinRequest(@NotNull UUID commandId) { }

@@ -11,12 +11,19 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 @Repository
 public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
+    private static final String MEMBERSHIP = """
+            SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(grant_id) grant_id, BIN_TO_UUID(command_id) command_id,
+                   admitted_at, terminal_kind, BIN_TO_UUID(terminal_command_id) terminal_command_id,
+                   BIN_TO_UUID(terminal_actor_id) terminal_actor_id, terminal_at
+            FROM live_memberships WHERE session_id=UUID_TO_BIN(?) AND
+            """;
     private final JdbcTemplate jdbc;
 
     public JdbcLiveAdmissionRepository(JdbcTemplate jdbc) {
@@ -67,12 +74,33 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
 
     @Override
     public Optional<Receipt> receipt(UUID sessionId, UUID participantId) {
-        return find("""
-                SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(grant_id) grant_id,
-                       BIN_TO_UUID(command_id) command_id, admitted_at
-                FROM live_memberships WHERE session_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
-                """, (row, index) -> new Receipt(id(row, "id"), id(row, "grant_id"), id(row, "command_id"),
-                instant(row, "admitted_at")), sessionId.toString(), participantId.toString());
+        return find(MEMBERSHIP + " participant_id=UUID_TO_BIN(?)", JdbcLiveAdmissionRepository::membership,
+                sessionId.toString(), participantId.toString());
+    }
+
+    @Override
+    public Optional<Receipt> receiptByMembership(UUID sessionId, UUID membershipId) {
+        return find(MEMBERSHIP + " id=UUID_TO_BIN(?)", JdbcLiveAdmissionRepository::membership,
+                sessionId.toString(), membershipId.toString());
+    }
+
+    @Override
+    public boolean endMembership(UUID sessionId, UUID membershipId, Termination termination) {
+        return update("""
+                UPDATE live_memberships
+                SET membership_version=1, terminal_kind=?, terminal_command_id=UUID_TO_BIN(?),
+                    terminal_actor_id=UUID_TO_BIN(?), terminal_at=?
+                WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?) AND membership_version=0
+                """, termination.reason().name(), termination.commandId().toString(), termination.actorId().toString(),
+                utc(termination.endedAt()), membershipId.toString(), sessionId.toString()) == 1;
+    }
+
+    private static Receipt membership(ResultSet row, int index) throws SQLException {
+        String reason = row.getString("terminal_kind");
+        Termination termination = reason == null ? null : new Termination(id(row, "terminal_command_id"),
+                id(row, "terminal_actor_id"), LiveMembershipEnd.valueOf(reason), instant(row, "terminal_at"));
+        return new Receipt(id(row, "id"), id(row, "grant_id"), id(row, "command_id"),
+                instant(row, "admitted_at"), termination);
     }
 
     @Override

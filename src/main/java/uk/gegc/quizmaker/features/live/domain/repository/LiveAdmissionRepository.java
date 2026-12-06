@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.live.domain.repository;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 
 public interface LiveAdmissionRepository {
@@ -16,6 +17,10 @@ public interface LiveAdmissionRepository {
 
     Optional<Receipt> receipt(UUID sessionId, UUID participantId);
 
+    Optional<Receipt> receiptByMembership(UUID sessionId, UUID membershipId);
+
+    boolean endMembership(UUID sessionId, UUID membershipId, Termination termination);
+
     int occupiedSeats(UUID sessionId);
 
     void insertMembership(UUID sessionId, UUID participantId, Receipt receipt);
@@ -24,5 +29,7 @@ public interface LiveAdmissionRepository {
 
     record Grant(UUID id, Instant expiresAt, Instant revokedAt, Instant checkedAt) { }
 
-    record Receipt(UUID id, UUID grantId, UUID commandId, Instant admittedAt) { }
+    record Receipt(UUID id, UUID grantId, UUID commandId, Instant admittedAt, Termination termination) { }
+
+    record Termination(UUID commandId, UUID actorId, LiveMembershipEnd reason, Instant endedAt) { }
 }
