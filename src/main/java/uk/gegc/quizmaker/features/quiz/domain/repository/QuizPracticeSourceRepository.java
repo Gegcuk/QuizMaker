@@ -8,10 +8,12 @@ import java.util.UUID;
 public interface QuizPracticeSourceRepository {
     record Source(UUID ownerId, Boolean timerEnabled, UUID currentRevisionId, long publicationVersion) { }
     record RevisionSource(UUID quizId, UUID ownerId) { }
+    record PublishedItem(UUID id, int position) { }
     boolean lockActiveUser(UUID userId);
     Set<String> lockPermissions(UUID userId);
     Optional<Source> lockQuiz(UUID quizId);
     Optional<Source> lockSource(UUID quizId);
     Optional<RevisionSource> lockPublishedRevision(UUID revisionId);
     boolean hasPublishedFlatContent(UUID quizId, UUID revisionId);
+    Optional<PublishedItem> nextPublishedFlatItem(UUID quizId, UUID revisionId, int afterPosition);
 }

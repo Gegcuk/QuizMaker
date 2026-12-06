@@ -17,6 +17,8 @@ public interface LiveSessionRepository {
 
     Optional<StartState> lockForStart(UUID quizId, UUID sessionId, UUID hostId);
 
+    Optional<LiveSession> lockForRoundExpiry(UUID sessionId);
+
     LiveSession start(LiveSession current, UUID commandId);
 
     record StartState(LiveSession session, UUID commandId) { }

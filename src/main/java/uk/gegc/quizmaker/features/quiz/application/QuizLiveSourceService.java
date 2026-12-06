@@ -8,4 +8,9 @@ public interface QuizLiveSourceService {
     Optional<UUID> lockHost(UUID quizId);
 
     boolean hasPublishedFlatContent(UUID quizId, UUID revisionId);
+
+    /** Metadata from the exact publication already bound to an authorized Live session. */
+    Optional<Item> nextItem(UUID quizId, UUID revisionId, int afterPosition);
+
+    record Item(UUID id, int position) { }
 }

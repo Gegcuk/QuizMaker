@@ -79,6 +79,23 @@ public class JdbcQuizPracticeSourceRepository implements QuizPracticeSourceRepos
                 """, Map.of("quiz", quizId.toString(), "revision", revisionId.toString()), Boolean.class)));
     }
 
+    @Override
+    public Optional<PublishedItem> nextPublishedFlatItem(UUID quizId, UUID revisionId, int afterPosition) {
+        return safe(() -> sql.query("""
+                SELECT BIN_TO_UUID(i.id) AS id, i.authored_position
+                FROM quiz_publications p
+                JOIN quiz_revisions r ON r.id=p.revision_id AND r.quiz_id=p.quiz_id AND r.schema_version=1
+                JOIN quiz_revision_items i ON i.quiz_revision_id=r.id
+                WHERE p.quiz_id=UUID_TO_BIN(:quiz) AND p.revision_id=UUID_TO_BIN(:revision)
+                  AND i.authored_position > :afterPosition
+                ORDER BY i.authored_position
+                LIMIT 1
+                """, Map.of("quiz", quizId.toString(), "revision", revisionId.toString(),
+                "afterPosition", afterPosition),
+                (row, index) -> new PublishedItem(UUID.fromString(row.getString("id")),
+                        row.getInt("authored_position")))).stream().findFirst();
+    }
+
     private static <T> T safe(Supplier<T> query) {
         try {
             return query.get();

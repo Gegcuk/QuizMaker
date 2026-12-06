@@ -7470,6 +7470,51 @@ produce no occupancy sample. Individual late admission
 requires the actual round boundary from #585. Short-code exchange, roster and
 guest admission are separate integrations. Public availability is gated by #671.
 
+### Internal individual round progression (#585)
+
+After the existing host start, the round service reports READY at version 1.
+Opening the next round advances to OPEN and binds one stable item from the
+session's published flat revision in authored order. The publication is the
+round's fixed form. Each advance seeks the next item by the indexed authored
+position and reads only its ID and position. A newer publication cannot change
+the order of an existing session.
+
+The host and system use the same session lock and supply the expected round
+version. MySQL time after lock acquisition determines whether a round is due.
+The opening time is bounded by the preceding transition, and the deadline is
+the opening time plus the session's saved round duration. Closing at or after
+the deadline records the deadline as the effective close time, even with delayed
+processing. An explicit host force-close records the authorized actor and reason
+and may close an open round early. The last close completes round progression.
+This does not publish scores or standings.
+
+One immutable row records each transition, with a unique session/version and
+session/command pair. The same row provides current state, the exact receipt
+and a versioned event source. Replaying a command checks the same operation and
+input and, for host commands, revalidates current authority. Another command
+for a stale version conflicts. Readers validate the stored event format before
+using it for current state or replay. The audit reason must be well-formed
+Unicode and is preserved exactly for comparison with a retry. Readers see
+committed events under READ COMMITTED. If a service-owned commit has an
+unknown outcome, it returns UNAVAILABLE. The caller can repeat the identical
+command to recover the saved result or apply it once if the commit did not
+succeed. A joined operation and its event still roll back together if the
+caller aborts. V160 extends existing sessions additively. A started session
+without transitions is READY. Retained transitions follow the Live execution
+evidence lifecycle.
+
+The phase-age metric measures time since the persisted opening or closure on
+committed reads and new transitions. It uses only phase and format tags.
+Replays of older receipts and rolled-back transactions do not report age.
+
+The internal result contains the current round's identity and timing, without
+question text, options, answer keys, audit reason or future item IDs. The
+trusted expiry entry point exposes only the due transition and uses the saved
+deadline. Normal early closure based on every active member answering requires
+the response and membership facts from #586/#653. Due recovery and safe
+projection, event delivery, and public activation remain with #655, #587 and
+#671 respectively.
+
 ### Live orchestration
 
 ```text
