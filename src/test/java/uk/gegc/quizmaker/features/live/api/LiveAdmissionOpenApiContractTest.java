@@ -1,5 +1,9 @@
 package uk.gegc.quizmaker.features.live.api;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.util.List;
@@ -7,6 +11,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springdoc.core.configuration.SpringDocConfiguration;
 import org.springdoc.core.properties.SpringDocConfigProperties;
 import org.springdoc.webmvc.core.configuration.MultipleOpenApiSupportConfiguration;
@@ -17,12 +23,13 @@ import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.method.HandlerMethod;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionMetricsService;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.auth.infra.security.CustomOAuth2UserService;
@@ -35,6 +42,7 @@ import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
+import uk.gegc.quizmaker.shared.config.CorsConfig;
 import uk.gegc.quizmaker.shared.config.OpenApiConfig;
 import uk.gegc.quizmaker.shared.config.OpenApiGroupConfig;
 import uk.gegc.quizmaker.shared.config.SecurityConfig;
@@ -44,15 +52,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.containsString;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 
 @WebMvcTest(controllers = {LiveAdmissionController.class, ApiDiscoveryController.class})
 @TestPropertySource(properties = LiveJoinProperties.ENABLED + "=true")
-@Import({SecurityConfig.class, LiveAdmissionErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
+@Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveJoinJsonConfig.class,
+        OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, LiveAdmissionOpenApiContractTest.DocConfig.class})
 class LiveAdmissionOpenApiContractTest {
@@ -71,7 +82,6 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean LiveAdmissionService admissions;
     @MockitoBean AuthSessionService authSessions;
     @MockitoBean AuthSessionMetricsService authMetrics;
-    @MockitoBean(name = "corsConfigurationSource") CorsConfigurationSource cors;
     @MockitoBean TrustedProxyUtil proxy;
     @MockitoBean CustomOAuth2UserService oauthUsers;
     @MockitoBean OAuth2AuthenticationSuccessHandler oauthSuccess;
@@ -117,6 +127,62 @@ class LiveAdmissionOpenApiContractTest {
     }
 
     @ParameterizedTest @WithMockUser
+    @ValueSource(strings = {" {}", " {", " null"})
+    void aJoinWithTrailingContentIsRejectedBeforeAdmission(String trailing) throws Exception {
+        mvc.perform(post(PATH, SESSION).header(GRANT_HEADER, GRANT)
+                        .contentType(MediaType.APPLICATION_JSON).content(BODY + trailing))
+                .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        verifyNoInteractions(admissions);
+    }
+
+    @Test void aBrowserFromAnAllowedOriginCanSendTheGrantHeader() throws Exception {
+        String origin = "http://localhost:5173";
+        mvc.perform(options(PATH, SESSION).header(HttpHeaders.ORIGIN, origin)
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "Authorization, Content-Type, " + GRANT_HEADER))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, origin))
+                .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, containsString(GRANT_HEADER)))
+                .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, containsString("Authorization")));
+        verifyNoInteractions(admissions);
+    }
+
+    @Test @WithMockUser void mvcTraceLogsResolvedArgumentsWithoutTheGrant() throws Exception {
+        // A synthetic marker, since the regression must inspect actual TRACE messages.
+        String marker = "trace_canary_" + "x".repeat(30);
+        when(admissions.join(SESSION, COMMAND, marker)).thenReturn(
+                new LiveAdmissionService.Membership(UUID.randomUUID(), Instant.EPOCH));
+        var logger = (Logger) LoggerFactory.getLogger(HandlerMethod.class);
+        var previousLevel = logger.getLevel();
+        var previousAdditivity = logger.isAdditive();
+        var thread = Thread.currentThread();
+        var captured = new ListAppender<ILoggingEvent>() {
+            @Override protected void append(ILoggingEvent event) {
+                if (Thread.currentThread() == thread) super.append(event);
+            }
+        };
+        captured.start();
+        logger.addAppender(captured);
+        logger.setAdditive(false);
+        logger.setLevel(Level.TRACE);
+        try {
+            mvc.perform(post(PATH, SESSION).header(GRANT_HEADER, marker)
+                            .contentType(MediaType.APPLICATION_JSON).content(BODY))
+                    .andExpect(status().isOk());
+            verify(admissions).join(SESSION, COMMAND, marker);
+            var arguments = captured.list.stream().map(ILoggingEvent::getFormattedMessage)
+                    .filter(message -> message.startsWith("Arguments:")).toList();
+            assertThat(arguments).anyMatch(message -> message.contains(COMMAND.toString()));
+            assertThat(arguments).noneMatch(message -> message.contains(marker));
+        } finally {
+            logger.detachAppender(captured);
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+            captured.stop();
+        }
+    }
+
+    @ParameterizedTest @WithMockUser
     @EnumSource(value = LiveAdmissionException.Reason.class, names = {"FULL", "CLOSED", "COMMAND_CONFLICT"})
     void authorizedConflictsAreExplicit(LiveAdmissionException.Reason reason) throws Exception {
         when(admissions.join(SESSION, COMMAND, GRANT)).thenThrow(new LiveAdmissionException(reason));
@@ -145,6 +211,8 @@ class LiveAdmissionOpenApiContractTest {
         assertThat(operation.path("operationId").asText()).isEqualTo("joinLiveSession");
         assertThat(all.path("paths").path(PATH).path("post").path("operationId").asText()).isEqualTo("joinLiveSession");
         assertThat(operation.path("security").get(0).has("bearerAuth")).isTrue();
+        assertThat(operation.path("parameters")).anyMatch(parameter -> parameter.path("name").asText().equals(GRANT_HEADER)
+                && parameter.path("in").asText().equals("header") && parameter.path("required").asBoolean());
         assertThat(operation.path("requestBody").path("content").path("application/json").path("schema").path("$ref").asText())
                 .endsWith("/LiveJoinRequest");
         for (String response : List.of("200", "400", "401", "404", "409", "429", "503")) {

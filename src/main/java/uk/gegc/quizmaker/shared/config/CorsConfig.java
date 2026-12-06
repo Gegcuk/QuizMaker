@@ -27,7 +27,7 @@ public class CorsConfig {
     @Value("${app.cors.allowed-methods:GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD}")
     private String[] allowedMethods;
 
-    @Value("${app.cors.allowed-headers:Authorization,Content-Type,Accept,X-Requested-With,Origin,If-None-Match,Accept-Language}")
+    @Value("${app.cors.allowed-headers:Authorization,Content-Type,Accept,X-Requested-With,Origin,If-None-Match,Accept-Language,X-Live-Join-Grant}")
     private String[] allowedHeaders;
 
     @Value("${app.cors.exposed-headers:Location,Link,Content-Disposition,X-Total-Count,X-RateLimit-Limit,X-RateLimit-Remaining,X-RateLimit-Reset,Retry-After}")

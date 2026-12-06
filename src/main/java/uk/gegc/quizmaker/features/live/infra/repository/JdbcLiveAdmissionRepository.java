@@ -26,27 +26,29 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     @Override
     public Optional<Lobby> lockLobby(UUID sessionId) {
         return find("""
-                SELECT started_at, capacity FROM live_sessions
+                SELECT started_at, capacity, created_at FROM live_sessions
                 WHERE id=UUID_TO_BIN(?) FOR UPDATE
                 """, (row, index) -> new Lobby(
                 row.getObject("started_at") == null ? State.CREATED : State.STARTED,
-                row.getInt("capacity")), sessionId.toString());
+                row.getInt("capacity"), instant(row, "created_at")), sessionId.toString());
     }
 
     @Override
-    public void insertGrant(UUID id, UUID sessionId, UUID participantId, byte[] digest, Instant expiresAt) {
-        update("""
+    public boolean insertGrantIfUnexpired(UUID id, UUID sessionId, UUID participantId, byte[] digest, Instant expiresAt) {
+        var expiry = utc(expiresAt);
+        return update("""
                 INSERT INTO live_join_grants(id, session_id, participant_id, credential_digest, expires_at)
-                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?)
-                """, id.toString(), sessionId.toString(), participantId.toString(), digest, utc(expiresAt));
+                SELECT UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?
+                WHERE CAST(? AS DATETIME(6)) > UTC_TIMESTAMP(6)
+                """, id.toString(), sessionId.toString(), participantId.toString(), digest, expiry, expiry) == 1;
     }
 
     @Override
-    public boolean revokeGrant(UUID sessionId, UUID grantId, Instant revokedAt) {
+    public boolean revokeGrant(UUID sessionId, UUID grantId) {
         int updated = update("""
-                UPDATE live_join_grants SET revoked_at=?
+                UPDATE live_join_grants SET revoked_at=UTC_TIMESTAMP(6)
                 WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?) AND revoked_at IS NULL
-                """, utc(revokedAt), grantId.toString(), sessionId.toString());
+                """, grantId.toString(), sessionId.toString());
         return updated == 1 || find("""
                 SELECT 1 FROM live_join_grants WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?)
                 """, (row, index) -> row.getInt(1), grantId.toString(), sessionId.toString()).isPresent();
@@ -55,9 +57,11 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     @Override
     public Optional<Grant> grant(UUID sessionId, UUID participantId, byte[] digest) {
         return find("""
-                SELECT BIN_TO_UUID(id) id, expires_at, revoked_at FROM live_join_grants
+                SELECT BIN_TO_UUID(id) id, expires_at, revoked_at, UTC_TIMESTAMP(6) checked_at
+                FROM live_join_grants
                 WHERE credential_digest=? AND session_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
-                """, (row, index) -> new Grant(id(row, "id"), instant(row, "expires_at"), instant(row, "revoked_at")),
+                """, (row, index) -> new Grant(id(row, "id"), instant(row, "expires_at"),
+                instant(row, "revoked_at"), instant(row, "checked_at")),
                 digest, sessionId.toString(), participantId.toString());
     }
 

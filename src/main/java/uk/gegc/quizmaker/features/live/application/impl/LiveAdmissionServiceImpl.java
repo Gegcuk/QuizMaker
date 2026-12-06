@@ -6,7 +6,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.sql.SQLException;
-import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
@@ -49,19 +48,17 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
     private final ObjectProvider<LiveJoinQuota> quota;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
-    private final Clock clock;
 
     public LiveAdmissionServiceImpl(LiveAdmissionRepository admissions, LiveSessionRepository sessions,
                                     QuizLiveSourceService source, AuthenticatedUserLookup users,
                                     ObjectProvider<LiveJoinQuota> quota, MeterRegistry metrics,
-                                    PlatformTransactionManager manager, Clock clock) {
+                                    PlatformTransactionManager manager) {
         this.admissions = admissions;
         this.sessions = sessions;
         this.source = source;
         this.users = users;
         this.quota = quota;
         this.metrics = metrics;
-        this.clock = clock;
         transaction = new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
@@ -74,14 +71,15 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
         return execute("issue", () -> {
             if (lockHostLobby(quizId, sessionId) != State.CREATED) throw new LiveAdmissionException(CLOSED);
             Instant expiry = expiresAt.truncatedTo(ChronoUnit.MICROS);
-            if (!expiry.isAfter(now())) throw new LiveAdmissionException(INVALID);
             UUID participant = users.findActiveUserId(participantUsername)
                     .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
             byte[] bytes = new byte[32];
             random.nextBytes(bytes);
             String credential = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
             UUID id = UUID.randomUUID();
-            admissions.insertGrant(id, sessionId, participant, digest(credential), expiry);
+            if (!admissions.insertGrantIfUnexpired(id, sessionId, participant, digest(credential), expiry)) {
+                throw new LiveAdmissionException(INVALID);
+            }
             recordAfterCommit("issue", "issued");
             return new IssuedGrant(id, credential, expiry);
         });
@@ -92,7 +90,7 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
         if (quizId == null || sessionId == null || grantId == null) throw new LiveAdmissionException(INVALID);
         execute("revoke", () -> {
             lockHostLobby(quizId, sessionId);
-            if (!admissions.revokeGrant(sessionId, grantId, now())) throw new LiveAdmissionException(NOT_FOUND);
+            if (!admissions.revokeGrant(sessionId, grantId)) throw new LiveAdmissionException(NOT_FOUND);
             recordAfterCommit("revoke", "revoked");
             return null;
         });
@@ -101,47 +99,63 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
     @Override
     public Membership join(UUID sessionId, UUID commandId, String credential) {
         if (sessionId == null || commandId == null) throw new LiveAdmissionException(INVALID);
-        return execute("join", () -> {
+        return observe("join", () -> {
             String username = participantUsername();
-            // The HTTP quota store accounts independently; admit before acquiring participant/session locks.
-            var limiter = quota.getIfAvailable();
-            UUID meteredParticipant = null;
-            if (limiter != null) {
-                meteredParticipant = users.findActiveUserId(username)
-                        .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
-                limiter.admit(meteredParticipant);
-            }
+            UUID meteredParticipant = admitQuota(username);
             if (credential == null || credential.length() != 43 || !CREDENTIAL.matcher(credential).matches()) {
                 throw new LiveAdmissionException(NOT_FOUND);
             }
-            UUID participant = users.lockActiveUserId(username)
-                    .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
-            if (meteredParticipant != null && !meteredParticipant.equals(participant)) {
-                throw new LiveAdmissionException(NOT_FOUND);
-            }
-            var lobby = admissions.lockLobby(sessionId).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
-            var grant = admissions.grant(sessionId, participant, digest(credential))
-                    .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
-            Instant admittedAt = now();
-            if (grant.revokedAt() != null || !grant.expiresAt().isAfter(admittedAt)) {
-                throw new LiveAdmissionException(NOT_FOUND);
-            }
-
-            var existing = admissions.receipt(sessionId, participant).orElse(null);
-            if (existing != null) {
-                if (!existing.commandId().equals(commandId) || !existing.grantId().equals(grant.id())) {
-                    throw new LiveAdmissionException(COMMAND_CONFLICT);
-                }
-                recordAfterCommit("join", "replayed");
-                return new Membership(existing.id(), existing.admittedAt());
-            }
-            if (lobby.state() != State.CREATED) throw new LiveAdmissionException(CLOSED);
-            if (admissions.occupiedSeats(sessionId) >= lobby.capacity()) throw new LiveAdmissionException(FULL);
-            var receipt = new Receipt(UUID.randomUUID(), grant.id(), commandId, admittedAt);
-            admissions.insertMembership(sessionId, participant, receipt);
-            recordAfterCommit("join", "admitted");
-            return new Membership(receipt.id(), receipt.admittedAt());
+            byte[] credentialDigest = digest(credential);
+            return transaction.execute(status -> joinLocked(sessionId, commandId, credentialDigest,
+                    username, meteredParticipant));
         });
+    }
+
+    private UUID admitQuota(String username) {
+        // For a standalone request the lookup and independently committed quota both release
+        // their connections before the membership transaction starts.
+        var limiter = quota.getIfAvailable();
+        if (limiter == null) return null;
+        UUID participant = users.findActiveUserId(username)
+                .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+        limiter.admit(participant);
+        return participant;
+    }
+
+    private Membership joinLocked(UUID sessionId, UUID commandId, byte[] credentialDigest, String username,
+                                  UUID meteredParticipant) {
+        UUID participant = users.lockActiveUserId(username)
+                .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+        if (meteredParticipant != null && !meteredParticipant.equals(participant)) {
+            throw new LiveAdmissionException(NOT_FOUND);
+        }
+        var lobby = admissions.lockLobby(sessionId).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+        // Read the MySQL clock after taking the lobby lock, including after any wait.
+        var grant = admissions.grant(sessionId, participant, credentialDigest)
+                .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+        if (grant.revokedAt() != null || !grant.expiresAt().isAfter(grant.checkedAt())) {
+            throw new LiveAdmissionException(NOT_FOUND);
+        }
+
+        var existing = admissions.receipt(sessionId, participant).orElse(null);
+        if (existing != null) {
+            if (!existing.commandId().equals(commandId) || !existing.grantId().equals(grant.id())) {
+                throw new LiveAdmissionException(COMMAND_CONFLICT);
+            }
+            recordAfterCommit("join", "replayed");
+            return new Membership(existing.id(), existing.admittedAt());
+        }
+        if (lobby.state() != State.CREATED) throw new LiveAdmissionException(CLOSED);
+        int occupied = admissions.occupiedSeats(sessionId);
+        if (occupied >= lobby.capacity()) throw new LiveAdmissionException(FULL);
+        Instant admittedAt = grant.checkedAt().isBefore(lobby.createdAt()) ? lobby.createdAt() : grant.checkedAt();
+        var receipt = new Receipt(UUID.randomUUID(), grant.id(), commandId, admittedAt);
+        admissions.insertMembership(sessionId, participant, receipt);
+        afterCommit(() -> {
+            record("join", "admitted");
+            recordOccupancy((occupied + 1.0) / lobby.capacity());
+        });
+        return new Membership(receipt.id(), receipt.admittedAt());
     }
 
     private State lockHostLobby(UUID quizId, UUID sessionId) {
@@ -170,12 +184,16 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
     }
 
     private <T> T execute(String operation, Supplier<T> work) {
+        return observe(operation, () -> transaction.execute(status -> work.get()));
+    }
+
+    private <T> T observe(String operation, Supplier<T> work) {
         try {
             if (TransactionSynchronizationManager.isActualTransactionActive()
                     && (TransactionSynchronizationManager.isCurrentTransactionReadOnly() || !isReadCommitted())) {
                 throw new LiveAdmissionException(UNSUPPORTED_TRANSACTION);
             }
-            return transaction.execute(status -> work.get());
+            return work.get();
         } catch (LiveAdmissionException failure) {
             record(operation, failure.reason().name().toLowerCase(Locale.ROOT));
             throw failure;
@@ -197,14 +215,22 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService {
         }
     }
 
-    private Instant now() {
-        return clock.instant().truncatedTo(ChronoUnit.MICROS);
+    private void recordAfterCommit(String operation, String outcome) {
+        afterCommit(() -> record(operation, outcome));
     }
 
-    private void recordAfterCommit(String operation, String outcome) {
+    private void afterCommit(Runnable action) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() { record(operation, outcome); }
+            @Override public void afterCommit() { action.run(); }
         });
+    }
+
+    private void recordOccupancy(double ratio) {
+        try {
+            metrics.summary("quizmaker.live.lobby.occupancy.ratio").record(ratio);
+        } catch (RuntimeException ignored) {
+            // Observation cannot change a committed admission.
+        }
     }
 
     private void record(String operation, String outcome) {

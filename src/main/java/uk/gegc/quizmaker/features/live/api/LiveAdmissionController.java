@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.live.api;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.ExampleObject;
@@ -9,6 +10,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import java.time.Instant;
@@ -21,7 +23,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
@@ -43,6 +44,9 @@ public class LiveAdmissionController {
             produces = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "joinLiveSession", summary = "Claim a seat in an individual Live lobby",
             security = @SecurityRequirement(name = "bearerAuth"),
+            parameters = @Parameter(name = GRANT_HEADER, in = ParameterIn.HEADER, required = true,
+                    description = "Opaque, case-sensitive, 43-character Live grant",
+                    schema = @Schema(minLength = 43, maxLength = 43, pattern = "^[A-Za-z0-9_-]{43}$")),
             description = """
                     Requires an authenticated, active account and a current grant for that exact account and session.
                     An account or session ID alone confers no access. A fresh command can join only before start.
@@ -59,7 +63,7 @@ public class LiveAdmissionController {
                                     """))))
     @ApiResponse(responseCode = "200", description = "The durable membership acknowledgement, including exact replay",
             content = @Content(schema = @Schema(implementation = LiveJoinAcknowledgement.class)))
-    @ApiResponse(responseCode = "400", description = "Invalid session identifier or command body",
+    @ApiResponse(responseCode = "400", description = "Invalid identifier or command body. Send one JSON object with no trailing content.",
             content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required",
             content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = ProblemDetail.class)))
@@ -74,11 +78,11 @@ public class LiveAdmissionController {
     @ApiResponse(responseCode = "503", description = "Admission unavailable or result unknown",
             content = @Content(mediaType = PROBLEM, schema = @Schema(implementation = ProblemDetail.class)))
     public ResponseEntity<LiveJoinAcknowledgement> join(@PathVariable UUID sessionId,
-            @Parameter(required = true, description = "Opaque, case-sensitive, 43-character Live grant",
-                    schema = @Schema(minLength = 43, maxLength = 43, pattern = "^[A-Za-z0-9_-]{43}$"))
-            @RequestHeader(name = GRANT_HEADER, required = false) String grant,
-            @Valid @RequestBody LiveJoinRequest request) {
-        var membership = service.join(sessionId, request.commandId(), grant);
+            @Valid @RequestBody LiveJoinRequest request, HttpServletRequest http) {
+        // MVC can log resolved controller arguments at TRACE.
+        var grants = http.getHeaders(GRANT_HEADER);
+        String grant = grants.hasMoreElements() ? grants.nextElement() : null;
+        var membership = service.join(sessionId, request.commandId(), grants.hasMoreElements() ? null : grant);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
                 .body(new LiveJoinAcknowledgement(membership.id(), membership.admittedAt()));
     }

@@ -22,7 +22,7 @@ import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionExceptio
 @Component
 @ConditionalOnProperty(name = LiveJoinProperties.ENABLED, havingValue = "true")
 @EnableConfigurationProperties(LiveJoinProperties.class)
-class LiveJoinQuota {
+public class LiveJoinQuota {
     private static final String DIMENSION = "live-join";
     private final AuthRateLimitStore store;
     private final LiveJoinProperties properties;

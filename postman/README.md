@@ -132,7 +132,8 @@ Run **28 Live admission** without iteration data using the desktop Runner or
 the bundled Postman CLI with a local collection and environment. Disable
 response persistence, retained variables, cookies, logs and results upload.
 The script discovers the group and reads the live schema. It then checks an
-anonymous request, a grant for a different account, both seats, the third
+anonymous request, a grant for a different account, rejection of trailing JSON
+before admission, both seats, the third
 participant's `FULL` conflict, exact replay at capacity and changed-command
 conflict. It logs out the three sessions and clears the transient values.
 
@@ -143,8 +144,9 @@ before removing the synthetic session, grants and memberships and soft-deleting
 the disposable quiz. The prepared source questions and immutable publication
 history are retained. Run prepare again for the second run to obtain a new UUID.
 
-On 6 December 2026 the two independent localhost runs each completed 15 requests
-and 15 assertions with zero errors or skips. Each cleanup removed exactly two
+After the admission review fixes, two independent localhost runs on 6 December
+2026 each completed 16 requests and 16 assertions with zero errors or skips.
+Each cleanup removed exactly two
 memberships, and all three logout assertions passed per run.
 
 ## Repeatable Auth scenario

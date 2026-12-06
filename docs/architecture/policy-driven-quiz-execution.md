@@ -7438,6 +7438,9 @@ provided instant and is stored as an SHA-256 digest of a random 256-bit credenti
 The grant does not provide general account identity or authorize another session.
 Admission resolves the participant from current authentication and checks the exact
 grant, its expiry and revocation before disclosing any session-specific outcome.
+Issuance and revocation use the database clock. Join samples the same clock when
+it reads the grant after acquiring the session lock. The saved acknowledgement
+time is at least the session creation time, even if the host clock was ahead.
 
 Admission and host start lock the same Live session row. A fresh join may write
 only in the individual lobby before start. An indexed count of committed memberships
@@ -7450,8 +7453,14 @@ of the grant and retains past membership. Removal and reconnect are owned by #65
 
 `POST /api/v2/live/sessions/{sessionId}/join` is opt-in and documented in the
 `live` OpenAPI group when enabled. The request sends the grant in `X-Live-Join-Grant`
-and a command UUID in JSON. The request quota uses the shared durable store in a
-Live-specific namespace and requires explicit configuration. Individual late admission
+and a command UUID in a single JSON value. Trailing content is rejected before
+service invocation. The approved browser origins can send the grant header.
+The request quota uses the shared durable store in a Live-specific namespace and
+requires explicit configuration. A standalone call finishes the independent quota
+charge before opening the membership transaction, which revalidates the account
+under its lock. After a new membership commits, `quizmaker.live.lobby.occupancy.ratio`
+records the share of occupied seats with no identifying labels. Replays and rollbacks
+produce no occupancy sample. Individual late admission
 requires the actual round boundary from #585. Short-code exchange, roster and
 guest admission are separate integrations. Public availability is gated by #671.
 

@@ -15,9 +15,14 @@ from concurrent workers, stable replay through a newly created service, loss of 
 authority, rejection after start, rollback after a reached insert and caller-owned
 transaction behavior. The bounded count uses the session/account index and scans at most
 the session's occupied seats. Admission reads scalar JDBC rows and does not traverse
-JPA relationships. HTTP tests cover security before command execution, typed conflict
-and throttling, schema discovery, and the disabled route. Use the canonical four-worker
-full verification gate before handoff.
+JPA relationships. Two concurrent standalone calls exercise the real durable limiter
+and each holds at most one connection at a time. The database-clock control uses a
+host clock ahead of MySQL, then checks expiry and exact replay on two service instances.
+The occupancy metric records both committed seats, including the fill to capacity,
+and excludes replay and rollback. HTTP tests cover browser preflight, credential-free
+MVC argument logs at TRACE, rejection of trailing content before service invocation,
+typed conflicts, throttling, schema discovery, and the disabled route. Use the
+canonical four-worker full verification gate before handoff.
 
 ## Internal individual Live session (#582)
 
