@@ -7515,6 +7515,41 @@ the response and membership facts from #586/#653. Due recovery and safe
 projection, event delivery, and public activation remain with #655, #587 and
 #671 respectively.
 
+### Individual Live membership lifecycle (#653)
+
+Reconnect uses the original #583 grant together with the same currently active
+account and its exact retained membership. The grant's expiry stays unchanged.
+The service checks MySQL time under a shared session lock, so a reconnect at expiry,
+after grant revocation or after the final round cannot restore participation.
+Different accounts in the same session can reconnect independently. An eligible
+reconnect returns the stored membership identity, admission time and version
+without writing or using another seat. A disconnect alone changes no stored state.
+
+The participant can terminate their own membership with `leave`. The recorded
+host can remove a membership within their session with current quiz ownership and
+`QUIZ_UPDATE`. Both actions exclusively lock the session row, as do admission,
+grant revocation and round progression. The first authorized terminal command advances
+version 0 to 1 and saves its receipt in the same write. The terminal row retains
+the original admission receipt. A retry must use the same membership, operation,
+command and original version, and still pass current authority checks. A stale
+version or a competing authorized terminal command cannot replace that receipt.
+A terminal membership cannot regain authority by replaying its admission.
+
+V161 adds the lifecycle columns and defaults retained admissions to version 0.
+Readers check the stored version and lifecycle fields together. An unsupported
+combination returns `UNAVAILABLE` before restoring or changing membership.
+The recorded seat count and initial admission policy are retained. Newly written
+terminal facts follow the Live evidence lifecycle. Recovery after the first
+terminal writes preserves them and uses a forward fix if needed. Membership
+operations record bounded operation/outcome metrics after commit for successful
+decisions. A disconnect timestamp requires actual transport evidence. Normal
+round completion from the waiting set, snapshot/resume and public activation
+are verified by their respective consumers.
+
+The three HTTP operations are grouped under `live`. They require both
+`quizmaker.live.join.enabled` and `quizmaker.live.membership.enabled`. The local
+Docker profile enables them for contract checks. The deployment default is off.
+
 ### Live orchestration
 
 ```text

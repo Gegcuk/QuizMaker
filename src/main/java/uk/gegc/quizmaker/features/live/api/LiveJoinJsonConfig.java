@@ -3,6 +3,9 @@ package uk.gegc.quizmaker.features.live.api;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
+import com.fasterxml.jackson.databind.type.LogicalType;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.util.List;
@@ -15,6 +18,8 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import uk.gegc.quizmaker.features.live.api.LiveAdmissionController.LiveJoinRequest;
+import uk.gegc.quizmaker.features.live.api.LiveMembershipController.LiveLeaveRequest;
+import uk.gegc.quizmaker.features.live.api.LiveMembershipController.LiveRemoveRequest;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 
@@ -31,9 +36,12 @@ class LiveJoinJsonConfig implements WebMvcConfigurer {
 
     @Override
     public void extendMessageConverters(List<HttpMessageConverter<?>> converters) {
-        converters.add(0, new JoinCommandConverter(mapper.copy()
+        var liveMapper = mapper.copy()
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)));
+                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
+        liveMapper.coercionConfigFor(LogicalType.Integer).setCoercion(CoercionInputShape.String, CoercionAction.Fail);
+        converters.add(0, new JoinCommandConverter(liveMapper));
     }
 
     private static final class JoinCommandConverter extends MappingJackson2HttpMessageConverter {
@@ -43,12 +51,16 @@ class LiveJoinJsonConfig implements WebMvcConfigurer {
 
         @Override
         public boolean canRead(Class<?> type, MediaType media) {
-            return type == LiveJoinRequest.class && super.canRead(type, media);
+            return isLiveCommand(type) && super.canRead(type, media);
         }
 
         @Override
         public boolean canRead(Type type, Class<?> context, MediaType media) {
-            return type == LiveJoinRequest.class && super.canRead(type, context, media);
+            return isLiveCommand(type) && super.canRead(type, context, media);
+        }
+
+        private static boolean isLiveCommand(Type type) {
+            return type == LiveJoinRequest.class || type == LiveLeaveRequest.class || type == LiveRemoveRequest.class;
         }
 
         @Override

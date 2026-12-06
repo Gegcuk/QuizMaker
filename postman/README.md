@@ -78,6 +78,7 @@ computer's localhost.
 | `26 Sectioned quiz authoring` | Issue #632: publish, replay and read section revisions with and without cases, check source validation and deny a foreign reader |
 | `27 Rubric authoring` | Issue #636: save and publish rubric versions, replay and read history, reject an incompatible version and deny a foreign reader |
 | `28 Live admission` | Issue #583: two-seat individual lobby, wrong-account grant, full lobby, exact replay and command conflict |
+| `29 Live membership` | Issue #653: restore an existing membership, leave, remove as host, and check exact replay and denial after termination |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -148,6 +149,32 @@ After the admission review fixes, two independent localhost runs on 6 December
 2026 each completed 16 requests and 16 assertions with zero errors or skips.
 Each cleanup removed exactly two
 memberships, and all three logout assertions passed per run.
+
+## Individual Live membership (#653)
+
+Use a local build with `quizmaker.live.membership.enabled` and Live admission
+enabled. Reuse the admission fixture setup and the same unshared environment
+values described above. Run `python3 -B tools/local_api_fixtures.py live-prepare`
+before each run. Select **29 Live membership** in the local Runner with one
+iteration, no iteration data, no retained variables, and disabled cookies,
+response persistence, logs, and results upload.
+
+The folder reads live discovery and Swagger before signing in the host and two
+participants. It restores the original membership and checks the saved time,
+validates the documented version bound, and confirms that an unrelated grant or
+a nonhost action is denied. One participant leaves, and the host removes the
+other. Both commands replay the exact acknowledgement, both terminal members
+are denied restoration, and the original join command cannot restore the removed
+member. The folder logs out every session and clears the temporary values.
+
+After each run, including a failed run, use the guarded `live-cleanup` command
+and clear the local-only `liveAdmissionFixture` Value. Confirm the two run-owned
+memberships were removed. Prepare a fresh fixture for the second run. Keep the
+prepared source questions and the Shared Values intact.
+
+The final local build completed two independent runs. Each executed 23 requests
+and 23 assertions with no failures, skips, or script errors. Guarded cleanup
+removed both run-owned memberships after each run.
 
 ## Repeatable Auth scenario
 

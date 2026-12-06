@@ -25916,6 +25916,1491 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "29 Live membership",
+      "description": "Issue #653. Discover the live contract, restore an existing individual membership, and verify that voluntary departure and authorized removal prevent restoration. Use the guarded local Live fixture before each independent run.",
+      "item": [
+        {
+          "name": "01 Discover the Live membership group",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "try {",
+                  "    const fixture = JSON.parse(pm.environment.get('liveAdmissionFixture'));",
+                  "    const [accounts] = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "    const roles = ['author', 'reader', 'authorB'];",
+                  "    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "    if (!['sessionId', 'quizId', 'hostId', 'marker'].every(key => uuid.test(fixture[key])) ||",
+                  "            !roles.every(role => accounts[role + 'Username'] && accounts[role + 'Password']) ||",
+                  "            !['reader', 'authorB'].every(role => /^[A-Za-z0-9_-]{43}$/.test(fixture.grants[role]))) {",
+                  "        throw new Error('Invalid local fixture.');",
+                  "    }",
+                  "    for (const role of roles) {",
+                  "        pm.variables.set('lm' + role + 'Login', JSON.stringify({",
+                  "            username: accounts[role + 'Username'], password: accounts[role + 'Password']",
+                  "        }));",
+                  "    }",
+                  "    const commandId = () => pm.variables.replaceIn('{{$guid}}');",
+                  "    for (const role of ['reader', 'authorB']) {",
+                  "        pm.variables.set('lm' + role + 'Grant', fixture.grants[role]);",
+                  "        pm.variables.set('lm' + role + 'Join', JSON.stringify({commandId: commandId()}));",
+                  "    }",
+                  "    pm.variables.set('lmSession', fixture.sessionId);",
+                  "    pm.variables.set('lmQuiz', fixture.quizId);",
+                  "    pm.variables.set('lmReady', true);",
+                  "} catch (_) {",
+                  "    pm.test('A fresh guarded membership fixture is available', () => {",
+                  "        throw new Error('Prepare the Live fixture and select the private local environment.');",
+                  "    });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Discovery links to the Live OpenAPI group\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const group = pm.response.json().groups.find(group => group.group === 'live');",
+                  "pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "pm.variables.set('lmDiscovery', true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "02 Read the Live membership contract",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Discovery\", \"Ready\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Swagger documents secured membership commands errors and versions\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const spec = pm.response.json();",
+                  "const base = '/api/v2/live/sessions/{sessionId}';",
+                  "const [join, reconnect, leave, remove] = ['/join', '/reconnect', '/leave', '/memberships/{membershipId}/remove']",
+                  "    .map(suffix => spec.paths[base + suffix].post);",
+                  "pm.expect([join, reconnect, leave, remove].map(operation => operation.operationId)).to.eql([",
+                  "    'joinLiveSession', 'reconnectLiveMembership', 'leaveLiveMembership', 'removeLiveMembership'",
+                  "]);",
+                  "const responseRef = (operation, status, media) => operation.responses[status].content[media].schema.$ref;",
+                  "for (const operation of [reconnect, leave, remove]) {",
+                  "    pm.expect(operation.security.some(scheme => Object.hasOwn(scheme, 'bearerAuth'))).to.equal(true);",
+                  "    pm.expect(Object.keys(operation.responses)).to.include.members(['200', '400', '401', '404', '503']);",
+                  "    pm.expect(responseRef(operation, '404', 'application/problem+json'))",
+                  "        .to.equal('#/components/schemas/LiveMembershipProblem');",
+                  "}",
+                  "for (const operation of [reconnect, leave]) {",
+                  "    pm.expect(operation.parameters.some(parameter =>",
+                  "        parameter.name === 'X-Live-Join-Grant' && parameter.in === 'header' && parameter.required)).to.equal(true);",
+                  "}",
+                  "const schemas = spec.components.schemas;",
+                  "for (const [operation, name] of [[leave, 'LiveLeaveRequest'], [remove, 'LiveRemoveRequest']]) {",
+                  "    pm.expect(operation.requestBody.content['application/json'].schema.$ref).to.equal('#/components/schemas/' + name);",
+                  "    pm.expect(schemas[name].properties.expectedVersion.minimum).to.equal(0);",
+                  "    pm.expect(responseRef(operation, '409', 'application/problem+json'))",
+                  "        .to.equal('#/components/schemas/LiveMembershipConflict');",
+                  "}",
+                  "for (const [operation, name] of [[join, 'LiveJoinAcknowledgement'], [reconnect, 'LiveReconnectAcknowledgement'],",
+                  "        [leave, 'LiveMembershipEndAcknowledgement'], [remove, 'LiveMembershipEndAcknowledgement']]) {",
+                  "    pm.expect(responseRef(operation, '200', 'application/json')).to.equal('#/components/schemas/' + name);",
+                  "    pm.variables.set('lm' + name, JSON.stringify(schemas[name]));",
+                  "}",
+                  "pm.expect(schemas.LiveMembershipProblem.properties.instance.format).to.equal('uri-reference');",
+                  "pm.expect(schemas.LiveMembershipEndAcknowledgement.properties.state.enum).to.have.members(['LEFT', 'REMOVED']);",
+                  "const commandId = () => pm.variables.replaceIn('{{$guid}}');",
+                  "const expectedVersion = schemas.LiveReconnectAcknowledgement.properties.version.example;",
+                  "pm.variables.set('lmActiveVersion', expectedVersion);",
+                  "pm.variables.set('lmTerminalVersion', schemas.LiveMembershipEndAcknowledgement.properties.version.example);",
+                  "pm.variables.set('lmLeave', JSON.stringify({commandId: commandId(), expectedVersion}));",
+                  "pm.variables.set('lmInvalidLeave', JSON.stringify({commandId: commandId(), expectedVersion: -1}));",
+                  "pm.variables.set('lmRemove', JSON.stringify({commandId: commandId(), expectedVersion, quizId: pm.variables.get('lmQuiz')}));",
+                  "pm.variables.set('lmSpec', true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "03 Reject anonymous restoration",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Reconnect requires a signed in account\", () => {",
+                  "pm.response.to.have.status(401);",
+                  "pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "const error = pm.response.json();",
+                  "pm.expect(error.status).to.equal(401);",
+                  "pm.expect(error).not.to.have.property('code');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/reconnect",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04 Login as the host",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"authorLogin\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Local host login succeeds\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const access = pm.response.json().accessToken;",
+                  "if (typeof access !== 'string' || !access) throw new Error('Missing session credential.');",
+                  "pm.variables.set('lmauthorToken', access);",
+                  "});",
+                  "pm.variables.unset('lmauthorLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmauthorLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "05 Login as the first participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"readerLogin\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Local first participant login succeeds\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const access = pm.response.json().accessToken;",
+                  "if (typeof access !== 'string' || !access) throw new Error('Missing session credential.');",
+                  "pm.variables.set('lmreaderToken', access);",
+                  "});",
+                  "pm.variables.unset('lmreaderLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmreaderLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "06 Login as the second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"authorBLogin\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Local second participant login succeeds\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const access = pm.response.json().accessToken;",
+                  "if (typeof access !== 'string' || !access) throw new Error('Missing session credential.');",
+                  "pm.variables.set('lmauthorBToken', access);",
+                  "});",
+                  "pm.variables.unset('lmauthorBLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmauthorBLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "07 Admit the first participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The first participant has a saved admission receipt\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveJoinAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "pm.variables.set('lmreaderReceipt', JSON.stringify(result));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmreaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/join",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmreaderJoin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "08 Admit the second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The second participant has a saved admission receipt\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveJoinAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "pm.variables.set('lmauthorBReceipt', JSON.stringify(result));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmauthorBGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/join",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmauthorBJoin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "09 Reject restoration with another account grant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\", \"readerReceipt\", \"authorBReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The other grant cannot restore this membership\", () => {",
+                  "pm.response.to.have.status(404);",
+                  "pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "const error = pm.response.json();",
+                  "pm.expect(error.status).to.equal(404);",
+                  "pm.expect(error).not.to.have.property('code');",
+                  "",
+                  "const path = pm.variables.replaceIn(pm.request.url.getPath());",
+                  "pm.expect(error.instance).to.equal(path);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmauthorBGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/reconnect",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "10 Restore the first participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\", \"readerReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Reconnect restores the exact admitted membership\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveReconnectAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "",
+                  "const admission = JSON.parse(pm.variables.get('lmreaderReceipt'));",
+                  "pm.expect(result.membershipId).to.equal(admission.membershipId);",
+                  "pm.expect(result.admittedAt).to.equal(admission.admittedAt);",
+                  "pm.expect(result.version).to.equal(Number(pm.variables.get('lmActiveVersion')));",
+                  "pm.variables.set('lmActiveReceipt', JSON.stringify(result));",
+                  "pm.variables.set('lmMember', result.membershipId);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/reconnect",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "11 Repeat restoration without a new seat",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\", \"ActiveReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Repeated reconnect returns the same membership facts\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveReconnectAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "pm.expect(result).to.eql(JSON.parse(pm.variables.get('lmActiveReceipt')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/reconnect",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "12 Reject a negative membership version",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\", \"authorBReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A version below the published lower bound is rejected\", () => {",
+                  "pm.response.to.have.status(400);",
+                  "pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "const error = pm.response.json();",
+                  "pm.expect(error.status).to.equal(400);",
+                  "pm.expect(error).not.to.have.property('code');",
+                  "",
+                  "const path = pm.variables.replaceIn(pm.request.url.getPath());",
+                  "pm.expect(error.instance).to.equal(path);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmauthorBGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/leave",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmInvalidLeave}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "13 End the second membership voluntarily",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\", \"authorBReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The participant ends their own membership\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveMembershipEndAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "",
+                  "const admission = JSON.parse(pm.variables.get('lmauthorBReceipt'));",
+                  "pm.expect(result.membershipId).to.equal(admission.membershipId);",
+                  "pm.expect(result.state).to.equal('LEFT');",
+                  "pm.expect(result.version).to.equal(Number(pm.variables.get('lmTerminalVersion')));",
+                  "pm.variables.set('lmLeftReceipt', JSON.stringify(result));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmauthorBGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/leave",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmLeave}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "14 Replay the voluntary departure",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\", \"LeftReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The exact departure acknowledgement is replayed\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveMembershipEndAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "pm.expect(result).to.eql(JSON.parse(pm.variables.get('lmLeftReceipt')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmauthorBGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/leave",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmLeave}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "15 Reject restoration after departure",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\", \"LeftReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A departed membership cannot be restored\", () => {",
+                  "pm.response.to.have.status(404);",
+                  "pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "const error = pm.response.json();",
+                  "pm.expect(error.status).to.equal(404);",
+                  "pm.expect(error).not.to.have.property('code');",
+                  "",
+                  "const path = pm.variables.replaceIn(pm.request.url.getPath());",
+                  "pm.expect(error.instance).to.equal(path);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmauthorBGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/reconnect",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "16 Reject removal by a nonhost participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\", \"Member\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Only the authorized host can remove the participant\", () => {",
+                  "pm.response.to.have.status(404);",
+                  "pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "const error = pm.response.json();",
+                  "pm.expect(error.status).to.equal(404);",
+                  "pm.expect(error).not.to.have.property('code');",
+                  "",
+                  "const path = pm.variables.replaceIn(pm.request.url.getPath());",
+                  "pm.expect(error.instance).to.equal(path);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/memberships/{{lmMember}}/remove",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmRemove}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "17 Remove the first participant as host",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorToken\", \"Member\", \"readerReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The host removes the exact membership\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveMembershipEndAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "",
+                  "const admission = JSON.parse(pm.variables.get('lmreaderReceipt'));",
+                  "pm.expect(result.membershipId).to.equal(admission.membershipId);",
+                  "pm.expect(result.state).to.equal('REMOVED');",
+                  "pm.expect(result.version).to.equal(Number(pm.variables.get('lmTerminalVersion')));",
+                  "pm.variables.set('lmRemovedReceipt', JSON.stringify(result));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/memberships/{{lmMember}}/remove",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmRemove}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "18 Replay the host removal",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorToken\", \"Member\", \"RemovedReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The exact removal acknowledgement is replayed\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lmLiveMembershipEndAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "pm.expect(result).to.eql(JSON.parse(pm.variables.get('lmRemovedReceipt')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/memberships/{{lmMember}}/remove",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmRemove}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "19 Reject restoration after removal",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\", \"RemovedReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A removed membership cannot be restored\", () => {",
+                  "pm.response.to.have.status(404);",
+                  "pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "const error = pm.response.json();",
+                  "pm.expect(error.status).to.equal(404);",
+                  "pm.expect(error).not.to.have.property('code');",
+                  "",
+                  "const path = pm.variables.replaceIn(pm.request.url.getPath());",
+                  "pm.expect(error.instance).to.equal(path);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/reconnect",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "20 Reject original admission replay after removal",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\", \"RemovedReceipt\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The old join receipt cannot restore a removed member\", () => {",
+                  "pm.response.to.have.status(404);",
+                  "pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "const error = pm.response.json();",
+                  "pm.expect(error.status).to.equal(404);",
+                  "pm.expect(error).not.to.have.property('code');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lmreaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lmSession}}/join",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lmreaderJoin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "21 Logout the second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The second participant session is logged out\", () => {",
+                  "pm.response.to.have.status(204);",
+                  "pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('lmauthorBToken');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "22 Logout the first participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\"].every(key => pm.variables.get(\"lm\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The first participant session is logged out\", () => {",
+                  "pm.response.to.have.status(204);",
+                  "pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('lmreaderToken');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "23 Logout the host",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lmauthorToken')) {",
+                  "",
+                  "for (const role of ['author', 'reader', 'authorB']) {",
+                  "    for (const suffix of ['Token', 'Login', 'Grant', 'Join', 'Receipt']) pm.variables.unset('lm' + role + suffix);",
+                  "}",
+                  "for (const key of ['Session', 'Quiz', 'Ready', 'Discovery', 'Spec', 'Leave', 'InvalidLeave', 'Remove', 'Member',",
+                  "        'ActiveVersion', 'TerminalVersion', 'ActiveReceipt', 'LeftReceipt', 'RemovedReceipt',",
+                  "        'LiveJoinAcknowledgement', 'LiveReconnectAcknowledgement', 'LiveMembershipEndAcknowledgement']) {",
+                  "    pm.variables.unset('lm' + key);",
+                  "}",
+                  "",
+                  "pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The host session is logged out\", () => {",
+                  "pm.response.to.have.status(204);",
+                  "pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('lmauthorToken');",
+                  "",
+                  "for (const role of ['author', 'reader', 'authorB']) {",
+                  "    for (const suffix of ['Token', 'Login', 'Grant', 'Join', 'Receipt']) pm.variables.unset('lm' + role + suffix);",
+                  "}",
+                  "for (const key of ['Session', 'Quiz', 'Ready', 'Discovery', 'Spec', 'Leave', 'InvalidLeave', 'Remove', 'Member',",
+                  "        'ActiveVersion', 'TerminalVersion', 'ActiveReceipt', 'LeftReceipt', 'RemovedReceipt',",
+                  "        'LiveJoinAcknowledgement', 'LiveReconnectAcknowledgement', 'LiveMembershipEndAcknowledgement']) {",
+                  "    pm.variables.unset('lm' + key);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lmauthorToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
