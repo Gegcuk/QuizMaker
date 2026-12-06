@@ -134,12 +134,28 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
             if (previous != null && previous.binding().equals(stored)) return new DraftReplayScope(previous, writable);
             var policy = snapshots.readCurrent(writable.contentOwnerId(), writable.policySnapshotId()).resolution().policy();
             require(policy.content().quizRevisionId().equals(writable.quizRevisionId()), STALE_STATE);
-            var bytes = store.readPayload(attemptId, limits.maxPackageBytes())
-                    .orElseThrow(() -> new OfflineContractException(DENIED));
-            authenticate(stored, limits, bytes);
+            authenticatePayload(stored, limits);
             boolean draftsAllowed = policy.submission().draftsEnabled()
                     && policy.answerChange().mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE;
             return new DraftReplayScope(new DraftReplayProof(stored, draftsAllowed), writable);
+        });
+    }
+
+    @Override public FinalReplayScope authorizeFinalReplay(UUID attemptId, UUID packageId, Limits limits, Stored previous) {
+        require(TransactionSynchronizationManager.isActualTransactionActive(), UNAVAILABLE);
+        return execute(() -> {
+            var scope = authorize(attemptId);
+            var writable = access.requireAccess(attemptId, AttemptAccessService.Operation.ANSWER);
+            var stored = requirePackage(attemptId, packageId);
+            requireCurrentPackage(scope, stored, now());
+            require(writable.lifecycle().state().execution() != Execution.CREATED, INELIGIBLE);
+            // The stored artifact is immutable. Every command still locks its binding and checks current access.
+            if (!stored.equals(previous)) {
+                var policy = snapshots.readCurrent(writable.contentOwnerId(), writable.policySnapshotId()).resolution().policy();
+                require(policy.content().quizRevisionId().equals(writable.quizRevisionId()), STALE_STATE);
+                authenticatePayload(stored, limits);
+            }
+            return new FinalReplayScope(stored, writable);
         });
     }
 
@@ -212,10 +228,14 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
         if (!policy.navigation().acceptedRevisit())
             require(!responses.hasAcceptedResponse(granted.attemptId()), INELIGIBLE);
 
+        return new Package(stored.header(), authenticatePayload(stored, limits));
+    }
+
+    private byte[] authenticatePayload(Stored stored, Limits limits) {
         var bytes = store.readPayload(stored.header().attemptId(), limits.maxPackageBytes())
                 .orElseThrow(() -> new OfflineContractException(DENIED));
         authenticate(stored, limits, bytes);
-        return new Package(stored.header(), bytes);
+        return bytes;
     }
 
     private void authenticate(Stored stored, Limits limits, byte[] bytes) {
@@ -251,11 +271,15 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
     }
 
     private static void requireUsable(Scope scope, Stored stored, Instant now) {
+        requireCurrentPackage(scope, stored, now);
+        require(scope.access().lifecycle().state().execution() == Execution.IN_PROGRESS, INELIGIBLE);
+    }
+
+    private static void requireCurrentPackage(Scope scope, Stored stored, Instant now) {
         requireScope(scope, stored);
         require(!stored.revoked(), DENIED);
         require(now.isBefore(stored.header().expiresAt()), EXPIRED);
         require(!now.isBefore(stored.header().issuedAt()), UNAVAILABLE);
-        require(scope.access().lifecycle().state().execution() == Execution.IN_PROGRESS, INELIGIBLE);
     }
 
     private Instant now() { return clock.instant().truncatedTo(ChronoUnit.MICROS); }

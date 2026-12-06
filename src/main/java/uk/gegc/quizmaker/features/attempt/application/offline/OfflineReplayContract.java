@@ -97,6 +97,21 @@ public final class OfflineReplayContract {
 
     public static Decision decide(OfflinePackageContract.Header header, boolean typeAllowed, UUID packageId,
                                   QueuedCommand command, OnlineState current, Instant receivedAt) {
+        var decision = decideSequence(header, typeAllowed, packageId, command, current, receivedAt);
+        if (decision.outcome() == Outcome.RETURN_RECEIPT && command.type() == Type.SUBMIT_ATTEMPT) {
+            var acknowledgement = current.submitAcknowledgement();
+            if (acknowledgement == null || !matchesSubmittedVersion(command, current.lifecycle(),
+                    acknowledgement.attemptId(), acknowledgement.stateVersion())) {
+                return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE,
+                        new Cursor(current.nextSequence(), current.lifecycle().rowVersion()));
+            }
+        }
+        return decision;
+    }
+
+    /** Checks the queue binding before asking the canonical handler to verify the actual receipt. */
+    public static Decision decideSequence(OfflinePackageContract.Header header, boolean typeAllowed, UUID packageId,
+                                          QueuedCommand command, OnlineState current, Instant receivedAt) {
         if (!header.packageId().equals(packageId) || !sameScope(header, current)
                 || receivedAt.isBefore(header.issuedAt())) {
             return new Decision(Outcome.RESYNC, ResyncReason.UNAVAILABLE, null);
@@ -114,9 +129,6 @@ public final class OfflineReplayContract {
             return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, cursor);
         }
         if (current.identity() == CommandIdentity.VERIFIED_IDENTICAL && command.sequence() < cursor.nextSequence()) {
-            if (command.type() == Type.SUBMIT_ATTEMPT && !matchesTerminalAcknowledgement(command, current)) {
-                return new Decision(Outcome.RESYNC, ResyncReason.STALE_STATE, cursor);
-            }
             return new Decision(Outcome.RETURN_RECEIPT, null, null);
         }
         if (current.identity() != CommandIdentity.FRESH || command.sequence() < cursor.nextSequence()) {
@@ -132,13 +144,11 @@ public final class OfflineReplayContract {
         return new Decision(Outcome.FORWARD, null, null);
     }
 
-    private static boolean matchesTerminalAcknowledgement(QueuedCommand command, OnlineState current) {
-        var lifecycle = current.lifecycle();
-        var acknowledgement = current.submitAcknowledgement();
-        return lifecycle.state().terminal() && acknowledgement != null
-                && acknowledgement.attemptId().equals(lifecycle.attemptId())
-                && acknowledgement.stateVersion() == lifecycle.rowVersion()
-                && acknowledgement.stateVersion() - 1 == command.expectedStateVersion();
+    /** The online submit handler must first verify that the durable receipt represents voluntary submission. */
+    public static boolean matchesSubmittedVersion(QueuedCommand command, LifecycleState lifecycle,
+                                                  UUID attemptId, long receiptVersion) {
+        return lifecycle.state().terminal() && lifecycle.attemptId().equals(attemptId)
+                && receiptVersion == lifecycle.rowVersion() && receiptVersion - 1 == command.expectedStateVersion();
     }
 
     private static boolean sameScope(OfflinePackageContract.Header header, OnlineState current) {

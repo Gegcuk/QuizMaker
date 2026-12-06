@@ -1,5 +1,26 @@
 # QuizMaker Testing Guide
 
+## Offline accepted-response and final-submit replay (#652)
+
+On JDK 17, use the fake provider environment and a disposable MySQL instance:
+
+```sh
+./mvnw -o test -Dtest=OfflineFinalReplayOpenApiContractTest,OfflineDraftReplayOpenApiContractTest,OfflinePracticeContractTest,DraftCommandMySqlIntegrationTest
+```
+
+The real MySQL fixture publishes a quiz, starts untimed practice and issues an encrypted
+package. It checks the shared draft/final sequence, whole-queue retry after submission,
+changed payload conflict, first denial and committed prefix, terminal rollback after a
+reached sequence insert, concurrent online submission, expiry between commands, and
+separate quota admission across service instances. The replay adapter uses the existing
+indexed JDBC reads and checks that a multi-command request reads the payload once.
+MVC covers the bounded JSON and ProblemDetail responses, auth, group discovery and
+the default-disabled route. Finish with the standard four-worker clean verification.
+
+The default local Postman stack has no offline issuance and key fixture. Local test
+keys are supplied only within the isolated MySQL test. The enabled end-to-end client
+scenario and provisioning remain under #691.
+
 ## Offline draft replay (#581)
 
 On JDK 17 with a disposable MySQL server and the offline test environment, run:

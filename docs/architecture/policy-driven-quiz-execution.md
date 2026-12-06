@@ -7629,6 +7629,41 @@ Operational SQL failures in the replay sequence and quota stores discard driver 
 before their transaction boundaries handle the failure. Replay records bounded `reason` tags,
 including `expired` for package expiry and `unavailable` for an operational failure.
 
+### Offline accepted-response and final-submit replay (#652)
+
+`POST /api/v2/attempts/{attemptId}/offline-packages/{packageId}/replay` is in the
+`offline` group. The authenticated attempt participant needs current `ATTEMPT_READ`,
+`ATTEMPT_CREATE` and quiz authority. The versioned request accepts `SUBMIT_ANSWER` and
+an optional final `SUBMIT_ATTEMPT` with `completionConfirmed` and no answers. Both
+replay routes use one sequence per package, with the limits and encodings from D09
+and the existing online answer limits. The server validates the whole queue's shape
+and limits before invoking any command.
+
+Each command rechecks the locked package, saved binding, current access and server
+expiry. The request authenticates the immutable encrypted artifact once and does not
+return its content. Each command and its canonical receipt and sequence entry commit
+together in one READ COMMITTED transaction. A stopped queue leaves earlier commits
+intact. An authorized conflict can include preceding receipts and the current next
+sequence, execution state and attempt version. An unavailable, revoked or expired
+package does not disclose progress. Exact retries reuse the complete command and its
+sequence and UUID. An ordinary online receipt cannot claim an offline sequence.
+
+The online handlers still validate the saved response contract, allowed actions,
+expected version and completion. A submitted attempt permits recovery of bound
+receipts under current access and package expiry. Final-submit recovery also requires
+the existing canonical proof of voluntary submission and the exact submitted version.
+An unknown outcome can be reconciled by retrying the same queue. Receipts contain
+identities, versions and the replay indicator, without answers, grades or disclosure data.
+
+`quizmaker.attempts.offline-final-replay.enabled` defaults to off. When enabled,
+configure `max-items`, `max-package-bytes`, `requests-per-window` and `window-seconds`
+under `quizmaker.attempts.offline-final-replay`. A separate durable per-account quota
+is admitted before body parsing. Instances share the quota store and key. Quota
+exhaustion returns `429` and `Retry-After`. An unavailable quota store stops processing.
+The `quizmaker.attempt.offline.final-replay` counter and duration timer use bounded
+outcomes without account identifiers or response content. Provisioning and public
+activation remain under #691.
+
 #### Offline outcome metrics
 
 The consuming adapters record counters at the final outcome of each operation. Emit one

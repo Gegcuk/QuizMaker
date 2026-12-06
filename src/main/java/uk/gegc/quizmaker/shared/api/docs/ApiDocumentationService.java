@@ -4,6 +4,7 @@ import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentPublishController;
 import uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties;
+import uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties;
 import uk.gegc.quizmaker.shared.api.dto.ApiGroupSummary;
 import uk.gegc.quizmaker.shared.api.dto.ApiSummary;
 
@@ -117,7 +118,7 @@ public class ApiDocumentationService {
 
     private final List<ApiGroupSummary> visibleGroups;
 
-    public ApiDocumentationService() { this(false, "false", "false", false); }
+    public ApiDocumentationService() { this(false, "false", "false", false, false); }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ApiDocumentationService(
@@ -127,14 +128,19 @@ public class ApiDocumentationService {
             @org.springframework.beans.factory.annotation.Value("${"
                     + AssignmentPublishController.ENABLED_PROPERTY + ":false}") String assignmentPublicationEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
-                    + OfflineDraftReplayProperties.ENABLED + ":false}") boolean offlineDraftReplayEnabled
+                    + OfflineDraftReplayProperties.ENABLED + ":false}") boolean offlineDraftReplayEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + OfflineFinalReplayProperties.ENABLED + ":false}") boolean offlineFinalReplayEnabled
     ) {
         var groups = new java.util.ArrayList<>(GROUPS);
         if (learningEnabled) {
             groups.add(ApiGroupSummary.of("learning", "Learning", "Enroll and resume fixed personal study sessions", "📚", 3));
         }
-        if (offlineDraftReplayEnabled) {
-            groups.add(ApiGroupSummary.of("offline", "Offline Practice", "Replay private offline draft commands", "📥", 1));
+        if (offlineDraftReplayEnabled || offlineFinalReplayEnabled) {
+            var description = offlineDraftReplayEnabled ? "Replay private offline draft commands" : "Replay offline answers and final submit";
+            if (offlineDraftReplayEnabled && offlineFinalReplayEnabled) description = "Replay offline drafts, answers and final submit";
+            groups.add(ApiGroupSummary.of("offline", "Offline Practice", description, "📥",
+                    offlineDraftReplayEnabled && offlineFinalReplayEnabled ? 2 : 1));
         }
         if ("true".equalsIgnoreCase(assignmentDraftsEnabled)) {
             var description = "Create, replace and read private assignment drafts";

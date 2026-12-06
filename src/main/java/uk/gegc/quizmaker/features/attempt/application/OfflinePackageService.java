@@ -26,9 +26,14 @@ public interface OfflinePackageService {
     /** Internal replay boundary. Must be used in the transaction that owns the command. */
     DraftReplayScope authorizeDraftReplay(UUID attemptId, UUID packageId, Limits limits, DraftReplayProof previous);
 
+    /** Locks current replay authority, including for read-only receipt recovery after submission. */
+    FinalReplayScope authorizeFinalReplay(UUID attemptId, UUID packageId, Limits limits, Stored previous);
+
     record DraftReplayProof(Stored binding, boolean draftsAllowed) { }
 
     record DraftReplayScope(DraftReplayProof proof, AttemptAccessService.Access access) { }
+
+    record FinalReplayScope(Stored binding, AttemptAccessService.Access access) { }
 
     /** Idempotently invalidates the exact package and discards its stored payload. */
     void revoke(UUID attemptId, UUID packageId);

@@ -44,13 +44,17 @@ import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayController;
 import uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayErrorHandler;
+import uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayController;
+import uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Limits;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageKeys;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineReplaySequenceStore;
 import uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties;
+import uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.Type;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.infra.offline.AesGcmOfflinePackageCrypto;
 import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
 import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
@@ -646,6 +650,300 @@ class DraftCommandMySqlIntegrationTest {
         assertThat(count("attempt_offline_replay_sequence")).isEqualTo(1);
         assertThat(count("attempt_draft_command_result")).isEqualTo(1);
         assertThat(count("attempt_accepted_response")).isZero();
+    }
+
+    @Test void finalReplayComposesWithDraftSequenceAndRecoversTheWholeHttpQueueAfterSubmit() throws Exception {
+        var fixture = offlineFixture();
+        var properties = replayQuotaProperties();
+        var draft = offlineDraft(fixture, 1, 0, Type.SAVE_DRAFT, UUID.randomUUID(), true);
+        assertThat(replayService(commands, sequences, clock, 20, properties).replay(batch(fixture, draft)).cursor().nextSequence())
+                .isEqualTo(2);
+        var start = fixture.attempt().start();
+        var answer = queuedAnswer(fixture, 2, true);
+        var submit = queuedSubmit(3, start.stateVersion() + 1, true);
+        var body = finalQueueJson(answer, submit);
+        var payloadReads = new AtomicInteger();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("OCTET_LENGTH(protected_payload)")) payloadReads.incrementAndGet();
+            if (statement.contains("attempt_offline_replay_sequence"))
+                assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("READ-COMMITTED");
+        };
+        try (var validators = jakarta.validation.Validation.buildDefaultValidatorFactory()) {
+            var http = finalReplayHttp(finalReplay(sequences, 20, properties), validators.getValidator());
+            var first = postFinalQueue(http, fixture, body);
+            assertThat(first.getStatus()).isEqualTo(200);
+            var original = json.readTree(first.getContentAsByteArray());
+            assertThat(original.at("/receipts/0/acceptedResponseId").asText()).isNotBlank();
+            assertThat(original.at("/receipts/1/submissionId").asText()).isNotBlank();
+            assertThat(original.at("/cursor/execution").asText()).isEqualTo("SUBMITTED");
+            assertThat(original.at("/cursor/nextSequence").asLong()).isEqualTo(4);
+            assertThat(original.at("/cursor/stateVersion").asLong()).isEqualTo(start.stateVersion() + 2);
+            assertThat(original.findValues("score")).isEmpty();
+            assertThat(original.findValues("response")).isEmpty();
+
+            var before = targetSnapshot();
+            var restarted = finalReplayHttp(finalReplay(new JdbcOfflineReplaySequenceStore(sql), 20, properties), validators.getValidator());
+            var retry = postFinalQueue(restarted, fixture, body);
+            assertThat(retry.getStatus()).isEqualTo(200);
+            var expected = (ObjectNode) original.deepCopy();
+            expected.path("receipts").forEach(receipt -> ((ObjectNode) receipt).put("replayed", true));
+            assertThat(json.readTree(retry.getContentAsByteArray())).isEqualTo(expected);
+            assertThat(payloadReads.get()).isEqualTo(2);
+
+            var changed = finalQueueJson(answer, submit);
+            ((ObjectNode) changed.at("/commands/1")).put("completionConfirmed", false);
+            var conflict = postFinalQueue(restarted, fixture, changed);
+            assertThat(conflict.getStatus()).isEqualTo(409);
+            var problem = json.readTree(conflict.getContentAsByteArray());
+            assertThat(problem.at("/code").asText()).isEqualTo("CONFLICT");
+            assertThat(problem.at("/progress/cursor/execution").asText()).isEqualTo("SUBMITTED");
+            assertThat(problem.at("/progress/receipts")).hasSize(1);
+
+            var fresh = postFinalQueue(restarted, fixture, finalQueueJson(queuedSubmit(4, start.stateVersion() + 2, true)));
+            assertThat(fresh.getStatus()).isEqualTo(409);
+            assertThat(json.readTree(fresh.getContentAsByteArray()).at("/code").asText()).isEqualTo("STALE");
+            assertThat(targetSnapshot()).isEqualTo(before);
+        } finally { observer().reset(); }
+        assertThat(count("attempt_accepted_response")).isEqualTo(1);
+        assertThat(count("attempt_submission")).isEqualTo(1);
+        assertThat(count("attempt_offline_replay_sequence")).isEqualTo(3);
+        assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("REPEATABLE-READ");
+    }
+
+    @Test void validatesEntireQueueAndKeepsOnlyCommittedPrefixOnDeniedFinalSubmit() {
+        var fixture = offlineFixture();
+        var replay = finalReplay(sequences, 20, replayQuotaProperties());
+        long startVersion = fixture.attempt().start().stateVersion();
+        var answer = queuedAnswer(fixture, 1, true);
+        var submit = queuedSubmit(2, startVersion + 1, false);
+        var before = targetSnapshot();
+        finalReplayRejected(replay, finalBatch(fixture, submit, answer), OfflineFinalReplayService.Reason.INVALID,
+                failure -> assertThat(failure.progress()).isNull());
+        finalReplayRejected(replay, finalBatch(fixture, answer, queuedSubmit(3, startVersion + 1, true)),
+                OfflineFinalReplayService.Reason.SEQUENCE_GAP, failure -> assertThat(failure.progress()).isNull());
+        assertThat(targetSnapshot()).isEqualTo(before);
+
+        finalReplayRejected(replay, finalBatch(fixture, answer, submit), OfflineFinalReplayService.Reason.INVALID, failure -> {
+            assertThat(failure.progress().receipts()).singleElement().satisfies(r -> assertThat(r.commandId()).isEqualTo(answer.commandId()));
+            assertThat(failure.progress().cursor()).isEqualTo(new OfflineFinalReplayService.Progress(2, startVersion + 1, Execution.IN_PROGRESS));
+        });
+        assertThat(count("attempt_accepted_response")).isEqualTo(1);
+        assertThat(count("attempt_submission")).isZero();
+        assertThat(count("attempt_finalization_intent")).isZero();
+        assertThat(count("attempt_offline_replay_sequence")).isEqualTo(1);
+        var confirmed = queuedSubmit(2, startVersion + 1, true);
+        assertThat(replay.replay(finalBatch(fixture, answer, confirmed)).receipts())
+                .extracting(OfflineFinalReplayService.Receipt::replayed).containsExactly(true, false);
+    }
+
+    @Test void terminalWriteAndSequenceRollbackTogetherAfterReachedInsert() {
+        var fixture = offlineFixture();
+        var properties = replayQuotaProperties();
+        var replay = finalReplay(sequences, 20, properties);
+        var answer = queuedAnswer(fixture, 1, true);
+        long version = replay.replay(finalBatch(fixture, answer)).cursor().stateVersion();
+        var submit = queuedSubmit(2, version, true);
+        var request = finalBatch(fixture, submit);
+        var wrote = new AtomicBoolean();
+        var failing = new OfflineReplaySequenceStore() {
+            @Override public long next(UUID packageId) { return sequences.next(packageId); }
+            @Override public OptionalLong sequenceOf(UUID packageId, UUID id) { return sequences.sequenceOf(packageId, id); }
+            @Override public void append(UUID packageId, long sequence, UUID id) {
+                sequences.append(packageId, sequence, id);
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_submission", Long.class)).isEqualTo(1);
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_offline_replay_sequence", Long.class)).isEqualTo(2);
+                wrote.set(true);
+                throw new IllegalStateException("Injected failure after terminal write and sequence insert");
+            }
+        };
+        var before = targetSnapshot();
+        finalReplayRejected(finalReplay(failing, 20, properties), request, OfflineFinalReplayService.Reason.FAILED,
+                failure -> assertThat(failure.progress()).isNull());
+        assertThat(wrote).isTrue();
+        assertThat(targetSnapshot()).isEqualTo(before);
+        assertThat(replay.replay(request).receipts()).singleElement().satisfies(r -> assertThat(r.replayed()).isFalse());
+        assertThat(count("attempt_submission")).isEqualTo(1);
+    }
+
+    @Test void boundSubmitReceiptRequiresRetainedVoluntarySubmissionEvidence() {
+        var fixture = offlineFixture();
+        var replay = finalReplay(sequences, 20, replayQuotaProperties());
+        var start = fixture.attempt().start();
+        var request = finalBatch(fixture, queuedSubmit(1, start.stateVersion(), true));
+        var original = replay.replay(request);
+        assertThat(replay.replay(request).receipts()).singleElement().satisfies(receipt -> {
+            assertThat(receipt.replayed()).isTrue();
+            assertThat(receipt.resultId()).isEqualTo(original.receipts().get(0).resultId());
+        });
+        // Simulate inconsistent retained evidence after a proven voluntary submission.
+        tx.executeWithoutResult(s -> assertThat(sql.update("""
+                UPDATE attempt_submission SET completion_cause='EXPIRY' WHERE attempt_id=UUID_TO_BIN(?)
+                """, start.attemptId().toString())).isEqualTo(1));
+        var before = targetSnapshot();
+        finalReplayRejected(replay, request, OfflineFinalReplayService.Reason.STALE, failure -> {
+            assertThat(failure.progress().receipts()).isEmpty();
+            assertThat(failure.progress().cursor()).isEqualTo(original.cursor());
+        });
+        assertThat(targetSnapshot()).isEqualTo(before);
+    }
+
+    @Test void concurrentOnlineAndOfflineSubmitCommitOnlyOneTerminalOutcome() throws Exception {
+        var fixture = offlineFixture();
+        var replay = finalReplay(sequences, 20, replayQuotaProperties());
+        var start = fixture.attempt().start();
+        var request = finalBatch(fixture, queuedSubmit(1, start.stateVersion(), true));
+        var online = new AttemptSubmissionService.Command(start.attemptId(), start.stateVersion(), true,
+                CommandReceipt.Key.from(UUID.randomUUID().toString()));
+        var ready = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var fromBrowser = workers.submit(() -> {
+                authenticate(username);
+                try {
+                    ready.await(15, TimeUnit.SECONDS);
+                    submissions.submit(online);
+                    return true;
+                } catch (uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException denied) {
+                    assertThat(denied.reason().name()).isIn("STALE", "INACTIVE");
+                    return false;
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            var fromQueue = workers.submit(() -> {
+                authenticate(username);
+                try {
+                    ready.await(15, TimeUnit.SECONDS);
+                    assertThat(replay.replay(request).cursor().execution()).isEqualTo(Execution.SUBMITTED);
+                    return true;
+                } catch (OfflineFinalReplayService.Failure failure) {
+                    assertThat(failure.reason()).isEqualTo(OfflineFinalReplayService.Reason.STALE);
+                    assertThat(failure.progress().cursor().execution()).isEqualTo(Execution.SUBMITTED);
+                    return false;
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            boolean offlineWon = fromQueue.get(30, TimeUnit.SECONDS);
+            assertThat(fromBrowser.get(30, TimeUnit.SECONDS)).isNotEqualTo(offlineWon);
+            assertThat(count("attempt_offline_replay_sequence")).isEqualTo(offlineWon ? 1 : 0);
+            assertThat(count("attempt_submission")).isEqualTo(1);
+        } finally {
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void expiredBetweenCommandsStopsAtTheFirstDenialAndExposesNoProgress() {
+        var fixture = offlineFixture();
+        var previousTime = clock.now;
+        var answer = queuedAnswer(fixture, 1, true);
+        var submit = queuedSubmit(2, fixture.attempt().start().stateVersion() + 1, true);
+        var crossingExpiry = new OfflineReplaySequenceStore() {
+            @Override public long next(UUID packageId) { return sequences.next(packageId); }
+            @Override public OptionalLong sequenceOf(UUID packageId, UUID id) { return sequences.sequenceOf(packageId, id); }
+            @Override public void append(UUID packageId, long sequence, UUID id) {
+                sequences.append(packageId, sequence, id);
+                clock.now = fixture.expiresAt();
+            }
+        };
+        try {
+            finalReplayRejected(finalReplay(crossingExpiry, 20, replayQuotaProperties()), finalBatch(fixture, answer, submit),
+                    OfflineFinalReplayService.Reason.EXPIRED, failure -> assertThat(failure.progress()).isNull());
+        } finally { clock.now = previousTime; }
+        assertThat(count("attempt_offline_replay_sequence")).isEqualTo(1);
+        assertThat(count("attempt_accepted_response")).isEqualTo(1);
+        assertThat(count("attempt_submission")).isZero();
+    }
+
+    @Test void finalReplayRequiresCurrentOwnerAndHasItsOwnDurableAccountQuota() {
+        var fixture = offlineFixture();
+        var properties = replayQuotaProperties();
+        var replay = finalReplay(sequences, 1, properties);
+        var secondInstance = finalReplay(sequences, 1, properties);
+        var request = finalBatch(fixture, queuedAnswer(fixture, 2, true));
+        var foreign = "acceptance-foreign-" + UUID.randomUUID().toString().substring(0, 8);
+        grant(user(foreign, true), "ATTEMPT_READ", "ATTEMPT_CREATE");
+        authenticate(foreign);
+        finalReplayRejected(replay, request, OfflineFinalReplayService.Reason.UNAVAILABLE,
+                failure -> assertThat(failure.progress()).isNull());
+        assertThat(count("attempt_offline_replay_sequence")).isZero();
+        authenticate(username);
+        var drafts = replayService(commands, sequences, clock, 1, properties);
+        var draft = offlineDraft(fixture, 1, 0, Type.SAVE_DRAFT, UUID.randomUUID(), true);
+        assertThat(drafts.replay(batch(fixture, draft)).receipts()).hasSize(1);
+        assertThatThrownBy(() -> drafts.replay(batch(fixture, draft)))
+                .isInstanceOf(uk.gegc.quizmaker.shared.exception.RateLimitExceededException.class);
+        assertThat(replay.replay(request).receipts()).hasSize(1);
+        var throttled = new OfflineFinalReplayService.Request(request.attemptId(), request.packageId(),
+                () -> { throw new AssertionError("A throttled request opened the body"); });
+        assertThatThrownBy(() -> secondInstance.replay(throttled))
+                .isInstanceOf(uk.gegc.quizmaker.shared.exception.RateLimitExceededException.class);
+        packages.revoke(request.attemptId(), request.packageId());
+        finalReplayRejected(finalReplay(sequences, 1, replayQuotaProperties()), request, OfflineFinalReplayService.Reason.UNAVAILABLE,
+                failure -> assertThat(failure.progress()).isNull());
+        assertThat(count("attempt_accepted_response")).isEqualTo(1);
+        assertThat(count("attempt_offline_replay_sequence")).isEqualTo(2);
+    }
+
+    private AuthRateLimitProperties replayQuotaProperties() {
+        var properties = new AuthRateLimitProperties();
+        var installationKey = UUID.randomUUID().toString();
+        properties.setKeySecret(installationKey.repeat(2));
+        return properties;
+    }
+
+    private OfflineFinalReplayService finalReplay(OfflineReplaySequenceStore storage, int limit, AuthRateLimitProperties properties) {
+        return new OfflineFinalReplayServiceImpl(packages, responses, submissions, storage,
+                context.getBean(AuthenticatedSubjectResolver.class), new MySqlAuthRateLimitStore(sql, json, manager, properties, clock),
+                new OfflineFinalReplayProperties(50, 64_000, limit, 60), properties, manager, clock, metrics);
+    }
+
+    private OfflineFinalReplayService.Command queuedAnswer(OfflineFixture fixture, long sequence, boolean value) {
+        return new OfflineFinalReplayService.Command(1, sequence, UUID.randomUUID(), fixture.attempt().start().stateVersion(),
+                Type.SUBMIT_ANSWER, fixture.attempt().reference().formItemId(), QuestionType.TRUE_FALSE,
+                json.createObjectNode().put("answer", value), null);
+    }
+
+    private OfflineFinalReplayService.Command queuedSubmit(long sequence, long version, boolean confirmed) {
+        return new OfflineFinalReplayService.Command(1, sequence, UUID.randomUUID(), version, Type.SUBMIT_ATTEMPT,
+                null, null, null, confirmed);
+    }
+
+    private OfflineFinalReplayService.Request finalBatch(OfflineFixture fixture, OfflineFinalReplayService.Command... commands) {
+        return new OfflineFinalReplayService.Request(fixture.attempt().start().attemptId(), fixture.packageId(),
+                () -> new OfflineFinalReplayService.Batch(1, 1024, List.of(commands)));
+    }
+
+    private static void finalReplayRejected(OfflineFinalReplayService replay, OfflineFinalReplayService.Request request,
+            OfflineFinalReplayService.Reason reason, java.util.function.Consumer<OfflineFinalReplayService.Failure> check) {
+        assertThatThrownBy(() -> replay.replay(request)).isInstanceOfSatisfying(OfflineFinalReplayService.Failure.class, failure -> {
+            assertThat(failure.reason()).isEqualTo(reason);
+            check.accept(failure);
+        });
+    }
+
+    private ObjectNode finalQueueJson(OfflineFinalReplayService.Command... commands) {
+        var body = json.createObjectNode().put("version", 1);
+        var queue = body.putArray("commands");
+        for (var command : commands) {
+            var value = queue.addObject().put("type", command.type().name()).put("version", command.version())
+                    .put("sequence", command.sequence()).put("commandId", command.commandId().toString())
+                    .put("expectedStateVersion", command.expectedStateVersion());
+            if (command.type() == Type.SUBMIT_ANSWER) {
+                value.put("formItemId", command.formItemId().toString());
+                value.set("response", ((ObjectNode) command.response().deepCopy()).put("type", command.questionType().name()));
+            } else {
+                value.put("completionConfirmed", command.completionConfirmed());
+            }
+        }
+        return body;
+    }
+
+    private MockMvc finalReplayHttp(OfflineFinalReplayService replay, jakarta.validation.Validator validator) {
+        return MockMvcBuilders.standaloneSetup(new OfflineFinalReplayController(replay, json, validator))
+                .setControllerAdvice(new OfflineFinalReplayErrorHandler()).build();
+    }
+
+    private static MockHttpServletResponse postFinalQueue(MockMvc http, OfflineFixture fixture, ObjectNode body) throws Exception {
+        return http.perform(post(OfflineFinalReplayController.PATH, fixture.attempt().start().attemptId(), fixture.packageId())
+                .contentType("application/json").content(body.toString())).andReturn().getResponse();
     }
 
     private Reference reference(AttemptStartService.Result start, ParticipantForm.Item item) {
