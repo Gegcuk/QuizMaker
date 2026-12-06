@@ -14,8 +14,10 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
@@ -56,6 +58,7 @@ import uk.gegc.quizmaker.features.learning.config.LearningDueSelectionConfig;
 import uk.gegc.quizmaker.features.learning.domain.model.*;
 import uk.gegc.quizmaker.features.learning.infra.repository.*;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
+import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
 import uk.gegc.quizmaker.features.quiz.application.command.QuizRelationService;
@@ -69,6 +72,7 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRepository;
 import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
 import uk.gegc.quizmaker.features.quiz.infra.repository.*;
 import uk.gegc.quizmaker.features.user.domain.model.User;
+import uk.gegc.quizmaker.features.user.domain.repository.AuthenticatedUserIdentityQueriesImpl;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import uk.gegc.quizmaker.shared.security.AccessPolicy;
@@ -83,6 +87,15 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.*;
+import uk.gegc.quizmaker.features.auth.infra.security.UserDetailsServiceImpl;
+import uk.gegc.quizmaker.features.live.application.LiveSessionService;
+import uk.gegc.quizmaker.features.live.application.impl.LiveSessionServiceImpl;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveSessionRepository;
+import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
+import uk.gegc.quizmaker.features.quiz.application.impl.QuizLiveSourceServiceImpl;
+import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPracticeSourceRepository;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -125,7 +138,9 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         uk.gegc.quizmaker.features.question.application.impl.QuestionContractRegistryImpl.class,
         uk.gegc.quizmaker.features.question.config.BaselineQuestionContractConfig.class,
         uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository.class,
-        FixedFormServiceImpl.class, JdbcFixedFormRepository.class, QuizPublicationMySqlIntegrationTest.Config.class})
+        FixedFormServiceImpl.class, JdbcFixedFormRepository.class, LiveSessionServiceImpl.class,
+        JdbcLiveSessionRepository.class, QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
+        QuizPublicationMySqlIntegrationTest.Config.class})
 class QuizPublicationMySqlIntegrationTest {
     static final String SCHEMA = "publication_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
@@ -184,6 +199,8 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired RetainedImageService images;
     @Autowired MediaAssetService library;
     @Autowired FixedFormService forms;
+    @Autowired LiveSessionService live;
+    @Autowired QuizLiveSourceService liveContent;
     @Autowired QuizRepository quizzes;
     @Autowired QuestionRepository questions;
     @Autowired UserRepository users;
@@ -222,7 +239,7 @@ class QuizPublicationMySqlIntegrationTest {
         tx.executeWithoutResult(status -> {
             // Owned schema only, in FK order. All durability assertions run before cleanup.
             sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
-            for (String table : List.of("learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
+            for (String table : List.of("live_sessions", "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
                     "learning_session_response", "learning_session_start", "learning_cycle_session", "learning_review_event", "learning_fsrs_state",
                     "learning_schedule_receipt", "learning_schedule_cycle", "learning_schedule_slot", "learning_form_option", "learning_form_item", "learning_form", "learning_session_create_receipt",
                     "learning_session", "question_revision_contract_bindings", "attempt_form_item", "attempt_form", "quiz_publication_receipts", "quiz_publication_heads",
@@ -233,6 +250,341 @@ class QuizPublicationMySqlIntegrationTest {
             sql.update("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'pub-%'");
             sql.update("DELETE FROM roles WHERE role_name LIKE 'pub-%'");
         });
+    }
+
+    @Test void liveSessionKeepsTheExactPublicationAndAcknowledgementsAcrossRestart() {
+        UUID first = question(QuestionType.TRUE_FALSE, null), second = question(QuestionType.TRUE_FALSE, null);
+        UUID revisionA = service.publish(command(0, first, second)).publication().revision().id();
+        var settings = new LiveSession.Settings(32, 45);
+        var create = new LiveSessionService.Create(quizId, revisionA, UUID.randomUUID(), settings);
+        int attempts = count("attempts"), attemptForms = count("attempt_form");
+        int learningSessions = count("learning_session"), learningForms = count("learning_form");
+
+        authenticateLive(username);
+        var created = live.create(create);
+        assertThat(created.hostId()).isEqualTo(ownerId);
+        assertThat(created.state()).isEqualTo(LiveSession.State.CREATED);
+        assertThat(created.version()).isZero();
+        assertThat(created.settings()).isEqualTo(settings);
+        assertThat(created.createdAt()).isEqualTo(clock.instant());
+
+        authenticate(username);
+        edit(first, "Version B question");
+        UUID revisionB = service.publish(command(1, second, first)).publication().revision().id();
+        assertThat(revisionB).isNotEqualTo(revisionA);
+
+        authenticateLive(username);
+        var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+        var started = live.start(start);
+        assertThat(started.state()).isEqualTo(LiveSession.State.STARTED);
+        assertThat(started.version()).isEqualTo(1);
+        assertThat(started.startedAt()).isEqualTo(clock.instant());
+
+        var restarted = restartedLive();
+        assertThat(restarted.read(quizId, created.id())).isEqualTo(started);
+        assertThat(restarted.start(start)).isEqualTo(started);
+        assertThat(restarted.create(create)).isEqualTo(created);
+        assertThat(started.revisionId()).isEqualTo(revisionA);
+        authenticate(username);
+        var boundItems = service.read(quizId, started.revisionId()).content().items();
+        assertThat(boundItems).extracting(item -> item.question().questionId()).containsExactly(first, second);
+        assertThat(boundItems.get(0).question().questionText()).isEqualTo("Synthetic question");
+        assertThat(count("live_sessions")).isEqualTo(1);
+        assertThat(count("attempts")).isEqualTo(attempts);
+        assertThat(count("attempt_form")).isEqualTo(attemptForms);
+        assertThat(count("learning_session")).isEqualTo(learningSessions);
+        assertThat(count("learning_form")).isEqualTo(learningForms);
+    }
+
+    @Test void liveSessionCommandsRecheckOwnerAndCurrentPermissionEvenOnReplay() {
+        var create = prepareLiveCreate();
+        var created = live.create(create);
+        var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+        assertThat(live.start(start).state()).isEqualTo(LiveSession.State.STARTED);
+
+        sql.update("DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)", ownerId.toString());
+        rejectLive(() -> live.create(create), LiveSessionException.Reason.NOT_FOUND);
+        rejectLive(() -> live.start(start), LiveSessionException.Reason.NOT_FOUND);
+        rejectLive(() -> live.read(quizId, created.id()), LiveSessionException.Reason.NOT_FOUND);
+
+        String other = "pub-guest-" + UUID.randomUUID().toString().substring(0, 8);
+        UUID otherId = user(other, true);
+        authenticateLive(other);
+        rejectLive(() -> live.create(create), LiveSessionException.Reason.NOT_FOUND);
+        rejectLive(() -> live.read(quizId, created.id()), LiveSessionException.Reason.NOT_FOUND);
+        sql.update("UPDATE quizzes SET creator_id=UUID_TO_BIN(?) WHERE quiz_id=UUID_TO_BIN(?)",
+                otherId.toString(), quizId.toString());
+        rejectLive(() -> live.start(start), LiveSessionException.Reason.NOT_FOUND);
+        rejectLive(() -> live.read(quizId, created.id()), LiveSessionException.Reason.NOT_FOUND);
+        grant(ownerId, "QUIZ_UPDATE");
+        authenticateLive(username);
+        rejectLive(() -> live.start(start), LiveSessionException.Reason.NOT_FOUND);
+
+        SecurityContextHolder.clearContext();
+        rejectLive(() -> live.read(quizId, created.id()), LiveSessionException.Reason.NOT_FOUND);
+        assertThat(count("live_sessions")).isEqualTo(1);
+    }
+
+    @Test void liveSessionRejectsUnpublishedRevisionAndChangedCommands() {
+        var create = prepareLiveCreate();
+        UUID unpublished = UUID.randomUUID();
+        sql.update("""
+                INSERT INTO quiz_revisions (id, quiz_id, owner_id, schema_version, title, description, created_at)
+                SELECT UUID_TO_BIN(?), quiz_id, owner_id, schema_version, title, description, created_at
+                FROM quiz_revisions WHERE id=UUID_TO_BIN(?)
+                """, unpublished.toString(), create.revisionId().toString());
+        sql.update("""
+                INSERT INTO quiz_revision_items (id, quiz_revision_id, question_revision_id, authored_position)
+                SELECT id, UUID_TO_BIN(?), question_revision_id, authored_position
+                FROM quiz_revision_items WHERE quiz_revision_id=UUID_TO_BIN(?)
+                """, unpublished.toString(), create.revisionId().toString());
+        rejectLive(() -> live.create(new LiveSessionService.Create(quizId, unpublished, create.commandId(), create.settings())),
+                LiveSessionException.Reason.UNSUPPORTED_CONTENT);
+        assertThat(count("live_sessions")).isZero();
+
+        var created = live.create(create);
+        var changed = new LiveSessionService.Create(quizId, create.revisionId(), create.commandId(),
+                new LiveSession.Settings(500, 300));
+        rejectLive(() -> live.create(changed), LiveSessionException.Reason.CONFLICT);
+        var stale = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), 1);
+        rejectLive(() -> live.start(stale), LiveSessionException.Reason.CONFLICT);
+        assertThat(live.read(quizId, created.id())).isEqualTo(created);
+        rejectLive(() -> new LiveSession.Settings(501, 4), LiveSessionException.Reason.INVALID);
+        assertThat(new LiveSession.Settings(2, 5).mode()).isEqualTo(LiveSession.Mode.INDIVIDUAL);
+    }
+
+    @Test void liveSessionConcurrentCreatesConvergeAndConcurrentStartsHaveOneWinner() throws Exception {
+        var create = prepareLiveCreate();
+        faults.liveOperation = "insertOrFindCreated";
+        faults.liveContenders = new CyclicBarrier(2);
+        var created = raceLive(() -> live.create(create), () -> live.create(create));
+        assertThat(created.get(0)).isInstanceOf(LiveSession.class).isEqualTo(created.get(1));
+        var session = (LiveSession) created.get(0);
+        assertThat(count("live_sessions")).isEqualTo(1);
+
+        var first = new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), session.version());
+        var second = new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), session.version());
+        faults.liveOperation = "lockForStart";
+        faults.liveContenders = new CyclicBarrier(2);
+        var completed = raceLive(() -> live.start(first), () -> live.start(second));
+        assertThat(completed).filteredOn(LiveSession.class::isInstance).hasSize(1);
+        assertThat(completed).filteredOn(LiveSessionException.class::isInstance).singleElement()
+                .satisfies(failure -> assertThat(((LiveSessionException) failure).reason())
+                        .isEqualTo(LiveSessionException.Reason.CONFLICT));
+        var winner = completed.get(0) instanceof LiveSession ? first : second;
+        assertThat(live.start(winner)).isEqualTo(live.read(quizId, session.id()));
+        assertThat(live.read(quizId, session.id()).version()).isEqualTo(1);
+    }
+
+    @Test void liveSessionReachedWritesRollBackAndCanBeRetried() {
+        var create = prepareLiveCreate();
+        faults.liveFailure = "insertOrFindCreated";
+        rejectLive(() -> live.create(create), LiveSessionException.Reason.UNAVAILABLE);
+        assertThat(faults.reached).isTrue();
+        assertThat(count("live_sessions")).isZero();
+        faults.liveFailure = null;
+        faults.reached.set(false);
+        var created = restartedLive().create(create);
+        var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+
+        faults.liveFailure = "start";
+        rejectLive(() -> live.start(start), LiveSessionException.Reason.UNAVAILABLE);
+        assertThat(faults.reached).isTrue();
+        assertThat(restartedLive().read(quizId, created.id())).isEqualTo(created);
+        faults.liveFailure = null;
+        var started = restartedLive().start(start);
+        assertThat(started.state()).isEqualTo(LiveSession.State.STARTED);
+        assertThat(restartedLive().start(start)).isEqualTo(started);
+    }
+
+    @Test void liveSessionReadHasBoundedSqlAcrossPublishedRevisionsAndIndependentSessions() {
+        UUID original = question(QuestionType.TRUE_FALSE, null);
+        UUID initial = service.publish(command(0, original)).publication().revision().id();
+        var settings = LiveSession.Settings.DEFAULT;
+        authenticateLive(username);
+        var one = live.create(new LiveSessionService.Create(quizId, initial, UUID.randomUUID(), settings));
+        int single = measure(() -> assertThat(live.read(quizId, one.id())).isEqualTo(one));
+
+        authenticate(username);
+        UUID a = question(QuestionType.TRUE_FALSE, null), b = question(QuestionType.TRUE_FALSE, null);
+        UUID c = question(QuestionType.TRUE_FALSE, null);
+        UUID larger = service.publish(command(1, original, a, b, c)).publication().revision().id();
+        authenticateLive(username);
+        var two = live.create(new LiveSessionService.Create(quizId, larger, UUID.randomUUID(), settings));
+        var three = live.create(new LiveSessionService.Create(quizId, larger, UUID.randomUUID(), settings));
+        assertThat(two.id()).isNotEqualTo(three.id());
+
+        assertThat(single).isEqualTo(4);
+        for (var expected : List.of(one, two, three)) {
+            assertThat(measure(() -> assertThat(live.read(quizId, expected.id())).isEqualTo(expected)))
+                    .isEqualTo(single);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {TransactionDefinition.ISOLATION_DEFAULT,
+            TransactionDefinition.ISOLATION_REPEATABLE_READ, TransactionDefinition.ISOLATION_READ_COMMITTED})
+    void liveSessionRejectsStaleCallerSnapshotsAndReadsThePeerCommitUnderReadCommitted(int isolation) {
+        var create = prepareLiveCreate();
+        var created = live.create(create);
+        var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+        var outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevel(isolation);
+        var peer = new TransactionTemplate(transactions);
+        peer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        peer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+
+        outer.executeWithoutResult(status -> {
+            boolean readCommitted = isolation == TransactionDefinition.ISOLATION_READ_COMMITTED;
+            assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class))
+                    .isEqualTo(readCommitted ? "READ-COMMITTED" : "REPEATABLE-READ");
+            if (isolation == TransactionDefinition.ISOLATION_DEFAULT) {
+                assertThat(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()).isNull();
+            }
+            // Establish the caller's snapshot before the independently committed start.
+            assertThat(liveVersion(created.id())).isZero();
+            Long callerConnection = sql.queryForObject("SELECT CONNECTION_ID()", Long.class);
+            var started = peer.execute(transaction -> {
+                assertThat(sql.queryForObject("SELECT CONNECTION_ID()", Long.class)).isNotEqualTo(callerConnection);
+                return live.start(start);
+            });
+            assertThat(started.version()).isEqualTo(1);
+
+            if (readCommitted) {
+                assertThat(live.start(start)).isEqualTo(started);
+                assertThat(live.read(quizId, created.id())).isEqualTo(started);
+            } else {
+                assertThat(liveVersion(created.id())).isZero();
+                int domainQueries = measure(() -> {
+                    rejectLive(() -> live.start(start), LiveSessionException.Reason.UNSUPPORTED_TRANSACTION);
+                    rejectLive(() -> live.read(quizId, created.id()), LiveSessionException.Reason.UNSUPPORTED_TRANSACTION);
+                    rejectLive(() -> live.create(create), LiveSessionException.Reason.UNSUPPORTED_TRANSACTION);
+                });
+                assertThat(domainQueries).isZero();
+            }
+        });
+        assertThat(live.start(start)).isEqualTo(live.read(quizId, created.id()));
+    }
+
+    @Test void liveSessionJoinsOuterReadCommittedAndPreservesItsRollback() {
+        var create = prepareLiveCreate();
+        var outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        outer.executeWithoutResult(status -> {
+            var provisional = live.create(create);
+            assertThat(live.read(quizId, provisional.id())).isEqualTo(provisional);
+            assertThat(count("live_sessions")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(count("live_sessions")).isZero();
+
+        var created = live.create(create);
+        var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+        outer.executeWithoutResult(status -> {
+            assertThat(live.start(start).state()).isEqualTo(LiveSession.State.STARTED);
+            assertThat(liveVersion(created.id())).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(live.read(quizId, created.id())).isEqualTo(created);
+        assertThat(live.start(start).state()).isEqualTo(LiveSession.State.STARTED);
+        assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("REPEATABLE-READ");
+    }
+
+    @Test void liveSessionJoinsDefaultWhenTheEnlistedMySqlConnectionUsesReadCommitted() throws SQLException {
+        var create = prepareLiveCreate();
+        var created = live.create(create);
+        var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            var jdbcSource = new SingleConnectionDataSource(connection, true);
+            var jdbc = new JdbcTemplate(jdbcSource);
+            var named = new NamedParameterJdbcTemplate(jdbc);
+            var identity = new AuthenticatedUserIdentityQueriesImpl(jdbc);
+            var lookup = new AuthenticatedUserLookup() {
+                @Override public Optional<UUID> findActiveUserId(String trustedUsername) {
+                    return identity.findActiveAuthenticatedUserId(trustedUsername);
+                }
+
+                @Override public Optional<UUID> lockActiveUserId(String trustedUsername) {
+                    return identity.lockActiveAuthenticatedUserId(trustedUsername);
+                }
+            };
+            var source = new QuizLiveSourceServiceImpl(lookup, new JdbcQuizPracticeSourceRepository(named));
+            var manager = new DataSourceTransactionManager(jdbcSource);
+            var sameConnection = new LiveSessionServiceImpl(source, new JdbcLiveSessionRepository(named),
+                    manager, clock, metrics);
+            new TransactionTemplate(manager).executeWithoutResult(status -> {
+                assertThat(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()).isNull();
+                assertThat(jdbc.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("READ-COMMITTED");
+                assertThat(sameConnection.start(start)).isEqualTo(sameConnection.read(quizId, created.id()));
+                assertThat(sameConnection.read(quizId, created.id()).state()).isEqualTo(LiveSession.State.STARTED);
+                status.setRollbackOnly();
+            });
+        }
+        assertThat(live.read(quizId, created.id())).isEqualTo(created);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-3, 3})
+    void liveSessionPersistsStartTimeAtOrAfterCreationAcrossServerClocks(long offsetSeconds) {
+        var create = prepareLiveCreate();
+        var created = live.create(create);
+        var start = new LiveSessionService.Start(quizId, created.id(), UUID.randomUUID(), created.version());
+        var peerClock = Clock.offset(clock, Duration.ofSeconds(offsetSeconds));
+        var peer = new LiveSessionServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+                transactions, peerClock, metrics);
+        var started = peer.start(start);
+        assertThat(started.startedAt()).isEqualTo(created.createdAt().plusSeconds(Math.max(0, offsetSeconds)));
+        assertThat(live.read(quizId, created.id())).isEqualTo(started);
+        assertThat(live.start(start)).isEqualTo(started);
+    }
+
+    private long liveVersion(UUID sessionId) {
+        return sql.queryForObject("SELECT state_version FROM live_sessions WHERE id=UUID_TO_BIN(?)",
+                Long.class, sessionId.toString());
+    }
+
+    private LiveSessionService.Create prepareLiveCreate() {
+        UUID revision = service.publish(command(0, question(QuestionType.TRUE_FALSE, null)))
+                .publication().revision().id();
+        authenticateLive(username);
+        return new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT);
+    }
+
+    private void authenticateLive(String account) {
+        var principal = new UserDetailsServiceImpl(users).loadUserByUsername(account);
+        SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken
+                .authenticated(principal, null, principal.getAuthorities()));
+    }
+
+    private LiveSessionService restartedLive() {
+        return new LiveSessionServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+                transactions, clock, metrics);
+    }
+
+    private List<Object> raceLive(Supplier<LiveSession> first, Supplier<LiveSession> second) throws Exception {
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var a = workers.submit(() -> liveOutcome(first));
+            var b = workers.submit(() -> liveOutcome(second));
+            return List.of(a.get(20, TimeUnit.SECONDS), b.get(20, TimeUnit.SECONDS));
+        } finally {
+            faults.liveContenders = null;
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private Object liveOutcome(Supplier<LiveSession> action) {
+        authenticateLive(username);
+        try { return action.get(); }
+        catch (LiveSessionException failure) { return failure; }
+        finally { SecurityContextHolder.clearContext(); }
+    }
+
+    private static void rejectLive(Runnable action, LiveSessionException.Reason expected) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(LiveSessionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(expected));
     }
 
     @Test void firstPublicationReplayChangedDraftAndHistoryKeepOneAuthoritativeBoundary() {
@@ -2035,9 +2387,25 @@ class QuizPublicationMySqlIntegrationTest {
         volatile Gate beforeQuestions;
         volatile boolean failConfirmation;
         volatile boolean shortPublicationLockWait;
+        volatile String liveOperation, liveFailure;
+        volatile CyclicBarrier liveContenders;
         final Set<Long> gated = ConcurrentHashMap.newKeySet();
         Faults(JdbcTemplate sql) { this.sql = sql; }
-        void reset() { fail = null; loseAcknowledgement = false; failConfirmation = false; shortPublicationLockWait = false; reached.set(false); contenders = null; afterOwnedQuiz = null; holdPublication = null; beforeQuestions = null; gated.clear(); }
+        void reset() { fail = null; loseAcknowledgement = false; failConfirmation = false; shortPublicationLockWait = false; reached.set(false); contenders = null; afterOwnedQuiz = null; holdPublication = null; beforeQuestions = null; gated.clear(); liveOperation = null; liveFailure = null; liveContenders = null; }
+        @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository.*(..))")
+        Object live(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
+            String method = call.getSignature().getName();
+            var barrier = liveContenders;
+            if (method.equals(liveOperation) && barrier != null) barrier.await(10, TimeUnit.SECONDS);
+            Object result = call.proceed();
+            if (method.equals(liveFailure)) {
+                long version = sql.queryForObject("SELECT state_version FROM live_sessions", Long.class);
+                assertThat(version).isEqualTo(method.equals("start") ? 1 : 0);
+                reached.set(true);
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached Live session write");
+            }
+            return result;
+        }
         @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepository.confirmLegacy(..))")
         Object confirmation(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
             Object result = call.proceed();
