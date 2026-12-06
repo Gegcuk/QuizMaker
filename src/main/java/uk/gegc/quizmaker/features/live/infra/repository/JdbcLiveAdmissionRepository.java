@@ -1,0 +1,121 @@
+package uk.gegc.quizmaker.features.live.infra.repository;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+
+@Repository
+public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
+    private final JdbcTemplate jdbc;
+
+    public JdbcLiveAdmissionRepository(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @Override
+    public Optional<Lobby> lockLobby(UUID sessionId) {
+        return find("""
+                SELECT started_at, capacity, created_at FROM live_sessions
+                WHERE id=UUID_TO_BIN(?) FOR UPDATE
+                """, (row, index) -> new Lobby(
+                row.getObject("started_at") == null ? State.CREATED : State.STARTED,
+                row.getInt("capacity"), instant(row, "created_at")), sessionId.toString());
+    }
+
+    @Override
+    public boolean insertGrantIfUnexpired(UUID id, UUID sessionId, UUID participantId, byte[] digest, Instant expiresAt) {
+        var expiry = utc(expiresAt);
+        return update("""
+                INSERT INTO live_join_grants(id, session_id, participant_id, credential_digest, expires_at)
+                SELECT UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?
+                WHERE CAST(? AS DATETIME(6)) > UTC_TIMESTAMP(6)
+                """, id.toString(), sessionId.toString(), participantId.toString(), digest, expiry, expiry) == 1;
+    }
+
+    @Override
+    public boolean revokeGrant(UUID sessionId, UUID grantId) {
+        int updated = update("""
+                UPDATE live_join_grants SET revoked_at=UTC_TIMESTAMP(6)
+                WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?) AND revoked_at IS NULL
+                """, grantId.toString(), sessionId.toString());
+        return updated == 1 || find("""
+                SELECT 1 FROM live_join_grants WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?)
+                """, (row, index) -> row.getInt(1), grantId.toString(), sessionId.toString()).isPresent();
+    }
+
+    @Override
+    public Optional<Grant> grant(UUID sessionId, UUID participantId, byte[] digest) {
+        return find("""
+                SELECT BIN_TO_UUID(id) id, expires_at, revoked_at, UTC_TIMESTAMP(6) checked_at
+                FROM live_join_grants
+                WHERE credential_digest=? AND session_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
+                """, (row, index) -> new Grant(id(row, "id"), instant(row, "expires_at"),
+                instant(row, "revoked_at"), instant(row, "checked_at")),
+                digest, sessionId.toString(), participantId.toString());
+    }
+
+    @Override
+    public Optional<Receipt> receipt(UUID sessionId, UUID participantId) {
+        return find("""
+                SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(grant_id) grant_id,
+                       BIN_TO_UUID(command_id) command_id, admitted_at
+                FROM live_memberships WHERE session_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
+                """, (row, index) -> new Receipt(id(row, "id"), id(row, "grant_id"), id(row, "command_id"),
+                instant(row, "admitted_at")), sessionId.toString(), participantId.toString());
+    }
+
+    @Override
+    public int occupiedSeats(UUID sessionId) {
+        return find("SELECT COUNT(*) FROM live_memberships WHERE session_id=UUID_TO_BIN(?)",
+                (row, index) -> row.getInt(1), sessionId.toString()).orElseThrow();
+    }
+
+    @Override
+    public void insertMembership(UUID sessionId, UUID participantId, Receipt receipt) {
+        update("""
+                INSERT INTO live_memberships(id, session_id, participant_id, grant_id, command_id, admitted_at)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?)
+                """, receipt.id().toString(), sessionId.toString(), participantId.toString(), receipt.grantId().toString(),
+                receipt.commandId().toString(), utc(receipt.admittedAt()));
+    }
+
+    private <T> Optional<T> find(String sql, RowMapper<T> mapper, Object... args) {
+        try {
+            return jdbc.query(sql, mapper, args).stream().findFirst();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private int update(String sql, Object... args) {
+        try {
+            return jdbc.update(sql, args);
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private static UUID id(ResultSet row, String column) throws SQLException {
+        return UUID.fromString(row.getString(column));
+    }
+
+    private static Instant instant(ResultSet row, String column) throws SQLException {
+        var result = row.getObject(column, LocalDateTime.class);
+        return result == null ? null : result.toInstant(ZoneOffset.UTC);
+    }
+
+    private static LocalDateTime utc(Instant instant) {
+        return LocalDateTime.ofInstant(instant, ZoneOffset.UTC);
+    }
+}

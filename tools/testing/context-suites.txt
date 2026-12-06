@@ -189,6 +189,7 @@ uk/gegc/quizmaker/features/learning/LearningSetMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/learning/api/LearningPlanOpenApiTest.java
 uk/gegc/quizmaker/features/learning/api/LearningSessionOpenApiTest.java
 uk/gegc/quizmaker/features/learning/api/LearningSetOpenApiTest.java
+uk/gegc/quizmaker/features/live/api/LiveAdmissionOpenApiContractTest.java
 uk/gegc/quizmaker/features/media/api/MediaControllerTest.java
 uk/gegc/quizmaker/features/media/api/MediaRestoreContractTest.java
 uk/gegc/quizmaker/features/media/application/RetainedImageMySqlIntegrationTest.java

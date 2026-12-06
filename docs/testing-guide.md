@@ -1,5 +1,31 @@
 # QuizMaker Testing Guide
 
+## Individual Live admission (#583)
+
+Run the focused contract, quota and MySQL tests with JDK 17, the offline test
+environment and a disposable MySQL database:
+
+```bash
+./mvnw -o test '-Dtest=LiveAdmissionOpenApiContractTest,LiveJoinQuotaTest,CorsConfigTest,QuizPublicationMySqlIntegrationTest#live*'
+```
+
+The real MySQL suite creates sessions and issues grants through the Live application
+services. It covers last-seat contention between distinct accounts, a duplicate command
+from concurrent workers, stable replay through a newly created service, loss of grant
+authority, rejection after start, rollback after a reached insert, and rollback when a
+caller catches either a missing or a revoked grant denial. The bounded count and latest
+admission aggregate both use the session/account index. Admission reads scalar JDBC rows and does not traverse
+JPA relationships. Two concurrent standalone calls exercise the real durable limiter
+and each holds at most one connection at a time. Timeline tests use fast and slow host
+clocks, cover an older future-dated lobby whose grant would expire before admission,
+and verify start ordering and exact replay.
+The occupancy metric records both committed seats, including the fill to capacity,
+and excludes replay and rollback. HTTP tests cover browser preflight, credential-free
+MVC argument logs at TRACE, rejection of trailing content before service invocation,
+unchanged parsing with Attempt response acceptance enabled or disabled, typed conflicts,
+throttling, schema discovery, and the disabled route. Use the
+canonical four-worker full verification gate before handoff.
+
 ## Internal individual Live session (#582)
 
 On JDK 17 with an isolated MySQL 8.4 instance and the offline test environment, run:
@@ -15,7 +41,7 @@ revisions, competing commands, rollback after each reached write, retry, and ind
 Attempt and Learning stores. Two connections reproduce the earlier stale snapshot and
 verify rejection under explicit and default `REPEATABLE READ`. Under `READ COMMITTED`,
 replay and reads observe the same peer commit and the caller can roll back its own
-changes. A second service clock exercises start times on both sides of creation. The SQL
+changes. Different service clocks exercise create, admit and start on the MySQL timeline. The SQL
 check measures a host read across multiple Live sessions and two distinct publications
 with different numbers of items. Finish with the standard four-worker clean verification.
 Postman coverage begins when an owning issue adds a public Live operation.

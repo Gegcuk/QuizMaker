@@ -77,6 +77,7 @@ computer's localhost.
 | `25 Question translations` | Issue #94: incomplete and complete author versions, exact replay and ownership |
 | `26 Sectioned quiz authoring` | Issue #632: publish, replay and read section revisions with and without cases, check source validation and deny a foreign reader |
 | `27 Rubric authoring` | Issue #636: save and publish rubric versions, replay and read history, reject an incompatible version and deny a foreign reader |
+| `28 Live admission` | Issue #583: two-seat individual lobby, wrong-account grant, full lobby, exact replay and command conflict |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -113,6 +114,40 @@ and redirects. Smoke uses `No Auth`; Auth sends Bearer credentials only where
 needed. Keep tokens and user passwords out of exported files. After later
 collection edits, export it back into this directory and review the diff before
 committing.
+
+## Individual Live admission (#583)
+
+Use the verified local build with the `live` OpenAPI group enabled by the Docker
+profile. Prepare the standard local accounts and source questions with
+`./tools/local-api.sh fixtures` if needed. From the checkout, run
+`python3 -B tools/local_api_fixtures.py live-prepare` before each iteration.
+The helper creates a private disposable quiz and publication, then prepares the
+Live session and three scoped grants. The application serves every join request.
+The backend MySQL tests exercise the host's internal grant issuance and revocation.
+
+Use the private `postman/data/LiveAdmission.private.json` as the local-only
+`liveAdmissionFixture` environment value. Reuse the existing unshared
+`accessFixtureData` for the prepared accounts. Leave both Shared Values empty.
+Run **28 Live admission** without iteration data using the desktop Runner or
+the bundled Postman CLI with a local collection and environment. Disable
+response persistence, retained variables, cookies, logs and results upload.
+The script discovers the group and reads the live schema. It then checks an
+anonymous request, a grant for a different account, rejection of trailing JSON
+before admission, both seats, the third
+participant's `FULL` conflict, exact replay at capacity and changed-command
+conflict. It logs out the three sessions and clears the transient values.
+
+After each run, including a failed run, use
+`python3 -B tools/local_api_fixtures.py live-cleanup` and clear the local
+`liveAdmissionFixture` value. The helper verifies the run UUID, host and marker
+before removing the synthetic session, grants and memberships and soft-deleting
+the disposable quiz. The prepared source questions and immutable publication
+history are retained. Run prepare again for the second run to obtain a new UUID.
+
+After the admission review fixes, two independent localhost runs on 6 December
+2026 each completed 16 requests and 16 assertions with zero errors or skips.
+Each cleanup removed exactly two
+memberships, and all three logout assertions passed per run.
 
 ## Repeatable Auth scenario
 

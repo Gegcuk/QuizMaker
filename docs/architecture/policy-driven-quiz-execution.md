@@ -7413,9 +7413,10 @@ within 5–300, per A38/R11. The caller supplies the effective settings at creat
 
 The host and create command identify one creation. Reusing that command with the same
 quiz, revision and settings returns the original creation acknowledgement, even after
-start. The first valid start advances session version 0 to 1 and stores its command
-identity and server time in the same MySQL write. If a host instance's clock is behind
-the saved creation time, start records the creation time. Retry the identical command
+start. MySQL supplies the creation and start times. The first valid start advances
+session version 0 to 1 and stores its command identity and time in one write while
+holding the session lock. The time is at least the saved creation time and the latest
+admission time. Retry the identical command
 after an unknown outcome. Changed create data, a stale expected version or another
 start command after start returns a conflict.
 
@@ -7429,6 +7430,45 @@ The additive Live table owns session state and references the published revision
 Ordinary attempts and Learning keep independent storage and execution. Later slices
 own admission (#583), rounds (#585), transport and individual activation (#671).
 Team activation also requires #584/#654. The internal service has no HTTP entry point.
+
+### Individual lobby admission (#583)
+
+The current host can issue or revoke a grant through the Live application service.
+An issued grant names one active account and one session, expires at an explicitly
+provided instant and is stored as an SHA-256 digest of a random 256-bit credential.
+The grant does not provide general account identity or authorize another session.
+Admission resolves the participant from current authentication and checks the exact
+grant, its expiry and revocation before disclosing any session-specific outcome.
+Issuance and revocation use the database clock. Join samples the same clock when
+it reads the grant after acquiring the session lock. A new acknowledgement falls
+at or after creation and strictly before grant expiry. For an older lobby with a
+future creation timestamp, a grant that expires at or before that timestamp cannot
+produce a new membership.
+
+Admission and host start lock the same Live session row. A fresh join may write
+only in the individual lobby before start. An indexed count of committed memberships
+under that lock applies the fixed session capacity. The membership row also stores
+the original command and acknowledgement time. The unique session/account key
+permits only one seat per account. A retry with the same command and current grant
+returns that acknowledgement even when the lobby is full or has started. A different
+command or grant cannot replace the stored acknowledgement. Revocation prevents use
+of the grant and retains past membership. Removal and reconnect are owned by #653.
+
+`POST /api/v2/live/sessions/{sessionId}/join` is opt-in and documented in the
+`live` OpenAPI group when enabled. The request sends the grant in `X-Live-Join-Grant`
+and a command UUID in a single JSON object. Trailing content is rejected before
+service invocation, independently of the Attempt response acceptance flag. Nginx
+forwards API requests and preflight to Spring's configured production CORS policy.
+The request quota uses the shared durable store in a Live-specific namespace and
+requires explicit configuration. A standalone call finishes the independent quota
+charge before opening the membership transaction, which revalidates the account
+under its lock. In a compatible caller-owned transaction, both early and late grant
+denials mark the transaction rollback-only. The quota charge still commits separately.
+After a new membership commits, `quizmaker.live.lobby.occupancy.ratio`
+records the share of occupied seats with no identifying labels. Replays and rollbacks
+produce no occupancy sample. Individual late admission
+requires the actual round boundary from #585. Short-code exchange, roster and
+guest admission are separate integrations. Public availability is gated by #671.
 
 ### Live orchestration
 

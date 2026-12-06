@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.shared.config;
 
 import org.springdoc.core.models.GroupedOpenApi;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
@@ -105,6 +106,14 @@ public class OpenApiGroupConfig {
         return GroupedOpenApi.builder().group("offline").displayName("Offline Practice")
                 .pathsToMatch(uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayController.PATH,
                         uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayController.PATH).build();
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = uk.gegc.quizmaker.features.live.config.LiveJoinProperties.ENABLED, havingValue = "true")
+    public GroupedOpenApi liveGroup() {
+        return GroupedOpenApi.builder().group("live").displayName("Live Quiz")
+                .pathsToMatch(uk.gegc.quizmaker.features.live.api.LiveAdmissionController.PREFIX + "/**")
+                .build();
     }
 
     @Bean
