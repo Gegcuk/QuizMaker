@@ -8,6 +8,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -19,7 +20,8 @@ import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 @RestControllerAdvice(assignableTypes = LiveResponseController.class)
 @Order(Ordered.HIGHEST_PRECEDENCE)
 class LiveResponseErrorHandler {
-    @ExceptionHandler({MethodArgumentNotValidException.class, MethodArgumentTypeMismatchException.class})
+    @ExceptionHandler({MethodArgumentNotValidException.class, MethodArgumentTypeMismatchException.class,
+            HttpMessageNotReadableException.class})
     ResponseEntity<ProblemDetail> invalid(HttpServletRequest request) {
         return failure(new LiveResponseException(LiveResponseException.Reason.INVALID), request);
     }

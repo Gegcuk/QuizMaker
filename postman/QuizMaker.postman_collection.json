@@ -27623,6 +27623,141 @@
           "response": []
         },
         {
+          "name": "04a Reject an absent response body",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An absent body returns a bounded 400 problem', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    const issue = pm.response.json();",
+                  "    pm.expect(issue.status).to.equal(400);",
+                  "    pm.expect(issue.detail).to.be.a('string');",
+                  "    pm.expect(issue).not.to.have.property('parseError');",
+                  "    pm.expect(pm.response.text()).not.to.include('LiveResponseController');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04b Reject a JSON null response body",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A JSON null body returns a bounded 400 problem', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    const issue = pm.response.json();",
+                  "    pm.expect(issue.status).to.equal(400);",
+                  "    pm.expect(issue.detail).to.be.a('string');",
+                  "    pm.expect(issue).not.to.have.property('parseError');",
+                  "    pm.expect(pm.response.text()).not.to.include('LiveResponseController');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "null",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
           "name": "05 Deny a grant for another session",
           "event": [
             {

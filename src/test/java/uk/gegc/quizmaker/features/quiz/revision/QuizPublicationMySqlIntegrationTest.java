@@ -1265,6 +1265,131 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(count("live_round_responses")).isOne();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveResponseRechecksGrantExpiryAfterARealMembershipLockWait(boolean replay) throws Exception {
+        var fixture = liveAnswerFixture(1);
+        var open = fixture.open();
+        var command = liveAnswer(open, true);
+        var grant = fixture.firstGrant();
+        Instant received = open.round().openedAt().plusSeconds(1);
+        var locked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var expiredAfterLock = new CountDownLatch(1);
+        var authority = beans.getBean(LiveMembershipAuthority.class);
+        authenticateLive("pub-response-first");
+        var saved = replay ? atLiveTime(received, () -> liveResponses.submit(open.sessionId(), command, grant.credential())) : null;
+
+        try (var workers = new TestWorkers()) {
+            var holder = workers.executor.submit(() -> {
+                authenticateLive("pub-response-first");
+                return atLiveTime(received, () -> {
+                    var member = authority.lockForResponse(open.sessionId(), grant.credential());
+                    locked.countDown();
+                    awaitLiveMembershipTestGate(release, 15);
+                    return member;
+                });
+            });
+            try {
+                assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+                var waiter = workers.executor.submit(() -> {
+                    authenticateLive("pub-response-first");
+                    faults.afterResponseMemberLock.set(() -> {
+                        setLiveTime(grant.expiresAt());
+                        assertThat(databaseTime()).isEqualTo(grant.expiresAt());
+                        expiredAfterLock.countDown();
+                    });
+                    try {
+                        rejectLiveResponse(() -> atLiveTime(received,
+                                () -> liveResponses.submit(open.sessionId(), command, grant.credential())),
+                                LiveResponseException.Reason.NOT_FOUND);
+                    } finally {
+                        faults.afterResponseMemberLock.remove();
+                    }
+                });
+                awaitLiveSessionRowWait("X", "X", "live_memberships");
+                release.countDown();
+                assertThat(holder.get(10, TimeUnit.SECONDS).id()).isNotNull();
+                waiter.get(10, TimeUnit.SECONDS);
+                assertThat(expiredAfterLock.getCount()).isZero();
+            } finally {
+                release.countDown();
+            }
+        }
+        assertThat(count("live_round_responses")).isEqualTo(replay ? 1 : 0);
+        var valid = atLiveTime(received, () -> liveResponses.submit(open.sessionId(), command, grant.credential()));
+        if (replay) assertThat(valid).isEqualTo(saved);
+        assertThat(count("live_round_responses")).isOne();
+    }
+
+    @Test void liveResponseRejectsFractionalGapIdsBeforeAndAfterValidAcceptance() {
+        var fixture = liveAnswerFixture(1, null, QuestionType.FILL_GAP);
+        var open = fixture.open();
+        var body = json.createObjectNode().put("type", "FILL_GAP");
+        int gap = QuestionContracts.example(QuestionType.FILL_GAP, QuestionContracts.View.AUTHOR)
+                .path("gaps").get(0).path("id").intValue();
+        body.putArray("answers").addObject().put("gapId", gap).put("answer", "synthetic");
+        var fractional = body.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) fractional.path("answers").get(0)).put("gapId", (double) gap);
+        var commandId = UUID.randomUUID();
+        var correct = new LiveResponseService.Command(commandId, 1, open.version(), open.round().itemId(), body);
+        var invalid = new LiveResponseService.Command(commandId, 1, open.version(), open.round().itemId(), fractional);
+        var credential = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+
+        rejectLiveResponse(() -> liveResponses.submit(open.sessionId(), invalid, credential), LiveResponseException.Reason.INVALID);
+        assertThat(count("live_round_responses")).isZero();
+        var saved = liveResponses.submit(open.sessionId(), correct, credential);
+        rejectLiveResponse(() -> liveResponses.submit(open.sessionId(), invalid, credential), LiveResponseException.Reason.INVALID);
+        assertThat(liveResponses.submit(open.sessionId(), correct, credential)).isEqualTo(saved);
+        assertThat(count("live_round_responses")).isOne();
+    }
+
+    @Test void liveResponseDistinguishesDamagedPublishedContentFromAnInvalidAnswer() {
+        var fixture = liveAnswerFixture(1);
+        var open = fixture.open();
+        var answer = liveAnswer(open, true);
+        var credential = fixture.firstGrant().credential();
+        var retained = sql.queryForMap("""
+                SELECT BIN_TO_UUID(r.id) id, r.content FROM question_revisions r
+                JOIN quiz_revision_items i ON i.question_revision_id=r.id WHERE i.id=UUID_TO_BIN(?)
+                """, open.round().itemId().toString());
+        authenticateLive("pub-response-first");
+        assertThat(sql.update("UPDATE question_revisions SET content=JSON_OBJECT() WHERE id=UUID_TO_BIN(?)", retained.get("id")))
+                .isOne();
+        try {
+            rejectLiveResponse(() -> liveResponses.submit(open.sessionId(), answer, credential), LiveResponseException.Reason.UNAVAILABLE);
+            assertThat(count("live_round_responses")).isZero();
+        } finally {
+            assertThat(sql.update("UPDATE question_revisions SET content=? WHERE id=UUID_TO_BIN(?)",
+                    retained.get("content"), retained.get("id"))).isOne();
+        }
+        var invalidBody = json.createObjectNode().put("type", "TRUE_FALSE").put("answer", "true");
+        var invalid = new LiveResponseService.Command(answer.commandId(), 1, open.version(), open.round().itemId(), invalidBody);
+        rejectLiveResponse(() -> liveResponses.submit(open.sessionId(), invalid, credential), LiveResponseException.Reason.INVALID);
+        assertThat(liveResponses.submit(open.sessionId(), answer, credential).itemId()).isEqualTo(open.round().itemId());
+        assertThat(count("live_round_responses")).isOne();
+    }
+
+    @Test void liveResponseSessionPreparationMapsPublicationOutageAndCanRetry() {
+        var create = prepareLiveCreate();
+        var responseEnabled = responseEnabledLiveService();
+        faults.failPublicationImageRead = true;
+        try {
+            rejectLive(() -> responseEnabled.create(create), LiveSessionException.Reason.UNAVAILABLE);
+            assertThat(faults.reached).isTrue();
+            assertThat(count("live_sessions")).isZero();
+            assertThat(count("question_revision_contract_bindings")).isZero();
+        } finally {
+            faults.failPublicationImageRead = false;
+        }
+        var created = responseEnabled.create(create);
+        assertThat(created.revisionId()).isEqualTo(create.revisionId());
+        assertThat(responseEnabled.create(create)).isEqualTo(created);
+        assertThat(count("live_sessions")).isOne();
+        assertThat(count("question_revision_contract_bindings")).isOne();
+    }
+
     @Test void liveResponseSerializesTheSameMemberButAllowsAnotherMemberToCommit() throws Exception {
         var fixture = liveAnswerFixture(1);
         var current = fixture.open();
@@ -1327,19 +1452,19 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveAnswerFixture liveAnswerFixture(int items, UUID retainedQuestion) {
+        return liveAnswerFixture(items, retainedQuestion, QuestionType.TRUE_FALSE);
+    }
+
+    private LiveAnswerFixture liveAnswerFixture(int items, UUID retainedQuestion, QuestionType type) {
         authenticate(username);
         UUID[] questionIds = new UUID[items];
-        questionIds[0] = retainedQuestion == null ? question(QuestionType.TRUE_FALSE, null) : retainedQuestion;
-        for (int index = 1; index < items; index++) questionIds[index] = question(QuestionType.TRUE_FALSE, null);
+        questionIds[0] = retainedQuestion == null ? question(type, null) : retainedQuestion;
+        for (int index = 1; index < items; index++) questionIds[index] = question(type, null);
         long version = retainedQuestion == null ? 0 : 1;
         UUID revision = service.publish(command(version, questionIds)).publication().revision().id();
         authenticateLive(username);
-        var source = new QuizLiveSourceServiceImpl(beans.getBean(uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup.class),
-                beans.getBean(JdbcQuizPracticeSourceRepository.class), beans.getBean(JdbcQuizRevisionRepository.class),
-                publishedContracts, true);
-        var responseSession = new LiveSessionServiceImpl(source, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
-                transactions, clock, metrics);
-        var session = responseSession.create(new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
+        var session = responseEnabledLiveService().create(
+                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
         if (version == 0) {
             user("pub-response-first", false);
             user("pub-response-second", false);
@@ -1354,6 +1479,14 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
         live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
         return new LiveAnswerFixture(session, rounds.openNext(roundCommand(session, 1)), firstGrant, secondGrant, questionIds[0]);
+    }
+
+    private LiveSessionService responseEnabledLiveService() {
+        var source = new QuizLiveSourceServiceImpl(beans.getBean(AuthenticatedUserLookup.class),
+                beans.getBean(JdbcQuizPracticeSourceRepository.class), beans.getBean(JdbcQuizRevisionRepository.class),
+                publishedContracts, true);
+        return new LiveSessionServiceImpl(source, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+                transactions, clock, metrics);
     }
 
     private LiveResponseService.Command liveAnswer(LiveRoundProgress progress, boolean answer) {
@@ -3652,6 +3785,8 @@ class QuizPublicationMySqlIntegrationTest {
         volatile boolean failMembershipEnd;
         volatile CountDownLatch membershipLockAttempt;
         volatile boolean failRoundAppend;
+        volatile boolean failPublicationImageRead;
+        final ThreadLocal<Runnable> afterResponseMemberLock = new ThreadLocal<>();
         volatile CyclicBarrier roundLockContenders;
         final AtomicInteger roundLockAttempts = new AtomicInteger();
         final Set<Long> gated = ConcurrentHashMap.newKeySet();
@@ -3662,6 +3797,7 @@ class QuizPublicationMySqlIntegrationTest {
             beforeQuestions = null; gated.clear(); liveOperation = null; liveFailure = null; liveContenders = null;
             admissionContenders = null; failAdmission = false; failRoundAppend = false;
             failMembershipEnd = false; membershipLockAttempt = null;
+            failPublicationImageRead = false;
             roundLockContenders = null; roundLockAttempts.set(0);
         }
 
@@ -3693,6 +3829,8 @@ class QuizPublicationMySqlIntegrationTest {
                 reached.set(true);
                 throw new org.springframework.dao.CannotAcquireLockException("Reached Live membership write");
             }
+            var afterLock = afterResponseMemberLock.get();
+            if (method.equals("lockReceipt") && afterLock != null) afterLock.run();
             if (method.equals("endMembership") && failMembershipEnd) {
                 assertThat(sql.queryForObject("SELECT COUNT(*) FROM live_memberships WHERE membership_version=1", Integer.class))
                         .isOne();
@@ -3750,6 +3888,10 @@ class QuizPublicationMySqlIntegrationTest {
             if (method.equals("draft") && Boolean.TRUE.equals(call.getArgs()[1]) && afterOwnedQuiz != null
                     && gated.add(Thread.currentThread().getId())) afterOwnedQuiz.await(15, TimeUnit.SECONDS);
             if (method.equals("lockQuestions") && holdPublication != null) { holdPublication.entered.countDown(); await(holdPublication.release); }
+            if (method.equals("images") && failPublicationImageRead) {
+                reached.set(true);
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached publication image read");
+            }
             if (method.equals(fail)) {
                 assertThat(sql.queryForObject("SELECT COUNT(*) FROM quiz_revisions", Integer.class)).isPositive();
                 assertThat(sql.queryForObject("SELECT COUNT(*) FROM quiz_revision_images", Integer.class)).isPositive();

@@ -179,6 +179,10 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
                 : admissions.receipt(sessionId, participant);
         var receipt = candidate.filter(member -> member.grantId().equals(grant.id()))
                 .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+        // The shared session lock prevents revocation, but the grant can expire while waiting for the member.
+        if (lockMember && !grant.expiresAt().isAfter(sessions.currentTime())) {
+            throw new LiveAdmissionException(NOT_FOUND);
+        }
         return new ParticipantMembership(participant, receipt);
     }
 

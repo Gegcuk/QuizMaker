@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.live.application.impl;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.sql.SQLException;
@@ -99,7 +100,8 @@ public class LiveResponseServiceImpl implements LiveResponseService {
         Instant receivedAt = sessions.currentTime();
         var member = activeMember(sessionId, credential);
         QuestionType type = questionType(command);
-        String hash = fingerprint(command, type);
+        var stable = validateShape(command, type);
+        String hash = fingerprint(command);
         var saved = responses.receipt(sessionId, member.id(), command.commandId()).orElse(null);
         if (saved != null) {
             if (!saved.commandHash().equals(hash)) throw new LiveResponseException(COMMAND_CONFLICT);
@@ -124,7 +126,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
         var bound = source.responseQuestion(transition.revisionId(), round.itemId())
                 .orElseThrow(() -> new LiveResponseException(UNAVAILABLE));
         if (bound.question().type() != type) throw new LiveResponseException(INVALID);
-        String normalized = normalize(command, bound);
+        String normalized = normalize(stable, bound);
         var ack = new Acknowledgement(UUID.randomUUID(), round.number(), progress.version(), round.itemId(), receivedAt);
         responses.append(sessionId, member.id(), command.commandId(), new Receipt(hash, ack), bound.binding(), normalized);
         return new Outcome(ack, "accepted");
@@ -150,24 +152,37 @@ public class LiveResponseServiceImpl implements LiveResponseService {
         }
     }
 
-    private static String fingerprint(Command command, QuestionType type) {
+    private static ObjectNode validateShape(Command command, QuestionType type) {
         try {
-            StableResponseNormalizer.validatePayloadLimits(type, command.response());
+            return StableResponseNormalizer.canonical(type, command.response());
+        } catch (ResponseAcceptanceException invalid) {
+            throw new LiveResponseException(INVALID);
+        }
+    }
+
+    private static String fingerprint(Command command) {
+        try {
             var input = JsonNodeFactory.instance.objectNode()
                     .put("roundNumber", command.roundNumber())
                     .put("roundVersion", command.expectedRoundVersion())
                     .put("itemId", command.itemId().toString());
             input.set("response", command.response());
             return CanonicalCommandInput.fingerprint(1, input).digest();
-        } catch (ResponseAcceptanceException | ReceiptException invalid) {
+        } catch (ReceiptException invalid) {
             throw new LiveResponseException(INVALID);
         }
     }
 
-    private String normalize(Command command, BoundQuestion bound) {
+    private String normalize(ObjectNode stable, BoundQuestion bound) {
+        var resolved = contracts.resolve(bound.binding());
         try {
-            var stable = StableResponseNormalizer.canonical(bound.question().type(), command.response());
-            return StableResponseNormalizer.bind(bound.question(), contracts.resolve(bound.binding()), stable).toString();
+            // Establish stored question integrity before attributing validation errors to the caller.
+            resolved.response().optionLayout(bound.question());
+        } catch (QuestionContractException invalidQuestion) {
+            throw new LiveResponseException(UNAVAILABLE);
+        }
+        try {
+            return StableResponseNormalizer.bind(bound.question(), resolved, stable).toString();
         } catch (QuestionContractException invalid) {
             throw new LiveResponseException(INVALID);
         } catch (ResponseAcceptanceException failure) {

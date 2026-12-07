@@ -6,11 +6,15 @@ On JDK 17 and disposable MySQL, run the Live response cases in
 `QuizPublicationMySqlIntegrationTest`, `LiveAdmissionOpenApiContractTest` and
 `LiveJoinQuotaTest`. Use real publication bindings, admission, round transitions
 and response persistence. The tests check one immutable response per member/round,
-authorized replay after finish, grant rejection, reached-write rollback, bounded
-SQL reads across publications and concurrent submissions from the same and different
-members. The opt-in Live operation shares the `live` group and retains private,
-no-store success and error responses. Finish with the standard four-worker clean
-verification. Local HTTP coverage uses the dedicated Postman environment.
+authorized replay after finish, expiry after a reached membership lock wait,
+reached-write rollback, bounded SQL reads across publications and concurrent
+submissions from the same and different members. An invalid gap identifier is
+rejected both before and after acceptance. Damaged published content and a reached
+publication read failure leave no partial rows and permit retry after recovery.
+The opt-in Live operation shares the `live` group and retains private, no-store
+success and error responses, including for absent or JSON null request bodies.
+Finish with the standard four-worker clean verification and the dedicated local
+Postman scenario.
 
 ## Internal individual Live rounds (#585)
 

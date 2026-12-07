@@ -163,6 +163,20 @@ class LiveAdmissionOpenApiContractTest {
                 .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").doesNotExist());
     }
 
+    @ParameterizedTest @WithMockUser
+    @ValueSource(strings = {"", "null"})
+    void roundResponseMissingBodiesReturnOnlyThePublicProblem(String body) throws Exception {
+        mvc.perform(post(RESPONSE, SESSION).header(GRANT_HEADER, GRANT)
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(header().string("Cache-Control", containsString("no-store")))
+                .andExpect(jsonPath("$.detail").value("Invalid Live response command"))
+                .andExpect(jsonPath("$.parseError").doesNotExist())
+                .andExpect(content().string(org.hamcrest.Matchers.not(containsString("LiveResponseController"))));
+        verifyNoInteractions(responses);
+    }
+
     @Test void membershipRoutesRequireExplicitActivationAndAuthentication() throws Exception {
         new ApplicationContextRunner().withUserConfiguration(LiveMembershipController.class)
                 .withPropertyValues(LiveJoinProperties.ENABLED + "=true")

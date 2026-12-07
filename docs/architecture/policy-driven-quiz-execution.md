@@ -7545,7 +7545,8 @@ The response command reads MySQL UTC time before waiting for locks. The
 saved opening instant is inclusive and the deadline is exclusive. The session
 must still have the same open round when the command obtains current membership
 authority. An already committed close, departure, removal or grant revocation
-prevents a new acceptance. The original grant must still be current at that check.
+prevents a new acceptance. The original grant must still be current after the
+participant's membership lock has been acquired.
 
 The session lock coordinates acceptance with host phase and membership changes.
 An exclusive lock on the caller's membership serializes their submissions while
@@ -7553,9 +7554,12 @@ different participants can answer concurrently. One Live-owned row records the
 normalized response, round and item identity, immutable question contract binding,
 server receive time and command receipt. It commits in the caller's compatible
 writable READ COMMITTED transaction or in the service-owned transaction.
-An exact command replay uses the saved acknowledgement with the original receive
-time, including after the round or session ends, while the account, original grant
-and membership remain current. An exact retry reconciles an unknown commit.
+The request must pass the question family's response shape validation before an
+exact replay can return its saved acknowledgement with the original receive time.
+Replay remains available after the round or session ends while the account,
+original grant and membership remain current. An exact retry reconciles an unknown
+commit. Invalid request data returns a bounded 400. An unreadable or invalid
+stored question prevents new acceptance and returns 503.
 
 The opt-in `POST /api/v2/live/sessions/{sessionId}/responses` lives in the `live`
 OpenAPI group. It accepts stable identifiers and returns only response identity,

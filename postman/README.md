@@ -191,7 +191,9 @@ Disable cookies, redirects, stored runner variables, response persistence, runne
 logs and results upload. The scenario checks the real named `live` schema, an
 anonymous request, a grant scoped to another session, a request after the saved
 deadline, the current-round acknowledgement, exact replay and changed-command
-conflict. The scenario logs out the participant and erases transient values.
+conflict. An absent body and a JSON null body both return the documented bounded
+400 problem with no parser diagnostics. The scenario logs out the participant and
+erases transient values.
 
 After every attempt, run `python3 -B postman/fixtures/live_responses.py cleanup`
 and clear the local-only fixture Value. Cleanup checks the run's UUIDs, owner and
@@ -200,8 +202,8 @@ memberships before cleanup. The helper removes both test sessions and their rows
 then archives the disposable quiz and question. Published immutable history is
 retained under the existing lifecycle. Prepare a fresh fixture for the second run.
 
-The final local image passed two independent Postman CLI runs of 10 requests and
-10 assertions each. Neither run had skipped checks or script errors. Each
+The review-corrected local image passed two independent Postman CLI runs of 12
+requests and 12 assertions each. Neither run had skipped checks or script errors. Each
 cleanup removed one run-owned response and both synthetic memberships.
 
 ## Repeatable Auth scenario
