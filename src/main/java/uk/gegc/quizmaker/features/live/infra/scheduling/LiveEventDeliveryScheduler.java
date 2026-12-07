@@ -26,7 +26,7 @@ public class LiveEventDeliveryScheduler {
         this.batchSize = batchSize;
     }
 
-    @Scheduled(fixedDelayString = "${quizmaker.live.outbox.poll-delay:1000}")
+    @Scheduled(fixedDelayString = "${quizmaker.live.outbox.poll-delay:1000}", scheduler = "liveOutboxScheduler")
     public void poll() {
         try {
             delivery.deliverBatch(batchSize);

@@ -10,7 +10,6 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -45,12 +44,11 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
     @Override
     public Optional<Head> lockReadyHead() {
         return query("""
-                SELECT BIN_TO_UUID(session_id), head_version, head_queued_at, attempts
+                SELECT BIN_TO_UUID(session_id), head_version, attempts
                 FROM live_round_outbox_streams FORCE INDEX (ix_live_round_outbox_ready)
                 WHERE ready_at <= UTC_TIMESTAMP(6)
                 ORDER BY ready_at, session_id LIMIT 1 FOR UPDATE SKIP LOCKED
-                """, (row, index) -> new Head(UUID.fromString(row.getString(1)), row.getLong(2),
-                row.getObject(3, LocalDateTime.class).toInstant(ZoneOffset.UTC), row.getInt(4)));
+                """, (row, index) -> new Head(UUID.fromString(row.getString(1)), row.getLong(2), row.getInt(3)));
     }
 
     @Override
@@ -72,11 +70,12 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
     }
 
     @Override
-    public boolean lockClaim(Head head, UUID token) {
+    public Optional<Long> lockClaimAgeMicros(Head head, UUID token) {
         return query("""
-                SELECT 1 FROM live_round_outbox_streams
+                SELECT GREATEST(0, TIMESTAMPDIFF(MICROSECOND, head_queued_at, UTC_TIMESTAMP(6)))
+                FROM live_round_outbox_streams
                 WHERE session_id=UUID_TO_BIN(?) AND head_version=? AND claim_token=UUID_TO_BIN(?) FOR UPDATE
-                """, (row, index) -> true, head.sessionId().toString(), head.sequence(), token.toString()).isPresent();
+                """, (row, index) -> row.getLong(1), head.sessionId().toString(), head.sequence(), token.toString());
     }
 
     @Override
@@ -115,10 +114,12 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
     @Override
     public Backlog backlog() {
         return query("""
-                SELECT COUNT(*), COALESCE(TIMESTAMPDIFF(SECOND, MIN(head_queued_at), UTC_TIMESTAMP(6)), 0)
+                SELECT COUNT(*), COALESCE(TIMESTAMPDIFF(SECOND, MIN(head_queued_at), UTC_TIMESTAMP(6)), 0),
+                    EXISTS(SELECT 1 FROM live_round_outbox_streams FORCE INDEX (ix_live_round_outbox_quarantine)
+                           WHERE dead_lettered_at IS NOT NULL)
                 FROM (SELECT head_queued_at FROM live_round_outbox_streams WHERE head_queued_at IS NOT NULL
                       ORDER BY head_queued_at LIMIT 1001) AS oldest_heads
-                """, (row, index) -> new Backlog(row.getInt(1), Math.max(0, row.getLong(2)))).orElseThrow();
+                """, (row, index) -> new Backlog(row.getInt(1), Math.max(0, row.getLong(2)), row.getBoolean(3))).orElseThrow();
     }
 
     private <T> Optional<T> query(String statement, RowMapper<T> mapper, Object... values) {

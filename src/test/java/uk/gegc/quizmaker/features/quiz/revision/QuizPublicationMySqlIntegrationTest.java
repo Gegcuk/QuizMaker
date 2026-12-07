@@ -5,6 +5,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -13,9 +14,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanPostProcessor;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.task.TaskSchedulingAutoConfiguration;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.*;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -27,6 +31,8 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.*;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -110,6 +116,7 @@ import uk.gegc.quizmaker.features.live.application.LiveRoundService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundSnapshotSource;
 import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveEventDeliveryImpl;
+import uk.gegc.quizmaker.features.live.config.LiveOutboxSchedulingConfig;
 import uk.gegc.quizmaker.features.live.application.impl.LiveJoinQuota;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundRecoveryServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundServiceImpl;
@@ -130,6 +137,8 @@ import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveAdmissionReposit
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundOutboxRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveSessionRepository;
+import uk.gegc.quizmaker.features.live.infra.scheduling.LiveEventDeliveryScheduler;
+import uk.gegc.quizmaker.features.live.infra.scheduling.LiveRoundRecoveryScheduler;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizLiveSourceServiceImpl;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPracticeSourceRepository;
@@ -2519,6 +2528,54 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(deliveredOutboxVersion(session.id())).isEqualTo(finished.version());
     }
 
+    @Test void liveOutboxSlowTransportDoesNotBlockRealRecoveryOfAnotherSession() {
+        var sending = startedLiveRoundSession();
+        rounds.openNext(roundCommand(sending, 1));
+        var transportGate = new Gate();
+        LiveEventTransport transport = (route, event) -> {
+            if (route.equals(sending.id())) {
+                transportGate.entered.countDown();
+                await(transportGate.release);
+            }
+            return LiveEventTransport.Result.ACCEPTED;
+        };
+        outboxContext(transport, new SimpleMeterRegistry(), clock)
+                .withConfiguration(AutoConfigurations.of(TaskSchedulingAutoConfiguration.class))
+                .withUserConfiguration(LiveSchedulingTestConfig.class, LiveEventDeliveryScheduler.class,
+                        LiveRoundRecoveryScheduler.class, LiveOutboxSchedulingConfig.class)
+                .withBean(LiveRoundRecovery.class, () -> liveRecovery)
+                .withPropertyValues("quizmaker.live.outbox.batch-size=1", "quizmaker.live.outbox.poll-delay=10000",
+                        "quizmaker.live.recovery.enabled=true",
+                        "quizmaker.live.recovery.batch-size=5", "quizmaker.live.recovery.poll-delay=100")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    var scheduler = context.getBean("taskScheduler", ThreadPoolTaskScheduler.class);
+                    assertThat(scheduler.getScheduledThreadPoolExecutor().getCorePoolSize()).isOne();
+                    try {
+                        await(transportGate.entered);
+                        var peer = atLiveTime(databaseTime().minusSeconds(60), () -> {
+                            var session = startLiveRoundSession(sending.revisionId());
+                            return rounds.openNext(roundCommand(session, 1));
+                        });
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                            var closed = roundFacts.latest(peer.sessionId()).orElseThrow();
+                            assertThat(closed.operation()).isEqualTo(LiveRoundRepository.Operation.EXPIRE);
+                            assertThat(closed.progress().phase()).isEqualTo(Phase.FINISHED);
+                            assertThat(closed.progress().round().closedAt()).isEqualTo(peer.round().deadline());
+                        });
+                        assertThat(deliveredOutboxVersion(sending.id())).isNull();
+                    } finally {
+                        transportGate.release.countDown();
+                    }
+                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
+                            .untilAsserted(() -> assertThat(deliveredOutboxVersion(sending.id())).isEqualTo(2));
+                });
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    @EnableScheduling
+    static class LiveSchedulingTestConfig { }
+
     @Test void liveOutboxPersistsTheApprovedBackoffAndStopsOnlyTheExhaustedStream() {
         var session = startedLiveRoundSession();
         var opened = rounds.openNext(roundCommand(session, 1));
@@ -2637,7 +2694,7 @@ class QuizPublicationMySqlIntegrationTest {
         LiveEventTransport transport = (route, event) -> { throw new AssertionError("No claim was acknowledged to the worker"); };
         int attempt = 0;
         for (int delay : List.of(31, 35, 45, 30)) {
-            var worker = new LiveEventDeliveryImpl(liveOutbox, transport, manager, new SimpleMeterRegistry(), clock);
+            var worker = new LiveEventDeliveryImpl(liveOutbox, transport, manager, new SimpleMeterRegistry());
             var before = databaseTime();
             var fault = new LiveCommitFault("""
                     SELECT COUNT(*) FROM live_round_outbox_streams
@@ -2678,7 +2735,7 @@ class QuizPublicationMySqlIntegrationTest {
         var delivery = new LiveEventDeliveryImpl(liveOutbox, (route, event) -> {
             routes.add(route);
             return LiveEventTransport.Result.ACCEPTED;
-        }, transactions, workerMetrics, clock);
+        }, transactions, workerMetrics);
         assertThat(delivery.deliverBatch(5)).isEqualTo(2);
         assertThat(routes).containsExactly(peer.id());
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
@@ -2688,6 +2745,74 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(workerMetrics.get("quizmaker.live.outbox.pending.streams").gauge().value()).isEqualTo(1);
     }
 
+    @Test void liveOutboxPublishesQuarantinePresenceAfterLosingCommitAcknowledgementAndRestarting() {
+        var session = startedLiveRoundSession();
+        rounds.openNext(roundCommand(session, 1));
+        sql.update("UPDATE live_round_outbox_events SET format_version=2 WHERE session_id=UUID_TO_BIN(?)",
+                session.id().toString());
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        LiveEventTransport transport = (route, event) -> { throw new AssertionError("A quarantined event was dispatched"); };
+        var beforeRestart = new SimpleMeterRegistry();
+        var initial = new LiveEventDeliveryImpl(liveOutbox, transport, manager, beforeRestart);
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM live_round_outbox_streams
+                WHERE session_id=UUID_TO_BIN(?) AND dead_letter_reason='UNSUPPORTED_FORMAT'
+                """, session.id(), true, new AtomicBoolean());
+        CountingSource.liveCommitFault.set(fault);
+        try {
+            assertThatThrownBy(() -> initial.deliverBatch(1)).isInstanceOfAny(
+                    org.springframework.transaction.TransactionException.class, org.springframework.dao.DataAccessException.class);
+        } finally {
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
+        assertThat(beforeRestart.find("quizmaker.live.outbox.delivery").tag("outcome", "dead_letter").counter()).isNull();
+
+        // Recreate V165 on the disposable catalog with the committed quarantine still present.
+        sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
+        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
+
+        var restartedMetrics = new SimpleMeterRegistry();
+        var restarted = new LiveEventDeliveryImpl(liveOutbox, transport, transactions, restartedMetrics);
+        assertThat(restarted.deliverBatch(1)).isZero();
+        assertThat(restartedMetrics.get("quizmaker.live.outbox.pending.streams").gauge().value()).isEqualTo(1);
+        var quarantine = restartedMetrics.find("quizmaker.live.outbox.quarantine.present").gauge();
+        assertThat(quarantine).isNotNull();
+        assertThat(quarantine.value()).isEqualTo(1);
+    }
+
+    @Test void liveOutboxMeasuresPublishLagWithTheDatabaseClockDespiteApplicationClockSkew() {
+        var session = startedLiveRoundSession();
+        rounds.openNext(roundCommand(session, 1));
+        sql.update("""
+                UPDATE live_round_outbox_streams s JOIN live_round_outbox_events e
+                    ON e.session_id=s.session_id AND e.round_version=s.head_version
+                SET s.head_queued_at=UTC_TIMESTAMP(6)-INTERVAL 20 SECOND, e.queued_at=UTC_TIMESTAMP(6)-INTERVAL 20 SECOND
+                WHERE s.session_id=UUID_TO_BIN(?)
+                """, session.id().toString());
+        var slowClock = Clock.fixed(databaseTime().minusSeconds(60), ZoneOffset.UTC);
+        var registry = new SimpleMeterRegistry();
+        LiveEventTransport transport = (route, event) -> LiveEventTransport.Result.ACCEPTED;
+        outboxContext(transport, registry, slowClock).run(context -> {
+            var queuedAt = sql.queryForObject("SELECT head_queued_at FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?)",
+                    LocalDateTime.class, session.id().toString()).toInstant(ZoneOffset.UTC);
+            var before = databaseTime();
+            assertThat(context.getBean(LiveEventDelivery.class).deliverBatch(1)).isOne();
+            var after = databaseTime();
+            assertThat(deliveredOutboxVersion(session.id())).isEqualTo(2);
+            var lag = registry.get("quizmaker.live.outbox.publish.lag.seconds").summary();
+            assertThat(lag.count()).isOne();
+            assertThat(lag.totalAmount()).isBetween(Duration.between(queuedAt, before).toNanos() / 1_000_000_000.0,
+                    Duration.between(queuedAt, after).toNanos() / 1_000_000_000.0);
+            assertThat(registry.get("quizmaker.live.outbox.quarantine.present").gauge().value()).isZero();
+        });
+    }
+
     @Test void liveOutboxUpgradePreservesCommittedRoundsAndStartsWithAnEmptyQueue() {
         var session = startedLiveRoundSession();
         var open = roundCommand(session, 1);
@@ -2695,8 +2820,8 @@ class QuizPublicationMySqlIntegrationTest {
         // Reconstruct V164 in this disposable catalog while retaining the real round and its receipt.
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
-        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='165'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
         assertThat(restartedRounds().openNext(open)).isEqualTo(opened);
         assertThat(count("live_round_transitions")).isOne();
         assertThat(outboxEventIds(session.id())).isEmpty();
@@ -2758,7 +2883,17 @@ class QuizPublicationMySqlIntegrationTest {
 
     private LiveEventDelivery outboxDelivery(LiveEventTransport transport) {
         return new LiveEventDeliveryImpl(new JdbcLiveRoundOutboxRepository(sql), transport,
-                transactions, new SimpleMeterRegistry(), clock);
+                transactions, new SimpleMeterRegistry());
+    }
+
+    private ApplicationContextRunner outboxContext(LiveEventTransport transport, MeterRegistry registry, Clock applicationClock) {
+        return new ApplicationContextRunner().withUserConfiguration(LiveEventDeliveryImpl.class)
+                .withPropertyValues("quizmaker.live.outbox.enabled=true")
+                .withBean(LiveRoundOutboxRepository.class, () -> liveOutbox)
+                .withBean(LiveEventTransport.class, () -> transport)
+                .withBean(PlatformTransactionManager.class, () -> transactions)
+                .withBean(MeterRegistry.class, () -> registry)
+                .withBean(Clock.class, () -> applicationClock);
     }
 
     private List<String> outboxEventIds(UUID sessionId) {

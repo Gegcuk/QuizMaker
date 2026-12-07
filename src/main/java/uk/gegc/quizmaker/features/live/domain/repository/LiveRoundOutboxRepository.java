@@ -1,6 +1,5 @@
 package uk.gegc.quizmaker.features.live.domain.repository;
 
-import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -15,7 +14,8 @@ public interface LiveRoundOutboxRepository {
 
     void claim(Head head, UUID token, int availableInSeconds);
 
-    boolean lockClaim(Head head, UUID token);
+    /** Locks a current claim and returns its queue age according to the database clock. */
+    Optional<Long> lockClaimAgeMicros(Head head, UUID token);
 
     void acknowledge(Head head);
 
@@ -27,9 +27,9 @@ public interface LiveRoundOutboxRepository {
 
     enum DeadLetter { MISSING_EVENT, UNSUPPORTED_FORMAT, PERMANENT_FAILURE, RETRIES_EXHAUSTED, UNKNOWN_OUTCOME }
 
-    record Head(UUID sessionId, long sequence, Instant queuedAt, int attempts) { }
+    record Head(UUID sessionId, long sequence, int attempts) { }
 
     record EventRecord(UUID eventId, int formatVersion) { }
 
-    record Backlog(int pendingStreams, long oldestAgeSeconds) { }
+    record Backlog(int pendingStreams, long oldestAgeSeconds, boolean quarantinePresent) { }
 }

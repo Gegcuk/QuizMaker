@@ -12,15 +12,13 @@ import uk.gegc.quizmaker.features.live.application.LiveEventTransport;
 import uk.gegc.quizmaker.features.live.application.LiveEventTransport.Event;
 import uk.gegc.quizmaker.features.live.application.LiveEventTransport.Result;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository.Backlog;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository.DeadLetter;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository.Head;
 
-import java.time.Clock;
-import java.time.Duration;
 import java.util.Locale;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository.FORMAT_VERSION;
 
@@ -36,20 +34,18 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
     private final LiveEventTransport transport;
     private final TransactionTemplate transaction;
     private final MeterRegistry metrics;
-    private final Clock clock;
-    private final AtomicInteger pendingStreams = new AtomicInteger();
-    private final AtomicLong oldestAgeSeconds = new AtomicLong();
+    private final AtomicReference<Backlog> backlog = new AtomicReference<>(new Backlog(0, 0, false));
 
     public LiveEventDeliveryImpl(LiveRoundOutboxRepository outbox, LiveEventTransport transport,
-                                 PlatformTransactionManager manager, MeterRegistry metrics, Clock clock) {
+                                 PlatformTransactionManager manager, MeterRegistry metrics) {
         this.outbox = outbox;
         this.transport = transport;
         this.metrics = metrics;
-        this.clock = clock;
         this.transaction = new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-        metrics.gauge(METRIC_PREFIX + "pending.streams", pendingStreams);
-        metrics.gauge(METRIC_PREFIX + "oldest.seconds", oldestAgeSeconds);
+        metrics.gauge(METRIC_PREFIX + "pending.streams", backlog, sample -> sample.get().pendingStreams());
+        metrics.gauge(METRIC_PREFIX + "oldest.seconds", backlog, sample -> sample.get().oldestAgeSeconds());
+        metrics.gauge(METRIC_PREFIX + "quarantine.present", backlog, sample -> sample.get().quarantinePresent() ? 1 : 0);
     }
 
     @Override
@@ -64,16 +60,14 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
             if (work == null) break;
             processed++;
             if (work.rejection() != null) {
-                record(Outcome.DEAD_LETTER, work.rejection(), work.head());
+                record(new Completion(Outcome.DEAD_LETTER, work.rejection()));
                 continue;
             }
             var result = publish(work);
             var completion = transaction.execute(status -> finish(work, result));
-            if (completion != null) record(completion.outcome(), completion.reason(), work.head());
+            if (completion != null) record(completion);
         }
-        var backlog = outbox.backlog();
-        pendingStreams.set(backlog.pendingStreams());
-        oldestAgeSeconds.set(backlog.oldestAgeSeconds());
+        backlog.set(outbox.backlog());
         return processed;
     }
 
@@ -109,10 +103,11 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
 
     private Completion finish(Work work, Result result) {
         var head = work.head();
-        if (!outbox.lockClaim(head, work.token())) return new Completion(Outcome.STALE_CLAIM, null);
+        var ageMicros = outbox.lockClaimAgeMicros(head, work.token());
+        if (ageMicros.isEmpty()) return new Completion(Outcome.STALE_CLAIM, null);
         if (result == Result.ACCEPTED) {
             outbox.acknowledge(head);
-            return new Completion(Outcome.PUBLISHED, null);
+            return new Completion(Outcome.PUBLISHED, null, ageMicros.get());
         }
         if (result != Result.PERMANENT_FAILURE && head.attempts() < RETRY_SECONDS.length) {
             outbox.retry(head, RETRY_SECONDS[head.attempts()]);
@@ -125,15 +120,16 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
         return new Completion(Outcome.DEAD_LETTER, reason);
     }
 
-    private void record(Outcome outcome, DeadLetter reason, Head head) {
+    private void record(Completion completion) {
         try {
+            var outcome = completion.outcome();
+            var reason = completion.reason();
             metrics.counter(METRIC_PREFIX + "delivery", "outcome", outcome.name().toLowerCase(Locale.ROOT),
                     "reason", reason == null ? "none" : reason.name().toLowerCase(Locale.ROOT),
                     "type", "round_state_changed", "format", "1").increment();
             if (outcome == Outcome.PUBLISHED) {
-                double lag = Math.max(0, Duration.between(head.queuedAt(), clock.instant()).toMillis()) / 1_000.0;
                 metrics.summary(METRIC_PREFIX + "publish.lag.seconds", "type", "round_state_changed", "format", "1")
-                        .record(lag);
+                        .record(completion.ageMicros() / 1_000_000.0);
             }
         } catch (RuntimeException ignored) {
             // Delivery evidence is already committed independently of telemetry.
@@ -144,5 +140,9 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
 
     private record Work(Head head, UUID token, Event event, DeadLetter rejection) { }
 
-    private record Completion(Outcome outcome, DeadLetter reason) { }
+    private record Completion(Outcome outcome, DeadLetter reason, long ageMicros) {
+        private Completion(Outcome outcome, DeadLetter reason) {
+            this(outcome, reason, 0);
+        }
+    }
 }

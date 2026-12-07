@@ -67,8 +67,10 @@ intact. The dispatch head and retry budget survive process restart. Standings
 and participant reads continue to use their existing sources.
 
 `quizmaker.live.outbox.enabled` defaults to off. An explicitly enabled worker
-requires a `LiveEventTransport` bean. Its `batch-size` defaults to 16 and accepts
-1–100 heads per poll. Its `poll-delay` defaults to 1000 milliseconds. Each claim
+requires a `LiveEventTransport` bean. Delivery runs on its own scheduler thread,
+so a blocked adapter leaves the default scheduler available for round recovery.
+Its `batch-size` defaults to 16 and accepts 1–100 heads per poll. Its `poll-delay`
+defaults to 1000 milliseconds. Each claim
 allows 30 seconds for the adapter to finish. An abandoned claim becomes eligible
 after the lease and the applicable backoff. A stale worker cannot acknowledge
 a new claim. For an uncertain handoff, the adapter must reconcile or deduplicate
@@ -79,13 +81,18 @@ Use the following signals in installations where dispatch has been enabled:
 
 - `quizmaker.live.outbox.delivery` counts accepted publications, retries,
   uncertain retries, stale claims and dead letters by bounded outcome and reason.
-  Alert on a new `dead_letter` outcome. The stream row retains its reason and
-  quarantine time across restarts for an authorized database investigation.
+  Use the dead-letter count to track observed transitions.
+- Alert while `quizmaker.live.outbox.quarantine.present` is `1`. The worker
+  reads persisted quarantine state after polling, even when it finds no work.
+  The signal survives restart and loss of a quarantine commit acknowledgement.
+  V166 indexes the lookup. The stream row retains its reason and quarantine
+  time for an authorized database investigation.
 - `quizmaker.live.outbox.pending.streams` counts streams with a head, capped at
   1001, including quarantined streams. `quizmaker.live.outbox.oldest.seconds`
   records the age of the oldest head. A growing backlog or rising age warrants
   checking the adapter and storage. `quizmaker.live.outbox.publish.lag.seconds`
-  measures age when a publication is acknowledged and committed.
+  measures age from the saved MySQL enqueue time to the MySQL acknowledgement
+  time. The worker records the sample after the acknowledgement commits.
 
 For `unsupported_format` or `missing_event`, verify the running writer and
 consumer revisions and retained round evidence. For a permanent, exhausted or
