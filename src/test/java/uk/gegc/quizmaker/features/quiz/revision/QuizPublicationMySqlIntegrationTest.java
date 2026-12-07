@@ -1,11 +1,16 @@
 package uk.gegc.quizmaker.features.quiz.revision;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
@@ -14,6 +19,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.*;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
@@ -1556,6 +1562,84 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(scoringWithoutAdapter().score(wrong)).contains(wrongScore);
         assertThat(count("live_round_scores")).isEqualTo(2);
         assertThat(count("attempts")).isZero();
+    }
+
+    @Test void liveScoringKeepsSuccessfulWriteParametersOutOfJdbcTrace() {
+        var fixture = liveAnswerFixture(1);
+        var start = fixture.open().round().openedAt();
+        var response = acceptLiveAnswer(fixture, true, true, start.plusSeconds(8).plusNanos(123_000));
+        var jdbcLogger = (Logger) LoggerFactory.getLogger(JdbcTemplate.class);
+        var parameterLogger = (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class);
+        var loggers = List.of(jdbcLogger, parameterLogger);
+        var levels = loggers.stream().map(Logger::getLevel).toList();
+        var additive = loggers.stream().map(Logger::isAdditive).toList();
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        loggers.forEach(logger -> {
+            logger.addAppender(captured);
+            logger.setAdditive(false);
+            logger.setLevel(Level.TRACE);
+        });
+        LiveRoundScore saved;
+        try {
+            String probe = "live-scoring-trace-control";
+            assertThat(sql.queryForObject("SELECT LENGTH(?)", Integer.class, probe)).isEqualTo(probe.length());
+            assertThat(captured.list.stream().anyMatch(event -> event.getLevel() == Level.TRACE
+                    && event.getFormattedMessage().contains(probe))).isTrue();
+            captured.list.clear();
+            saved = liveScoring.score(response).orElseThrow();
+        } finally {
+            for (int i = 0; i < loggers.size(); i++) {
+                var logger = loggers.get(i);
+                logger.detachAppender(captured);
+                logger.setLevel(levels.get(i));
+                logger.setAdditive(additive.get(i));
+            }
+            captured.stop();
+        }
+        var insert = captured.list.stream().dropWhile(event -> !event.getFormattedMessage().contains("INSERT INTO live_round_scores"))
+                .toList();
+        assertThat(insert.isEmpty()).as("JDBC logged the successful score statement").isFalse();
+        assertThat(insert.stream().noneMatch(event -> event.getLoggerName().equals(parameterLogger.getName())))
+                .as("JDBC did not log the insert parameters").isTrue();
+        assertThat(captured.list.stream().noneMatch(event -> event.getFormattedMessage().contains(response.toString())))
+                .as("JDBC did not log the accepted response ID during scoring").isTrue();
+        assertThat(saved.earnedPoints()).isOne();
+        assertThat(saved.tieMicros()).isEqualTo(8_000_123);
+        assertThat(liveScoring.score(response)).contains(saved);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 4_000_000, 30_000_001, 301_000_000})
+    void liveScoringRejectsCorruptedV1WindowOnReplay(long invalidWindowMicros) {
+        var fixture = liveAnswerFixture(1);
+        var start = fixture.open().round().openedAt();
+        var response = acceptLiveAnswer(fixture, true, false, start.plusSeconds(3));
+        var saved = liveScoring.score(response).orElseThrow();
+        assertThat(saved.tieMicros()).isEqualTo(30_000_000);
+        assertThat(sql.update("UPDATE live_round_scores SET full_window_us=?, tie_time_us=? WHERE response_id=UUID_TO_BIN(?)",
+                invalidWindowMicros, invalidWindowMicros, response.toString())).isOne();
+
+        rejectLiveScore(() -> scoringWithoutAdapter().score(response), LiveRoundScoringException.Reason.INVALID_EVIDENCE);
+        assertThat(sql.queryForObject("SELECT full_window_us FROM live_round_scores WHERE response_id=UUID_TO_BIN(?)",
+                Long.class, response.toString())).isEqualTo(invalidWindowMicros);
+        assertThat(count("live_round_scores")).isOne();
+    }
+
+    @Test void liveScoringReadsFrozenHistoricalV1Configuration() {
+        var fixture = liveAnswerFixture(1);
+        var start = fixture.open().round().openedAt();
+        var response = acceptLiveAnswer(fixture, true, true, start.plusSeconds(8).plusNanos(123_000));
+        var contract = new ContractVersion("question.true-false.binary", 1);
+        assertThat(sql.update("""
+                INSERT INTO live_round_scores (response_id, algorithm_version, configuration_version, scoring_contract_id,
+                    scoring_contract_version, earned_points, possible_points, full_window_us, tie_time_us)
+                VALUES (UUID_TO_BIN(?), 1, 1, ?, ?, 1, 1, 30000000, 8000123)
+                """, response.toString(), contract.id(), contract.version())).isOne();
+
+        var historical = scoringWithoutAdapter().score(response).orElseThrow();
+        assertThat(historical).isEqualTo(new LiveRoundScore(response, 1, 1, contract, 1, 1, 30_000_000, 8_000_123));
+        assertThat(count("live_round_scores")).isOne();
     }
 
     @Test void liveScoringSkipsUnacceptedResponsesAndRefusesUnsupportedOrInvalidEvidence() {

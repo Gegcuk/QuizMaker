@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.live.infra.repository;
 
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundScore;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundScoreRepository;
@@ -27,9 +28,9 @@ public class JdbcLiveRoundScoreRepository implements LiveRoundScoreRepository {
 
     @Override
     public boolean lockAcceptedResponse(UUID responseId) {
-        return safe(() -> !jdbc.queryForList("""
+        return safe(() -> !jdbc.query("""
                 SELECT 1 FROM live_round_responses WHERE id=UUID_TO_BIN(?) FOR UPDATE
-                """, Integer.class, responseId.toString()).isEmpty());
+                """, responseKey(responseId), (row, index) -> 1).isEmpty());
     }
 
     @Override
@@ -38,7 +39,7 @@ public class JdbcLiveRoundScoreRepository implements LiveRoundScoreRepository {
                 SELECT algorithm_version, configuration_version, scoring_contract_id, scoring_contract_version,
                        earned_points, possible_points, full_window_us, tie_time_us
                 FROM live_round_scores WHERE response_id=UUID_TO_BIN(?)
-                """, (row, index) -> score(responseId, row), responseId.toString()).stream().findFirst());
+                """, responseKey(responseId), (row, index) -> score(responseId, row)).stream().findFirst());
     }
 
     @Override
@@ -52,7 +53,7 @@ public class JdbcLiveRoundScoreRepository implements LiveRoundScoreRepository {
                     AND t.round_number=r.round_number AND t.item_id=r.item_id
                 JOIN live_sessions s ON s.id=t.session_id AND s.revision_id=t.revision_id
                 WHERE r.id=UUID_TO_BIN(?) AND t.event_version=1 AND t.operation='OPEN_NEXT' AND s.mode='INDIVIDUAL'
-                """, (row, index) -> acceptedEvidence(row), responseId.toString()).stream().findFirst());
+                """, responseKey(responseId), (row, index) -> acceptedEvidence(row)).stream().findFirst());
     }
 
     @Override
@@ -61,9 +62,22 @@ public class JdbcLiveRoundScoreRepository implements LiveRoundScoreRepository {
                 INSERT INTO live_round_scores (response_id, algorithm_version, configuration_version, scoring_contract_id,
                     scoring_contract_version, earned_points, possible_points, full_window_us, tie_time_us)
                 VALUES (UUID_TO_BIN(?), ?, ?, ?, ?, ?, ?, ?, ?)
-                """, score.responseId().toString(), score.algorithmVersion(), score.configurationVersion(),
-                score.scoringContract().id(), score.scoringContract().version(), score.earnedPoints(),
-                score.possiblePoints(), score.fullWindowMicros(), score.tieMicros()));
+                """, statement -> {
+            // Bind directly so Spring JDBC TRACE can show the SQL without the unreleased scoring values.
+            statement.setString(1, score.responseId().toString());
+            statement.setInt(2, score.algorithmVersion());
+            statement.setInt(3, score.configurationVersion());
+            statement.setString(4, score.scoringContract().id());
+            statement.setInt(5, score.scoringContract().version());
+            statement.setInt(6, score.earnedPoints());
+            statement.setInt(7, score.possiblePoints());
+            statement.setLong(8, score.fullWindowMicros());
+            statement.setLong(9, score.tieMicros());
+        }));
+    }
+
+    private static PreparedStatementSetter responseKey(UUID responseId) {
+        return statement -> statement.setString(1, responseId.toString());
     }
 
     private static LiveRoundScore score(UUID responseId, ResultSet row) throws SQLException {

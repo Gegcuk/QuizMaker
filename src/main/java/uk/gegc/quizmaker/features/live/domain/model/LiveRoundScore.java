@@ -16,13 +16,20 @@ public record LiveRoundScore(UUID responseId, int algorithmVersion, int configur
                              ContractVersion scoringContract, int earnedPoints, int possiblePoints,
                              long fullWindowMicros, long tieMicros) {
     public static final int V1 = 1;
+    // V1 evidence keeps the configuration it was written with, even when the session writer advances.
+    private static final int V1_CONFIGURATION_VERSION = 1;
+    private static final long MICROS_PER_SECOND = 1_000_000;
+    private static final int V1_MIN_ROUND_SECONDS = 5;
+    private static final int V1_MAX_ROUND_SECONDS = 300;
 
     public LiveRoundScore {
-        if (algorithmVersion != V1 || configurationVersion != LiveSession.Settings.VERSION) {
+        if (algorithmVersion != V1 || configurationVersion != V1_CONFIGURATION_VERSION) {
             throw new LiveRoundScoringException(UNSUPPORTED_VERSION);
         }
         if (responseId == null || scoringContract == null || possiblePoints != 1 || earnedPoints < 0 || earnedPoints > 1
-                || fullWindowMicros <= 0 || tieMicros < 0 || tieMicros > fullWindowMicros
+                || fullWindowMicros < V1_MIN_ROUND_SECONDS * MICROS_PER_SECOND
+                || fullWindowMicros > V1_MAX_ROUND_SECONDS * MICROS_PER_SECOND
+                || fullWindowMicros % MICROS_PER_SECOND != 0 || tieMicros < 0 || tieMicros > fullWindowMicros
                 || (earnedPoints == 0 && tieMicros != fullWindowMicros)
                 || (earnedPoints == 1 && tieMicros == fullWindowMicros)) {
             throw new LiveRoundScoringException(INVALID_EVIDENCE);
@@ -46,7 +53,7 @@ public record LiveRoundScore(UUID responseId, int algorithmVersion, int configur
     public record OpeningWindow(Instant openedAt, Instant deadline) {
         public OpeningWindow {
             if (openedAt == null || deadline == null || !deadline.isAfter(openedAt)
-                    || Duration.between(openedAt, deadline).compareTo(Duration.ofSeconds(300)) > 0
+                    || Duration.between(openedAt, deadline).compareTo(Duration.ofSeconds(V1_MAX_ROUND_SECONDS)) > 0
                     || !hasMicrosecondPrecision(openedAt) || !hasMicrosecondPrecision(deadline)) {
                 throw new LiveRoundScoringException(INVALID_EVIDENCE);
             }

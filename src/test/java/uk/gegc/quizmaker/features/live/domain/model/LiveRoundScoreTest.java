@@ -58,6 +58,15 @@ class LiveRoundScoreTest {
                         failure -> assertThat(failure.reason()).isEqualTo(UNSUPPORTED_VERSION));
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {5_000_000, 300_000_000})
+    void acceptsBothInclusiveV1WindowLimits(long windowMicros) {
+        var stored = new LiveRoundScore(RESPONSE, 1, 1, CONTRACT, 0, 1, windowMicros, windowMicros);
+
+        assertThat(stored.fullWindowMicros()).isEqualTo(windowMicros);
+        assertThat(stored.tieMicros()).isEqualTo(windowMicros);
+    }
+
     private static LiveRoundScore score(BigDecimal earned, Instant receivedAt) {
         return LiveRoundScore.v1(RESPONSE, 1, CONTRACT, new ContractScore(earned, BigDecimal.ONE), WINDOW, receivedAt);
     }

@@ -15,8 +15,10 @@ response preserve one fact. Scores for a different response in the same round
 and for a separate publication can commit before the first call releases its
 lock. Small and large publications exercise bounded
 statement and question-row counts, and MySQL explains the actual scoring queries
-against populated records. The existing Live HTTP contract tests cover
-the response boundary. Scoring is internal and adds no HTTP scenario.
+against populated records. Replay rejects damaged v1 windows and reads a frozen
+v1 configuration independently of the session writer. A successful score write
+keeps its bound values out of Spring JDBC TRACE. The existing Live HTTP contract
+tests cover the response boundary. Scoring is internal and adds no HTTP scenario.
 
 ## Individual Live response acceptance (#586)
 
