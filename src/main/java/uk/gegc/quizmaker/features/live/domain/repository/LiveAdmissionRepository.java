@@ -17,6 +17,8 @@ public interface LiveAdmissionRepository {
 
     Optional<Receipt> receipt(UUID sessionId, UUID participantId);
 
+    Optional<Receipt> lockReceipt(UUID sessionId, UUID participantId);
+
     Optional<Receipt> receiptByMembership(UUID sessionId, UUID membershipId);
 
     boolean endMembership(UUID sessionId, UUID membershipId, Termination termination);

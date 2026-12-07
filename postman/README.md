@@ -79,6 +79,7 @@ computer's localhost.
 | `27 Rubric authoring` | Issue #636: save and publish rubric versions, replay and read history, reject an incompatible version and deny a foreign reader |
 | `28 Live admission` | Issue #583: two-seat individual lobby, wrong-account grant, full lobby, exact replay and command conflict |
 | `29 Live membership` | Issue #653: restore an existing membership, leave, remove as host, and check exact replay and denial after termination |
+| `30 Live responses` | Issue #586: accept and replay one answer, reject a foreign grant, an expired round and a changed command |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -175,6 +176,33 @@ prepared source questions and the Shared Values intact.
 The final local build completed two independent runs. Each executed 23 requests
 and 23 assertions with no failures, skips, or script errors. Guarded cleanup
 removed both run-owned memberships after each run.
+
+## Individual Live responses (#586)
+
+Use the dedicated local build with Live join and response routes enabled. Prepare
+the standard local personas first if needed. For each independent run, prepare
+fresh synthetic prerequisites with `python3 -B postman/fixtures/live_responses.py prepare`.
+Copy the private fixture file `postman/data/LiveResponses.private.json` into the
+local-only `liveResponseFixtureData` Value. Reuse the existing unshared
+`accessFixtureData` for the participant login. Both Shared Values stay empty.
+
+Run **30 Live responses** locally with one iteration and no iteration data.
+Disable cookies, redirects, stored runner variables, response persistence, runner
+logs and results upload. The scenario checks the real named `live` schema, an
+anonymous request, a grant scoped to another session, a request after the saved
+deadline, the current-round acknowledgement, exact replay and changed-command
+conflict. The scenario logs out the participant and erases transient values.
+
+After every attempt, run `python3 -B postman/fixtures/live_responses.py cleanup`
+and clear the local-only fixture Value. Cleanup checks the run's UUIDs, owner and
+unique markers. A successful run has one persisted response and two synthetic
+memberships before cleanup. The helper removes both test sessions and their rows,
+then archives the disposable quiz and question. Published immutable history is
+retained under the existing lifecycle. Prepare a fresh fixture for the second run.
+
+The final local image passed two independent Postman CLI runs of 10 requests and
+10 assertions each. Neither run had skipped checks or script errors. Each
+cleanup removed one run-owned response and both synthetic memberships.
 
 ## Repeatable Auth scenario
 

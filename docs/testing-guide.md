@@ -1,5 +1,17 @@
 # QuizMaker Testing Guide
 
+## Individual Live response acceptance (#586)
+
+On JDK 17 and disposable MySQL, run the Live response cases in
+`QuizPublicationMySqlIntegrationTest`, `LiveAdmissionOpenApiContractTest` and
+`LiveJoinQuotaTest`. Use real publication bindings, admission, round transitions
+and response persistence. The tests check one immutable response per member/round,
+authorized replay after finish, grant rejection, reached-write rollback, bounded
+SQL reads across publications and concurrent submissions from the same and different
+members. The opt-in Live operation shares the `live` group and retains private,
+no-store success and error responses. Finish with the standard four-worker clean
+verification. Local HTTP coverage uses the dedicated Postman environment.
+
 ## Internal individual Live rounds (#585)
 
 Run the existing publication integration fixture with JDK 17, the offline test

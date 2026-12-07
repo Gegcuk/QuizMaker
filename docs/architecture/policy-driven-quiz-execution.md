@@ -7538,6 +7538,33 @@ A terminal membership cannot regain authority by replaying its admission.
 V161 adds the lifecycle columns and defaults retained admissions to version 0.
 Readers check the stored version and lifecycle fields together. An unsupported
 combination returns `UNAVAILABLE` before restoring or changing membership.
+
+### Individual Live response acceptance (#586)
+
+The response command reads MySQL UTC time before waiting for locks. The
+saved opening instant is inclusive and the deadline is exclusive. The session
+must still have the same open round when the command obtains current membership
+authority. An already committed close, departure, removal or grant revocation
+prevents a new acceptance. The original grant must still be current at that check.
+
+The session lock coordinates acceptance with host phase and membership changes.
+An exclusive lock on the caller's membership serializes their submissions while
+different participants can answer concurrently. One Live-owned row records the
+normalized response, round and item identity, immutable question contract binding,
+server receive time and command receipt. It commits in the caller's compatible
+writable READ COMMITTED transaction or in the service-owned transaction.
+An exact command replay uses the saved acknowledgement with the original receive
+time, including after the round or session ends, while the account, original grant
+and membership remain current. An exact retry reconciles an unknown commit.
+
+The opt-in `POST /api/v2/live/sessions/{sessionId}/responses` lives in the `live`
+OpenAPI group. It accepts stable identifiers and returns only response identity,
+round and timing evidence. Live preparation binds new sessions through the existing
+published-question contract service when responses are enabled. A publication
+without a known binding cannot accept a fresh response. V162 adds Live response
+storage without backfilling answers. Existing Live data lifecycle and the separate
+scoring (#656), state recovery (#655), snapshot/resume (#657) and activation (#671)
+contracts still apply.
 The recorded seat count and initial admission policy are retained. Newly written
 terminal facts follow the Live evidence lifecycle. Recovery after the first
 terminal writes preserves them and uses a forward fix if needed. Membership

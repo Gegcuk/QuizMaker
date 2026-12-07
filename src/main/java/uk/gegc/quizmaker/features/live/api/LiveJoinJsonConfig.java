@@ -20,8 +20,11 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import uk.gegc.quizmaker.features.live.api.LiveAdmissionController.LiveJoinRequest;
 import uk.gegc.quizmaker.features.live.api.LiveMembershipController.LiveLeaveRequest;
 import uk.gegc.quizmaker.features.live.api.LiveMembershipController.LiveRemoveRequest;
+import uk.gegc.quizmaker.features.live.api.LiveResponseController.LiveResponseRequest;
+import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveResponseException;
 
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.INVALID;
 
@@ -60,7 +63,8 @@ class LiveJoinJsonConfig implements WebMvcConfigurer {
         }
 
         private static boolean isLiveCommand(Type type) {
-            return type == LiveJoinRequest.class || type == LiveLeaveRequest.class || type == LiveRemoveRequest.class;
+            return type == LiveJoinRequest.class || type == LiveLeaveRequest.class || type == LiveRemoveRequest.class
+                    || type == LiveResponseRequest.class;
         }
 
         @Override
@@ -70,11 +74,31 @@ class LiveJoinJsonConfig implements WebMvcConfigurer {
 
         @Override
         public Object read(Type type, Class<?> context, HttpInputMessage input) throws IOException {
+            if (type == LiveResponseRequest.class) return readResponse(input);
             try {
                 return super.read(type, context, input);
             } catch (HttpMessageNotReadableException failure) {
                 // MVC may log argument-resolution errors before the controller advice handles them.
                 throw new LiveAdmissionException(INVALID);
+            }
+        }
+
+        @Override
+        protected Object readInternal(Class<?> type, HttpInputMessage input) throws IOException {
+            return type == LiveResponseRequest.class ? readResponse(input) : super.readInternal(type, input);
+        }
+
+        private LiveResponseRequest readResponse(HttpInputMessage input) throws IOException {
+            int limit = LiveResponseService.MAX_REQUEST_BYTES;
+            if (input.getHeaders().getContentLength() > limit) {
+                throw new LiveResponseException(LiveResponseException.Reason.INVALID);
+            }
+            byte[] bytes = input.getBody().readNBytes(limit + 1);
+            if (bytes.length > limit) throw new LiveResponseException(LiveResponseException.Reason.INVALID);
+            try {
+                return getObjectMapper().readValue(bytes, LiveResponseRequest.class);
+            } catch (IOException invalid) {
+                throw new LiveResponseException(LiveResponseException.Reason.INVALID);
             }
         }
     }

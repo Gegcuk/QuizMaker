@@ -117,6 +117,12 @@ public class OpenApiGroupConfig {
     }
 
     @Bean
+    @ConditionalOnProperty(name = uk.gegc.quizmaker.features.live.application.LiveResponseService.HTTP_ENABLED, havingValue = "true")
+    public org.springdoc.core.customizers.GlobalOpenApiCustomizer liveResponseOpenApi() {
+        return new uk.gegc.quizmaker.features.live.api.LiveResponseOpenApi();
+    }
+
+    @Bean
     @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
             name = uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties.ENABLED, havingValue = "true")
     public org.springdoc.core.customizers.GlobalOpenApiCustomizer offlineFinalReplayOpenApi() {

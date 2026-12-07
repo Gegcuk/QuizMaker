@@ -636,6 +636,41 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<BoundQuestion> findLiveResponseQuestion(UUID revisionId, UUID itemId) {
+        try {
+            var bindings = jdbc.query("""
+                    SELECT b.question_revision_id, b.response_contract_id, b.response_contract_version,
+                           b.scoring_contract_id, b.scoring_contract_version, b.binding_hash
+                    FROM quiz_publications p JOIN quiz_revisions r ON r.id=p.revision_id AND r.quiz_id=p.quiz_id
+                    JOIN quiz_revision_items i ON i.quiz_revision_id=r.id
+                    JOIN question_revision_contract_bindings b ON b.question_revision_id=i.question_revision_id
+                    WHERE p.revision_id=:revision AND r.schema_version=1 AND i.id=:item
+                    """, Map.of("revision", bytes(revisionId), "item", bytes(itemId)), (row, index) -> verifiedBinding(row));
+            return bindings.stream().findFirst().map(binding -> {
+                UUID questionId = binding.questionRevisionId();
+                var question = readQuestions(List.of(questionId)).get(questionId);
+                if (question == null) throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+                return new BoundQuestion(question, binding);
+            });
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        } catch (ContractResolutionException failure) {
+            throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+        }
+    }
+
+    private static QuestionContractBinding verifiedBinding(ResultSet row) throws SQLException {
+        var binding = new QuestionContractBinding(uuid(row, "question_revision_id"),
+                new ContractVersion(row.getString("response_contract_id"), row.getInt("response_contract_version")),
+                new ContractVersion(row.getString("scoring_contract_id"), row.getInt("scoring_contract_version")));
+        if (!binding.fingerprint().equals(row.getString("binding_hash"))) {
+            throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+        }
+        return binding;
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
     public Map<UUID, SectionQuestion> findSectionQuestions(UUID ownerId, UUID revisionId, Set<UUID> sourceItemIds) {
         var requested = sourceItemIds.stream().sorted().toList();
         var result = new HashMap<UUID, SectionQuestion>();
@@ -649,12 +684,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
                         JOIN question_revision_contract_bindings b ON b.question_revision_id=i.question_revision_id
                         WHERE r.id=:revision AND r.owner_id=:owner AND r.schema_version IN (2,3) AND i.id IN (:items)
                         """, Map.of("revision", bytes(revisionId), "owner", bytes(ownerId), "items", binaryIds(batch)), (row, index) -> {
-                    var binding = new QuestionContractBinding(uuid(row, "question_revision_id"),
-                            new ContractVersion(row.getString("response_contract_id"), row.getInt("response_contract_version")),
-                            new ContractVersion(row.getString("scoring_contract_id"), row.getInt("scoring_contract_version")));
-                    if (!binding.fingerprint().equals(row.getString("binding_hash")))
-                        throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
-                    return new BoundItem(uuid(row, "source_id"), binding);
+                    return new BoundItem(uuid(row, "source_id"), verifiedBinding(row));
                 });
                 var questions = readQuestions(selected.stream().map(row -> row.binding().questionRevisionId()).distinct().toList());
                 for (var row : selected) {
