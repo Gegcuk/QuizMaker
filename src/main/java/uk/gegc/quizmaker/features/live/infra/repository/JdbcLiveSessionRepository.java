@@ -75,6 +75,11 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
     }
 
     @Override
+    public Optional<LiveSession> lockForHostSnapshot(UUID quizId, UUID sessionId, UUID hostId) {
+        return find(BY_SESSION + " FOR SHARE", sessionKey(quizId, sessionId, hostId)).map(StartState::session);
+    }
+
+    @Override
     public Optional<StartState> lockForStart(UUID quizId, UUID sessionId, UUID hostId) {
         return find(BY_SESSION + " FOR UPDATE", sessionKey(quizId, sessionId, hostId));
     }

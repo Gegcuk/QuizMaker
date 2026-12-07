@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.live.domain.repository;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -11,6 +13,9 @@ public interface LiveRoundOutboxRepository {
     Optional<Head> lockReadyHead();
 
     Optional<EventRecord> event(Head head);
+
+    /** Committed events irrespective of delivery state, bounded by a captured round version. */
+    List<ReplayEvent> replay(UUID sessionId, long afterSequence, long throughSequence, int limit);
 
     void claim(Head head, UUID token, int availableInSeconds);
 
@@ -30,6 +35,7 @@ public interface LiveRoundOutboxRepository {
     record Head(UUID sessionId, long sequence, int attempts) { }
 
     record EventRecord(UUID eventId, int formatVersion) { }
+    record ReplayEvent(UUID eventId, long sequence, int formatVersion, Instant queuedAt) { }
 
     record Backlog(int pendingStreams, long oldestAgeSeconds, boolean quarantinePresent) { }
 }

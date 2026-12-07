@@ -53,11 +53,10 @@ the stored transition format. Preserve the authoritative records when investigat
 After restoring the dependency, observe a successful ordinary scan. Metrics and
 worker logs omit session IDs, participant IDs, credentials and answer content.
 
-The snapshot source is an internal input for #657. It uses current account and
-membership authority and needs a standalone read transaction. Callers can read
-before starting their own transaction or after it completes. The public
-snapshot, cursor and reconnect contract and its disclosure checks still belong
-to #657 and #671.
+The snapshot source uses current account and membership authority and needs a
+standalone read transaction. Callers can read before starting their own
+transaction or after it completes. The opt-in HTTP recovery operations use the
+same participant projection and also offer a host view.
 
 ## Committed round notifications
 
@@ -110,3 +109,20 @@ snapshot recovery for historical gaps in #657. Confirm enforcement of the
 approved 90-day raw Live event lifecycle from #664 independently of the shorter
 client resume window. #671 owns that activation evidence. Use a forward fix
 while preserving committed evidence if a rollout needs recovery.
+
+## HTTP snapshot and resume
+
+`quizmaker.live.resume.enabled` defaults to off. Local verification also enables
+`quizmaker.live.join.enabled`. See the `live` OpenAPI group for participant and
+host paths, headers, and response schemas. A browser installation with its own
+CORS allowlist must allow `X-Live-Resume-Cursor`. Instances serving the same
+traffic derive the cursor signing key from the existing auth rate-limit key.
+If that key rotates, existing cursors fall back to a new authorized snapshot.
+
+A resume response always includes current state. `REPLAY` carries at most 64
+ordered notifications. `SNAPSHOT` carries an empty event list, including after
+cursor expiry at 15 minutes, an older writer's gap, or an unsupported format.
+Use `quizmaker.live.resume.read` by `outcome` and `format` to identify resets,
+gaps, oversized windows, unavailable reads and denied requests. The summary
+`quizmaker.live.resume.oldest.event.lag.seconds` measures the age of the oldest
+event in each nonempty replay. The short cursor window does not delete events.

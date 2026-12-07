@@ -107,6 +107,7 @@ import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
 import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
 import uk.gegc.quizmaker.features.live.application.LiveSessionService;
 import uk.gegc.quizmaker.features.live.application.LiveEventDelivery;
+import uk.gegc.quizmaker.features.live.application.LiveResumeService;
 import uk.gegc.quizmaker.features.live.application.LiveEventTransport;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
@@ -121,6 +122,9 @@ import uk.gegc.quizmaker.features.live.application.impl.LiveJoinQuota;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundRecoveryServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundSnapshotSourceImpl;
+import uk.gegc.quizmaker.features.live.application.impl.LiveResumeCursor;
+import uk.gegc.quizmaker.features.live.application.impl.LiveResumeServiceImpl;
+import uk.gegc.quizmaker.features.live.application.impl.LiveSnapshotProjection;
 import uk.gegc.quizmaker.features.live.application.impl.LiveSessionServiceImpl;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
@@ -179,6 +183,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
 @TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true",
         "quizmaker.learning.due.max-batch-size=20", "quizmaker.learning.sessions-enabled=true",
         "quizmaker.live.join.enabled=true", "quizmaker.live.join.requests-per-window=50", "quizmaker.live.join.window-seconds=60",
+        "quizmaker.live.resume.enabled=true",
         "spring.jpa.properties.hibernate.connection.isolation=4", "spring.datasource.hikari.transaction-isolation=TRANSACTION_REPEATABLE_READ"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -204,6 +209,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         JdbcLiveSessionRepository.class, LiveAdmissionServiceImpl.class, JdbcLiveAdmissionRepository.class,
         LiveJoinQuota.class, LiveRoundServiceImpl.class, JdbcLiveRoundRepository.class, JdbcLiveRoundOutboxRepository.class,
         LiveRoundRecoveryServiceImpl.class, LiveRoundSnapshotSourceImpl.class,
+        LiveSnapshotProjection.class, LiveResumeServiceImpl.class, LiveResumeCursor.class,
         LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class,
         LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
@@ -279,6 +285,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveRoundExpiry expiry;
     @Autowired LiveRoundRecovery liveRecovery;
     @Autowired LiveRoundSnapshotSource roundSnapshots;
+    @Autowired LiveResumeService liveResume;
     @Autowired LiveRoundRepository roundFacts;
     @Autowired LiveRoundOutboxRepository liveOutbox;
     @Autowired LiveResponseService liveResponses;
@@ -2280,6 +2287,8 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(participant);
         assertThat(roundSnapshots.read(session.id(), grant.credential()))
                 .isEqualTo(new LiveRoundSnapshotSource.Snapshot(1, first.version(), Phase.OPEN, null));
+        var missed = liveResume.participant(session.id(), grant.credential(), null);
+        assertThat(missed.snapshot().round()).isNull();
         rejectLiveResponse(() -> atLiveTime(admittedAt,
                 () -> liveResponses.submit(session.id(), liveAnswer(first, true), grant.credential())),
                 LiveResponseException.Reason.WINDOW_CLOSED);
@@ -2298,6 +2307,9 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(beforeAnswer.round()).isNotNull();
         assertThat(beforeAnswer.round().openItemId()).isEqualTo(next.round().itemId());
         assertThat(beforeAnswer.round().answered()).isFalse();
+        var resumed = liveResume.participant(session.id(), grant.credential(), missed.cursor().token());
+        assertThat(resumed.events()).extracting(LiveEventTransport.Event::sequence).containsExactly(closed.version(), next.version());
+        assertThat(resumed.snapshot().round().openItemId()).isEqualTo(next.round().itemId());
         atLiveTime(admittedAt, () -> liveResponses.submit(session.id(), liveAnswer(next, true), grant.credential()));
         assertThat(roundSnapshots.read(session.id(), grant.credential()).round().answered()).isTrue();
     }
@@ -2475,6 +2487,226 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(restartedRounds().openNext(open)).isEqualTo(opened);
         assertThat(restartedRounds().forceClose(close, "Projector replacement").phase()).isEqualTo(Phase.FINISHED);
         assertThat(count("live_round_transitions")).isEqualTo(2);
+    }
+
+    @Test void liveResumeUsesOnlyCommittedEventsAndRechecksCurrentAuthorityOnEveryRead() {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var session = fixture.session();
+        UUID sessionId = session.id();
+        var open = fixture.open();
+        String first = fixture.firstGrant().credential();
+        String second = fixture.secondGrant().credential();
+        authenticateLive("pub-response-first");
+        var original = liveResume.participant(sessionId, first, null);
+        assertThat(original.mode()).isEqualTo(LiveResumeService.Mode.SNAPSHOT);
+        assertThat(original.snapshot().round().openItemId()).isEqualTo(open.round().itemId());
+        String cursor = original.cursor().token();
+        authenticateLive("pub-response-second");
+        var otherMember = liveResume.participant(sessionId, second, cursor);
+        assertThat(otherMember.mode()).isEqualTo(LiveResumeService.Mode.SNAPSHOT);
+        assertThat(otherMember.events()).isEmpty();
+
+        String otherHost = "pub-resume-other-quiz-owner";
+        UUID otherHostId = user(otherHost, true);
+        authenticateLive(otherHost);
+        rejectAdmission(() -> liveResume.host(quizId, sessionId, cursor), LiveAdmissionException.Reason.NOT_FOUND);
+
+        authenticateLive(username);
+        var closed = expiry.closeDue(sessionId, UUID.randomUUID(), open.version());
+        var opened = rounds.openNext(roundCommand(session, closed.version()));
+        assertThat(liveResume.host(quizId, sessionId, cursor).mode()).isEqualTo(LiveResumeService.Mode.SNAPSHOT);
+        var hostSnapshot = liveResume.host(quizId, sessionId, null).snapshot();
+        assertThat(hostSnapshot.round().answered()).isNull();
+        assertThat(hostSnapshot.round().openItemId()).isEqualTo(opened.round().itemId());
+
+        authenticateLive("pub-response-first");
+        var restarted = beans.createBean(LiveResumeServiceImpl.class);
+        var replay = restarted.participant(sessionId, first, cursor);
+        assertThat(replay.mode()).isEqualTo(LiveResumeService.Mode.REPLAY);
+        assertThat(replay.events()).extracting(LiveEventTransport.Event::sequence)
+                .containsExactly(closed.version(), opened.version());
+        assertThat(replay.events()).extracting(event -> event.eventId().toString())
+                .containsExactlyElementsOf(outboxEventIds(sessionId).subList(1, 3));
+        assertThat(replay.snapshot().roundVersion()).isEqualTo(opened.version());
+        assertThat(replay.snapshot().round().openItemId()).isEqualTo(opened.round().itemId());
+        assertThat(replay.snapshot().round().answered()).isFalse();
+        assertThat(restarted.participant(sessionId, first, cursor).events()).isEqualTo(replay.events());
+        assertThat(restarted.participant(sessionId, first, replay.cursor().token()).events()).isEmpty();
+        rejectAdmission(() -> restarted.participant(UUID.randomUUID(), first, cursor), LiveAdmissionException.Reason.NOT_FOUND);
+        rejectAdmission(() -> rc().execute(status -> restarted.participant(sessionId, first, cursor)),
+                LiveAdmissionException.Reason.UNSUPPORTED_TRANSACTION);
+
+        authenticateLive("pub-response-first");
+        var active = membership.reconnect(sessionId, first);
+        authenticateLive(username);
+        membership.remove(quizId, sessionId, active.membershipId(), new LiveMembershipService.Command(UUID.randomUUID(), 0));
+        authenticateLive("pub-response-first");
+        rejectAdmission(() -> restarted.participant(sessionId, first, cursor), LiveAdmissionException.Reason.NOT_FOUND);
+        authenticateLive(username);
+        admission.revoke(quizId, sessionId, fixture.secondGrant().id());
+        authenticateLive("pub-response-second");
+        rejectAdmission(() -> restarted.participant(sessionId, second, otherMember.cursor().token()),
+                LiveAdmissionException.Reason.NOT_FOUND);
+
+        authenticateLive(username);
+        String hostCursor = restarted.host(quizId, sessionId, null).cursor().token();
+        assertThat(sql.update("UPDATE quizzes SET creator_id=UUID_TO_BIN(?) WHERE quiz_id=UUID_TO_BIN(?)",
+                otherHostId.toString(), quizId.toString())).isOne();
+        rejectAdmission(() -> restarted.host(quizId, sessionId, hostCursor), LiveAdmissionException.Reason.NOT_FOUND);
+        authenticateLive(otherHost);
+        rejectAdmission(() -> restarted.host(quizId, sessionId, hostCursor), LiveAdmissionException.Reason.NOT_FOUND);
+        assertThat(count("live_memberships")).isEqualTo(2);
+        assertThat(count("live_round_outbox_events")).isEqualTo(3);
+    }
+
+    @Test void liveResumeDeniesAnExpiredGrantEvenWhileItsCursorIsUsable() {
+        var fixture = liveAnswerFixture(2);
+        UUID sessionId = fixture.session().id();
+        var grant = fixture.firstGrant();
+        authenticateLive("pub-response-first");
+        String cursor = liveResume.participant(sessionId, grant.credential(), null).cursor().token();
+        assertThat(liveResume.participant(sessionId, grant.credential(), cursor).mode()).isEqualTo(LiveResumeService.Mode.REPLAY);
+        assertThat(sql.update("UPDATE live_join_grants SET expires_at=UTC_TIMESTAMP(6) WHERE id=UUID_TO_BIN(?)",
+                grant.id().toString())).isOne();
+        rejectAdmission(() -> liveResume.participant(sessionId, grant.credential(), cursor), LiveAdmissionException.Reason.NOT_FOUND);
+        assertThat(count("live_memberships")).isEqualTo(2);
+    }
+
+    @Test void liveResumeReturnsOnlyTheSnapshotForMissingOrUnreadableHistory() {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var session = fixture.session();
+        var cursor = liveResume.host(quizId, session.id(), null).cursor().token();
+        var closed = expiry.closeDue(session.id(), UUID.randomUUID(), fixture.open().version());
+        var opened = rounds.openNext(roundCommand(session, closed.version()));
+        assertThat(liveResume.host(quizId, session.id(), cursor).events()).hasSize(2);
+
+        assertThat(sql.update("""
+                UPDATE live_round_outbox_events SET format_version=2
+                WHERE session_id=UUID_TO_BIN(?) AND round_version=?
+                """, session.id().toString(), opened.version())).isOne();
+        var unsupported = liveResume.host(quizId, session.id(), cursor);
+        assertThat(unsupported.mode()).isEqualTo(LiveResumeService.Mode.SNAPSHOT);
+        assertThat(unsupported.events()).isEmpty();
+        assertThat(unsupported.snapshot().roundVersion()).isEqualTo(opened.version());
+        assertThat(sql.update("""
+                DELETE FROM live_round_outbox_events WHERE session_id=UUID_TO_BIN(?) AND round_version=?
+                """, session.id().toString(), closed.version())).isOne();
+        var gap = liveResume.host(quizId, session.id(), cursor);
+        assertThat(gap.mode()).isEqualTo(LiveResumeService.Mode.SNAPSHOT);
+        assertThat(gap.events()).isEmpty();
+        assertThat(gap.snapshot()).isEqualTo(unsupported.snapshot());
+        assertThat(liveResume.host(quizId, session.id(), gap.cursor().token()).mode())
+                .isEqualTo(LiveResumeService.Mode.REPLAY);
+        assertThat(count("live_round_transitions")).isEqualTo(3);
+    }
+
+    @Test void liveResumeAcceptsExactlySixtyFourEventsAndResyncsForSixtyFive() {
+        UUID[] items = new UUID[33];
+        Arrays.setAll(items, index -> question(QuestionType.TRUE_FALSE, null));
+        var revision = service.publish(command(0, items)).publication().revision().id();
+        authenticateLive(username);
+        var session = startLiveRoundSession(revision);
+        var cursor = liveResume.host(quizId, session.id(), null).cursor().token();
+        long version = LiveSession.STARTED_VERSION;
+        for (int round = 0; round < 32; round++) {
+            var open = rounds.openNext(roundCommand(session, version));
+            version = rounds.forceClose(roundCommand(session, open.version()), "Test window").version();
+        }
+
+        var probe = new ResumeQueryProbe(false);
+        CountingSource.resumeReads.set(probe);
+        LiveResumeService.Result fullWindow;
+        try {
+            fullWindow = liveResume.host(quizId, session.id(), cursor);
+        } finally {
+            CountingSource.resumeReads.remove();
+        }
+        assertThat(fullWindow.mode()).isEqualTo(LiveResumeService.Mode.REPLAY);
+        assertThat(fullWindow.events()).hasSize(64);
+        assertThat(fullWindow.events().get(63).sequence()).isEqualTo(version);
+        assertThat(probe.statements).hasSize(1);
+        assertThat(sql.queryForMap("EXPLAIN " + probe.statements.get(0), session.id().toString(), 1, version, 64))
+                .containsEntry("key", "PRIMARY");
+        var open = rounds.openNext(roundCommand(session, version));
+        probe.statements.clear();
+        CountingSource.resumeReads.set(probe);
+        LiveResumeService.Result overflow;
+        try {
+            overflow = liveResume.host(quizId, session.id(), cursor);
+        } finally {
+            CountingSource.resumeReads.remove();
+        }
+        assertThat(overflow.mode()).isEqualTo(LiveResumeService.Mode.SNAPSHOT);
+        assertThat(overflow.snapshot().roundVersion()).isEqualTo(open.version());
+        assertThat(overflow.events()).isEmpty();
+        assertThat(probe.statements).isEmpty();
+        assertThat(count("live_round_outbox_events")).isEqualTo(65);
+    }
+
+    @Test void liveResumeUsesABoundedFailureWhenTheReplayQueryCannotReadCommittedEvents() {
+        var session = startedLiveRoundSession();
+        var cursor = liveResume.host(quizId, session.id(), null).cursor().token();
+        var open = rounds.openNext(roundCommand(session, 1));
+        var probe = new ResumeQueryProbe(true);
+        CountingSource.resumeReads.set(probe);
+        try {
+            assertThatThrownBy(() -> liveResume.host(quizId, session.id(), cursor))
+                    .isInstanceOfSatisfying(LiveAdmissionException.class, failure -> {
+                        assertThat(failure.reason()).isEqualTo(LiveAdmissionException.Reason.UNAVAILABLE);
+                        assertThat(failure.getCause()).isNull();
+                    });
+        } finally {
+            CountingSource.resumeReads.remove();
+        }
+        assertThat(probe.statements).hasSize(1);
+        var replay = liveResume.host(quizId, session.id(), cursor);
+        assertThat(replay.snapshot().roundVersion()).isEqualTo(open.version());
+        assertThat(replay.events()).singleElement().satisfies(event ->
+                assertThat(outboxEventIds(session.id())).containsExactly(event.eventId().toString()));
+    }
+
+    @Test void liveResumeWaitsForItsOwnRoundCommitWhileTheSameQuizPeerCanRead() throws Exception {
+        var session = startedLiveRoundSession();
+        var peer = startLiveRoundSession(session.revisionId());
+        var cursor = liveResume.host(quizId, session.id(), null).cursor().token();
+        var gate = new Gate();
+        try (var workers = new TestWorkers()) {
+            var writer = workers.executor.submit(() -> {
+                authenticateLive(username);
+                return rc().execute(status -> {
+                    var opened = rounds.openNext(roundCommand(session, 1));
+                    gate.entered.countDown();
+                    await(gate.release);
+                    return opened;
+                });
+            });
+            try {
+                assertThat(gate.entered.await(10, TimeUnit.SECONDS)).isTrue();
+                var independent = workers.executor.submit(() -> {
+                    authenticateLive(username);
+                    return liveResume.host(quizId, peer.id(), null);
+                });
+                assertThat(independent.get(10, TimeUnit.SECONDS).snapshot().phase()).isEqualTo(Phase.READY);
+                var reader = workers.executor.submit(() -> {
+                    authenticateLive(username);
+                    return liveResume.host(quizId, session.id(), cursor);
+                });
+                awaitLiveSessionRowWait("S", "X");
+                assertThat(reader.isDone()).isFalse();
+                assertThat(outboxEventIds(session.id())).isEmpty();
+
+                gate.release.countDown();
+                var committed = writer.get(10, TimeUnit.SECONDS);
+                var result = reader.get(10, TimeUnit.SECONDS);
+                assertThat(result.snapshot().roundVersion()).isEqualTo(committed.version());
+                assertThat(result.events()).singleElement().satisfies(event -> {
+                    assertThat(event.sequence()).isEqualTo(committed.version());
+                    assertThat(outboxEventIds(session.id())).containsExactly(event.eventId().toString());
+                });
+            } finally {
+                gate.release.countDown();
+            }
+        }
     }
 
     @Test void liveOutboxFailureAfterEnqueueRollsBackTheRoundAndTheSameCommandCanSucceed() {
@@ -5267,11 +5499,19 @@ class QuizPublicationMySqlIntegrationTest {
         }
     }
 
+    private static class ResumeQueryProbe {
+        private final boolean fail;
+        private final List<String> statements = new ArrayList<>();
+
+        ResumeQueryProbe(boolean fail) { this.fail = fail; }
+    }
+
     static class CountingSource extends DelegatingDataSource {
         static final ThreadLocal<ConnectionUsage> connectionUsage = new ThreadLocal<>();
         static final ThreadLocal<LiveCommitFault> liveCommitFault = new ThreadLocal<>();
         static final ThreadLocal<List<String>> scoringReads = new ThreadLocal<>();
         static final ThreadLocal<List<String>> outboxReadyReads = new ThreadLocal<>();
+        static final ThreadLocal<ResumeQueryProbe> resumeReads = new ThreadLocal<>();
         static volatile boolean enabled; static final AtomicInteger calls = new AtomicInteger();
         static volatile boolean failQuestionRead;
         static final AtomicInteger failedQuestionReads = new AtomicInteger();
@@ -5308,6 +5548,12 @@ class QuizPublicationMySqlIntegrationTest {
                         var readyReads = outboxReadyReads.get();
                         if (readyReads != null && m.getName().equals("executeQuery") && prepared.contains("ix_live_round_outbox_ready")) {
                             readyReads.add(prepared);
+                        }
+                        var resume = resumeReads.get();
+                        if (resume != null && m.getName().equals("executeQuery") && prepared.contains("FROM live_round_outbox_events")
+                                && prepared.contains("round_version<=?")) {
+                            resume.statements.add(prepared);
+                            if (resume.fail) throw new SQLTransientConnectionException("LIVE_RESUME_TEST_FAILURE", "08001");
                         }
                         if (failQuestionRead && m.getName().equals("executeQuery") && args != null && args.length > 0
                                 && args[0] instanceof String query && query.contains("FROM question_revisions WHERE id IN")) {

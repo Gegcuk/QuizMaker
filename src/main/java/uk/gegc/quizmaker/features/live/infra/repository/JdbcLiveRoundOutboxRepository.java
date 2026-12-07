@@ -10,6 +10,8 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -58,6 +60,22 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
                 WHERE session_id=UUID_TO_BIN(?) AND round_version=?
                 """, (row, index) -> new EventRecord(UUID.fromString(row.getString(1)), row.getInt(2)),
                 head.sessionId().toString(), head.sequence());
+    }
+
+    @Override
+    public List<ReplayEvent> replay(UUID sessionId, long afterSequence, long throughSequence, int limit) {
+        try {
+            return sql.query("""
+                    SELECT BIN_TO_UUID(event_id), round_version, format_version, queued_at
+                    FROM live_round_outbox_events
+                    WHERE session_id=UUID_TO_BIN(?) AND round_version>? AND round_version<=?
+                    ORDER BY round_version LIMIT ?
+                    """, ps -> bind(ps, new Object[]{sessionId.toString(), afterSequence, throughSequence, limit}),
+                    (row, index) -> new ReplayEvent(UUID.fromString(row.getString(1)), row.getLong(2), row.getInt(3),
+                            row.getObject(4, LocalDateTime.class).toInstant(ZoneOffset.UTC)));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
     }
 
     @Override

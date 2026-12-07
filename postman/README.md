@@ -206,6 +206,31 @@ The review-corrected local image passed two independent Postman CLI runs of 12
 requests and 12 assertions each. Neither run had skipped checks or script errors. Each
 cleanup removed one run-owned response and both synthetic memberships.
 
+## Individual Live snapshot and resume (#657)
+
+Build the localhost stack with Live admission and HTTP resume enabled. The
+local profile enables both. Run **31 Live snapshot and resume** with cookies,
+redirects, stored runner values, response persistence and results upload disabled.
+
+1. Run `python3 -B postman/fixtures/live_responses.py prepare-resume`. This creates
+   two disposable rooms and obtains participant cursors before opening their
+   rounds. The fixture saves an outbox notification for one room and leaves a
+   gap in the other. The host round writers have their own MySQL integration tests.
+2. Load `postman/data/LiveResponses.private.json` into the unshared local
+   `liveResponseFixtureData` Value. Use the existing unshared `accessFixtureData`
+   Value for the prepared participant and host.
+3. Run the complete folder. It checks discovery and live schemas, participant and
+   host snapshots, exact replay, cursor advancement, gap recovery, and access
+   denials. It signs out both accounts.
+4. After each run, including a failed run, execute
+   `python3 -B postman/fixtures/live_responses.py cleanup` and clear
+   `liveResponseFixtureData`. Cleanup verifies run ownership and removes the
+   disposable Live sessions, memberships and events. Use fresh fixtures for
+   each iteration.
+
+If authentication returns `429` during rapid consecutive runs, wait for the
+indicated `Retry-After` and finish cleanup before preparing another fixture.
+
 ## Repeatable Auth scenario
 
 Open **10 Auth -> Run**, select **QuizMaker — Local Docker**, choose **Local** and
