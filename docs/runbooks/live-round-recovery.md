@@ -123,7 +123,8 @@ A resume response always includes current state. `REPLAY` carries at most 64
 ordered notifications. `SNAPSHOT` carries an empty event list, including after
 cursor expiry at 15 minutes, an older writer's gap, or an unsupported outbox format.
 Use `quizmaker.live.resume.read` by `outcome` and `format` to identify resets,
-gaps, oversized windows, unavailable reads and denied requests. An unsupported
+gaps, oversized windows, unavailable reads and denied requests. Database failures
+during access checks or replay record `unavailable` for both roles. An unsupported
 format in the latest authoritative round transition returns HTTP 503 and records
 `unsupported_transition_version`. An unsupported outbox event records
 `unsupported_version` and returns the current snapshot. The summary

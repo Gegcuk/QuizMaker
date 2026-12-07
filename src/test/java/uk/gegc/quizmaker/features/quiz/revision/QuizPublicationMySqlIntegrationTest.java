@@ -2713,6 +2713,48 @@ class QuizPublicationMySqlIntegrationTest {
                 assertThat(outboxEventIds(session.id())).containsExactly(event.eventId().toString()));
     }
 
+    @Test void liveResumeRecordsTheSameUnavailableOutcomeWhenEitherRoleCannotReadTheSession() {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        UUID sessionId = fixture.session().id();
+        String grant = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+        String participantCursor = liveResume.participant(sessionId, grant, null).cursor().token();
+        authenticateLive(username);
+        String hostCursor = liveResume.host(quizId, sessionId, null).cursor().token();
+        var closed = expiry.closeDue(sessionId, UUID.randomUUID(), fixture.open().version());
+        var unavailable = metrics.counter("quizmaker.live.resume.read", "outcome", "unavailable", "format", "1");
+        var failed = metrics.counter("quizmaker.live.resume.read", "outcome", "failed", "format", "1");
+        double unavailableBefore = unavailable.count();
+        double failedBefore = failed.count();
+        double unavailableAfterParticipant;
+
+        // Both authorized reads need this table even though their authority checks use different repositories.
+        sql.execute("RENAME TABLE live_sessions TO live_sessions_unavailable");
+        try {
+            authenticateLive("pub-response-first");
+            rejectAdmission(() -> liveResume.participant(sessionId, grant, participantCursor),
+                    LiveAdmissionException.Reason.UNAVAILABLE);
+            unavailableAfterParticipant = unavailable.count();
+            authenticateLive(username);
+            rejectAdmission(() -> liveResume.host(quizId, sessionId, hostCursor),
+                    LiveAdmissionException.Reason.UNAVAILABLE);
+        } finally {
+            sql.execute("RENAME TABLE live_sessions_unavailable TO live_sessions");
+        }
+
+        assertThat(unavailableAfterParticipant).isEqualTo(unavailableBefore + 1);
+        assertThat(unavailable.count()).isEqualTo(unavailableAfterParticipant + 1);
+        assertThat(failed.count()).isEqualTo(failedBefore);
+        authenticateLive("pub-response-first");
+        var participant = liveResume.participant(sessionId, grant, participantCursor);
+        authenticateLive(username);
+        var host = liveResume.host(quizId, sessionId, hostCursor);
+        assertThat(participant.mode()).isEqualTo(LiveResumeService.Mode.REPLAY);
+        assertThat(host.mode()).isEqualTo(LiveResumeService.Mode.REPLAY);
+        assertThat(participant.events()).extracting(LiveEventTransport.Event::sequence).containsExactly(closed.version());
+        assertThat(host.events()).isEqualTo(participant.events());
+    }
+
     @Test void liveResumeWaitsForItsOwnRoundCommitWhileTheSameQuizPeerCanRead() throws Exception {
         var session = startedLiveRoundSession();
         var peer = startLiveRoundSession(session.revisionId());

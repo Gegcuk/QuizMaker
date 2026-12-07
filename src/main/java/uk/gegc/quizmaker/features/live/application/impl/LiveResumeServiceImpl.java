@@ -77,7 +77,12 @@ public class LiveResumeServiceImpl implements LiveResumeService {
             record(outcome.metric(), outcome.lagSeconds());
             return outcome.result();
         } catch (LiveAdmissionException failure) {
-            record(failure.reason() == LiveAdmissionException.Reason.NOT_FOUND ? "denied" : "failed", null);
+            String outcome = switch (failure.reason()) {
+                case NOT_FOUND -> "denied";
+                case UNAVAILABLE -> "unavailable";
+                default -> "failed";
+            };
+            record(outcome, null);
             throw failure;
         } catch (LiveRoundException | LiveSessionException | DataAccessException | TransactionException failure) {
             boolean unsupportedTransition = failure instanceof LiveRoundException roundFailure
