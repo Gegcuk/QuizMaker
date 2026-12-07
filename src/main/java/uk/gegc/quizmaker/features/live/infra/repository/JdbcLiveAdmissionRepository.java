@@ -87,6 +87,12 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     }
 
     @Override
+    public Optional<Receipt> lockReceipt(UUID sessionId, UUID participantId) {
+        return find(MEMBERSHIP + " participant_id=UUID_TO_BIN(?) FOR UPDATE", JdbcLiveAdmissionRepository::membership,
+                sessionId.toString(), participantId.toString());
+    }
+
+    @Override
     public Optional<Receipt> receiptByMembership(UUID sessionId, UUID membershipId) {
         return find(MEMBERSHIP + " id=UUID_TO_BIN(?)", JdbcLiveAdmissionRepository::membership,
                 sessionId.toString(), membershipId.toString());

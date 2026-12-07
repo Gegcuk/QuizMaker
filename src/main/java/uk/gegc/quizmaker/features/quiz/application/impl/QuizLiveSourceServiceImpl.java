@@ -1,13 +1,18 @@
 package uk.gegc.quizmaker.features.quiz.application.impl;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import uk.gegc.quizmaker.features.live.application.LiveResponseService;
+import uk.gegc.quizmaker.features.question.application.PublishedQuestionContractService;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPracticeSourceRepository;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository.BoundQuestion;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 
@@ -19,10 +24,18 @@ import java.util.UUID;
 public class QuizLiveSourceServiceImpl implements QuizLiveSourceService {
     private final AuthenticatedUserLookup users;
     private final QuizPracticeSourceRepository source;
+    private final QuizRevisionRepository revisions;
+    private final PublishedQuestionContractService contracts;
+    private final boolean responsesEnabled;
 
-    public QuizLiveSourceServiceImpl(AuthenticatedUserLookup users, QuizPracticeSourceRepository source) {
+    public QuizLiveSourceServiceImpl(AuthenticatedUserLookup users, QuizPracticeSourceRepository source,
+                                     QuizRevisionRepository revisions, PublishedQuestionContractService contracts,
+                                     @Value("${" + LiveResponseService.HTTP_ENABLED + ":false}") boolean responsesEnabled) {
         this.users = users;
         this.source = source;
+        this.revisions = revisions;
+        this.contracts = contracts;
+        this.responsesEnabled = responsesEnabled;
     }
 
     @Override
@@ -43,6 +56,16 @@ public class QuizLiveSourceServiceImpl implements QuizLiveSourceService {
     @Override
     public boolean hasPublishedFlatContent(UUID quizId, UUID revisionId) {
         return source.hasPublishedFlatContent(quizId, revisionId);
+    }
+
+    @Override
+    public void prepareResponseContracts(UUID quizId, UUID revisionId) {
+        if (responsesEnabled) contracts.bind(quizId, revisionId);
+    }
+
+    @Override
+    public Optional<BoundQuestion> responseQuestion(UUID revisionId, UUID itemId) {
+        return revisions.findLiveResponseQuestion(revisionId, itemId);
     }
 
     @Override

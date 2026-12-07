@@ -22,10 +22,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
+import uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
@@ -46,7 +49,7 @@ import uk.gegc.quizmaker.shared.transaction.EnlistedJdbcConnection;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.*;
 
 @Service
-public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembershipService {
+public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembershipService, LiveMembershipAuthority {
     private static final Pattern CREDENTIAL = Pattern.compile("[A-Za-z0-9_-]{43}");
     private final SecureRandom random = new SecureRandom();
     private final LiveAdmissionRepository admissions;
@@ -133,6 +136,14 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
     }
 
     @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public ActiveMember lockForResponse(UUID sessionId, String credential) {
+        var membership = lockParticipantMembership(sessionId, credential, LobbyLock.SHARED, true).receipt();
+        if (membership.termination() != null) throw new LiveAdmissionException(NOT_FOUND);
+        return new ActiveMember(membership.id(), membership.admittedAt());
+    }
+
+    @Override
     public EndedMembership leave(UUID sessionId, Command command, String credential) {
         validateMembershipCommand(sessionId, command);
         return execute("leave", () -> {
@@ -154,13 +165,24 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
     }
 
     private ParticipantMembership lockParticipantMembership(UUID sessionId, String credential, LobbyLock lock) {
+        return lockParticipantMembership(sessionId, credential, lock, false);
+    }
+
+    private ParticipantMembership lockParticipantMembership(UUID sessionId, String credential, LobbyLock lock,
+                                                            boolean lockMember) {
         String username = participantUsername();
         byte[] credentialDigest = checkedDigest(credential);
         UUID participant = users.lockActiveUserId(username).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
         admissions.lockLobby(sessionId, lock).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
         var grant = currentGrant(sessionId, participant, credentialDigest);
-        var receipt = admissions.receipt(sessionId, participant).filter(member -> member.grantId().equals(grant.id()))
+        var candidate = lockMember ? admissions.lockReceipt(sessionId, participant)
+                : admissions.receipt(sessionId, participant);
+        var receipt = candidate.filter(member -> member.grantId().equals(grant.id()))
                 .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+        // The shared session lock prevents revocation, but the grant can expire while waiting for the member.
+        if (lockMember && !grant.expiresAt().isAfter(sessions.currentTime())) {
+            throw new LiveAdmissionException(NOT_FOUND);
+        }
         return new ParticipantMembership(participant, receipt);
     }
 

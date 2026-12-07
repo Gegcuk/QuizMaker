@@ -27401,6 +27401,755 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "30 Live responses",
+      "description": "Issue #586. Independent local individual Live response scenario. Read the public live contract, then check receipt, exact replay, access, deadline and changed-command behavior. The guarded local fixture provides current and expired rounds; run cleanup after logout.",
+      "item": [
+        {
+          "name": "01 Discover the Live response group",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Discovery links to the local Live OpenAPI group', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "02 Read the Live response contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The Live response operation has a complete named contract', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const operation = spec.paths['/api/v2/live/sessions/{sessionId}/responses'].post;",
+                  "    pm.expect(operation.operationId).to.equal('submitLiveRoundResponse');",
+                  "    pm.expect(operation.security.some(entry => 'bearerAuth' in entry)).to.equal(true);",
+                  "    pm.expect(operation.parameters.some(entry => entry.name === 'X-Live-Join-Grant' && entry.in === 'header' && entry.required)).to.equal(true);",
+                  "    pm.expect(Object.keys(operation.responses)).to.have.members(['200', '400', '401', '404', '409', '503']);",
+                  "    const name = reference => reference.split('/').pop();",
+                  "    const schemas = spec.components.schemas;",
+                  "    const request = schemas[name(operation.requestBody.content['application/json'].schema.$ref)];",
+                  "    const ack = schemas[name(operation.responses['200'].content['application/json'].schema.$ref)];",
+                  "    const conflict = schemas[name(operation.responses['409'].content['application/problem+json'].schema.$ref)];",
+                  "    pm.expect(request.required).to.have.members(['commandId', 'roundNumber', 'expectedRoundVersion', 'itemId', 'response']);",
+                  "    pm.expect(request.properties.response.oneOf.length).to.equal(9);",
+                  "    pm.expect(request.properties.response.oneOf.every(variant => Boolean(schemas[name(variant.$ref)]))).to.equal(true);",
+                  "    const truth = schemas[name(request.properties.response.discriminator.mapping.TRUE_FALSE)];",
+                  "    pm.expect(truth.properties.answer.type).to.equal('boolean');",
+                  "    pm.expect(ack.required).to.have.members(['responseId', 'roundNumber', 'roundVersion', 'itemId', 'receivedAt']);",
+                  "    pm.expect(conflict.properties.code.enum).to.include.members(['COMMAND_CONFLICT', 'WINDOW_CLOSED']);",
+                  "});",
+                  "const fixture = JSON.parse(pm.environment.get('liveResponseFixtureData') || 'null');",
+                  "const data = JSON.parse(pm.environment.get('accessFixtureData') || 'null');",
+                  "const reader = Array.isArray(data) ? data[0] : data;",
+                  "if (!fixture?.sessions?.current?.grant || !fixture?.sessions?.expired?.grant || !reader?.readerPassword) {",
+                  "    throw new Error('Prepare and load the two unshared local fixture values.');",
+                  "}",
+                  "const command = () => ({",
+                  "    commandId: pm.variables.replaceIn('{{$guid}}'), roundNumber: 1, expectedRoundVersion: 2,",
+                  "    itemId: fixture.itemId, response: {type: 'TRUE_FALSE', answer: true}",
+                  "});",
+                  "const current = command();",
+                  "pm.variables.set('lrCurrent', fixture.sessions.current.id);",
+                  "pm.variables.set('lrExpired', fixture.sessions.expired.id);",
+                  "pm.variables.set('lrCurrentGrant', fixture.sessions.current.grant);",
+                  "pm.variables.set('lrExpiredGrant', fixture.sessions.expired.grant);",
+                  "pm.variables.set('lrCurrentBody', JSON.stringify(current));",
+                  "pm.variables.set('lrExpiredBody', JSON.stringify(command()));",
+                  "pm.variables.set('lrChangedBody', JSON.stringify({...current, response: {...current.response, answer: false}}));",
+                  "pm.variables.set('lrItem', fixture.itemId);",
+                  "pm.variables.set('lrLogin', JSON.stringify({username: reader.readerUsername, password: reader.readerPassword}));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "03 Reject an anonymous response",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrCurrentBody')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An anonymous response is denied', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().status).to.equal(401);",
+                  "    pm.expect(pm.response.json()).not.to.have.property('code');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrCurrentBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04 Login as the participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrCurrentBody')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared participant can login locally', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (typeof token !== 'string' || !token) throw new Error('Missing local session credential.');",
+                  "    pm.variables.set('lrToken', token);",
+                  "});",
+                  "pm.variables.unset('lrLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04a Reject an absent response body",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An absent body returns a bounded 400 problem', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    const issue = pm.response.json();",
+                  "    pm.expect(issue.status).to.equal(400);",
+                  "    pm.expect(issue.detail).to.be.a('string');",
+                  "    pm.expect(issue).not.to.have.property('parseError');",
+                  "    pm.expect(pm.response.text()).not.to.include('LiveResponseController');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04b Reject a JSON null response body",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A JSON null body returns a bounded 400 problem', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    const issue = pm.response.json();",
+                  "    pm.expect(issue.status).to.equal(400);",
+                  "    pm.expect(issue.detail).to.be.a('string');",
+                  "    pm.expect(issue).not.to.have.property('parseError');",
+                  "    pm.expect(pm.response.text()).not.to.include('LiveResponseController');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "null",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "05 Deny a grant for another session",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A foreign grant cannot disclose membership or round state', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().status).to.equal(404);",
+                  "    pm.expect(pm.response.json()).not.to.have.property('code');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrExpiredGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrCurrentBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "06 Reject a fresh response after the saved deadline",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The saved deadline closes response acceptance while the grant remains valid', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().status).to.equal(409);",
+                  "    pm.expect(pm.response.json().code).to.equal(\"WINDOW_CLOSED\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrExpiredGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrExpired}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrExpiredBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "07 Accept one current-round response",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Acceptance returns only the durable current-round receipt', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(Object.keys(ack)).to.have.members(['responseId', 'roundNumber', 'roundVersion', 'itemId', 'receivedAt']);",
+                  "    pm.expect(ack.responseId).to.match(/^[a-f0-9-]{36}$/i);",
+                  "    pm.expect(ack.roundNumber).to.equal(1);",
+                  "    pm.expect(ack.roundVersion).to.equal(2);",
+                  "    pm.expect(ack.itemId).to.equal(pm.variables.get('lrItem'));",
+                  "    pm.expect(Number.isFinite(Date.parse(ack.receivedAt))).to.equal(true);",
+                  "    pm.variables.set('lrReceipt', JSON.stringify(ack));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrCurrentBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "08 Replay the exact response command",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken') || !pm.variables.get('lrReceipt')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An exact repeat returns the same identity and original receive time', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get('lrReceipt')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrCurrentBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "09 Reject a changed answer under the same command",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken') || !pm.variables.get('lrReceipt')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A changed answer cannot overwrite the saved response', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().status).to.equal(409);",
+                  "    pm.expect(pm.response.json().code).to.equal(\"COMMAND_CONFLICT\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrCurrent}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrChangedBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "10 Logout the participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The participant is logged out', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "    pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "for (const key of ['Token', 'Current', 'Expired', 'CurrentGrant', 'ExpiredGrant', 'CurrentBody',",
+                  "    'ExpiredBody', 'ChangedBody', 'Item', 'Login', 'Receipt']) pm.variables.unset('lr' + key);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

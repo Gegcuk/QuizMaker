@@ -31,6 +31,11 @@ public interface QuizRevisionRepository {
 
     record SectionQuestion(QuestionRevision question, QuestionContractBinding binding) { }
 
+    /** A single bound item from a published flat revision already authorized by Live. */
+    Optional<BoundQuestion> findLiveResponseQuestion(UUID revisionId, UUID itemId);
+
+    record BoundQuestion(QuestionRevision question, QuestionContractBinding binding) { }
+
     List<QuizRevision> findByIds(UUID ownerId, Collection<UUID> revisionIds);
 
     /** Exact author structure after authorization, without question or option payloads. */

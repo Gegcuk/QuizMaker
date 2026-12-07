@@ -13,7 +13,10 @@ import uk.gegc.quizmaker.features.live.application.LiveSessionService;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
+import uk.gegc.quizmaker.features.question.application.QuestionContractException;
+import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 import uk.gegc.quizmaker.shared.transaction.EnlistedJdbcConnection;
 
 import java.sql.SQLException;
@@ -57,6 +60,14 @@ public class LiveSessionServiceImpl implements LiveSessionService {
             if (saved != null) return created(saved, command, "replayed");
             if (!source.hasPublishedFlatContent(command.quizId(), command.revisionId())) {
                 throw new LiveSessionException(UNSUPPORTED_CONTENT);
+            }
+            try {
+                source.prepareResponseContracts(command.quizId(), command.revisionId());
+            } catch (ContractResolutionException failure) {
+                throw new LiveSessionException(failure.reason() == ContractResolutionException.Reason.PERSISTENCE_UNAVAILABLE
+                        ? UNAVAILABLE : UNSUPPORTED_CONTENT);
+            } catch (PublicationException | QuestionContractException failure) {
+                throw new LiveSessionException(UNAVAILABLE);
             }
             var candidate = new LiveSession(UUID.randomUUID(), host, command.quizId(), command.revisionId(),
                     command.settings(), CREATED_VERSION, sessions.currentTime(), null);

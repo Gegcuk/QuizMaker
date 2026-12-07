@@ -1,5 +1,24 @@
 # QuizMaker Testing Guide
 
+## Individual Live response acceptance (#586)
+
+On JDK 17 and disposable MySQL, run the Live response cases in
+`QuizPublicationMySqlIntegrationTest`, `LiveAdmissionOpenApiContractTest` and
+`LiveJoinQuotaTest`. Use real publication bindings, admission, round transitions
+and response persistence. The tests check one immutable response per member/round,
+authorized replay after finish, expiry after a reached membership lock wait,
+reached-write rollback, bounded SQL reads across publications and concurrent
+submissions from the same and different members. An invalid gap identifier is
+rejected both before and after acceptance. When a stored question type disagrees
+with its binding, the response service reports unavailability. A wrong answer
+type for a healthy question is rejected as invalid input. Damaged published
+content and a publication read failure leave no partial rows and permit retry
+after recovery, including during lobby creation.
+The opt-in Live operation shares the `live` group and retains private, no-store
+success and error responses, including for absent or JSON null request bodies.
+Finish with the standard four-worker clean verification and the dedicated local
+Postman scenario.
+
 ## Internal individual Live rounds (#585)
 
 Run the existing publication integration fixture with JDK 17, the offline test

@@ -46,9 +46,11 @@ import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthorizationRequest
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2LoginAuthorizationRequestResolver;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
+import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.domain.model.LiveResponseException;
 import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.CorsConfig;
@@ -70,8 +72,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 
-@WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, ApiDiscoveryController.class})
-@TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true"})
+@WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, LiveResponseController.class, ApiDiscoveryController.class})
+@TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true",
+        LiveResponseService.HTTP_ENABLED + "=true"})
 @Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class, LiveJoinJsonConfig.class,
         OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
@@ -81,6 +84,7 @@ class LiveAdmissionOpenApiContractTest {
     private static final String RECONNECT = LiveAdmissionController.PREFIX + "/{sessionId}/reconnect";
     private static final String LEAVE = LiveAdmissionController.PREFIX + "/{sessionId}/leave";
     private static final String REMOVE = LiveAdmissionController.PREFIX + "/{sessionId}/memberships/{membershipId}/remove";
+    private static final String RESPONSE = LiveAdmissionController.PREFIX + "/{sessionId}/responses";
     private static final String GRANT = "A".repeat(43);
     private static final UUID SESSION = UUID.randomUUID();
     private static final UUID COMMAND = UUID.randomUUID();
@@ -94,6 +98,7 @@ class LiveAdmissionOpenApiContractTest {
     @Autowired ObjectMapper json;
     @MockitoBean LiveAdmissionService admissions;
     @MockitoBean LiveMembershipService memberships;
+    @MockitoBean LiveResponseService responses;
     @MockitoBean AuthSessionService authSessions;
     @MockitoBean AuthSessionMetricsService authMetrics;
     @MockitoBean TrustedProxyUtil proxy;
@@ -116,6 +121,60 @@ class LiveAdmissionOpenApiContractTest {
         mvc.perform(post(PATH, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content(BODY))
                 .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
         verifyNoInteractions(admissions);
+    }
+
+    @Test void roundResponsesAreDarkByDefaultAndRequireAuthentication() throws Exception {
+        new ApplicationContextRunner().withUserConfiguration(LiveResponseController.class)
+                .withPropertyValues(LiveJoinProperties.ENABLED + "=true")
+                .withBean(LiveResponseService.class, () -> responses)
+                .run(context -> assertThat(context).doesNotHaveBean(LiveResponseController.class));
+        mvc.perform(post(RESPONSE, SESSION).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(responses);
+    }
+
+    @Test @WithMockUser void roundResponseParsesBoundedCommandsAndReturnsOnlyTheReceipt() throws Exception {
+        UUID item = UUID.randomUUID();
+        String answer = "{\"type\":\"TRUE_FALSE\",\"answer\":true}";
+        String request = """
+                {"commandId":"%s","roundNumber":1,"expectedRoundVersion":2,"itemId":"%s","response":%s}
+                """.formatted(COMMAND, item, answer);
+        for (String bad : List.of(request + " {}", request.replace("true", "true,\"answer\":false"),
+                request.replace("\"roundNumber\":1", "\"roundNumber\":1.2"),
+                request + " ".repeat(LiveResponseService.MAX_REQUEST_BYTES))) {
+            mvc.perform(post(RESPONSE, SESSION).header(GRANT_HEADER, GRANT)
+                            .contentType(MediaType.APPLICATION_JSON).content(bad))
+                    .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        }
+        verifyNoInteractions(responses);
+        var command = new LiveResponseService.Command(COMMAND, 1, 2, item, json.readTree(answer));
+        UUID received = UUID.randomUUID();
+        when(responses.submit(SESSION, command, GRANT))
+                .thenReturn(new LiveResponseService.Acknowledgement(received, 1, 2, item, Instant.EPOCH));
+        when(responses.submit(SESSION, command, null))
+                .thenThrow(new LiveResponseException(LiveResponseException.Reason.NOT_FOUND));
+        mvc.perform(post(RESPONSE, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content(request))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", containsString("no-store")))
+                .andExpect(content().json("""
+                        {"responseId":"%s","roundNumber":1,"roundVersion":2,"itemId":"%s","receivedAt":"1970-01-01T00:00:00Z"}
+                        """.formatted(received, item), org.springframework.test.json.JsonCompareMode.STRICT));
+        mvc.perform(post(RESPONSE, SESSION).header(GRANT_HEADER, GRANT, GRANT)
+                        .contentType(MediaType.APPLICATION_JSON).content(request))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").doesNotExist());
+    }
+
+    @ParameterizedTest @WithMockUser
+    @ValueSource(strings = {"", "null"})
+    void roundResponseMissingBodiesReturnOnlyThePublicProblem(String body) throws Exception {
+        mvc.perform(post(RESPONSE, SESSION).header(GRANT_HEADER, GRANT)
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(header().string("Cache-Control", containsString("no-store")))
+                .andExpect(jsonPath("$.detail").value("Invalid Live response command"))
+                .andExpect(jsonPath("$.parseError").doesNotExist())
+                .andExpect(content().string(org.hamcrest.Matchers.not(containsString("LiveResponseController"))));
+        verifyNoInteractions(responses);
     }
 
     @Test void membershipRoutesRequireExplicitActivationAndAuthentication() throws Exception {
@@ -308,7 +367,7 @@ class LiveAdmissionOpenApiContractTest {
         var all = json.readTree(mvc.perform(get("/v3/api-docs")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         var paths = grouped.path("paths");
-        assertThat(paths.size()).isEqualTo(4);
+        assertThat(paths.size()).isEqualTo(5);
         var operation = paths.path(PATH).path("post");
         assertThat(operation.path("operationId").asText()).isEqualTo("joinLiveSession");
         assertThat(all.path("paths").path(PATH).path("post").path("operationId").asText()).isEqualTo("joinLiveSession");
@@ -338,6 +397,28 @@ class LiveAdmissionOpenApiContractTest {
                             ? "/LiveReconnectAcknowledgement" : "/LiveMembershipEndAcknowledgement");
         }
         var schemas = grouped.path("components").path("schemas");
+        var response = paths.path(RESPONSE).path("post");
+        assertThat(response.path("operationId").asText()).isEqualTo("submitLiveRoundResponse");
+        assertThat(all.path("paths").path(RESPONSE).path("post").path("operationId")).isEqualTo(response.path("operationId"));
+        assertThat(response.path("security").get(0).has("bearerAuth")).isTrue();
+        for (String status : List.of("400", "401", "404", "409", "503")) {
+            assertThat(response.path("responses").path(status).path("content").has("application/problem+json")).isTrue();
+        }
+        for (var specification : List.of(grouped, all)) {
+            var models = specification.path("components").path("schemas");
+            var union = models.path("LiveResponseRequest").path("properties").path("response");
+            assertThat(union.path("oneOf").size()).isEqualTo(9);
+            assertThat(union.path("discriminator").path("propertyName").asText()).isEqualTo("type");
+            assertThat(union.path("discriminator").path("mapping").size()).isEqualTo(9);
+            assertThat(union.path("oneOf")).allSatisfy(variant -> {
+                String ref = variant.path("$ref").asText();
+                assertThat(ref).startsWith("#/components/schemas/");
+                var model = models.path(ref.substring(ref.lastIndexOf('/') + 1));
+                assertThat(model.path("properties").path("type").path("enum")).hasSize(1);
+                assertThat(model.path("required").toString()).contains("\"type\"");
+            });
+            assertThat(models.path("LiveRoundResponseAcknowledgement").path("required").size()).isEqualTo(5);
+        }
         for (String problemType : List.of("LiveMembershipProblem", "LiveMembershipConflict")) {
             assertThat(schemas.path(problemType).path("properties").path("instance").path("format").asText())
                     .isEqualTo("uri-reference");

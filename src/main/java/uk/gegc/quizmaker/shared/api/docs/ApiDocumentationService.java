@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties;
 import uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
+import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.shared.api.dto.ApiGroupSummary;
 import uk.gegc.quizmaker.shared.api.dto.ApiSummary;
 
@@ -120,7 +121,7 @@ public class ApiDocumentationService {
 
     private final List<ApiGroupSummary> visibleGroups;
 
-    public ApiDocumentationService() { this(false, "false", "false", false, false, false, false); }
+    public ApiDocumentationService() { this(false, "false", "false", false, false, false, false, false); }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ApiDocumentationService(
@@ -136,7 +137,9 @@ public class ApiDocumentationService {
             @org.springframework.beans.factory.annotation.Value("${"
                     + LiveJoinProperties.ENABLED + ":false}") boolean liveJoinEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
-                    + LiveMembershipService.HTTP_ENABLED + ":false}") boolean liveMembershipEnabled
+                    + LiveMembershipService.HTTP_ENABLED + ":false}") boolean liveMembershipEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + LiveResponseService.HTTP_ENABLED + ":false}") boolean liveResponseEnabled
     ) {
         var groups = new java.util.ArrayList<>(GROUPS);
         if (learningEnabled) {
@@ -150,7 +153,9 @@ public class ApiDocumentationService {
         }
         if (liveJoinEnabled) {
             String description = liveMembershipEnabled ? "Join and manage individual Live membership" : "Join an individual Live lobby";
-            groups.add(ApiGroupSummary.of("live", "Live Quiz", description, "👥", liveMembershipEnabled ? 4 : 1));
+            if (liveResponseEnabled) description += " and submit round responses";
+            groups.add(ApiGroupSummary.of("live", "Live Quiz", description, "👥",
+                    (liveMembershipEnabled ? 4 : 1) + (liveResponseEnabled ? 1 : 0)));
         }
         if ("true".equalsIgnoreCase(assignmentDraftsEnabled)) {
             var description = "Create, replace and read private assignment drafts";
