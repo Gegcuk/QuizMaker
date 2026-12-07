@@ -7675,6 +7675,32 @@ describes uncertain outcomes, observability and the activation gates. Delivery
 is off by default. #657 owns the public snapshot and cursor, #658 owns standings,
 and #671 owns end-to-end activation.
 
+### Individual Live HTTP recovery (#657)
+
+The participant snapshot and resume operations require the current authenticated
+account, original Live grant, and active membership. A finished session cannot
+be resumed as a participant. The host operations require the recorded host,
+current quiz ownership, and `QUIZ_UPDATE`. Each read opens its own READ COMMITTED
+transaction. A shared session lock keeps the committed snapshot and its replay
+boundary consistent. Round fields appear only when visible to the caller. The
+open item is omitted after close, and participants see only their own answer
+status. Hosts do not receive participant answers or answer status.
+
+Each response includes the current snapshot and a new cursor. The cursor is
+signed for the session, subject, and role and expires 15 minutes after issuance.
+The client sends it in `X-Live-Resume-Cursor`. A usable cursor returns up to 64
+contiguous outbox notifications in ascending version order. The notification
+IDs are stable across retries and transport delivery. A gap, unsupported format,
+unusable cursor, or larger backlog returns the current snapshot and an empty
+event list. Clients replace their local state, then use the returned cursor.
+The HTTP read does not depend on dispatch acknowledgement or transport health.
+
+The HTTP operations are opt-in via `quizmaker.live.resume.enabled` and the
+existing Live admission flag. They require an online request. Clients and
+future transports must recheck authority when reconnecting and must use
+`eventId` to deduplicate overlapping deliveries. #671 owns public activation,
+including enabled writers, transport authorization, and retained-event evidence.
+
 ### Live orchestration
 
 ```text

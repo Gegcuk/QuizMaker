@@ -47,10 +47,12 @@ import uk.gegc.quizmaker.features.auth.infra.security.OAuth2LoginAuthorizationRe
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
+import uk.gegc.quizmaker.features.live.application.LiveResumeService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveResponseException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
 import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.CorsConfig;
@@ -72,11 +74,12 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 
-@WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, LiveResponseController.class, ApiDiscoveryController.class})
+@WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, LiveResponseController.class,
+        LiveResumeController.class, ApiDiscoveryController.class})
 @TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true",
-        LiveResponseService.HTTP_ENABLED + "=true"})
+        LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true"})
 @Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class, LiveJoinJsonConfig.class,
-        OpenApiConfig.class, OpenApiGroupConfig.class,
+        LiveResumeErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, LiveAdmissionOpenApiContractTest.DocConfig.class})
 class LiveAdmissionOpenApiContractTest {
@@ -85,6 +88,10 @@ class LiveAdmissionOpenApiContractTest {
     private static final String LEAVE = LiveAdmissionController.PREFIX + "/{sessionId}/leave";
     private static final String REMOVE = LiveAdmissionController.PREFIX + "/{sessionId}/memberships/{membershipId}/remove";
     private static final String RESPONSE = LiveAdmissionController.PREFIX + "/{sessionId}/responses";
+    private static final String SNAPSHOT = LiveAdmissionController.PREFIX + "/{sessionId}/snapshot";
+    private static final String RESUME = LiveAdmissionController.PREFIX + "/{sessionId}/resume";
+    private static final String HOST_RESUME = LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/resume";
+    private static final String CURSOR_HEADER = "X-Live-Resume-Cursor";
     private static final String GRANT = "A".repeat(43);
     private static final UUID SESSION = UUID.randomUUID();
     private static final UUID COMMAND = UUID.randomUUID();
@@ -99,6 +106,7 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean LiveAdmissionService admissions;
     @MockitoBean LiveMembershipService memberships;
     @MockitoBean LiveResponseService responses;
+    @MockitoBean LiveResumeService resumes;
     @MockitoBean AuthSessionService authSessions;
     @MockitoBean AuthSessionMetricsService authMetrics;
     @MockitoBean TrustedProxyUtil proxy;
@@ -131,6 +139,82 @@ class LiveAdmissionOpenApiContractTest {
         mvc.perform(post(RESPONSE, SESSION).contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isUnauthorized());
         verifyNoInteractions(responses);
+    }
+
+    @Test void resumeIsOptInAndRequiresAuthenticationForBothRoles() throws Exception {
+        new ApplicationContextRunner().withUserConfiguration(LiveResumeController.class)
+                .withPropertyValues(LiveJoinProperties.ENABLED + "=true")
+                .withBean(LiveResumeService.class, () -> resumes)
+                .run(context -> assertThat(context).doesNotHaveBean(LiveResumeController.class));
+        mvc.perform(get(SNAPSHOT, SESSION)).andExpect(status().isUnauthorized());
+        mvc.perform(post(HOST_RESUME, SESSION, UUID.randomUUID())).andExpect(status().isUnauthorized());
+        mvc.perform(options(RESUME, SESSION).header(HttpHeaders.ORIGIN, "http://localhost:5173")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "Authorization, " + GRANT_HEADER + ", " + CURSOR_HEADER))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, containsString(CURSOR_HEADER)));
+        verifyNoInteractions(resumes);
+    }
+
+    @Test @WithMockUser void resumeOpenApiUsesNamedModelsAndAnOptionalHeader() throws Exception {
+        mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
+                .andExpect(content().string(containsString("/v3/api-docs/live")));
+        for (String path : List.of("/v3/api-docs/live", "/v3/api-docs")) {
+            var doc = json.readTree(mvc.perform(get(path)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            var route = doc.path("paths").path(RESUME).path("post");
+            assertThat(route.path("operationId").asText()).isEqualTo("resumeLiveParticipantState");
+            assertThat(route.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .endsWith("/LiveResumeResult");
+            assertThat(route.at("/responses/404/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/LiveResumeProblem");
+            assertThat(route.path("parameters")).anySatisfy(parameter -> {
+                assertThat(parameter.path("name").asText()).isEqualTo(CURSOR_HEADER);
+                assertThat(parameter.path("in").asText()).isEqualTo("header");
+                assertThat(parameter.path("required").asBoolean()).isFalse();
+            });
+            assertThat(doc.at("/components/schemas/LiveResumeResult/properties/events/maxItems").asInt()).isEqualTo(64);
+            assertThat(doc.at("/components/schemas/LiveResumeEvent/properties/formatVersion/minimum").isNumber()).isTrue();
+            assertThat(doc.at("/components/schemas/LiveResumeEvent/properties/formatVersion/maximum").asInt()).isEqualTo(1);
+            assertThat(doc.at("/components/schemas/LiveSnapshot/properties/round/$ref").asText()).endsWith("/LiveSnapshotRound");
+            assertThat(doc.at("/components/schemas/LiveCursor/properties/expiresAt/format").asText()).isEqualTo("date-time");
+            assertThat(doc.path("paths").path(HOST_RESUME).path("post").path("operationId").asText())
+                    .isEqualTo("resumeLiveHostState");
+        }
+    }
+
+    @Test @WithMockUser void resumeLogsNeitherCursorNorGrantOnSuccessOrFailure() throws Exception {
+        String sent = "C".repeat(66);
+        String returned = "A".repeat(66);
+        when(resumes.participant(SESSION, GRANT, sent)).thenReturn(new LiveResumeService.Result(LiveResumeService.Mode.SNAPSHOT,
+                new LiveResumeService.Snapshot(1, 0, Phase.LOBBY, null), new LiveResumeService.Cursor(returned, Instant.EPOCH), List.of()));
+        UUID missing = UUID.randomUUID();
+        when(resumes.participant(missing, GRANT, sent)).thenThrow(new LiveAdmissionException(LiveAdmissionException.Reason.NOT_FOUND));
+        var loggers = List.of((Logger) LoggerFactory.getLogger(HandlerMethod.class),
+                (Logger) LoggerFactory.getLogger("org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor"));
+        var levels = loggers.stream().map(Logger::getLevel).toList();
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        loggers.forEach(logger -> { logger.addAppender(captured); logger.setLevel(Level.TRACE); });
+        try {
+            var response = mvc.perform(post(RESUME, SESSION).header(GRANT_HEADER, GRANT).header(CURSOR_HEADER, sent))
+                    .andExpect(status().isOk()).andExpect(header().string("Cache-Control", containsString("no-store")))
+                    .andExpect(jsonPath("$.snapshot.round").doesNotExist()).andReturn().getResponse();
+            String actual = json.readTree(response.getContentAsString()).at("/cursor/token").asText();
+            assertThat(actual).isEqualTo(returned);
+            mvc.perform(post(RESUME, missing).header(GRANT_HEADER, GRANT).header(CURSOR_HEADER, sent))
+                    .andExpect(status().isNotFound()).andExpect(jsonPath("$.snapshot").doesNotExist())
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+            var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(messages).anyMatch(message -> message.startsWith("Arguments:") && message.contains(SESSION.toString()));
+            assertThat(messages).anyMatch(message -> message.contains("Writing [LiveResumeResult[SNAPSHOT]]"));
+            assertThat(messages).noneMatch(message -> message.contains(actual) || message.contains(sent) || message.contains(GRANT));
+        } finally {
+            for (int i = 0; i < loggers.size(); i++) {
+                loggers.get(i).detachAppender(captured);
+                loggers.get(i).setLevel(levels.get(i));
+            }
+            captured.stop();
+        }
     }
 
     @Test @WithMockUser void roundResponseParsesBoundedCommandsAndReturnsOnlyTheReceipt() throws Exception {
@@ -367,7 +451,10 @@ class LiveAdmissionOpenApiContractTest {
         var all = json.readTree(mvc.perform(get("/v3/api-docs")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         var paths = grouped.path("paths");
-        assertThat(paths.size()).isEqualTo(5);
+        var actualPaths = new java.util.ArrayList<String>();
+        paths.fieldNames().forEachRemaining(actualPaths::add);
+        assertThat(actualPaths).containsExactlyInAnyOrder(PATH, RECONNECT, LEAVE, REMOVE, RESPONSE, SNAPSHOT, RESUME,
+                HOST_RESUME, LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot");
         var operation = paths.path(PATH).path("post");
         assertThat(operation.path("operationId").asText()).isEqualTo("joinLiveSession");
         assertThat(all.path("paths").path(PATH).path("post").path("operationId").asText()).isEqualTo("joinLiveSession");

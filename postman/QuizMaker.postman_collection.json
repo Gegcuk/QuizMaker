@@ -28150,6 +28150,778 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "31 Live snapshot and resume",
+      "description": "Issue #657. Verify authorized snapshots, event replay, gap recovery and role boundaries on localhost. Prepare and clean the dedicated synthetic fixture before and after each run.",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const routes = {",
+              "    \"03 Reject anonymous resume\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/resume\",",
+              "        \"post\",",
+              "        401",
+              "    ],",
+              "    \"05 Read the participant snapshot\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/snapshot\",",
+              "        \"get\",",
+              "        200",
+              "    ],",
+              "    \"06 Resume the missed opening\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/resume\",",
+              "        \"post\",",
+              "        200",
+              "    ],",
+              "    \"07 Retry the original cursor\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/resume\",",
+              "        \"post\",",
+              "        200",
+              "    ],",
+              "    \"08 Continue from the new cursor\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/resume\",",
+              "        \"post\",",
+              "        200",
+              "    ],",
+              "    \"09 Recover from a missing event\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/resume\",",
+              "        \"post\",",
+              "        200",
+              "    ],",
+              "    \"10 Deny a grant issued for another room\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/resume\",",
+              "        \"post\",",
+              "        404",
+              "    ],",
+              "    \"11 Deny the participant on the host route\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/host/{quizId}/snapshot\",",
+              "        \"get\",",
+              "        404",
+              "    ],",
+              "    \"14 Read the host snapshot\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/host/{quizId}/snapshot\",",
+              "        \"get\",",
+              "        200",
+              "    ],",
+              "    \"15 Reject replay with a participant cursor on the host route\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/host/{quizId}/resume\",",
+              "        \"post\",",
+              "        200",
+              "    ]",
+              "};",
+              "const expected = routes[pm.info.requestName];",
+              "if (expected) {",
+              "    pm.test('The response matches the live operation status and named schema', () => {",
+              "        const [path, method, status] = expected;",
+              "        const spec = JSON.parse(pm.variables.get('sraContract') || 'null');",
+              "        pm.response.to.have.status(status);",
+              "        const representation = status === 200 ? 'application/json' : 'application/problem+json';",
+              "        pm.expect(pm.response.headers.get('Content-Type')).to.include(representation);",
+              "        const schema = spec.paths[path][method].responses[String(status)].content[representation].schema;",
+              "        pm.response.to.have.jsonSchema({...schema, components: spec.components}, {",
+          "            formats: {",
+          "                int32: {type: 'number', validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647},",
+          "                int64: {type: 'number', validate: value => Number.isSafeInteger(value)}",
+          "            }",
+          "        });",
+              "    });",
+              "    if (expected[2] === 200) {",
+              "        pm.test('The response is private and not cached', () => {",
+              "            const cache = pm.response.headers.get('Cache-Control');",
+              "            pm.expect(cache).to.include('no-store');",
+              "            pm.expect(cache).to.include('private');",
+              "        });",
+              "    }",
+              "    if (expected[2] === 404) {",
+              "        pm.test('An unavailable room reveals no current state or cursor', () => {",
+              "            const body = pm.response.json();",
+              "            pm.expect(body.status).to.equal(404);",
+              "            pm.expect(body).not.to.have.any.keys('snapshot', 'cursor', 'events');",
+              "        });",
+              "    }",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "01 Discover Live recovery",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "description": "Locate the Live OpenAPI group on the running application."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Discovery identifies the Live OpenAPI group', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Read the recovery contract",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "description": "Read the named participant and host operation, response and cursor schemas before sending recovery requests."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The running API describes four authenticated recovery operations and a bounded replay', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const suffix = '/api/v2/live/sessions/{sessionId}';",
+                  "    const participant = spec.paths[suffix + '/resume'].post;",
+                  "    const participantGet = spec.paths[suffix + '/snapshot'].get;",
+                  "    const host = spec.paths[suffix + '/host/{quizId}/resume'].post;",
+                  "    const hostGet = spec.paths[suffix + '/host/{quizId}/snapshot'].get;",
+                  "    pm.expect([participant, participantGet, host, hostGet].map(op => op.operationId)).to.deep.equal([",
+                  "        'resumeLiveParticipantState', 'getLiveParticipantSnapshot', 'resumeLiveHostState', 'getLiveHostSnapshot'",
+                  "    ]);",
+                  "    [participant, participantGet, host, hostGet].forEach(op => {",
+                  "        pm.expect(op.security.some(entry => 'bearerAuth' in entry)).to.equal(true);",
+                  "        pm.expect(op.responses['200'].content['application/json'].schema.$ref)",
+                  "            .to.equal('#/components/schemas/LiveResumeResult');",
+                  "    });",
+                  "    pm.expect(participant.parameters.some(value => value.in === 'header'",
+                  "        && value.name === 'X-Live-Resume-Cursor' && !value.required)).to.equal(true);",
+                  "    pm.expect(participant.parameters.some(value => value.in === 'header'",
+                  "        && value.name === 'X-Live-Join-Grant' && value.required)).to.equal(true);",
+                  "    pm.expect(spec.components.schemas.LiveResumeResult.properties.events.maxItems).to.equal(64);",
+                  "    pm.expect(participant.description).to.include('15 minutes');",
+                  "    pm.variables.set('sraContract', JSON.stringify(spec));",
+                  "});",
+                  "const state = JSON.parse(pm.environment.get('liveResponseFixtureData') || 'null');",
+                  "const access = JSON.parse(pm.environment.get('accessFixtureData') || 'null');",
+                  "const values = Array.isArray(access) ? access[0] : access;",
+                  "if (!state?.sessions?.current?.cursor || !state?.sessions?.gap?.cursor || !values?.readerPassword) {",
+                  "    throw new Error('Prepare the dedicated resume fixture and load the two unshared local values.');",
+                  "}",
+                  "pm.variables.set('sraCurrent', state.sessions.current.id);",
+                  "pm.variables.set('sraGap', state.sessions.gap.id);",
+                  "pm.variables.set('sraQuiz', state.quizId);",
+                  "pm.variables.set('sraItem', state.itemId);",
+                  "pm.variables.set('sraEvent', state.sessions.current.eventId);",
+                  "pm.variables.set('sraCurrentGrant', state.sessions.current.grant);",
+                  "pm.variables.set('sraCurrentCursor', state.sessions.current.cursor);",
+                  "pm.variables.set('sraGapGrant', state.sessions.gap.grant);",
+                  "pm.variables.set('sraGapCursor', state.sessions.gap.cursor);",
+                  "pm.variables.set('sraReaderLogin', JSON.stringify({username: values.readerUsername, password: values.readerPassword}));",
+                  "pm.variables.set('sraHostLogin', JSON.stringify({username: values.authorAUsername || values.authorUsername,",
+                  "    password: values.authorAPassword || values.authorPassword}));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Reject anonymous resume",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraCurrentGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{sraCurrentCursor}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/resume",
+            "description": "The original grant and cursor do not replace authentication."
+          },
+          "response": []
+        },
+        {
+          "name": "04 Sign in as the participant",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Start a session for the prepared local account.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{sraReaderLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared account can sign in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const access = pm.response.json().accessToken;",
+                  "    if (typeof access !== 'string' || !access) throw new Error('Missing local session credential.');",
+                  "    pm.variables.set('sraReader', access);",
+                  "});",
+                  "pm.variables.unset('sraReaderLogin');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Read the participant snapshot",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/snapshot",
+            "description": "Read the currently visible opening."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The snapshot shows only the open item and the participant own answer status', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('SNAPSHOT');",
+                  "    pm.expect(result.snapshot).to.include({roundVersion: 2, phase: 'OPEN'});",
+                  "    pm.expect(result.snapshot.round).to.include({number: 1, openItemId: pm.variables.get('sraItem'), answered: false});",
+                  "    pm.expect(result.snapshot.round).to.have.keys('number', 'openItemId', 'openedAt', 'deadline', 'answered');",
+                  "    pm.expect(result.events).to.deep.equal([]);",
+                  "    pm.variables.set('sraNext', result.cursor.token);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "06 Resume the missed opening",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraCurrentGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{sraCurrentCursor}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/resume",
+            "description": "Read the stored notification using the cursor issued before opening."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A valid cursor returns exactly one stable round notification', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('REPLAY');",
+                  "    pm.expect(result.snapshot.roundVersion).to.equal(2);",
+                  "    pm.expect(result.events).to.deep.equal([{eventId: pm.variables.get('sraEvent'), sequence: 2,",
+                  "        formatVersion: 1, type: 'ROUND_STATE_CHANGED'}]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07 Retry the original cursor",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraCurrentGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{sraCurrentCursor}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/resume",
+            "description": "Read the stored notification using the cursor issued before opening."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A valid cursor returns exactly one stable round notification', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('REPLAY');",
+                  "    pm.expect(result.snapshot.roundVersion).to.equal(2);",
+                  "    pm.expect(result.events).to.deep.equal([{eventId: pm.variables.get('sraEvent'), sequence: 2,",
+                  "        formatVersion: 1, type: 'ROUND_STATE_CHANGED'}]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "08 Continue from the new cursor",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraCurrentGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{sraNext}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/resume",
+            "description": "Advance to the cursor from the current snapshot."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An up-to-date cursor returns no duplicate events', () => {",
+                  "    pm.expect(pm.response.json()).to.include({mode: 'REPLAY'});",
+                  "    pm.expect(pm.response.json().events).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "09 Recover from a missing event",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraGapGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{sraGapCursor}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraGap}}/resume",
+            "description": "Recover a round committed by an older writer."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An incomplete event window returns the authoritative snapshot with no events', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('SNAPSHOT');",
+                  "    pm.expect(result.snapshot).to.include({roundVersion: 2, phase: 'OPEN'});",
+                  "    pm.expect(result.snapshot.round.openItemId).to.equal(pm.variables.get('sraItem'));",
+                  "    pm.expect(result.events).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "10 Deny a grant issued for another room",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraCurrentGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{sraGapCursor}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraGap}}/resume",
+            "description": "Send the account grant for the first room to the second room."
+          },
+          "response": []
+        },
+        {
+          "name": "11 Deny the participant on the host route",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{sraCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/host/{{sraQuiz}}/snapshot",
+            "description": "An authenticated participant cannot read the host view."
+          },
+          "response": []
+        },
+        {
+          "name": "12 Sign out the participant",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraReader}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Close the synthetic account session."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The local account session is closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('sraReader');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "13 Sign in as the host",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Start a session for the prepared local account.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{sraHostLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared account can sign in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const access = pm.response.json().accessToken;",
+                  "    if (typeof access !== 'string' || !access) throw new Error('Missing local session credential.');",
+                  "    pm.variables.set('sraHost', access);",
+                  "});",
+                  "pm.variables.unset('sraHostLogin');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "14 Read the host snapshot",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraHost}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/host/{{sraQuiz}}/snapshot",
+            "description": "The current recorded host can read the open round without participant details."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The host sees the open item and no participant answer fields', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('SNAPSHOT');",
+                  "    pm.expect(result.snapshot.round).to.have.keys('number', 'openItemId', 'openedAt', 'deadline');",
+                  "    pm.expect(result.snapshot.round.openItemId).to.equal(pm.variables.get('sraItem'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "15 Reject replay with a participant cursor on the host route",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraHost}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{sraCurrentCursor}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{sraCurrent}}/host/{{sraQuiz}}/resume",
+            "description": "A valid host account receives a fresh host snapshot when the cursor belongs to the participant role."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A participant cursor cannot replay events for the host role', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('SNAPSHOT');",
+                  "    pm.expect(result.events).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "16 Sign out the host and clear local values",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sraHost}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Close the synthetic account session."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The local account session is closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('sraHost');",
+                  "",
+                  "for (const suffix of ['Contract', 'Current', 'Gap', 'Quiz', 'Item', 'Event', 'CurrentGrant',",
+                  "    'CurrentCursor', 'GapGrant', 'GapCursor', 'Next', 'ReaderLogin', 'HostLogin']) {",
+                  "    pm.variables.unset('sra' + suffix);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
