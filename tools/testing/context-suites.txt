@@ -190,6 +190,7 @@ uk/gegc/quizmaker/features/learning/api/LearningPlanOpenApiTest.java
 uk/gegc/quizmaker/features/learning/api/LearningSessionOpenApiTest.java
 uk/gegc/quizmaker/features/learning/api/LearningSetOpenApiTest.java
 uk/gegc/quizmaker/features/live/api/LiveAdmissionOpenApiContractTest.java
+uk/gegc/quizmaker/features/live/infra/scheduling/LiveEventDeliveryActivationTest.java
 uk/gegc/quizmaker/features/live/infra/scheduling/LiveRoundRecoverySchedulerTest.java
 uk/gegc/quizmaker/features/media/api/MediaControllerTest.java
 uk/gegc/quizmaker/features/media/api/MediaRestoreContractTest.java

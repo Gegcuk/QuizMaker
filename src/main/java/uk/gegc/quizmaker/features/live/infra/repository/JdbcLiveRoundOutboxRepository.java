@@ -1,0 +1,147 @@
+package uk.gegc.quizmaker.features.live.infra.repository;
+
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Optional;
+import java.util.UUID;
+
+@Repository
+public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository {
+    private final JdbcTemplate sql;
+
+    public JdbcLiveRoundOutboxRepository(JdbcTemplate sql) {
+        this.sql = sql;
+    }
+
+    @Override
+    public void append(UUID sessionId, long roundVersion, UUID eventId) {
+        var session = sessionId.toString();
+        // The producer and dispatcher both take the stream lock before touching its queue.
+        update("""
+                INSERT INTO live_round_outbox_streams (session_id) VALUES (UUID_TO_BIN(?))
+                ON DUPLICATE KEY UPDATE session_id=live_round_outbox_streams.session_id
+                """, session);
+        update("""
+                INSERT INTO live_round_outbox_events (session_id, round_version, event_id, format_version, queued_at)
+                VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?), ?, UTC_TIMESTAMP(6))
+                """, session, roundVersion, eventId.toString(), FORMAT_VERSION);
+        update("""
+                UPDATE live_round_outbox_streams s
+                JOIN live_round_outbox_events e ON e.session_id=s.session_id AND e.round_version=?
+                SET s.head_version=e.round_version, s.head_queued_at=e.queued_at, s.ready_at=e.queued_at
+                WHERE s.session_id=UUID_TO_BIN(?) AND s.head_version IS NULL
+                """, roundVersion, session);
+    }
+
+    @Override
+    public Optional<Head> lockReadyHead() {
+        return query("""
+                SELECT BIN_TO_UUID(session_id), head_version, head_queued_at, attempts
+                FROM live_round_outbox_streams FORCE INDEX (ix_live_round_outbox_ready)
+                WHERE ready_at <= UTC_TIMESTAMP(6)
+                ORDER BY ready_at, session_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                """, (row, index) -> new Head(UUID.fromString(row.getString(1)), row.getLong(2),
+                row.getObject(3, LocalDateTime.class).toInstant(ZoneOffset.UTC), row.getInt(4)));
+    }
+
+    @Override
+    public Optional<EventRecord> event(Head head) {
+        return query("""
+                SELECT BIN_TO_UUID(event_id), format_version FROM live_round_outbox_events
+                WHERE session_id=UUID_TO_BIN(?) AND round_version=?
+                """, (row, index) -> new EventRecord(UUID.fromString(row.getString(1)), row.getInt(2)),
+                head.sessionId().toString(), head.sequence());
+    }
+
+    @Override
+    public void claim(Head head, UUID token, int availableInSeconds) {
+        update("""
+                UPDATE live_round_outbox_streams
+                SET attempts=attempts+1, claim_token=UUID_TO_BIN(?), ready_at=TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6))
+                WHERE session_id=UUID_TO_BIN(?)
+                """, token.toString(), availableInSeconds, head.sessionId().toString());
+    }
+
+    @Override
+    public boolean lockClaim(Head head, UUID token) {
+        return query("""
+                SELECT 1 FROM live_round_outbox_streams
+                WHERE session_id=UUID_TO_BIN(?) AND head_version=? AND claim_token=UUID_TO_BIN(?) FOR UPDATE
+                """, (row, index) -> true, head.sessionId().toString(), head.sequence(), token.toString()).isPresent();
+    }
+
+    @Override
+    public void acknowledge(Head head) {
+        var successor = query("""
+                SELECT round_version, queued_at FROM live_round_outbox_events
+                WHERE session_id=UUID_TO_BIN(?) AND round_version>? ORDER BY round_version LIMIT 1
+                """, (row, index) -> new Successor(row.getLong(1), row.getObject(2, LocalDateTime.class)),
+                head.sessionId().toString(), head.sequence()).orElse(new Successor(null, null));
+        update("""
+                UPDATE live_round_outbox_streams
+                SET last_delivered_version=?, head_version=?, head_queued_at=?, ready_at=?, claim_token=NULL, attempts=0
+                WHERE session_id=UUID_TO_BIN(?)
+                """, head.sequence(), successor.sequence(), successor.queuedAt(), successor.queuedAt(),
+                head.sessionId().toString());
+    }
+
+    @Override
+    public void retry(Head head, int delaySeconds) {
+        update("""
+                UPDATE live_round_outbox_streams
+                SET claim_token=NULL, ready_at=TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6))
+                WHERE session_id=UUID_TO_BIN(?)
+                """, delaySeconds, head.sessionId().toString());
+    }
+
+    @Override
+    public void deadLetter(Head head, DeadLetter reason) {
+        update("""
+                UPDATE live_round_outbox_streams
+                SET claim_token=NULL, ready_at=NULL, dead_letter_reason=?, dead_lettered_at=UTC_TIMESTAMP(6)
+                WHERE session_id=UUID_TO_BIN(?)
+                """, reason.name(), head.sessionId().toString());
+    }
+
+    @Override
+    public Backlog backlog() {
+        return query("""
+                SELECT COUNT(*), COALESCE(TIMESTAMPDIFF(SECOND, MIN(head_queued_at), UTC_TIMESTAMP(6)), 0)
+                FROM (SELECT head_queued_at FROM live_round_outbox_streams WHERE head_queued_at IS NOT NULL
+                      ORDER BY head_queued_at LIMIT 1001) AS oldest_heads
+                """, (row, index) -> new Backlog(row.getInt(1), Math.max(0, row.getLong(2)))).orElseThrow();
+    }
+
+    private <T> Optional<T> query(String statement, RowMapper<T> mapper, Object... values) {
+        try {
+            return sql.query(statement, ps -> bind(ps, values), mapper).stream().findFirst();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private void update(String statement, Object... values) {
+        try {
+            sql.update(statement, ps -> bind(ps, values));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private static void bind(PreparedStatement statement, Object[] values) throws SQLException {
+        for (int index = 0; index < values.length; index++) {
+            statement.setObject(index + 1, values[index]);
+        }
+    }
+
+    private record Successor(Long sequence, LocalDateTime queuedAt) { }
+}

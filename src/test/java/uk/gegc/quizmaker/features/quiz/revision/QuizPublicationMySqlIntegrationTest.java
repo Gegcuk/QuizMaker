@@ -100,6 +100,8 @@ import uk.gegc.quizmaker.features.auth.infra.security.UserDetailsServiceImpl;
 import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
 import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
 import uk.gegc.quizmaker.features.live.application.LiveSessionService;
+import uk.gegc.quizmaker.features.live.application.LiveEventDelivery;
+import uk.gegc.quizmaker.features.live.application.LiveEventTransport;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundExpiry;
@@ -107,6 +109,7 @@ import uk.gegc.quizmaker.features.live.application.LiveRoundRecovery;
 import uk.gegc.quizmaker.features.live.application.LiveRoundService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundSnapshotSource;
 import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
+import uk.gegc.quizmaker.features.live.application.impl.LiveEventDeliveryImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveJoinQuota;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundRecoveryServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundServiceImpl;
@@ -121,9 +124,11 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.Transition;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveAdmissionRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundRepository;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundOutboxRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveSessionRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizLiveSourceServiceImpl;
@@ -188,7 +193,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository.class,
         FixedFormServiceImpl.class, JdbcFixedFormRepository.class, LiveSessionServiceImpl.class,
         JdbcLiveSessionRepository.class, LiveAdmissionServiceImpl.class, JdbcLiveAdmissionRepository.class,
-        LiveJoinQuota.class, LiveRoundServiceImpl.class, JdbcLiveRoundRepository.class,
+        LiveJoinQuota.class, LiveRoundServiceImpl.class, JdbcLiveRoundRepository.class, JdbcLiveRoundOutboxRepository.class,
         LiveRoundRecoveryServiceImpl.class, LiveRoundSnapshotSourceImpl.class,
         LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class,
         LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class,
@@ -266,6 +271,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveRoundRecovery liveRecovery;
     @Autowired LiveRoundSnapshotSource roundSnapshots;
     @Autowired LiveRoundRepository roundFacts;
+    @Autowired LiveRoundOutboxRepository liveOutbox;
     @Autowired LiveResponseService liveResponses;
     @Autowired LiveRoundScoringService liveScoring;
     @Autowired QuizLiveSourceService liveContent;
@@ -275,6 +281,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired CategoryRepository categories;
     @Autowired MediaAssetRepository assets;
     @Autowired JdbcTemplate sql;
+    @Autowired org.flywaydb.core.Flyway flyway;
     @Autowired DataSource dataSource;
     @Autowired PlatformTransactionManager transactions;
     @Autowired PublicationContent content;
@@ -308,7 +315,8 @@ class QuizPublicationMySqlIntegrationTest {
             // Owned schema only, in FK order. All durability assertions run before cleanup.
             sql.update("DELETE FROM auth_rate_limits WHERE dimension='live-join'");
             sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
-            for (String table : List.of("live_round_scores", "live_round_responses", "live_round_transitions",
+            for (String table : List.of("live_round_outbox_streams", "live_round_outbox_events",
+                    "live_round_scores", "live_round_responses", "live_round_transitions",
                     "live_memberships", "live_join_grants", "live_sessions",
                     "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
                     "learning_session_response", "learning_session_start", "learning_cycle_session", "learning_review_event", "learning_fsrs_state",
@@ -2164,7 +2172,7 @@ class QuizPublicationMySqlIntegrationTest {
         };
         var olderWriter = new LiveRoundServiceImpl(liveContent,
                 new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
-                olderWriterRepository, transactions, clock, metrics);
+                olderWriterRepository, liveOutbox, transactions, clock, metrics);
         var next = atLiveTime(start.plusSeconds(40), () -> olderWriter.openNext(roundCommand(session, closed.version())));
         assertThat(next.phase()).isEqualTo(Phase.OPEN);
         assertThat(next.round().deadline()).isBefore(databaseTime());
@@ -2357,21 +2365,26 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(faults.reached).isTrue();
         faults.failRoundAppend = false;
         assertThat(count("live_round_transitions")).isZero();
+        assertThat(count("live_round_outbox_events")).isZero();
         assertThat(restartedRounds().read(quizId, session.id()).phase()).isEqualTo(Phase.READY);
 
         try (var workers = new TestWorkers()) {
             rc().executeWithoutResult(status -> {
                 var uncommitted = rounds.openNext(open);
                 assertThat(rounds.read(quizId, session.id())).isEqualTo(uncommitted);
-                var consumer = workers.executor.submit(() -> count("live_round_transitions"));
-                assertThatCode(() -> assertThat(consumer.get(10, TimeUnit.SECONDS)).isZero())
+                var consumer = workers.executor.submit(() -> List.of(count("live_round_transitions"),
+                        count("live_round_outbox_events")));
+                assertThatCode(() -> assertThat(consumer.get(10, TimeUnit.SECONDS)).containsExactly(0, 0))
                         .doesNotThrowAnyException();
                 status.setRollbackOnly();
             });
         }
         assertThat(count("live_round_transitions")).isZero();
+        assertThat(count("live_round_outbox_events")).isZero();
+        assertThat(count("live_round_outbox_streams")).isZero();
         assertThat(restartedRounds().openNext(open).phase()).isEqualTo(Phase.OPEN);
         assertThat(count("live_round_transitions")).isOne();
+        assertThat(count("live_round_outbox_events")).isOne();
     }
 
     @ParameterizedTest
@@ -2383,7 +2396,11 @@ class QuizPublicationMySqlIntegrationTest {
         manager.setEntityManagerFactory(entityManagers);
         manager.afterPropertiesSet();
         var service = restartedRounds(manager, clock, new SimpleMeterRegistry());
-        var fault = new LiveCommitFault("SELECT COUNT(*) FROM live_round_transitions WHERE command_id=UUID_TO_BIN(?)",
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM live_round_transitions t
+                JOIN live_round_outbox_events e ON e.session_id=t.session_id AND e.round_version=t.state_version
+                WHERE t.command_id=UUID_TO_BIN(?)
+                """,
                 open.commandId(), committedBeforeDisconnect, new AtomicBoolean());
         CountingSource.liveCommitFault.set(fault);
         try {
@@ -2393,6 +2410,8 @@ class QuizPublicationMySqlIntegrationTest {
         }
         assertThat(fault.reached()).isTrue();
         assertThat(count("live_round_transitions")).isEqualTo(committedBeforeDisconnect ? 1 : 0);
+        assertThat(count("live_round_outbox_events")).isEqualTo(committedBeforeDisconnect ? 1 : 0);
+        var eventBeforeRetry = outboxEventIds(session.id());
         var fresh = restartedRounds();
         var observed = fresh.read(quizId, session.id());
         assertThat(observed.phase()).isEqualTo(committedBeforeDisconnect ? Phase.OPEN : Phase.READY);
@@ -2402,6 +2421,9 @@ class QuizPublicationMySqlIntegrationTest {
         if (committedBeforeDisconnect) assertThat(retried).isEqualTo(observed);
         assertThat(fresh.openNext(open)).isEqualTo(retried);
         assertThat(count("live_round_transitions")).isOne();
+        var eventAfterRetry = outboxEventIds(session.id());
+        assertThat(eventAfterRetry).hasSize(1);
+        if (committedBeforeDisconnect) assertThat(eventAfterRetry).isEqualTo(eventBeforeRetry);
     }
 
     @Test void liveRoundsUnknownEventVersionBlocksReadReplayAndNewTransitions() {
@@ -2444,6 +2466,321 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(restartedRounds().openNext(open)).isEqualTo(opened);
         assertThat(restartedRounds().forceClose(close, "Projector replacement").phase()).isEqualTo(Phase.FINISHED);
         assertThat(count("live_round_transitions")).isEqualTo(2);
+    }
+
+    @Test void liveOutboxFailureAfterEnqueueRollsBackTheRoundAndTheSameCommandCanSucceed() {
+        var session = startedLiveRoundSession();
+        var open = roundCommand(session, 1);
+        faults.failOutboxAppend = true;
+        rejectRound(() -> rounds.openNext(open), LiveRoundException.Reason.UNAVAILABLE);
+        assertThat(faults.reached).isTrue();
+        assertThat(count("live_round_transitions")).isZero();
+        assertThat(count("live_round_outbox_events")).isZero();
+        assertThat(count("live_round_outbox_streams")).isZero();
+
+        faults.failOutboxAppend = false;
+        var result = restartedRounds().openNext(open);
+        assertThat(restartedRounds().openNext(open)).isEqualTo(result);
+        rejectRound(() -> restartedRounds().openNext(new LiveRoundService.Command(
+                quizId, session.id(), open.commandId(), 2)), LiveRoundException.Reason.CONFLICT);
+        assertThat(count("live_round_transitions")).isOne();
+        assertThat(outboxEventIds(session.id())).hasSize(1);
+    }
+
+    @Test void liveOutboxPublishesHostAndRecoveryTransitionsInOrderWithOnlySafeFields() {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(200));
+        var session = fixture.session();
+        var closed = expiry.closeDue(session.id(), UUID.randomUUID(), fixture.open().version());
+        var next = rounds.openNext(roundCommand(session, closed.version()));
+        var reason = "private moderation " + UUID.randomUUID();
+        var finished = rounds.forceClose(roundCommand(session, next.version()), reason);
+        assertThat(finished.phase()).isEqualTo(Phase.FINISHED);
+
+        List<LiveEventTransport.Event> sent = new ArrayList<>();
+        var delivery = outboxDelivery((route, event) -> {
+            assertThat(route).isEqualTo(session.id());
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            var envelope = json.valueToTree(event);
+            var fields = new ArrayList<String>();
+            envelope.fieldNames().forEachRemaining(fields::add);
+            assertThat(fields).containsExactlyInAnyOrder("eventId", "sequence", "formatVersion", "type");
+            assertThat(envelope.toString()).doesNotContain(session.id().toString(), reason, next.round().itemId().toString());
+            assertThat(event.type()).isEqualTo(LiveEventTransport.Type.ROUND_STATE_CHANGED);
+            assertThat(event.formatVersion()).isOne();
+            sent.add(event);
+            return LiveEventTransport.Result.ACCEPTED;
+        });
+        assertThatThrownBy(() -> rc().executeWithoutResult(status -> delivery.deliverBatch(1)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(delivery.deliverBatch(5)).isEqualTo(4);
+        assertThat(delivery.deliverBatch(5)).isZero();
+        assertThat(sent).extracting(LiveEventTransport.Event::sequence).containsExactly(2L, 3L, 4L, 5L);
+        assertThat(sent).extracting(event -> event.eventId().toString()).containsExactlyElementsOf(outboxEventIds(session.id()));
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(finished.version());
+    }
+
+    @Test void liveOutboxPersistsTheApprovedBackoffAndStopsOnlyTheExhaustedStream() {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        rounds.forceClose(roundCommand(session, opened.version()), "test");
+        List<UUID> attempts = new ArrayList<>();
+        LiveEventTransport unavailable = (route, event) -> {
+            assertThat(route).isEqualTo(session.id());
+            attempts.add(event.eventId());
+            return LiveEventTransport.Result.RETRYABLE_FAILURE;
+        };
+        for (int delay : List.of(1, 5, 15)) {
+            var before = databaseTime();
+            assertThat(outboxDelivery(unavailable).deliverBatch(1)).isOne();
+            var readyAt = sql.queryForObject("SELECT ready_at FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?)",
+                    LocalDateTime.class, session.id().toString()).toInstant(ZoneOffset.UTC);
+            assertThat(readyAt).isBetween(before.plusSeconds(delay), databaseTime().plusSeconds(delay));
+            makeOutboxReady(session.id());
+        }
+        assertThat(outboxDelivery(unavailable).deliverBatch(1)).isOne();
+        assertThat(outboxDeadLetter(session.id())).isEqualTo("RETRIES_EXHAUSTED");
+        assertThat(attempts).containsOnly(UUID.fromString(outboxEventIds(session.id()).get(0))).hasSize(4);
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+        assertThat(rounds.read(quizId, session.id()).phase()).isEqualTo(Phase.FINISHED);
+
+        var peer = startLiveRoundSession(session.revisionId());
+        rounds.openNext(roundCommand(peer, 1));
+        var delivery = outboxDelivery((route, event) -> {
+            assertThat(route).isEqualTo(peer.id());
+            return LiveEventTransport.Result.ACCEPTED;
+        });
+        assertThat(delivery.deliverBatch(5)).isOne();
+        assertThat(deliveredOutboxVersion(peer.id())).isEqualTo(2);
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+    }
+
+    @Test void liveOutboxIgnoresAStaleClaimAndTheAdapterDeduplicatesAcceptanceAfterRestart() throws Exception {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        var peer = startLiveRoundSession(session.revisionId());
+        rounds.openNext(roundCommand(peer, 1));
+
+        var entered = new Gate();
+        Set<UUID> accepted = ConcurrentHashMap.newKeySet();
+        List<LiveEventTransport.Event> sameStreamCalls = new CopyOnWriteArrayList<>();
+        var oldWorker = outboxDelivery((route, event) -> {
+            assertThat(route).isEqualTo(session.id());
+            accepted.add(event.eventId());
+            sameStreamCalls.add(event);
+            entered.entered.countDown();
+            await(entered.release);
+            throw new IllegalStateException("transport lost acceptance acknowledgement");
+        });
+        var newWorker = outboxDelivery((route, event) -> {
+            if (route.equals(session.id())) sameStreamCalls.add(event);
+            accepted.add(event.eventId());
+            return LiveEventTransport.Result.ACCEPTED;
+        });
+        // Fix due ordering across MySQL clocks with equal timestamp resolutions.
+        sql.update("UPDATE live_round_outbox_streams SET ready_at=ready_at-INTERVAL 1 SECOND WHERE session_id=UUID_TO_BIN(?)",
+                session.id().toString());
+        try (var workers = new TestWorkers()) {
+            var original = workers.executor.submit(() -> oldWorker.deliverBatch(1));
+            try {
+                await(entered.entered);
+                rounds.forceClose(roundCommand(session, opened.version()), "test");
+                assertThat(newWorker.deliverBatch(3)).isOne();
+                assertThat(deliveredOutboxVersion(peer.id())).isEqualTo(2);
+                assertThat(deliveredOutboxVersion(session.id())).isNull();
+                makeOutboxReady(session.id());
+                assertThat(newWorker.deliverBatch(3)).isEqualTo(2);
+                assertThat(deliveredOutboxVersion(session.id())).isEqualTo(3);
+            } finally {
+                entered.release.countDown();
+            }
+            assertThat(original.get(10, TimeUnit.SECONDS)).isOne();
+        }
+        assertThat(sameStreamCalls).extracting(LiveEventTransport.Event::sequence).containsExactly(2L, 2L, 3L);
+        assertThat(sameStreamCalls.get(0)).isEqualTo(sameStreamCalls.get(1));
+        assertThat(accepted).hasSize(3);
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(3);
+        assertThat(outboxDeadLetter(session.id())).isNull();
+    }
+
+    @Test void liveOutboxKeepsAnUncertainHandoffRetryableAndStopsImmediatelyOnConfirmedPermanentFailure() {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        rounds.forceClose(roundCommand(session, opened.version()), "test");
+        List<LiveEventTransport.Event> handoffs = new ArrayList<>();
+        assertThat(outboxDelivery((route, event) -> {
+            handoffs.add(event);
+            throw new IllegalStateException("transport lost acceptance acknowledgement");
+        }).deliverBatch(1)).isOne();
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+        assertThat(outboxDeadLetter(session.id())).isNull();
+
+        makeOutboxReady(session.id());
+        assertThat(outboxDelivery((route, event) -> {
+            handoffs.add(event);
+            return event.sequence() == 2 ? LiveEventTransport.Result.ACCEPTED : LiveEventTransport.Result.PERMANENT_FAILURE;
+        }).deliverBatch(5)).isEqualTo(2);
+        assertThat(handoffs).extracting(LiveEventTransport.Event::sequence).containsExactly(2L, 2L, 3L);
+        assertThat(handoffs.get(0)).isEqualTo(handoffs.get(1));
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(2);
+        assertThat(outboxDeadLetter(session.id())).isEqualTo("PERMANENT_FAILURE");
+        assertThat(sql.queryForObject("SELECT attempts FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?)",
+                Integer.class, session.id().toString())).isOne();
+    }
+
+    @Test void liveOutboxAbandonedClaimsExhaustTheirDurableBudgetWithoutSendingAnotherEvent() {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        rounds.forceClose(roundCommand(session, opened.version()), "test");
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        LiveEventTransport transport = (route, event) -> { throw new AssertionError("No claim was acknowledged to the worker"); };
+        int attempt = 0;
+        for (int delay : List.of(31, 35, 45, 30)) {
+            var worker = new LiveEventDeliveryImpl(liveOutbox, transport, manager, new SimpleMeterRegistry(), clock);
+            var before = databaseTime();
+            var fault = new LiveCommitFault("""
+                    SELECT COUNT(*) FROM live_round_outbox_streams
+                    WHERE session_id=UUID_TO_BIN(?) AND claim_token IS NOT NULL
+                    """, session.id(), true, new AtomicBoolean());
+            CountingSource.liveCommitFault.set(fault);
+            try {
+                assertThatThrownBy(() -> worker.deliverBatch(1)).isInstanceOfAny(
+                        org.springframework.transaction.TransactionException.class, org.springframework.dao.DataAccessException.class);
+            } finally {
+                CountingSource.liveCommitFault.remove();
+            }
+            assertThat(fault.reached()).isTrue();
+            assertThat(sql.queryForObject("SELECT attempts FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?)",
+                    Integer.class, session.id().toString())).isEqualTo(++attempt);
+            var due = sql.queryForObject("SELECT ready_at FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?)",
+                    LocalDateTime.class, session.id().toString()).toInstant(ZoneOffset.UTC);
+            assertThat(due).isBetween(before.plusSeconds(delay), databaseTime().plusSeconds(delay));
+            makeOutboxReady(session.id());
+        }
+        assertThat(outboxDelivery(transport).deliverBatch(5)).isOne();
+        assertThat(outboxDeadLetter(session.id())).isEqualTo("UNKNOWN_OUTCOME");
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+        assertThat(outboxEventIds(session.id())).hasSize(2);
+    }
+
+    @Test void liveOutboxQuarantinesUnknownFormatWithoutDispatchingItOrItsSuccessor() {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        rounds.forceClose(roundCommand(session, opened.version()), "test");
+        var peer = startLiveRoundSession(session.revisionId());
+        rounds.openNext(roundCommand(peer, 1));
+        sql.update("UPDATE live_round_outbox_events SET format_version=2 WHERE session_id=UUID_TO_BIN(?) AND round_version=2",
+                session.id().toString());
+
+        var workerMetrics = new SimpleMeterRegistry();
+        List<UUID> routes = new ArrayList<>();
+        var delivery = new LiveEventDeliveryImpl(liveOutbox, (route, event) -> {
+            routes.add(route);
+            return LiveEventTransport.Result.ACCEPTED;
+        }, transactions, workerMetrics, clock);
+        assertThat(delivery.deliverBatch(5)).isEqualTo(2);
+        assertThat(routes).containsExactly(peer.id());
+        assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+        assertThat(workerMetrics.get("quizmaker.live.outbox.delivery")
+                .tags("outcome", "dead_letter", "reason", "unsupported_format").counter().count()).isEqualTo(1);
+        assertThat(workerMetrics.get("quizmaker.live.outbox.pending.streams").gauge().value()).isEqualTo(1);
+    }
+
+    @Test void liveOutboxUpgradePreservesCommittedRoundsAndStartsWithAnEmptyQueue() {
+        var session = startedLiveRoundSession();
+        var open = roundCommand(session, 1);
+        var opened = rounds.openNext(open);
+        // Reconstruct V164 in this disposable catalog while retaining the real round and its receipt.
+        sql.execute("DROP TABLE live_round_outbox_streams");
+        sql.execute("DROP TABLE live_round_outbox_events");
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='165'")).isOne();
+        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        assertThat(restartedRounds().openNext(open)).isEqualTo(opened);
+        assertThat(count("live_round_transitions")).isOne();
+        assertThat(outboxEventIds(session.id())).isEmpty();
+        var close = rounds.forceClose(roundCommand(session, opened.version()), "test");
+        var sent = new ArrayList<Long>();
+        assertThat(outboxDelivery((route, event) -> {
+            sent.add(event.sequence());
+            return LiveEventTransport.Result.ACCEPTED;
+        }).deliverBatch(5)).isOne();
+        assertThat(sent).containsExactly(close.version());
+    }
+
+    @Test void liveOutboxUsesAnIndexedHeadAndSkipsALockedStreamWithManyWaitingEvents() throws Exception {
+        UUID[] items = new UUID[12];
+        Arrays.setAll(items, index -> question(QuestionType.TRUE_FALSE, null));
+        var revision = service.publish(command(0, items)).publication().revision().id();
+        authenticateLive(username);
+        var first = startLiveRoundSession(revision);
+        var peer = startLiveRoundSession(revision);
+        var head = rounds.openNext(roundCommand(first, 1));
+        var readyQuery = new ArrayList<String>();
+        CountingSource.outboxReadyReads.set(readyQuery);
+        try {
+            assertThat(rc().execute(status -> liveOutbox.lockReadyHead()).orElseThrow().sequence()).isEqualTo(2);
+        } finally {
+            CountingSource.outboxReadyReads.remove();
+        }
+        assertThat(readyQuery).hasSize(1);
+        assertOutboxHeadPlan(readyQuery.get(0));
+        var closed = rounds.forceClose(roundCommand(first, head.version()), "test");
+        for (int round = 1; round < items.length; round++) {
+            var next = rounds.openNext(roundCommand(first, closed.version()));
+            closed = rounds.forceClose(roundCommand(first, next.version()), "test");
+        }
+        rounds.openNext(roundCommand(peer, 1));
+        assertThat(outboxEventIds(first.id())).hasSize(24);
+        assertThat(count("live_round_outbox_streams")).isEqualTo(2);
+        assertOutboxHeadPlan(readyQuery.get(0));
+
+        try (var workers = new TestWorkers()) {
+            rc().executeWithoutResult(status -> {
+                assertThat(liveOutbox.lockReadyHead().orElseThrow().sessionId()).isEqualTo(first.id());
+                var dispatched = workers.executor.submit(() -> outboxDelivery((route, event) -> {
+                    assertThat(route).isEqualTo(peer.id());
+                    return LiveEventTransport.Result.ACCEPTED;
+                }).deliverBatch(2));
+                assertThatCode(() -> assertThat(dispatched.get(10, TimeUnit.SECONDS)).isOne()).doesNotThrowAnyException();
+                assertThat(deliveredOutboxVersion(peer.id())).isEqualTo(2);
+                assertThat(deliveredOutboxVersion(first.id())).isNull();
+            });
+        }
+    }
+
+    private void assertOutboxHeadPlan(String readyQuery) {
+        var plan = sql.queryForMap("EXPLAIN " + readyQuery);
+        assertThat(plan).containsEntry("key", "ix_live_round_outbox_ready").containsEntry("type", "range");
+        assertThat(plan.get("Extra").toString()).doesNotContain("filesort");
+    }
+
+    private LiveEventDelivery outboxDelivery(LiveEventTransport transport) {
+        return new LiveEventDeliveryImpl(new JdbcLiveRoundOutboxRepository(sql), transport,
+                transactions, new SimpleMeterRegistry(), clock);
+    }
+
+    private List<String> outboxEventIds(UUID sessionId) {
+        return sql.queryForList("""
+                SELECT BIN_TO_UUID(event_id) FROM live_round_outbox_events
+                WHERE session_id=UUID_TO_BIN(?) ORDER BY round_version
+                """, String.class, sessionId.toString());
+    }
+
+    private Long deliveredOutboxVersion(UUID sessionId) {
+        return sql.queryForObject("SELECT last_delivered_version FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?)",
+                Long.class, sessionId.toString());
+    }
+
+    private String outboxDeadLetter(UUID sessionId) {
+        return sql.queryForObject("SELECT dead_letter_reason FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?)",
+                String.class, sessionId.toString());
+    }
+
+    private void makeOutboxReady(UUID sessionId) {
+        assertThat(sql.update("UPDATE live_round_outbox_streams SET ready_at=UTC_TIMESTAMP(6) WHERE session_id=UUID_TO_BIN(?)",
+                sessionId.toString())).isOne();
     }
 
     @Test void liveRoundsForceCloseRejectsBrokenUtf16AndReplaysTheExactValidReason() {
@@ -2612,7 +2949,8 @@ class QuizPublicationMySqlIntegrationTest {
     private LiveRoundServiceImpl restartedRounds(PlatformTransactionManager manager, Clock phaseClock,
                                                  SimpleMeterRegistry roundMetrics) {
         return new LiveRoundServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
-                new JdbcLiveRoundRepository(new JdbcTemplate(dataSource)), manager, phaseClock, roundMetrics);
+                new JdbcLiveRoundRepository(new JdbcTemplate(dataSource)),
+                new JdbcLiveRoundOutboxRepository(new JdbcTemplate(dataSource)), manager, phaseClock, roundMetrics);
     }
 
     private void setRoundEventVersion(LiveRoundService.Command command, int version) {
@@ -4570,6 +4908,7 @@ class QuizPublicationMySqlIntegrationTest {
         volatile boolean failMembershipEnd;
         volatile CountDownLatch membershipLockAttempt;
         volatile boolean failRoundAppend;
+        volatile boolean failOutboxAppend;
         volatile boolean failPublicationImageRead;
         final ThreadLocal<Runnable> afterResponseMemberLock = new ThreadLocal<>();
         volatile CyclicBarrier roundLockContenders;
@@ -4580,7 +4919,7 @@ class QuizPublicationMySqlIntegrationTest {
             fail = null; loseAcknowledgement = false; failConfirmation = false; shortPublicationLockWait = false;
             reached.set(false); contenders = null; afterOwnedQuiz = null; holdPublication = null;
             beforeQuestions = null; gated.clear(); liveOperation = null; liveFailure = null; liveContenders = null;
-            admissionContenders = null; failAdmission = false; failRoundAppend = false;
+            admissionContenders = null; failAdmission = false; failRoundAppend = false; failOutboxAppend = false;
             failMembershipEnd = false; membershipLockAttempt = null;
             failPublicationImageRead = false;
             roundLockContenders = null; roundLockAttempts.set(0);
@@ -4606,6 +4945,15 @@ class QuizPublicationMySqlIntegrationTest {
             }
             return result;
         }
+        @org.aspectj.lang.annotation.AfterReturning("execution(* uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository.append(..))")
+        void outbox() {
+            if (failOutboxAppend) {
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM live_round_outbox_events", Integer.class)).isOne();
+                reached.set(true);
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached Live outbox append");
+            }
+        }
+
         @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository.*(..))")
         Object admission(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
             String method = call.getSignature().getName();
@@ -4740,6 +5088,7 @@ class QuizPublicationMySqlIntegrationTest {
         static final ThreadLocal<ConnectionUsage> connectionUsage = new ThreadLocal<>();
         static final ThreadLocal<LiveCommitFault> liveCommitFault = new ThreadLocal<>();
         static final ThreadLocal<List<String>> scoringReads = new ThreadLocal<>();
+        static final ThreadLocal<List<String>> outboxReadyReads = new ThreadLocal<>();
         static volatile boolean enabled; static final AtomicInteger calls = new AtomicInteger();
         static volatile boolean failQuestionRead;
         static final AtomicInteger failedQuestionReads = new AtomicInteger();
@@ -4772,6 +5121,10 @@ class QuizPublicationMySqlIntegrationTest {
                         if (reads != null && m.getName().equals("executeQuery")
                                 && (prepared.contains("FROM live_round_responses") || prepared.contains("FROM live_round_scores"))) {
                             reads.add(prepared);
+                        }
+                        var readyReads = outboxReadyReads.get();
+                        if (readyReads != null && m.getName().equals("executeQuery") && prepared.contains("ix_live_round_outbox_ready")) {
+                            readyReads.add(prepared);
                         }
                         if (failQuestionRead && m.getName().equals("executeQuery") && args != null && args.length > 0
                                 && args[0] instanceof String query && query.contains("FROM question_revisions WHERE id IN")) {

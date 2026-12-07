@@ -1,5 +1,23 @@
 # QuizMaker Testing Guide
 
+## Committed Live round notifications (#587)
+
+On JDK 17 and disposable MySQL in the offline environment, run:
+
+```bash
+./mvnw test '-Dtest=LiveEventDeliveryActivationTest,QuizPublicationMySqlIntegrationTest#liveOutbox*+liveRounds*+liveRecovery*+liveResponses*'
+```
+
+The fixtures open and close actual Live rounds, inject a failure after the
+queue write and observe durable state from a separate transaction. They exercise
+replay after both possible outcomes of a lost commit acknowledgement. The fake
+transport checks the permitted envelope, the exact retry ID, and isolation of an
+unrelated stream while a worker is in flight. Compare the indexed head plan
+with one and 24 queued events, and verify a real V164 round survives V165
+without a backfilled notification. Inspect persisted backoff values, the ordered
+dispatch head and the durable reason after quarantine. Finish with
+the standard four-worker clean verification. #587 adds no public HTTP scenario.
+
 ## Individual Live provisional scoring (#656)
 
 Use JDK 17 and the existing offline launcher with disposable MySQL. Start with
