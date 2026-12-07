@@ -2,6 +2,8 @@ package uk.gegc.quizmaker.features.live.domain.repository;
 
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -12,6 +14,17 @@ public interface LiveRoundRepository {
     Optional<Transition> receipt(UUID sessionId, UUID commandId);
 
     void append(Transition transition);
+
+    List<UUID> withoutRecoveryIndex(UUID after, int limit);
+
+    List<Due> due(DuePosition after, int limit);
+
+    /** Update derived recovery work while holding the same session lock as a transition. */
+    void indexRecovery(UUID sessionId, long version, Instant deadline);
+
+    record DuePosition(Instant deadline, UUID sessionId) { }
+
+    record Due(DuePosition position, long version, UUID commandId) { }
 
     enum Operation { OPEN_NEXT, HOST_CLOSE_DUE, EXPIRE, FORCE_CLOSE }
 

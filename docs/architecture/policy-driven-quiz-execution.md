@@ -7581,6 +7581,32 @@ The three HTTP operations are grouped under `live`. They require both
 `quizmaker.live.join.enabled` and `quizmaker.live.membership.enabled`. The local
 Docker profile enables them for contract checks. The deployment default is off.
 
+### Individual Live due recovery and current-state source (#655)
+
+V163 adds an indexed due-work position to each session. The transition and the
+derived position commit together. For a started session without a position,
+bounded startup scans read the latest saved transition under the session lock.
+No calculation from current settings is needed to recover an older deadline.
+The worker orders due work by deadline and session ID, skips busy sessions and
+uses the stored system command to close the expected version. A restart can
+restart the scan. A stale position is rebuilt from the latest committed
+transition. Neither the position nor worker memory owns the phase or answer window.
+
+The internal participant snapshot has a format version, a round-state version
+and phase. It shows the current or last eligible round's number and saved times,
+the open round's item reference and the caller's own accepted-response flag.
+It uses current account, grant and membership checks. The phase is stable under
+the shared session lock. The response bit comes from the indexed immutable
+response lookup, so duplicate or reordered transport messages cannot replace
+it. No separate snapshot history, answer payload, audit action, capability,
+future item or score is projected. The source enforces the existing restriction
+on restoring membership after the final round.
+
+The scheduler is off by default, and the runtime does not gain an HTTP operation.
+The [recovery runbook](../runbooks/live-round-recovery.md) describes the settings,
+bounded scans and failure signals. #657 owns the public API and cursor semantics.
+Full activation remains with #671.
+
 ### Live orchestration
 
 ```text

@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.live.infra.repository;
 
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
@@ -15,6 +16,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -80,9 +82,69 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
                 statement.setObject(14, utc(round.closedAt()));
                 statement.setInt(15, EVENT_VERSION);
             });
+            indexRecovery(progress.sessionId(), progress.version(), progress.phase() == Phase.OPEN ? round.deadline() : null);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
+    }
+
+    @Override
+    public List<UUID> withoutRecoveryIndex(UUID after, int limit) {
+        String query = """
+                SELECT BIN_TO_UUID(id) AS id
+                FROM live_sessions FORCE INDEX (ix_live_recovery_missing)
+                WHERE recovery_round_version IS NULL AND state_version=1
+                """;
+        String order = " ORDER BY live_sessions.id LIMIT ?";
+        if (after == null) return query(query + order, (row, index) -> uuid(row, "id"), limit);
+        return query(query + " AND id>UUID_TO_BIN(?)" + order,
+                (row, index) -> uuid(row, "id"), after.toString(), limit);
+    }
+
+    @Override
+    public List<Due> due(DuePosition after, int limit) {
+        String query = """
+                SELECT BIN_TO_UUID(id) AS id, recovery_deadline, recovery_round_version,
+                       BIN_TO_UUID(recovery_command_id) AS recovery_command_id
+                FROM live_sessions FORCE INDEX (ix_live_recovery_due)
+                WHERE recovery_deadline<=UTC_TIMESTAMP(6)
+                """;
+        String order = " ORDER BY recovery_deadline, live_sessions.id LIMIT ?";
+        if (after == null) return query(query + order, (row, index) -> mapDue(row), limit);
+        return query(query + """
+                 AND (recovery_deadline>? OR (recovery_deadline=? AND id>UUID_TO_BIN(?)))
+                """ + order, (row, index) -> mapDue(row), utc(after.deadline()), utc(after.deadline()),
+                after.sessionId().toString(), limit);
+    }
+
+    @Override
+    public void indexRecovery(UUID sessionId, long version, Instant deadline) {
+        try {
+            // Assign command first. MySQL evaluates single-table assignments left to right.
+            sql.update("""
+                    UPDATE live_sessions SET recovery_command_id=CASE
+                        WHEN CAST(? AS DATETIME(6)) IS NULL THEN NULL
+                        WHEN recovery_round_version=? AND recovery_command_id IS NOT NULL THEN recovery_command_id
+                        ELSE UUID_TO_BIN(?) END,
+                        recovery_round_version=?, recovery_deadline=?
+                    WHERE id=UUID_TO_BIN(?)
+                    """, utc(deadline), version, UUID.randomUUID().toString(), version, utc(deadline), sessionId.toString());
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private <T> List<T> query(String query, RowMapper<T> mapper, Object... arguments) {
+        try {
+            return sql.query(query, mapper, arguments);
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private static Due mapDue(ResultSet row) throws SQLException {
+        var position = new DuePosition(instant(row, "recovery_deadline"), uuid(row, "id"));
+        return new Due(position, row.getLong("recovery_round_version"), uuid(row, "recovery_command_id"));
     }
 
     private Optional<Transition> read(String query, String... arguments) {

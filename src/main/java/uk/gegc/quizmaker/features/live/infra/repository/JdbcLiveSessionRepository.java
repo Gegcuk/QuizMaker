@@ -86,6 +86,12 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
     }
 
     @Override
+    public Optional<LiveSession> tryLockForRoundRecovery(UUID sessionId) {
+        return find(COLUMNS + "WHERE id=UUID_TO_BIN(:id) FOR UPDATE SKIP LOCKED",
+                Map.of("id", sessionId.toString())).map(StartState::session);
+    }
+
+    @Override
     public LiveSession start(LiveSession current, UUID commandId) {
         // Join and start hold the same lobby lock. Bound the timestamp by the already committed timeline.
         int count = safe(() -> sql.update("""

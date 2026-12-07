@@ -19,6 +19,8 @@ public interface LiveSessionRepository {
 
     Optional<LiveSession> lockForRoundExpiry(UUID sessionId);
 
+    Optional<LiveSession> tryLockForRoundRecovery(UUID sessionId);
+
     LiveSession start(LiveSession current, UUID commandId);
 
     record StartState(LiveSession session, UUID commandId) { }

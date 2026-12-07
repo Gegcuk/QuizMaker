@@ -97,10 +97,14 @@ import uk.gegc.quizmaker.features.live.application.LiveSessionService;
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundExpiry;
+import uk.gegc.quizmaker.features.live.application.LiveRoundRecovery;
 import uk.gegc.quizmaker.features.live.application.LiveRoundService;
+import uk.gegc.quizmaker.features.live.application.LiveRoundSnapshotSource;
 import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveJoinQuota;
+import uk.gegc.quizmaker.features.live.application.impl.LiveRoundRecoveryServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRoundServiceImpl;
+import uk.gegc.quizmaker.features.live.application.impl.LiveRoundSnapshotSourceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveSessionServiceImpl;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
@@ -109,6 +113,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.Transition;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveAdmissionRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundRepository;
@@ -169,6 +174,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         FixedFormServiceImpl.class, JdbcFixedFormRepository.class, LiveSessionServiceImpl.class,
         JdbcLiveSessionRepository.class, LiveAdmissionServiceImpl.class, JdbcLiveAdmissionRepository.class,
         LiveJoinQuota.class, LiveRoundServiceImpl.class, JdbcLiveRoundRepository.class,
+        LiveRoundRecoveryServiceImpl.class, LiveRoundSnapshotSourceImpl.class,
         LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         QuizPublicationMySqlIntegrationTest.Config.class})
@@ -241,6 +247,9 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveMembershipService membership;
     @Autowired LiveRoundService rounds;
     @Autowired LiveRoundExpiry expiry;
+    @Autowired LiveRoundRecovery liveRecovery;
+    @Autowired LiveRoundSnapshotSource roundSnapshots;
+    @Autowired LiveRoundRepository roundFacts;
     @Autowired LiveResponseService liveResponses;
     @Autowired QuizLiveSourceService liveContent;
     @Autowired QuizRepository quizzes;
@@ -1249,10 +1258,18 @@ class QuizPublicationMySqlIntegrationTest {
         Instant afterDeadline = current.round().deadline().plusSeconds(1);
         var authority = beans.getBean(LiveMembershipAuthority.class);
         // Move the clock on the enlisted connection when authority work starts, then use the real locks and grant.
-        LiveMembershipAuthority delayedAuthority = (sessionId, grant) -> {
-            setLiveTime(afterDeadline);
-            assertThat(databaseTime()).isEqualTo(afterDeadline);
-            return authority.lockForResponse(sessionId, grant);
+        LiveMembershipAuthority delayedAuthority = new LiveMembershipAuthority() {
+            @Override
+            public ActiveMember lockForResponse(UUID sessionId, String grant) {
+                setLiveTime(afterDeadline);
+                assertThat(databaseTime()).isEqualTo(afterDeadline);
+                return authority.lockForResponse(sessionId, grant);
+            }
+
+            @Override
+            public SnapshotMember lockForSnapshot(UUID sessionId, String grant) {
+                return authority.lockForSnapshot(sessionId, grant);
+            }
         };
         var responses = new LiveResponseServiceImpl(delayedAuthority,
                 new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
@@ -1507,19 +1524,28 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveAnswerFixture liveAnswerFixture(int items, UUID retainedQuestion, QuestionType type) {
+        return liveAnswerFixture(items, retainedQuestion, type, null);
+    }
+
+    private LiveAnswerFixture liveAnswerFixture(int items, UUID retainedQuestion, QuestionType type, Instant liveAt) {
         authenticate(username);
         UUID[] questionIds = new UUID[items];
         questionIds[0] = retainedQuestion == null ? question(type, null) : retainedQuestion;
         for (int index = 1; index < items; index++) questionIds[index] = question(type, null);
         long version = retainedQuestion == null ? 0 : 1;
         UUID revision = service.publish(command(version, questionIds)).publication().revision().id();
-        authenticateLive(username);
-        var session = responseEnabledLiveService().create(
-                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
         if (version == 0) {
             user("pub-response-first", false);
             user("pub-response-second", false);
         }
+        if (liveAt == null) return liveAnswerSession(revision, questionIds[0]);
+        return atLiveTime(liveAt, () -> liveAnswerSession(revision, questionIds[0]));
+    }
+
+    private LiveAnswerFixture liveAnswerSession(UUID revision, UUID firstQuestion) {
+        authenticateLive(username);
+        var session = responseEnabledLiveService().create(
+                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
         Instant expiryAt = databaseTime().plusSeconds(90);
         var firstGrant = admission.issue(quizId, session.id(), "pub-response-first", expiryAt);
         var secondGrant = admission.issue(quizId, session.id(), "pub-response-second", expiryAt);
@@ -1529,7 +1555,7 @@ class QuizPublicationMySqlIntegrationTest {
         admission.join(session.id(), UUID.randomUUID(), secondGrant.credential());
         authenticateLive(username);
         live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
-        return new LiveAnswerFixture(session, rounds.openNext(roundCommand(session, 1)), firstGrant, secondGrant, questionIds[0]);
+        return new LiveAnswerFixture(session, rounds.openNext(roundCommand(session, 1)), firstGrant, secondGrant, firstQuestion);
     }
 
     private LiveSessionService responseEnabledLiveService() {
@@ -1590,6 +1616,196 @@ class QuizPublicationMySqlIntegrationTest {
             assertThat(faults.roundLockAttempts.get()).isEqualTo(2);
         } finally {
             faults.roundLockContenders = null;
+        }
+    }
+
+    @Test void liveRecoveryRebuildsAnOlderOpenRoundAndProjectsOnlyCommittedOwnEvidence() {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var open = fixture.open();
+        UUID sessionId = open.sessionId();
+        Instant deadline = open.round().deadline();
+        UUID nextItem = revisionItemIds(fixture.session().revisionId()).get(1);
+        String firstGrant = fixture.firstGrant().credential();
+        String secondGrant = fixture.secondGrant().credential();
+        var answer = liveAnswer(open, true);
+        authenticateLive("pub-response-first");
+        var before = atLiveTime(open.round().openedAt(), () -> roundSnapshots.read(sessionId, firstGrant));
+        assertThat(before).isEqualTo(new LiveRoundSnapshotSource.Snapshot(1, open.version(), Phase.OPEN,
+                new LiveRoundSnapshotSource.VisibleRound(1, open.round().itemId(), open.round().openedAt(),
+                        deadline, null, false)));
+        rc().executeWithoutResult(status -> {
+            atLiveTime(open.round().openedAt(), () -> liveResponses.submit(sessionId, answer, firstGrant));
+            assertThat(count("live_round_responses")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(atLiveTime(open.round().openedAt(), () -> roundSnapshots.read(sessionId, firstGrant)))
+                .isEqualTo(before);
+        assertThat(atLiveTime(open.round().openedAt(), () -> liveResponses.submit(sessionId, answer, firstGrant)))
+                .isNotNull();
+
+        // An existing V162 session has authoritative transition rows and initially empty V163 work columns.
+        sql.update("""
+                UPDATE live_sessions SET recovery_round_version=NULL, recovery_deadline=NULL, recovery_command_id=NULL
+                WHERE id=UUID_TO_BIN(?)
+                """, sessionId.toString());
+        var batch = liveRecovery.runBatch(5, null);
+        assertThat(batch.indexed()).isOne();
+        assertThat(batch.closed()).isOne();
+        assertThat(batch.failed()).isZero();
+        assertThat(count("live_round_responses")).isOne();
+
+        var restarted = beans.createBean(LiveRoundSnapshotSourceImpl.class);
+        var after = atLiveTime(deadline.plusSeconds(1), () -> restarted.read(sessionId, firstGrant));
+        assertThat(after).isEqualTo(new LiveRoundSnapshotSource.Snapshot(1, open.version() + 1, Phase.CLOSED,
+                new LiveRoundSnapshotSource.VisibleRound(1, null, open.round().openedAt(), deadline, deadline, true)));
+        assertThat(json.copy().findAndRegisterModules().valueToTree(after).toString())
+                .doesNotContain(nextItem.toString(), "correctAnswer", "normalizedResponse", "credential", "auditReason");
+
+        authenticateLive("pub-response-second");
+        assertThat(atLiveTime(deadline, () -> restarted.read(sessionId, secondGrant)).round().answered()).isFalse();
+        assertThatThrownBy(() -> atLiveTime(deadline, () -> restarted.read(sessionId, firstGrant)))
+                .isInstanceOfSatisfying(LiveAdmissionException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(LiveAdmissionException.Reason.NOT_FOUND));
+        assertThatThrownBy(() -> atLiveTime(deadline, () -> restarted.read(UUID.randomUUID(), secondGrant)))
+                .isInstanceOfSatisfying(LiveAdmissionException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(LiveAdmissionException.Reason.NOT_FOUND));
+
+        authenticateLive(username);
+        assertThat(atLiveTime(deadline.plusSeconds(1), () ->
+                rounds.openNext(roundCommand(fixture.session(), after.roundVersion()))).round().itemId()).isEqualTo(nextItem);
+        // Reintroducing an older index entry or retrying after a restart cannot move the source backwards.
+        sql.update("""
+                UPDATE live_sessions SET recovery_round_version=?, recovery_deadline=?, recovery_command_id=UUID_TO_BIN(?)
+                WHERE id=UUID_TO_BIN(?)
+                """, open.version(), java.time.LocalDateTime.ofInstant(deadline, ZoneOffset.UTC),
+                UUID.randomUUID().toString(), sessionId.toString());
+        var reconciled = beans.createBean(LiveRoundRecoveryServiceImpl.class).runBatch(5, null);
+        assertThat(reconciled.indexed()).isOne();
+        assertThat(reconciled.closed()).isZero();
+        authenticateLive("pub-response-first");
+        var next = atLiveTime(deadline.plusSeconds(1), () -> restarted.read(sessionId, firstGrant));
+        assertThat(next.roundVersion()).isEqualTo(after.roundVersion() + 1);
+        assertThat(next.round().openItemId()).isEqualTo(nextItem);
+        assertThat(next.round().answered()).isFalse();
+        assertThat(count("live_round_transitions")).isEqualTo(3);
+        assertThat(liveRecovery.runBatch(5, null).closed()).isOne();
+        var last = roundFacts.latest(sessionId).orElseThrow().progress();
+        assertThat(last.phase()).isEqualTo(Phase.FINISHED);
+        assertThat(last.round().closedAt()).isEqualTo(next.round().deadline());
+    }
+
+    @Test void liveRecoveryCompetingWorkersPersistExactlyOneClose() throws Exception {
+        var revision = prepareLiveCreate().revisionId();
+        var opened = atLiveTime(databaseTime().minusSeconds(120), () -> {
+            var session = startLiveRoundSession(revision);
+            return rounds.openNext(roundCommand(session, 1));
+        });
+        var work = roundFacts.due(null, 1).get(0);
+        faults.liveOperation = "tryLockForRoundRecovery";
+        faults.liveContenders = new CyclicBarrier(2);
+        try (var workers = new TestWorkers()) {
+            var first = workers.executor.submit(() -> liveRecovery.runBatch(5, null));
+            var second = workers.executor.submit(() -> liveRecovery.runBatch(5, null));
+            var firstResult = first.get(25, TimeUnit.SECONDS);
+            var secondResult = second.get(25, TimeUnit.SECONDS);
+            assertThat(firstResult.failed() + secondResult.failed()).isZero();
+            assertThat(firstResult.closed() + secondResult.closed()).isOne();
+        } finally {
+            faults.liveContenders = null;
+        }
+        var closed = restartedRounds().read(quizId, opened.sessionId());
+        assertThat(closed.phase()).isEqualTo(Phase.FINISHED);
+        assertThat(closed.version()).isEqualTo(opened.version() + 1);
+        assertThat(closed.round().closedAt()).isEqualTo(opened.round().deadline());
+        assertThat(roundFacts.receipt(opened.sessionId(), work.commandId())).get()
+                .extracting(Transition::progress).isEqualTo(closed);
+        assertThat(roundFacts.due(null, 5)).isEmpty();
+        assertThat(count("live_round_transitions")).isEqualTo(2);
+    }
+
+    @Test void liveRecoveryAndSnapshotRejectUnknownTransitionFormatUntilTheFactIsReadable() {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var open = fixture.open();
+        String sessionId = open.sessionId().toString();
+        String credential = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+        assertThat(atLiveTime(open.round().deadline(), () -> roundSnapshots.read(open.sessionId(), credential)).phase())
+                .isEqualTo(Phase.OPEN);
+        sql.execute("ALTER TABLE live_round_transitions ALTER CHECK ck_live_round_version NOT ENFORCED");
+        try {
+            assertThat(sql.update("UPDATE live_round_transitions SET event_version=2 WHERE session_id=UUID_TO_BIN(?)",
+                    sessionId)).isOne();
+            assertThatThrownBy(() -> atLiveTime(open.round().deadline(), () -> roundSnapshots.read(open.sessionId(), credential)))
+                    .isInstanceOfSatisfying(LiveAdmissionException.class,
+                            failure -> assertThat(failure.reason()).isEqualTo(LiveAdmissionException.Reason.UNAVAILABLE));
+            assertThat(liveRecovery.runBatch(5, null).failed()).isOne();
+            assertThat(count("live_round_transitions")).isOne();
+            assertThat(roundFacts.due(null, 5)).hasSize(1);
+        } finally {
+            sql.update("UPDATE live_round_transitions SET event_version=1 WHERE session_id=UUID_TO_BIN(?)", sessionId);
+            sql.execute("ALTER TABLE live_round_transitions ALTER CHECK ck_live_round_version ENFORCED");
+        }
+        assertThat(liveRecovery.runBatch(5, null).closed()).isOne();
+        assertThat(atLiveTime(open.round().deadline(), () -> roundSnapshots.read(open.sessionId(), credential)).phase())
+                .isEqualTo(Phase.CLOSED);
+    }
+
+    @Test void liveRecoverySkipsAHostCloseInFlightAndCompletesAnIndependentSession() throws Exception {
+        var revision = prepareLiveCreate().revisionId();
+        var sessions = atLiveTime(databaseTime().minusSeconds(120), () -> {
+            var first = startLiveRoundSession(revision);
+            var second = startLiveRoundSession(first.revisionId());
+            rounds.openNext(roundCommand(first, 1));
+            rounds.openNext(roundCommand(second, 1));
+            return List.of(first, second);
+        });
+        var held = sessions.get(0);
+        var independent = sessions.get(1);
+        try (var workers = new TestWorkers()) {
+            rc().executeWithoutResult(status -> {
+                assertThat(rounds.closeDue(roundCommand(held, 2)).phase()).isEqualTo(Phase.FINISHED);
+                var peer = workers.executor.submit(() -> liveRecovery.runBatch(5, null));
+                assertThatCode(() -> {
+                    var result = peer.get(15, TimeUnit.SECONDS);
+                    assertThat(result.deferred()).isOne();
+                    assertThat(result.closed()).isOne();
+                    assertThat(result.failed()).isZero();
+                    assertThat(rounds.read(quizId, independent.id()).phase()).isEqualTo(Phase.FINISHED);
+                }).doesNotThrowAnyException();
+            });
+        }
+        assertThat(rounds.read(quizId, held.id()).phase()).isEqualTo(Phase.FINISHED);
+        assertThat(count("live_round_transitions")).isEqualTo(4);
+        assertThat(liveRecovery.runBatch(5, null).closed()).isZero();
+    }
+
+    @Test void liveRecoveryRollbackKeepsTheSameCommandAndAFailedCandidateDoesNotStarveItsPeer() {
+        var revision = prepareLiveCreate().revisionId();
+        var opened = atLiveTime(databaseTime().minusSeconds(120), () -> {
+            var first = startLiveRoundSession(revision);
+            var second = startLiveRoundSession(first.revisionId());
+            return List.of(rounds.openNext(roundCommand(first, 1)), rounds.openNext(roundCommand(second, 1)));
+        });
+        var before = roundFacts.due(null, 5);
+        faults.failRoundAppend = true;
+        var failed = liveRecovery.runBatch(1, null);
+        assertThat(faults.reached.get()).isTrue();
+        assertThat(failed.failed()).isOne();
+        assertThat(failed.closed()).isZero();
+        assertThat(roundFacts.due(null, 5)).isEqualTo(before);
+        assertThat(count("live_round_transitions")).isEqualTo(2);
+
+        faults.failRoundAppend = false;
+        assertThat(liveRecovery.runBatch(1, failed.next()).closed()).isOne();
+        var restarted = beans.createBean(LiveRoundRecoveryServiceImpl.class);
+        assertThat(restarted.runBatch(1, null).closed()).isOne();
+        assertThat(roundFacts.due(null, 5)).isEmpty();
+        assertThat(count("live_round_transitions")).isEqualTo(4);
+        for (var round : opened) {
+            var original = before.stream().filter(work -> work.position().sessionId().equals(round.sessionId()))
+                    .findFirst().orElseThrow();
+            assertThat(roundFacts.receipt(round.sessionId(), original.commandId())).get()
+                    .extracting(receipt -> receipt.progress().round().closedAt()).isEqualTo(round.round().deadline());
         }
     }
 
@@ -3862,6 +4078,11 @@ class QuizPublicationMySqlIntegrationTest {
                         WHERE session_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?) AND state_version=?
                         """, Integer.class, transition.progress().sessionId().toString(),
                         transition.commandId().toString(), transition.progress().version())).isOne();
+                if (transition.operation() == LiveRoundRepository.Operation.EXPIRE) {
+                    assertThat(sql.queryForObject("""
+                            SELECT recovery_deadline IS NULL FROM live_sessions WHERE id=UUID_TO_BIN(?)
+                            """, Boolean.class, transition.progress().sessionId().toString())).isTrue();
+                }
                 reached.set(true);
                 throw new org.springframework.dao.DataAccessResourceFailureException("Reached Live round append");
             }
