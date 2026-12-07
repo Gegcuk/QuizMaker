@@ -14,10 +14,10 @@ public interface LiveRoundOutboxRepository {
 
     void claim(Head head, UUID token, int availableInSeconds);
 
-    /** Locks a current claim and returns its queue age according to the database clock. */
-    Optional<Long> lockClaimAgeMicros(Head head, UUID token);
+    boolean lockClaim(Head head, UUID token);
 
-    void acknowledge(Head head);
+    /** Acknowledges a locked claim and returns its queue age in microseconds as measured by the database. */
+    long acknowledge(Head head);
 
     void retry(Head head, int delaySeconds);
 

@@ -16,9 +16,11 @@ unrelated stream while a worker is in flight. The scheduler fixture also
 commits recovery of another round while the transport is held. Compare the
 indexed head plan with one and 24 queued events. The upgrade fixture preserves
 a real V164 round without creating a historical notification. Inspect persisted
-backoff values, the ordered dispatch head, the quarantine signal after a lost
-commit acknowledgement, and publication lag with a skewed application clock. Finish with
-the standard four-worker clean verification. #587 adds no public HTTP scenario.
+backoff values, the ordered dispatch head, quarantine after a lost commit
+acknowledgement, and the format tags for valid and unsupported events. Check
+publication lag with a skewed application clock and during a real InnoDB lock
+wait. Finish with the standard four-worker clean verification. #587 adds no
+public HTTP scenario.
 
 ## Individual Live provisional scoring (#656)
 

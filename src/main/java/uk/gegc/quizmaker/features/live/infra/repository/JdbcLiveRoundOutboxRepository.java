@@ -70,27 +70,33 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
     }
 
     @Override
-    public Optional<Long> lockClaimAgeMicros(Head head, UUID token) {
+    public boolean lockClaim(Head head, UUID token) {
         return query("""
-                SELECT GREATEST(0, TIMESTAMPDIFF(MICROSECOND, head_queued_at, UTC_TIMESTAMP(6)))
-                FROM live_round_outbox_streams
+                SELECT 1 FROM live_round_outbox_streams
                 WHERE session_id=UUID_TO_BIN(?) AND head_version=? AND claim_token=UUID_TO_BIN(?) FOR UPDATE
-                """, (row, index) -> row.getLong(1), head.sessionId().toString(), head.sequence(), token.toString());
+                """, (row, index) -> true, head.sessionId().toString(), head.sequence(), token.toString()).isPresent();
     }
 
     @Override
-    public void acknowledge(Head head) {
-        var successor = query("""
-                SELECT round_version, queued_at FROM live_round_outbox_events
-                WHERE session_id=UUID_TO_BIN(?) AND round_version>? ORDER BY round_version LIMIT 1
-                """, (row, index) -> new Successor(row.getLong(1), row.getObject(2, LocalDateTime.class)),
-                head.sessionId().toString(), head.sequence()).orElse(new Successor(null, null));
+    public long acknowledge(Head head) {
+        var session = head.sessionId().toString();
+        // MySQL samples UTC_TIMESTAMP at statement start. The claim lock is already held here.
+        var acknowledgement = query("""
+                SELECT next_event.round_version, next_event.queued_at,
+                       GREATEST(0, TIMESTAMPDIFF(MICROSECOND, s.head_queued_at, UTC_TIMESTAMP(6)))
+                FROM live_round_outbox_streams s
+                LEFT JOIN (SELECT round_version, queued_at FROM live_round_outbox_events
+                           WHERE session_id=UUID_TO_BIN(?) AND round_version>? ORDER BY round_version LIMIT 1) next_event ON TRUE
+                WHERE s.session_id=UUID_TO_BIN(?)
+                """, (row, index) -> new Acknowledgement(row.getObject(1, Long.class),
+                row.getObject(2, LocalDateTime.class), row.getLong(3)), session, head.sequence(), session).orElseThrow();
         update("""
                 UPDATE live_round_outbox_streams
                 SET last_delivered_version=?, head_version=?, head_queued_at=?, ready_at=?, claim_token=NULL, attempts=0
                 WHERE session_id=UUID_TO_BIN(?)
-                """, head.sequence(), successor.sequence(), successor.queuedAt(), successor.queuedAt(),
-                head.sessionId().toString());
+                """, head.sequence(), acknowledgement.nextVersion(), acknowledgement.nextQueuedAt(),
+                acknowledgement.nextQueuedAt(), session);
+        return acknowledgement.ageMicros();
     }
 
     @Override
@@ -144,5 +150,5 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
         }
     }
 
-    private record Successor(Long sequence, LocalDateTime queuedAt) { }
+    private record Acknowledgement(Long nextVersion, LocalDateTime nextQueuedAt, long ageMicros) { }
 }

@@ -103,11 +103,9 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
 
     private Completion finish(Work work, Result result) {
         var head = work.head();
-        var ageMicros = outbox.lockClaimAgeMicros(head, work.token());
-        if (ageMicros.isEmpty()) return new Completion(Outcome.STALE_CLAIM, null);
+        if (!outbox.lockClaim(head, work.token())) return new Completion(Outcome.STALE_CLAIM, null);
         if (result == Result.ACCEPTED) {
-            outbox.acknowledge(head);
-            return new Completion(Outcome.PUBLISHED, null, ageMicros.get());
+            return new Completion(Outcome.PUBLISHED, null, outbox.acknowledge(head));
         }
         if (result != Result.PERMANENT_FAILURE && head.attempts() < RETRY_SECONDS.length) {
             outbox.retry(head, RETRY_SECONDS[head.attempts()]);
@@ -124,16 +122,23 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
         try {
             var outcome = completion.outcome();
             var reason = completion.reason();
+            var format = metricFormat(reason);
             metrics.counter(METRIC_PREFIX + "delivery", "outcome", outcome.name().toLowerCase(Locale.ROOT),
                     "reason", reason == null ? "none" : reason.name().toLowerCase(Locale.ROOT),
-                    "type", "round_state_changed", "format", "1").increment();
+                    "type", "round_state_changed", "format", format).increment();
             if (outcome == Outcome.PUBLISHED) {
-                metrics.summary(METRIC_PREFIX + "publish.lag.seconds", "type", "round_state_changed", "format", "1")
+                metrics.summary(METRIC_PREFIX + "publish.lag.seconds", "type", "round_state_changed", "format", format)
                         .record(completion.ageMicros() / 1_000_000.0);
             }
         } catch (RuntimeException ignored) {
             // Delivery evidence is already committed independently of telemetry.
         }
+    }
+
+    private static String metricFormat(DeadLetter reason) {
+        if (reason == DeadLetter.UNSUPPORTED_FORMAT) return "unsupported";
+        if (reason == DeadLetter.MISSING_EVENT) return "unknown";
+        return Integer.toString(FORMAT_VERSION);
     }
 
     private enum Outcome { PUBLISHED, RETRY, UNKNOWN_RETRY, DEAD_LETTER, STALE_CLAIM }

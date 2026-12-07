@@ -1022,7 +1022,7 @@ class QuizPublicationMySqlIntegrationTest {
             if (waiting) return;
             Thread.sleep(25);
         } while (System.nanoTime() < deadline);
-        throw new AssertionError("The competing operation did not reach the InnoDB Live session row lock");
+        throw new AssertionError("The competing operation did not reach the InnoDB row lock on " + table);
     }
 
     private static LiveMembershipService.Command membershipCommand() {
@@ -2741,7 +2741,12 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
         assertThat(deliveredOutboxVersion(session.id())).isNull();
         assertThat(workerMetrics.get("quizmaker.live.outbox.delivery")
-                .tags("outcome", "dead_letter", "reason", "unsupported_format").counter().count()).isEqualTo(1);
+                .tags("outcome", "dead_letter", "reason", "unsupported_format", "format", "unsupported")
+                .counter().count()).isEqualTo(1);
+        assertThat(workerMetrics.find("quizmaker.live.outbox.delivery")
+                .tags("reason", "unsupported_format", "format", "1").counter()).isNull();
+        assertThat(workerMetrics.get("quizmaker.live.outbox.delivery")
+                .tags("outcome", "published", "format", "1").counter().count()).isEqualTo(1);
         assertThat(workerMetrics.get("quizmaker.live.outbox.pending.streams").gauge().value()).isEqualTo(1);
     }
 
@@ -2811,6 +2816,49 @@ class QuizPublicationMySqlIntegrationTest {
                     Duration.between(queuedAt, after).toNanos() / 1_000_000_000.0);
             assertThat(registry.get("quizmaker.live.outbox.quarantine.present").gauge().value()).isZero();
         });
+    }
+
+    @Test void liveOutboxPublishLagIncludesWaitingForTheAcknowledgementLock() throws Exception {
+        var session = startedLiveRoundSession();
+        rounds.openNext(roundCommand(session, 1));
+        var queuedAt = sql.queryForObject("""
+                SELECT queued_at FROM live_round_outbox_events WHERE session_id=UUID_TO_BIN(?) AND round_version=2
+                """, LocalDateTime.class, session.id().toString()).toInstant(ZoneOffset.UTC);
+        var transportGate = new Gate();
+        var registry = new SimpleMeterRegistry();
+        var delivery = new LiveEventDeliveryImpl(liveOutbox, (route, event) -> {
+            assertThat(route).isEqualTo(session.id());
+            transportGate.entered.countDown();
+            await(transportGate.release);
+            return LiveEventTransport.Result.ACCEPTED;
+        }, transactions, registry);
+
+        try (var workers = new TestWorkers()) {
+            var worker = workers.executor.submit(() -> delivery.deliverBatch(1));
+            try {
+                await(transportGate.entered);
+                var beforeUnlock = rc().execute(status -> {
+                    assertThat(sql.queryForObject("""
+                            SELECT head_version FROM live_round_outbox_streams WHERE session_id=UUID_TO_BIN(?) FOR UPDATE
+                            """, Long.class, session.id().toString())).isEqualTo(2);
+                    transportGate.release.countDown();
+                    assertThatCode(() -> awaitLiveSessionRowWait("X", "X", "live_round_outbox_streams"))
+                            .doesNotThrowAnyException();
+                    assertThat(deliveredOutboxVersion(session.id())).isNull();
+                    return databaseTime();
+                });
+                assertThat(worker.get(10, TimeUnit.SECONDS)).isOne();
+                var afterAcknowledgement = databaseTime();
+                assertThat(deliveredOutboxVersion(session.id())).isEqualTo(2);
+
+                var lag = registry.get("quizmaker.live.outbox.publish.lag.seconds").tag("format", "1").summary();
+                assertThat(lag.count()).isOne();
+                assertThat(lag.totalAmount()).isBetween(Duration.between(queuedAt, beforeUnlock).toNanos() / 1_000_000_000.0,
+                        Duration.between(queuedAt, afterAcknowledgement).toNanos() / 1_000_000_000.0);
+            } finally {
+                transportGate.release.countDown();
+            }
+        }
     }
 
     @Test void liveOutboxUpgradePreservesCommittedRoundsAndStartsWithAnEmptyQueue() {

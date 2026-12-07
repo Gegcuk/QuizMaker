@@ -81,6 +81,8 @@ Use the following signals in installations where dispatch has been enabled:
 
 - `quizmaker.live.outbox.delivery` counts accepted publications, retries,
   uncertain retries, stale claims and dead letters by bounded outcome and reason.
+  The `format` tag is `1` for validated v1 events, `unsupported` for unreadable
+  versions and `unknown` when the event record is missing.
   Use the dead-letter count to track observed transitions.
 - Alert while `quizmaker.live.outbox.quarantine.present` is `1`. The worker
   reads persisted quarantine state after polling, even when it finds no work.
@@ -91,8 +93,9 @@ Use the following signals in installations where dispatch has been enabled:
   1001, including quarantined streams. `quizmaker.live.outbox.oldest.seconds`
   records the age of the oldest head. A growing backlog or rising age warrants
   checking the adapter and storage. `quizmaker.live.outbox.publish.lag.seconds`
-  measures age from the saved MySQL enqueue time to the MySQL acknowledgement
-  time. The worker records the sample after the acknowledgement commits.
+  measures age from the saved MySQL enqueue time. The acknowledgement takes
+  the MySQL time sample after acquiring the claim lock, then records it after
+  commit.
 
 For `unsupported_format` or `missing_event`, verify the running writer and
 consumer revisions and retained round evidence. For a permanent, exhausted or
