@@ -7,5 +7,9 @@ import java.util.UUID;
 public record LiveRoundProgress(UUID sessionId, long version, Phase phase, Round round) {
     public enum Phase { LOBBY, READY, OPEN, CLOSED, FINISHED }
 
-    public record Round(int number, UUID itemId, Instant openedAt, Instant deadline, Instant closedAt) { }
+    public record Round(int number, UUID itemId, Instant openedAt, Instant deadline, Instant closedAt) {
+        public boolean openedAtOrAfter(Instant admittedAt) {
+            return !openedAt.isBefore(admittedAt);
+        }
+    }
 }

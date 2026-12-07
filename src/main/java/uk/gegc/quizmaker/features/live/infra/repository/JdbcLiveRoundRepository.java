@@ -110,10 +110,12 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
                         SELECT 1 FROM live_round_transitions indexed_round
                         WHERE indexed_round.session_id=page.id
                           AND indexed_round.state_version=page.recovery_round_version
+                          AND (page.recovery_deadline <=> CASE WHEN indexed_round.phase='OPEN'
+                                   THEN indexed_round.deadline ELSE NULL END)
                     )
                 END AS needs_repair
                 FROM (
-                    SELECT id, state_version, recovery_round_version FROM live_sessions
+                    SELECT id, state_version, recovery_round_version, recovery_deadline FROM live_sessions
                     WHERE id<=UUID_TO_BIN(?)
                 """;
         // Transition versions advance by one. Probe exact journal keys before rebuilding a flagged session.

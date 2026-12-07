@@ -74,6 +74,9 @@ public class LiveRoundSnapshotSourceImpl implements LiveRoundSnapshotSource {
         if (progress.phase() == Phase.FINISHED) throw new LiveAdmissionException(NOT_FOUND);
 
         var round = progress.round();
+        if (!round.openedAtOrAfter(member.admittedAt())) {
+            return new Snapshot(FORMAT, progress.version(), progress.phase(), null);
+        }
         boolean answered = responses.hasResponse(sessionId, member.id(), round.number());
         var visible = new VisibleRound(round.number(), progress.phase() == Phase.OPEN ? round.itemId() : null,
                 round.openedAt(), round.deadline(), round.closedAt(), answered);

@@ -11,9 +11,12 @@ still opens the next round.
 Keep the worker off until the applicable Live conformance and activation checks
 in [#671](https://github.com/Gegcuk/QuizMaker/issues/671) pass. V163 is additive.
 During a rolling update, reconciliation can find an older writer's transition
-and rebuild its index entry from the journal. Recovery latency can include the
-time needed to revisit that session. Use a forward fix after enabling recovery
-and preserve transition and response history.
+and rebuild its index entry from the journal. It also repairs a missing or
+incorrect deadline when the indexed version already matches. Recovery latency
+can include the time needed to revisit that session. V163 retains
+`ix_live_recovery_missing` for the first recovery worker, which names it in its
+bootstrap query. Use a forward fix after enabling recovery and preserve
+transition and response history.
 
 An approved installation needs all three worker properties.
 

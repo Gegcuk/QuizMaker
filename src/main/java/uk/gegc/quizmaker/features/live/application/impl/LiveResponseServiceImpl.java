@@ -118,7 +118,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
             throw new LiveResponseException(COMMAND_CONFLICT);
         }
         if (progress.phase() != Phase.OPEN || receivedAt.isBefore(round.openedAt())
-                || !receivedAt.isBefore(round.deadline()) || member.admittedAt().isAfter(round.openedAt())) {
+                || !receivedAt.isBefore(round.deadline()) || !round.openedAtOrAfter(member.admittedAt())) {
             throw new LiveResponseException(WINDOW_CLOSED);
         }
         if (progress.version() != command.expectedRoundVersion()) throw new LiveResponseException(ROUND_CONFLICT);

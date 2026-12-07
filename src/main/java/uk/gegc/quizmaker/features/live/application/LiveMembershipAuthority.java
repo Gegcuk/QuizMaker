@@ -13,5 +13,5 @@ public interface LiveMembershipAuthority {
 
     record ActiveMember(UUID id, Instant admittedAt) { }
 
-    record SnapshotMember(UUID id, State sessionState) { }
+    record SnapshotMember(UUID id, State sessionState, Instant admittedAt) { }
 }

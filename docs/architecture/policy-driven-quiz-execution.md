@@ -7585,10 +7585,11 @@ Docker profile enables them for contract checks. The deployment default is off.
 
 V163 adds an indexed due-work position to each session. The transition and the
 derived position commit together in current writers. A bounded reconciliation
-pass checks started sessions against their latest committed transition. It repairs
-missing and stale positions under the session lock, including when an older
-writer opened a round after a newer writer cleared the due-work position.
-Recovery uses the saved deadline.
+pass compares the indexed version and deadline against the committed journal.
+An open round needs its exact saved deadline. A closed round needs an empty
+deadline. The worker repairs missing and stale positions under the session lock,
+including when an older writer opened a round after a newer writer cleared the
+due-work position.
 
 The worker orders due work by deadline and session ID, skips busy sessions and
 uses the stored system command to close the expected version. A pass ends at
@@ -7597,8 +7598,11 @@ pass, which starts again from the oldest eligible round. A restart can discard
 the scan positions. The transition journal owns the phase and answer window.
 
 The internal participant snapshot has a format version, a round-state version
-and phase. It shows the current or last eligible round's number and saved times,
-the open round's item reference and the caller's own accepted-response flag.
+and phase. It shows round details only to a participant admitted at or before
+that round's opening. A later admission can see the session phase and starts
+seeing round details when the next eligible round opens. The details include the
+round number and saved times, the open round's item reference and the caller's
+own accepted-response flag.
 It uses current account, grant and membership checks. The source opens its own
 READ COMMITTED transaction and rejects a caller with an already active
 transaction before checking membership. That keeps the caller's pending answer

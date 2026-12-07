@@ -150,7 +150,8 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
         return observe("snapshot", () -> {
             var membership = lockParticipantMembership(sessionId, credential, LobbyLock.SHARED);
             if (membership.receipt().termination() != null) throw new LiveAdmissionException(NOT_FOUND);
-            return new SnapshotMember(membership.receipt().id(), membership.lobby().state());
+            return new SnapshotMember(membership.receipt().id(), membership.lobby().state(),
+                    membership.receipt().admittedAt());
         });
     }
 
