@@ -89,31 +89,68 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
     }
 
     @Override
-    public List<UUID> withoutRecoveryIndex(UUID after, int limit) {
-        String query = """
-                SELECT BIN_TO_UUID(id) AS id
-                FROM live_sessions FORCE INDEX (ix_live_recovery_missing)
-                WHERE recovery_round_version IS NULL AND state_version=1
-                """;
-        String order = " ORDER BY live_sessions.id LIMIT ?";
-        if (after == null) return query(query + order, (row, index) -> uuid(row, "id"), limit);
-        return query(query + " AND id>UUID_TO_BIN(?)" + order,
-                (row, index) -> uuid(row, "id"), after.toString(), limit);
+    public Optional<UUID> lastSession() {
+        return query("""
+                SELECT BIN_TO_UUID(id) AS id FROM live_sessions ORDER BY live_sessions.id DESC LIMIT 1
+                """, (row, index) -> uuid(row, "id")).stream().findFirst();
     }
 
     @Override
-    public List<Due> due(DuePosition after, int limit) {
+    public List<IndexEntry> recoveryIndexPage(UUID after, UUID through, int limit) {
+        String prefix = """
+                SELECT BIN_TO_UUID(page.id) AS id, CASE
+                    WHEN page.state_version<>1 THEN FALSE
+                    WHEN page.recovery_round_version IS NULL THEN TRUE
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_round_transitions successor
+                        WHERE successor.session_id=page.id
+                          AND successor.state_version=page.recovery_round_version+1
+                    ) THEN TRUE
+                    ELSE page.recovery_round_version>1 AND NOT EXISTS (
+                        SELECT 1 FROM live_round_transitions indexed_round
+                        WHERE indexed_round.session_id=page.id
+                          AND indexed_round.state_version=page.recovery_round_version
+                    )
+                END AS needs_repair
+                FROM (
+                    SELECT id, state_version, recovery_round_version FROM live_sessions
+                    WHERE id<=UUID_TO_BIN(?)
+                """;
+        // Transition versions advance by one. Probe exact journal keys before rebuilding a flagged session.
+        // The derived page bounds physical reads even when most sessions have nothing to repair.
+        String suffix = " ORDER BY live_sessions.id LIMIT ?) page ORDER BY page.id";
+        RowMapper<IndexEntry> mapper = (row, index) -> new IndexEntry(uuid(row, "id"), row.getBoolean("needs_repair"));
+        if (after == null) return query(prefix + suffix, mapper, through.toString(), limit);
+        return query(prefix + " AND id>UUID_TO_BIN(?)" + suffix, mapper, through.toString(), after.toString(), limit);
+    }
+
+    @Override
+    public Optional<DuePosition> lastDue() {
+        return query("""
+                SELECT BIN_TO_UUID(id) AS id, recovery_deadline
+                FROM live_sessions FORCE INDEX (ix_live_recovery_due)
+                WHERE recovery_deadline<=UTC_TIMESTAMP(6)
+                ORDER BY recovery_deadline DESC, live_sessions.id DESC LIMIT 1
+                """, (row, index) -> mapDuePosition(row)).stream().findFirst();
+    }
+
+    @Override
+    public List<Due> due(DuePosition after, DuePosition through, int limit) {
         String query = """
                 SELECT BIN_TO_UUID(id) AS id, recovery_deadline, recovery_round_version,
                        BIN_TO_UUID(recovery_command_id) AS recovery_command_id
                 FROM live_sessions FORCE INDEX (ix_live_recovery_due)
                 WHERE recovery_deadline<=UTC_TIMESTAMP(6)
+                  AND (recovery_deadline<? OR (recovery_deadline=? AND id<=UUID_TO_BIN(?)))
                 """;
         String order = " ORDER BY recovery_deadline, live_sessions.id LIMIT ?";
-        if (after == null) return query(query + order, (row, index) -> mapDue(row), limit);
+        var end = utc(through.deadline());
+        if (after == null) return query(query + order, (row, index) -> mapDue(row),
+                end, end, through.sessionId().toString(), limit);
         return query(query + """
                  AND (recovery_deadline>? OR (recovery_deadline=? AND id>UUID_TO_BIN(?)))
-                """ + order, (row, index) -> mapDue(row), utc(after.deadline()), utc(after.deadline()),
+                """ + order, (row, index) -> mapDue(row), end, end, through.sessionId().toString(),
+                utc(after.deadline()), utc(after.deadline()),
                 after.sessionId().toString(), limit);
     }
 
@@ -143,8 +180,11 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
     }
 
     private static Due mapDue(ResultSet row) throws SQLException {
-        var position = new DuePosition(instant(row, "recovery_deadline"), uuid(row, "id"));
-        return new Due(position, row.getLong("recovery_round_version"), uuid(row, "recovery_command_id"));
+        return new Due(mapDuePosition(row), row.getLong("recovery_round_version"), uuid(row, "recovery_command_id"));
+    }
+
+    private static DuePosition mapDuePosition(ResultSet row) throws SQLException {
+        return new DuePosition(instant(row, "recovery_deadline"), uuid(row, "id"));
     }
 
     private Optional<Transition> read(String query, String... arguments) {

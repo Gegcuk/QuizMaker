@@ -10,7 +10,11 @@ public interface LiveRoundRecovery {
 
     Batch runBatch(int limit, Cursor after);
 
-    record Cursor(UUID indexedThrough, DuePosition dueThrough) { }
+    record Cursor(IndexScan index, DueScan due) { }
+
+    record IndexScan(UUID after, UUID through) { }
+
+    record DueScan(DuePosition after, DuePosition through) { }
 
     record Batch(Cursor next, int indexed, int closed, int deferred, int failed) { }
 }

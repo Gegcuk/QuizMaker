@@ -7,6 +7,7 @@ import java.util.UUID;
 
 /** Participant-safe state for a future resume consumer. No transport cursor is issued here. */
 public interface LiveRoundSnapshotSource {
+    /** Opens a separate read-committed operation. Call before starting a transaction or after it completes. */
     Snapshot read(UUID sessionId, String credential);
 
     record Snapshot(int formatVersion, long roundVersion, Phase phase, VisibleRound round) { }

@@ -7584,23 +7584,28 @@ Docker profile enables them for contract checks. The deployment default is off.
 ### Individual Live due recovery and current-state source (#655)
 
 V163 adds an indexed due-work position to each session. The transition and the
-derived position commit together. For a started session without a position,
-bounded startup scans read the latest saved transition under the session lock.
-No calculation from current settings is needed to recover an older deadline.
+derived position commit together in current writers. A bounded reconciliation
+pass checks started sessions against their latest committed transition. It repairs
+missing and stale positions under the session lock, including when an older
+writer opened a round after a newer writer cleared the due-work position.
+Recovery uses the saved deadline.
+
 The worker orders due work by deadline and session ID, skips busy sessions and
-uses the stored system command to close the expected version. A restart can
-restart the scan. A stale position is rebuilt from the latest committed
-transition. Neither the position nor worker memory owns the phase or answer window.
+uses the stored system command to close the expected version. A pass ends at
+the greatest eligible key captured at its start. Later work can enter the next
+pass, which starts again from the oldest eligible round. A restart can discard
+the scan positions. The transition journal owns the phase and answer window.
 
 The internal participant snapshot has a format version, a round-state version
 and phase. It shows the current or last eligible round's number and saved times,
 the open round's item reference and the caller's own accepted-response flag.
-It uses current account, grant and membership checks. The phase is stable under
-the shared session lock. The response bit comes from the indexed immutable
-response lookup, so duplicate or reordered transport messages cannot replace
-it. No separate snapshot history, answer payload, audit action, capability,
-future item or score is projected. The source enforces the existing restriction
-on restoring membership after the final round.
+It uses current account, grant and membership checks. The source opens its own
+READ COMMITTED transaction and rejects a caller with an already active
+transaction before checking membership. That keeps the caller's pending answer
+out of a snapshot that can leave the application. The phase is stable under
+the shared session lock, and the response bit comes from the indexed immutable
+response lookup. The source enforces the existing restriction on restoring
+membership after the final round.
 
 The scheduler is off by default, and the runtime does not gain an HTTP operation.
 The [recovery runbook](../runbooks/live-round-recovery.md) describes the settings,

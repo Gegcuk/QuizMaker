@@ -17,12 +17,14 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.Due;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.DuePosition;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.Transition;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -54,27 +56,34 @@ public class LiveRoundRecoveryServiceImpl implements LiveRoundRecovery {
 
     @Override
     public Batch runBatch(int limit, Cursor after) {
-        if (limit < 1 || limit > MAX_BATCH_SIZE || (after != null && after.dueThrough() != null
-                && (after.dueThrough().deadline() == null || after.dueThrough().sessionId() == null))) {
+        if (limit < 1 || limit > MAX_BATCH_SIZE || (after != null && !valid(after))) {
             throw new LiveRoundException(INVALID);
         }
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new LiveRoundException(UNSUPPORTED_TRANSACTION);
         }
 
-        var missing = scan(() -> rounds.withoutRecoveryIndex(after == null ? null : after.indexedThrough(), limit));
+        var indexScan = after != null && after.index() != null
+                ? after.index() : scan(rounds::lastSession).map(end -> new IndexScan(null, end)).orElse(null);
+        var page = indexScan == null ? List.<LiveRoundRepository.IndexEntry>of()
+                : scan(() -> rounds.recoveryIndexPage(indexScan.after(), indexScan.through(), limit));
         int indexed = 0;
         int closed = 0;
         int deferred = 0;
         int failed = 0;
-        for (UUID sessionId : missing) {
-            var outcome = process("index", null, () -> recover(sessionId, null));
+        for (var entry : page) {
+            if (!entry.needsRepair()) continue;
+            var outcome = process("index", null, () -> recover(entry.sessionId(), null));
             if (outcome == Outcome.INDEXED) indexed++;
             else if (outcome == Outcome.DEFERRED) deferred++;
             else failed++;
         }
 
-        var due = scan(() -> rounds.due(after == null ? null : after.dueThrough(), limit));
+        // Fence each sweep at its last eligible key so newly due work cannot keep extending it.
+        var dueScan = after != null && after.due() != null
+                ? after.due() : scan(rounds::lastDue).map(end -> new DueScan(null, end)).orElse(null);
+        var due = dueScan == null ? List.<Due>of()
+                : scan(() -> rounds.due(dueScan.after(), dueScan.through(), limit));
         for (Due work : due) {
             var position = work.position();
             var outcome = process("due", position.deadline(), () -> recover(position.sessionId(), work));
@@ -83,9 +92,28 @@ public class LiveRoundRecoveryServiceImpl implements LiveRoundRecovery {
             else if (outcome == Outcome.DEFERRED) deferred++;
             else failed++;
         }
-        var next = new Cursor(missing.size() == limit ? missing.get(missing.size() - 1) : null,
-                due.size() == limit ? due.get(due.size() - 1).position() : null);
+        IndexScan nextIndex = null;
+        if (page.size() == limit) {
+            UUID last = page.get(page.size() - 1).sessionId();
+            if (!last.equals(indexScan.through())) nextIndex = new IndexScan(last, indexScan.through());
+        }
+        DueScan nextDue = null;
+        if (due.size() == limit) {
+            var last = due.get(due.size() - 1).position();
+            if (!last.equals(dueScan.through())) nextDue = new DueScan(last, dueScan.through());
+        }
+        var next = new Cursor(nextIndex, nextDue);
         return new Batch(next, indexed, closed, deferred, failed);
+    }
+
+    private static boolean valid(Cursor cursor) {
+        return (cursor.index() == null || cursor.index().through() != null)
+                && (cursor.due() == null || (valid(cursor.due().through())
+                    && (cursor.due().after() == null || valid(cursor.due().after()))));
+    }
+
+    private static boolean valid(DuePosition position) {
+        return position != null && position.deadline() != null && position.sessionId() != null;
     }
 
     private Outcome recover(UUID sessionId, Due work) {

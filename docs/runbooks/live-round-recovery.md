@@ -9,27 +9,29 @@ still opens the next round.
 ## Configuration
 
 Keep the worker off until the applicable Live conformance and activation checks
-in [#671](https://github.com/Gegcuk/QuizMaker/issues/671) pass. Enable it only when
-all Live writers use the recovery-aware transition writer. V163 is additive.
-Older sessions are indexed from committed facts without recalculating deadlines.
-This migration does not change retention. Use a forward fix after enabling
-recovery and preserve transition and response history.
+in [#671](https://github.com/Gegcuk/QuizMaker/issues/671) pass. V163 is additive.
+During a rolling update, reconciliation can find an older writer's transition
+and rebuild its index entry from the journal. Recovery latency can include the
+time needed to revisit that session. Use a forward fix after enabling recovery
+and preserve transition and response history.
 
 An approved installation needs all three worker properties.
 
 - `quizmaker.live.recovery.enabled=true`
-- `quizmaker.live.recovery.batch-size` from 1 to 100. One pass examines up to this
-  many older sessions and up to this many due rounds in separate scans.
+- `quizmaker.live.recovery.batch-size` from 1 to 100. One poll examines up to this
+  many sessions for index repair and up to this many due rounds in separate scans.
 - `quizmaker.live.recovery.poll-delay` as a positive duration of at least 1 ms,
   for example `PT1S`. Select the interval from measured database and worker
   capacity. There is no default interval or new participant timing guarantee.
 
 Avoid manually editing the work columns. MySQL time and the stored deadline
 determine eligibility even when a worker or client clock differs. Phase changes
-update the work index in the same transaction. A busy session is deferred until
-a later pass. Scan positions advance past failures and wrap at the end; they can
-be lost safely on a restart. The saved system command survives a failed closure,
-and an exact command receipt remains in the transition journal after success.
+update the work index in the same transaction in current writers. Each pass
+captures its upper key before paging and starts over when it reaches that key.
+A busy session can be retried on the next pass even as later deadlines arrive.
+Scan positions can be lost safely on a restart. The saved system command survives
+a failed closure, and an exact command receipt remains in the transition journal
+after success.
 
 ## Operations signals
 
@@ -49,5 +51,7 @@ After restoring the dependency, observe a successful ordinary scan. Metrics and
 worker logs omit session IDs, participant IDs, credentials and answer content.
 
 The snapshot source is an internal input for #657. It uses current account and
-membership authority. The public snapshot, cursor and reconnect contract and its
-disclosure checks still belong to #657 and #671.
+membership authority and needs a standalone read transaction. Callers can read
+before starting their own transaction or after it completes. The public
+snapshot, cursor and reconnect contract and its disclosure checks still belong
+to #657 and #671.

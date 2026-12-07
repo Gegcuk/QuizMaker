@@ -15,12 +15,18 @@ public interface LiveRoundRepository {
 
     void append(Transition transition);
 
-    List<UUID> withoutRecoveryIndex(UUID after, int limit);
+    Optional<UUID> lastSession();
 
-    List<Due> due(DuePosition after, int limit);
+    List<IndexEntry> recoveryIndexPage(UUID after, UUID through, int limit);
+
+    Optional<DuePosition> lastDue();
+
+    List<Due> due(DuePosition after, DuePosition through, int limit);
 
     /** Update derived recovery work while holding the same session lock as a transition. */
     void indexRecovery(UUID sessionId, long version, Instant deadline);
+
+    record IndexEntry(UUID sessionId, boolean needsRepair) { }
 
     record DuePosition(Instant deadline, UUID sessionId) { }
 

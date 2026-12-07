@@ -6,6 +6,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority;
 import uk.gegc.quizmaker.features.live.application.LiveRoundSnapshotSource;
@@ -20,6 +21,7 @@ import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.Tra
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.INVALID;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.NOT_FOUND;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.UNAVAILABLE;
+import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.UNSUPPORTED_TRANSACTION;
 
 import java.util.Locale;
 import java.util.UUID;
@@ -47,6 +49,9 @@ public class LiveRoundSnapshotSourceImpl implements LiveRoundSnapshotSource {
     @Override
     public Snapshot read(UUID sessionId, String credential) {
         if (sessionId == null) throw new LiveAdmissionException(INVALID);
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new LiveAdmissionException(UNSUPPORTED_TRANSACTION);
+        }
         try {
             return transaction.execute(status -> project(sessionId, credential));
         } catch (LiveRoundException failure) {
