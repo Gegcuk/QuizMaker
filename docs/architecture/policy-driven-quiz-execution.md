@@ -7616,6 +7616,36 @@ The [recovery runbook](../runbooks/live-round-recovery.md) describes the setting
 bounded scans and failure signals. #657 owns the public API and cursor semantics.
 Full activation remains with #671.
 
+### Individual Live provisional scoring (#656)
+
+The internal scoring service takes the identity of a server-accepted Live response.
+It loads the exact opening transition and verifies the saved question revision and
+contract binding before running the question's bound scoring adapter. V1 captures
+binary points and exact microsecond timing. Correct answers use the elapsed server
+time from opening to receipt. Incorrect answers and eligible unanswered rounds
+use the full window fixed at opening, even if the host closes the round early
+(A43, R11, Q22 and the 7 December 2026 owner refinement). Speed adds no points.
+Unanswered rounds contribute duration through the standings consumer without a
+synthetic accepted response or score row. That consumer owns eligibility and
+aggregate ordering by points, time and earlier completion.
+
+V164 stores one immutable provisional score per accepted response, with the Live
+algorithm version, session configuration version and question scoring contract.
+The response link retains the question, round and receive-time provenance. The
+service locks the accepted response key in writable READ COMMITTED. Two calls for
+that key return the same saved evidence, and another response can score while the
+first transaction is open. Joined writes roll back with their caller. Saved facts
+can replay without the original scoring adapter. Missing accepted responses are
+skipped. Invalid evidence, unsupported versions and persistence failures produce
+bounded errors. After an uncertain commit, the caller can submit the same accepted
+response identity and recover the existing fact or create it once.
+
+The score follows the Live response evidence lifecycle and has no historical
+backfill. The HTTP response receipt, safe snapshot and final assessment path keep
+their existing contracts. #658 owns standings and release, and #671 owns public
+activation. The internal metric reports only bounded outcomes and the algorithm
+version.
+
 ### Live orchestration
 
 ```text
