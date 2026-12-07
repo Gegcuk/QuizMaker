@@ -1390,6 +1390,57 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(count("question_revision_contract_bindings")).isOne();
     }
 
+    @Test void liveResponseChecksTheStoredContractBeforeRejectingAnAnswerType() {
+        var fixture = liveAnswerFixture(1);
+        var open = fixture.open();
+        var answer = liveAnswer(open, true);
+        var credential = fixture.firstGrant().credential();
+        var differentType = new LiveResponseService.Command(answer.commandId(), 1, open.version(),
+                open.round().itemId(), json.createObjectNode().put("type", "OPEN").put("answer", "synthetic"));
+        var retainedId = sql.queryForObject("""
+                SELECT BIN_TO_UUID(r.id) FROM question_revisions r
+                JOIN quiz_revision_items i ON i.question_revision_id=r.id WHERE i.id=UUID_TO_BIN(?)
+                """, String.class, open.round().itemId().toString());
+        authenticateLive("pub-response-first");
+        assertThat(sql.update("UPDATE question_revisions SET question_type='OPEN' WHERE id=UUID_TO_BIN(?)", retainedId))
+                .isOne();
+        try {
+            rejectLiveResponse(() -> liveResponses.submit(open.sessionId(), answer, credential), LiveResponseException.Reason.UNAVAILABLE);
+            rejectLiveResponse(() -> liveResponses.submit(open.sessionId(), differentType, credential), LiveResponseException.Reason.UNAVAILABLE);
+            assertThat(count("live_round_responses")).isZero();
+        } finally {
+            assertThat(sql.update("UPDATE question_revisions SET question_type='TRUE_FALSE' WHERE id=UUID_TO_BIN(?)", retainedId))
+                    .isOne();
+        }
+        rejectLiveResponse(() -> liveResponses.submit(open.sessionId(), differentType, credential), LiveResponseException.Reason.INVALID);
+        assertThat(liveResponses.submit(open.sessionId(), answer, credential).itemId()).isEqualTo(open.round().itemId());
+        assertThat(count("live_round_responses")).isOne();
+    }
+
+    @Test void liveCreateRejectsDamagedPublishedQuestionContentAndCanRetry() {
+        var create = prepareLiveCreate();
+        var responseEnabled = responseEnabledLiveService();
+        var retained = sql.queryForMap("""
+                SELECT BIN_TO_UUID(r.id) id, r.content FROM question_revisions r
+                JOIN quiz_revision_items i ON i.question_revision_id=r.id WHERE i.quiz_revision_id=UUID_TO_BIN(?)
+                """, create.revisionId().toString());
+        assertThat(sql.update("UPDATE question_revisions SET content=JSON_OBJECT() WHERE id=UUID_TO_BIN(?)", retained.get("id")))
+                .isOne();
+        try {
+            rejectLive(() -> responseEnabled.create(create), LiveSessionException.Reason.UNAVAILABLE);
+            assertThat(count("live_sessions")).isZero();
+            assertThat(count("question_revision_contract_bindings")).isZero();
+        } finally {
+            assertThat(sql.update("UPDATE question_revisions SET content=? WHERE id=UUID_TO_BIN(?)",
+                    retained.get("content"), retained.get("id"))).isOne();
+        }
+        var created = responseEnabled.create(create);
+        assertThat(created.revisionId()).isEqualTo(create.revisionId());
+        assertThat(responseEnabled.create(create)).isEqualTo(created);
+        assertThat(count("live_sessions")).isOne();
+        assertThat(count("question_revision_contract_bindings")).isOne();
+    }
+
     @Test void liveResponseSerializesTheSameMemberButAllowsAnotherMemberToCommit() throws Exception {
         var fixture = liveAnswerFixture(1);
         var current = fixture.open();

@@ -125,8 +125,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
 
         var bound = source.responseQuestion(transition.revisionId(), round.itemId())
                 .orElseThrow(() -> new LiveResponseException(UNAVAILABLE));
-        if (bound.question().type() != type) throw new LiveResponseException(INVALID);
-        String normalized = normalize(stable, bound);
+        String normalized = normalize(type, stable, bound);
         var ack = new Acknowledgement(UUID.randomUUID(), round.number(), progress.version(), round.itemId(), receivedAt);
         responses.append(sessionId, member.id(), command.commandId(), new Receipt(hash, ack), bound.binding(), normalized);
         return new Outcome(ack, "accepted");
@@ -173,7 +172,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
         }
     }
 
-    private String normalize(ObjectNode stable, BoundQuestion bound) {
+    private String normalize(QuestionType submittedType, ObjectNode stable, BoundQuestion bound) {
         var resolved = contracts.resolve(bound.binding());
         try {
             // Establish stored question integrity before attributing validation errors to the caller.
@@ -181,6 +180,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
         } catch (QuestionContractException invalidQuestion) {
             throw new LiveResponseException(UNAVAILABLE);
         }
+        if (bound.question().type() != submittedType) throw new LiveResponseException(INVALID);
         try {
             return StableResponseNormalizer.bind(bound.question(), resolved, stable).toString();
         } catch (QuestionContractException invalid) {

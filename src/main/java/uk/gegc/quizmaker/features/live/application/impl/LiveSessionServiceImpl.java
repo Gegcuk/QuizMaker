@@ -13,6 +13,7 @@ import uk.gegc.quizmaker.features.live.application.LiveSessionService;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
+import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
@@ -65,7 +66,7 @@ public class LiveSessionServiceImpl implements LiveSessionService {
             } catch (ContractResolutionException failure) {
                 throw new LiveSessionException(failure.reason() == ContractResolutionException.Reason.PERSISTENCE_UNAVAILABLE
                         ? UNAVAILABLE : UNSUPPORTED_CONTENT);
-            } catch (PublicationException failure) {
+            } catch (PublicationException | QuestionContractException failure) {
                 throw new LiveSessionException(UNAVAILABLE);
             }
             var candidate = new LiveSession(UUID.randomUUID(), host, command.quizId(), command.revisionId(),
