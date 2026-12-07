@@ -1,11 +1,16 @@
 package uk.gegc.quizmaker.features.quiz.revision;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
@@ -14,6 +19,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.*;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
@@ -135,12 +141,20 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.learning.api.LearningSessionErrorHandler;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
+import uk.gegc.quizmaker.features.live.application.LiveRoundScoringService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveResponseRepository;
 import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
 import uk.gegc.quizmaker.features.live.application.impl.LiveResponseServiceImpl;
+import uk.gegc.quizmaker.features.live.application.impl.LiveRoundScoringServiceImpl;
 import uk.gegc.quizmaker.features.live.domain.model.LiveResponseException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundScore;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundScoringException;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundScoreRepository;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundScoreRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveResponseRepository;
+import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
+import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException.Reason.*;
 
 /** Real authoring, media retention, authorization, publication and MySQL; only object storage is fake. */
@@ -177,6 +191,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         LiveJoinQuota.class, LiveRoundServiceImpl.class, JdbcLiveRoundRepository.class,
         LiveRoundRecoveryServiceImpl.class, LiveRoundSnapshotSourceImpl.class,
         LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class,
+        LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         QuizPublicationMySqlIntegrationTest.Config.class})
 class QuizPublicationMySqlIntegrationTest {
@@ -252,6 +267,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveRoundSnapshotSource roundSnapshots;
     @Autowired LiveRoundRepository roundFacts;
     @Autowired LiveResponseService liveResponses;
+    @Autowired LiveRoundScoringService liveScoring;
     @Autowired QuizLiveSourceService liveContent;
     @Autowired QuizRepository quizzes;
     @Autowired QuestionRepository questions;
@@ -292,7 +308,8 @@ class QuizPublicationMySqlIntegrationTest {
             // Owned schema only, in FK order. All durability assertions run before cleanup.
             sql.update("DELETE FROM auth_rate_limits WHERE dimension='live-join'");
             sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
-            for (String table : List.of("live_round_responses", "live_round_transitions", "live_memberships", "live_join_grants", "live_sessions",
+            for (String table : List.of("live_round_scores", "live_round_responses", "live_round_transitions",
+                    "live_memberships", "live_join_grants", "live_sessions",
                     "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
                     "learning_session_response", "learning_session_start", "learning_cycle_session", "learning_review_event", "learning_fsrs_state",
                     "learning_schedule_receipt", "learning_schedule_cycle", "learning_schedule_slot", "learning_form_option", "learning_form_item", "learning_form", "learning_session_create_receipt",
@@ -1516,6 +1533,299 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(CountingSource.selectedQuestions.get()).isOne();
     }
 
+    @Test void liveScoringUsesTheOriginalWindowAfterEarlyCloseAndReplaysWithoutRescoring() {
+        var fixture = liveAnswerFixture(1);
+        var open = fixture.open();
+        var start = open.round().openedAt();
+        var correct = acceptLiveAnswer(fixture, true, true, start.plusSeconds(8).plusNanos(123_000));
+        var wrong = acceptLiveAnswer(fixture, false, false, start.plusSeconds(3));
+        assertThat(count("live_round_scores")).isZero();
+
+        var correctScore = liveScoring.score(correct).orElseThrow();
+        assertThat(correctScore).isEqualTo(new LiveRoundScore(correct, 1, 1,
+                SupportedQuestionContracts.scoring(QuestionType.TRUE_FALSE), 1, 1, 30_000_000, 8_000_123));
+        authenticateLive(username);
+        var closed = atLiveTime(start.plusSeconds(12),
+                () -> rounds.forceClose(roundCommand(fixture.session(), open.version()), "Test early close"));
+        assertThat(closed.round().closedAt()).isEqualTo(start.plusSeconds(12));
+        authenticate(username);
+        var newQuestion = question(QuestionType.TRUE_FALSE, null);
+        var replacement = service.publish(command(1, newQuestion, fixture.firstQuestion())).publication().revision().id();
+        assertThat(replacement).isNotEqualTo(fixture.session().revisionId());
+
+        var wrongScore = liveScoring.score(wrong).orElseThrow();
+        assertThat(wrongScore.earnedPoints()).isZero();
+        assertThat(wrongScore.tieMicros()).isEqualTo(30_000_000);
+        assertThat(wrongScore.fullWindowMicros()).isEqualTo(30_000_000);
+        // A recreated service can read the saved version when that adapter is no longer available.
+        assertThat(scoringWithoutAdapter().score(correct)).contains(correctScore);
+        assertThat(scoringWithoutAdapter().score(wrong)).contains(wrongScore);
+        assertThat(count("live_round_scores")).isEqualTo(2);
+        assertThat(count("attempts")).isZero();
+    }
+
+    @Test void liveScoringKeepsSuccessfulWriteParametersOutOfJdbcTrace() {
+        var fixture = liveAnswerFixture(1);
+        var start = fixture.open().round().openedAt();
+        var response = acceptLiveAnswer(fixture, true, true, start.plusSeconds(8).plusNanos(123_000));
+        var jdbcLogger = (Logger) LoggerFactory.getLogger(JdbcTemplate.class);
+        var parameterLogger = (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class);
+        var loggers = List.of(jdbcLogger, parameterLogger);
+        var levels = loggers.stream().map(Logger::getLevel).toList();
+        var additive = loggers.stream().map(Logger::isAdditive).toList();
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        loggers.forEach(logger -> {
+            logger.addAppender(captured);
+            logger.setAdditive(false);
+            logger.setLevel(Level.TRACE);
+        });
+        LiveRoundScore saved;
+        try {
+            String probe = "live-scoring-trace-control";
+            assertThat(sql.queryForObject("SELECT LENGTH(?)", Integer.class, probe)).isEqualTo(probe.length());
+            assertThat(captured.list.stream().anyMatch(event -> event.getLevel() == Level.TRACE
+                    && event.getFormattedMessage().contains(probe))).isTrue();
+            captured.list.clear();
+            saved = liveScoring.score(response).orElseThrow();
+        } finally {
+            for (int i = 0; i < loggers.size(); i++) {
+                var logger = loggers.get(i);
+                logger.detachAppender(captured);
+                logger.setLevel(levels.get(i));
+                logger.setAdditive(additive.get(i));
+            }
+            captured.stop();
+        }
+        var insert = captured.list.stream().dropWhile(event -> !event.getFormattedMessage().contains("INSERT INTO live_round_scores"))
+                .toList();
+        assertThat(insert.isEmpty()).as("JDBC logged the successful score statement").isFalse();
+        assertThat(insert.stream().noneMatch(event -> event.getLoggerName().equals(parameterLogger.getName())))
+                .as("JDBC did not log the insert parameters").isTrue();
+        assertThat(captured.list.stream().noneMatch(event -> event.getFormattedMessage().contains(response.toString())))
+                .as("JDBC did not log the accepted response ID during scoring").isTrue();
+        assertThat(saved.earnedPoints()).isOne();
+        assertThat(saved.tieMicros()).isEqualTo(8_000_123);
+        assertThat(liveScoring.score(response)).contains(saved);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 4_000_000, 30_000_001, 301_000_000})
+    void liveScoringRejectsCorruptedV1WindowOnReplay(long invalidWindowMicros) {
+        var fixture = liveAnswerFixture(1);
+        var start = fixture.open().round().openedAt();
+        var response = acceptLiveAnswer(fixture, true, false, start.plusSeconds(3));
+        var saved = liveScoring.score(response).orElseThrow();
+        assertThat(saved.tieMicros()).isEqualTo(30_000_000);
+        assertThat(sql.update("UPDATE live_round_scores SET full_window_us=?, tie_time_us=? WHERE response_id=UUID_TO_BIN(?)",
+                invalidWindowMicros, invalidWindowMicros, response.toString())).isOne();
+
+        rejectLiveScore(() -> scoringWithoutAdapter().score(response), LiveRoundScoringException.Reason.INVALID_EVIDENCE);
+        assertThat(sql.queryForObject("SELECT full_window_us FROM live_round_scores WHERE response_id=UUID_TO_BIN(?)",
+                Long.class, response.toString())).isEqualTo(invalidWindowMicros);
+        assertThat(count("live_round_scores")).isOne();
+    }
+
+    @Test void liveScoringReadsFrozenHistoricalV1Configuration() {
+        var fixture = liveAnswerFixture(1);
+        var start = fixture.open().round().openedAt();
+        var response = acceptLiveAnswer(fixture, true, true, start.plusSeconds(8).plusNanos(123_000));
+        var contract = new ContractVersion("question.true-false.binary", 1);
+        assertThat(sql.update("""
+                INSERT INTO live_round_scores (response_id, algorithm_version, configuration_version, scoring_contract_id,
+                    scoring_contract_version, earned_points, possible_points, full_window_us, tie_time_us)
+                VALUES (UUID_TO_BIN(?), 1, 1, ?, ?, 1, 1, 30000000, 8000123)
+                """, response.toString(), contract.id(), contract.version())).isOne();
+
+        var historical = scoringWithoutAdapter().score(response).orElseThrow();
+        assertThat(historical).isEqualTo(new LiveRoundScore(response, 1, 1, contract, 1, 1, 30_000_000, 8_000_123));
+        assertThat(count("live_round_scores")).isOne();
+    }
+
+    @Test void liveScoringSkipsUnacceptedResponsesAndRefusesUnsupportedOrInvalidEvidence() {
+        var fixture = liveAnswerFixture(1);
+        var open = fixture.open();
+        var start = open.round().openedAt();
+        var command = liveAnswer(open, true);
+        var grant = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+        rejectLiveResponse(() -> atLiveTime(open.round().deadline(),
+                () -> liveResponses.submit(open.sessionId(), command, grant)), LiveResponseException.Reason.WINDOW_CLOSED);
+        var invalid = new LiveResponseService.Command(UUID.randomUUID(), open.round().number(), open.version(),
+                open.round().itemId(), json.createObjectNode().put("type", "TRUE_FALSE").put("answer", "yes"));
+        rejectLiveResponse(() -> atLiveTime(start, () -> liveResponses.submit(open.sessionId(), invalid, grant)),
+                LiveResponseException.Reason.INVALID);
+        assertThat(liveScoring.score(invalid.commandId())).isEmpty();
+        assertThat(liveScoring.score(command.commandId())).isEmpty();
+        assertThat(count("live_round_responses")).isZero();
+        assertThat(count("live_round_scores")).isZero();
+
+        var response = atLiveTime(start, () -> liveResponses.submit(open.sessionId(), command, grant)).responseId();
+        rejectLiveScore(() -> scoringWithoutAdapter().score(response), LiveRoundScoringException.Reason.UNSUPPORTED_VERSION);
+        assertThat(count("live_round_scores")).isZero();
+        var savedAnswer = sql.queryForObject("SELECT normalized_response FROM live_round_responses WHERE id=UUID_TO_BIN(?)",
+                String.class, response.toString());
+        assertThat(sql.update("UPDATE live_round_responses SET normalized_response=JSON_OBJECT('answer', 'bad') WHERE id=UUID_TO_BIN(?)",
+                response.toString())).isOne();
+        rejectLiveScore(() -> liveScoring.score(response), LiveRoundScoringException.Reason.INVALID_EVIDENCE);
+        assertThat(count("live_round_scores")).isZero();
+        assertThat(sql.update("UPDATE live_round_responses SET normalized_response=? WHERE id=UUID_TO_BIN(?)",
+                savedAnswer, response.toString())).isOne();
+        var score = liveScoring.score(response).orElseThrow();
+        assertThat(score.earnedPoints()).isOne();
+
+        assertThat(atLiveTime(start, () -> liveResponses.submit(open.sessionId(), command, grant)).responseId()).isEqualTo(response);
+        rejectLiveResponse(() -> atLiveTime(start, () -> liveResponses.submit(open.sessionId(), liveAnswer(open, false), grant)),
+                LiveResponseException.Reason.COMMAND_CONFLICT);
+        assertThat(liveScoring.score(response)).contains(score);
+        assertThat(count("live_round_responses")).isOne();
+        assertThat(count("live_round_scores")).isOne();
+    }
+
+    @Test void liveScoringReplaysOneCommittedFactWhileAnotherResponseFromTheSameRoundCanCommit() throws Exception {
+        var fixture = liveAnswerFixture(1);
+        var start = fixture.open().round().openedAt();
+        var response = acceptLiveAnswer(fixture, true, true, start);
+        var peerResponse = acceptLiveAnswer(fixture, false, true, start.plusSeconds(1));
+        authenticate(username);
+        var separateQuestion = question(QuestionType.TRUE_FALSE, null);
+        var separateRevision = service.publish(command(1, separateQuestion, fixture.firstQuestion())).publication().revision().id();
+        var separate = liveAnswerSession(separateRevision, separateQuestion, null);
+        var separateResponse = acceptLiveAnswer(separate, true, true, separate.open().round().openedAt().plusSeconds(2));
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var workers = new TestWorkers()) {
+            var holder = workers.executor.submit(() -> rc().execute(status -> {
+                var score = liveScoring.score(response).orElseThrow();
+                assertThat(count("live_round_scores")).isOne();
+                reached.countDown();
+                awaitLiveMembershipTestGate(release, 45);
+                return score;
+            }));
+            try {
+                assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(count("live_round_scores")).isZero();
+                var peer = workers.executor.submit(() -> liveScoring.score(peerResponse).orElseThrow());
+                assertThat(peer.get(10, TimeUnit.SECONDS).tieMicros()).isEqualTo(1_000_000);
+                var separateSession = workers.executor.submit(() -> liveScoring.score(separateResponse).orElseThrow());
+                assertThat(separateSession.get(10, TimeUnit.SECONDS).tieMicros()).isEqualTo(2_000_000);
+                assertThat(count("live_round_scores")).isEqualTo(2);
+                var contender = workers.executor.submit(() -> liveScoring.score(response).orElseThrow());
+                awaitLiveSessionRowWait("X", "X", "live_round_responses");
+                release.countDown();
+                assertThat(contender.get(10, TimeUnit.SECONDS)).isEqualTo(holder.get(10, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+        }
+        assertThat(liveScoring.score(response).orElseThrow().tieMicros()).isZero();
+        assertThat(count("live_round_scores")).isEqualTo(3);
+    }
+
+    @Test void liveScoringRollsBackReachedWriteAndRejectsIncompatibleTransactions() {
+        var fixture = liveAnswerFixture(1);
+        var response = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt());
+        tx.executeWithoutResult(status -> {
+            assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("REPEATABLE-READ");
+            rejectLiveScore(() -> liveScoring.score(response), LiveRoundScoringException.Reason.UNSUPPORTED_TRANSACTION);
+        });
+        var readOnly = rc();
+        readOnly.setReadOnly(true);
+        readOnly.executeWithoutResult(status -> rejectLiveScore(() -> liveScoring.score(response),
+                LiveRoundScoringException.Reason.UNSUPPORTED_TRANSACTION));
+        assertThat(count("live_round_scores")).isZero();
+
+        var attempted = rc().execute(status -> {
+            assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("READ-COMMITTED");
+            var score = liveScoring.score(response).orElseThrow();
+            assertThat(count("live_round_scores")).isOne();
+            status.setRollbackOnly();
+            return score;
+        });
+        assertThat(count("live_round_responses")).isOne();
+        assertThat(count("live_round_scores")).isZero();
+        assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("REPEATABLE-READ");
+        assertThat(liveScoring.score(response)).contains(attempted);
+        assertThat(count("live_round_scores")).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveScoringReconcilesAnUnknownCommitWithoutDuplicatingEvidence(boolean committedBeforeDisconnect) {
+        var fixture = liveAnswerFixture(1);
+        var response = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt());
+        var repository = beans.getBean(LiveRoundScoreRepository.class);
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        var scoring = new LiveRoundScoringServiceImpl(repository, liveContent,
+                beans.getBean(uk.gegc.quizmaker.features.question.application.QuestionContractRegistry.class), metrics, manager);
+        var fault = new LiveCommitFault("SELECT COUNT(*) FROM live_round_scores WHERE response_id=UUID_TO_BIN(?)",
+                response, committedBeforeDisconnect, new AtomicBoolean());
+        CountingSource.liveCommitFault.set(fault);
+        try {
+            rejectLiveScore(() -> scoring.score(response), LiveRoundScoringException.Reason.UNAVAILABLE);
+        } finally {
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        var persisted = repository.find(response);
+        assertThat(persisted.isPresent()).isEqualTo(committedBeforeDisconnect);
+
+        var restarted = beans.createBean(LiveRoundScoringServiceImpl.class);
+        var retried = restarted.score(response).orElseThrow();
+        assertThat(retried.earnedPoints()).isOne();
+        assertThat(retried.tieMicros()).isZero();
+        if (committedBeforeDisconnect) assertThat(persisted).contains(retried);
+        assertThat(restarted.score(response)).contains(retried);
+        assertThat(count("live_round_scores")).isOne();
+    }
+
+    @Test void liveScoringReadCostIsBoundedByOneAcceptedResponseAndQuestion() {
+        var small = liveAnswerFixture(1);
+        var large = liveAnswerFixture(22, small.firstQuestion());
+        var first = acceptLiveAnswer(small, true, true, small.open().round().openedAt());
+        var second = acceptLiveAnswer(large, true, true, large.open().round().openedAt());
+        int smallCalls = measure(() -> assertThat(liveScoring.score(first)).isPresent());
+        assertThat(CountingSource.selectedQuestions.get()).isOne();
+        var reads = new java.util.ArrayList<String>();
+        CountingSource.scoringReads.set(reads);
+        int largeCalls;
+        try {
+            largeCalls = measure(() -> assertThat(liveScoring.score(second)).isPresent());
+        } finally {
+            CountingSource.scoringReads.remove();
+        }
+        assertThat(largeCalls).isPositive().isEqualTo(smallCalls);
+        assertThat(CountingSource.selectedQuestions.get()).isOne();
+        assertThat(reads).hasSize(3).allSatisfy(query ->
+                assertThat(sql.queryForList("EXPLAIN " + query, second.toString())).isNotEmpty().allSatisfy(step -> {
+                    assertThat(step.get("type")).isIn("const", "eq_ref");
+                    assertThat(step.get("key")).isNotNull();
+                    assertThat(((Number) step.get("rows")).longValue()).isEqualTo(1);
+                }));
+        assertThat(measure(() -> assertThat(liveScoring.score(second)).isPresent())).isLessThan(largeCalls);
+        assertThat(CountingSource.selectedQuestions.get()).isZero();
+    }
+
+    private UUID acceptLiveAnswer(LiveAnswerFixture fixture, boolean first, boolean answer, Instant receivedAt) {
+        var grant = first ? fixture.firstGrant() : fixture.secondGrant();
+        authenticateLive(first ? "pub-response-first" : "pub-response-second");
+        var command = liveAnswer(fixture.open(), answer);
+        return atLiveTime(receivedAt, () -> liveResponses.submit(fixture.session().id(), command, grant.credential())).responseId();
+    }
+
+    private LiveRoundScoringService scoringWithoutAdapter() {
+        return new LiveRoundScoringServiceImpl(beans.getBean(LiveRoundScoreRepository.class), liveContent,
+                binding -> { throw new ContractResolutionException(ContractResolutionException.Reason.UNSUPPORTED_CONTRACT); },
+                metrics, transactions);
+    }
+
+    private static void rejectLiveScore(Runnable action, LiveRoundScoringException.Reason reason) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(LiveRoundScoringException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason));
+    }
+
     private LiveAnswerFixture liveAnswerFixture(int items) {
         return liveAnswerFixture(items, null);
     }
@@ -2073,12 +2383,13 @@ class QuizPublicationMySqlIntegrationTest {
         manager.setEntityManagerFactory(entityManagers);
         manager.afterPropertiesSet();
         var service = restartedRounds(manager, clock, new SimpleMeterRegistry());
-        var fault = new RoundCommitFault(open.commandId(), committedBeforeDisconnect, new AtomicBoolean());
-        CountingSource.roundCommitFault.set(fault);
+        var fault = new LiveCommitFault("SELECT COUNT(*) FROM live_round_transitions WHERE command_id=UUID_TO_BIN(?)",
+                open.commandId(), committedBeforeDisconnect, new AtomicBoolean());
+        CountingSource.liveCommitFault.set(fault);
         try {
             rejectRound(() -> service.openNext(open), LiveRoundException.Reason.UNAVAILABLE);
         } finally {
-            CountingSource.roundCommitFault.remove();
+            CountingSource.liveCommitFault.remove();
         }
         assertThat(fault.reached()).isTrue();
         assertThat(count("live_round_transitions")).isEqualTo(committedBeforeDisconnect ? 1 : 0);
@@ -4409,12 +4720,10 @@ class QuizPublicationMySqlIntegrationTest {
             peak = Math.max(peak, ++active);
         }
     }
-    record RoundCommitFault(UUID commandId, boolean committedBeforeDisconnect, AtomicBoolean reached) {
+    record LiveCommitFault(String evidenceQuery, UUID evidenceId, boolean committedBeforeDisconnect, AtomicBoolean reached) {
         void disconnect(Connection connection) throws SQLException {
-            try (var statement = connection.prepareStatement("""
-                    SELECT COUNT(*) FROM live_round_transitions WHERE command_id=UUID_TO_BIN(?)
-                    """)) {
-                statement.setString(1, commandId.toString());
+            try (var statement = connection.prepareStatement(evidenceQuery)) {
+                statement.setString(1, evidenceId.toString());
                 try (var rows = statement.executeQuery()) {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getInt(1)).isOne();
@@ -4429,7 +4738,8 @@ class QuizPublicationMySqlIntegrationTest {
 
     static class CountingSource extends DelegatingDataSource {
         static final ThreadLocal<ConnectionUsage> connectionUsage = new ThreadLocal<>();
-        static final ThreadLocal<RoundCommitFault> roundCommitFault = new ThreadLocal<>();
+        static final ThreadLocal<LiveCommitFault> liveCommitFault = new ThreadLocal<>();
+        static final ThreadLocal<List<String>> scoringReads = new ThreadLocal<>();
         static volatile boolean enabled; static final AtomicInteger calls = new AtomicInteger();
         static volatile boolean failQuestionRead;
         static final AtomicInteger failedQuestionReads = new AtomicInteger();
@@ -4444,7 +4754,7 @@ class QuizPublicationMySqlIntegrationTest {
             if (usage != null) usage.open();
             var closed = usage == null ? null : new AtomicBoolean();
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class[]{Connection.class}, (proxy, method, args) -> {
-                var fault = roundCommitFault.get();
+                var fault = liveCommitFault.get();
                 if (fault != null && method.getName().equals("commit") && !fault.reached().get()) {
                     fault.disconnect(target);
                 }
@@ -4458,6 +4768,11 @@ class QuizPublicationMySqlIntegrationTest {
                     Class<?> type = statement instanceof PreparedStatement ? PreparedStatement.class : Statement.class;
                     return Proxy.newProxyInstance(type.getClassLoader(), new Class[]{type}, (p, m, a) -> {
                         if (enabled && m.getName().startsWith("execute")) calls.incrementAndGet();
+                        var reads = scoringReads.get();
+                        if (reads != null && m.getName().equals("executeQuery")
+                                && (prepared.contains("FROM live_round_responses") || prepared.contains("FROM live_round_scores"))) {
+                            reads.add(prepared);
+                        }
                         if (failQuestionRead && m.getName().equals("executeQuery") && args != null && args.length > 0
                                 && args[0] instanceof String query && query.contains("FROM question_revisions WHERE id IN")) {
                             failedQuestionReads.incrementAndGet();

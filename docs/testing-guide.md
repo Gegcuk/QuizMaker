@@ -1,5 +1,25 @@
 # QuizMaker Testing Guide
 
+## Individual Live provisional scoring (#656)
+
+Use JDK 17 and the existing offline launcher with disposable MySQL. Start with
+`LiveRoundScoreTest`, `QuizPublicationMySqlIntegrationTest#liveScoring*` and
+`LiveAdmissionOpenApiContractTest`, then run the standard four-worker clean verify.
+The scoring integration cases submit through real Live membership, round and
+response services. They check the saved opening window after host force-close and republication,
+exact subsecond timing, stable replay after recreating the service without the
+original adapter, rejection of invalid and unsupported evidence, and rollback
+after the score write is reached. Simulated loss of the commit acknowledgement
+checks replay with and without a committed score. Concurrent calls for the same
+response preserve one fact. Scores for a different response in the same round
+and for a separate publication can commit before the first call releases its
+lock. Small and large publications exercise bounded
+statement and question-row counts, and MySQL explains the actual scoring queries
+against populated records. Replay rejects damaged v1 windows and reads a frozen
+v1 configuration independently of the session writer. A successful score write
+keeps its bound values out of Spring JDBC TRACE. The existing Live HTTP contract
+tests cover the response boundary. Scoring is internal and adds no HTTP scenario.
+
 ## Individual Live response acceptance (#586)
 
 On JDK 17 and disposable MySQL, run the Live response cases in
