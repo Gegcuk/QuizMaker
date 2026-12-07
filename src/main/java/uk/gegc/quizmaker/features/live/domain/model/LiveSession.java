@@ -18,12 +18,18 @@ public record LiveSession(UUID id, UUID hostId, UUID quizId, UUID revisionId, Se
 
     public enum Mode { INDIVIDUAL }
 
-    public record Settings(int capacity, int roundSeconds) {
+    public enum StandingsPolicy { CONTINUOUS, END_OF_ROUND, END_OF_SESSION, HOST_RELEASE, NEVER }
+
+    public record Settings(int capacity, int roundSeconds, StandingsPolicy standingsPolicy) {
+        public Settings(int capacity, int roundSeconds) {
+            this(capacity, roundSeconds, StandingsPolicy.CONTINUOUS);
+        }
+
         public static final Settings DEFAULT = new Settings(100, 30);
         public static final int VERSION = 1;
 
         public Settings {
-            if (capacity < 2 || capacity > 500 || roundSeconds < 5 || roundSeconds > 300) {
+            if (capacity < 2 || capacity > 500 || roundSeconds < 5 || roundSeconds > 300 || standingsPolicy == null) {
                 throw new LiveSessionException(INVALID);
             }
         }

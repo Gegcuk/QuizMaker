@@ -7701,6 +7701,49 @@ future transports must recheck authority when reconnecting and must use
 `eventId` to deduplicate overlapping deliveries. #671 owns public activation,
 including enabled writers, transport authorization, and retained-event evidence.
 
+### Individual Live standings (#658)
+
+Live derives each view from the session's committed opening and closing
+transitions, membership history, accepted response times, and immutable
+provisional scores. Admission takes effect from the next eligible opening.
+Leaving or removal ends coverage for future rounds, and an already accepted
+result remains attributable to the same session-local pseudonym. A missing
+score for an accepted answer is pending. An eligible unanswered closed round
+uses the window fixed at opening, including after force-close. Standings sort by
+total points, total tie time in microseconds, last accepted completion, and
+pseudonym for deterministic order.
+
+The session selects an immutable standings policy at creation. Existing sessions
+receive `CONTINUOUS`. The participant view exposes scored changes as they commit
+under `CONTINUOUS`. `END_OF_ROUND` exposes the latest closed range whose
+accepted responses have been scored. `END_OF_SESSION` waits for the final close
+and scores. `HOST_RELEASE` exposes the last version explicitly selected by the
+current host. `NEVER` hides standings for both roles. The other policies allow a
+host preview. A hidden or pending participant response omits entries and version.
+
+Reads recheck current authority in a standalone READ COMMITTED transaction. The
+participant must still hold their original current grant and active membership,
+including for a released final table. The host must still be the recorded host,
+own the quiz, and have `QUIZ_UPDATE`. These reads use the existing shared Live
+session lock. The manual command serializes on that session and captures a
+versioned, bounded snapshot and command receipt in one commit. Identical retries
+return the original receipt after current host authorization. Pages are scoped
+to the role, session and visible version, so a changed view requires restarting
+at the first page.
+
+Confirmed score revisions enter through a trusted internal port. A higher source
+version supersedes the earlier evidence, while an exact replay is safe and a
+changed replay conflicts. An invalidated response contributes no points.
+Original evidence is retained. A manual release stays on its selected snapshot
+until the host explicitly publishes a newer view. The current environment has
+no caller that adjudicates corrections.
+
+The new HTTP routes use the `live` OpenAPI group and private, no-store responses.
+They are gated by `quizmaker.live.standings.enabled` and Live admission. The
+ordinary snapshot and resume contracts stay separate. #671 owns the activated
+composition of response acceptance, scoring, standings, and authorized event
+delivery. Team standings require the separately owned team capability.
+
 ### Live orchestration
 
 ```text

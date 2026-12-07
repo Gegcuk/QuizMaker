@@ -160,6 +160,14 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationReposito
 import uk.gegc.quizmaker.features.learning.api.LearningSessionErrorHandler;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundScoringService;
+import uk.gegc.quizmaker.features.live.application.LiveStandingsService;
+import uk.gegc.quizmaker.features.live.application.LiveStandingsEvidence;
+import uk.gegc.quizmaker.features.live.application.impl.LiveStandingsServiceImpl;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.StandingsPolicy;
+import uk.gegc.quizmaker.features.live.domain.model.LiveStandingsException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveStanding;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveStandingsRepository;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveStandingsRepository;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveResponseRepository;
 import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
@@ -212,6 +220,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         LiveSnapshotProjection.class, LiveResumeServiceImpl.class, LiveResumeCursor.class,
         LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class,
         LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class,
+        LiveStandingsServiceImpl.class, JdbcLiveStandingsRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         QuizPublicationMySqlIntegrationTest.Config.class})
 class QuizPublicationMySqlIntegrationTest {
@@ -290,6 +299,8 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveRoundOutboxRepository liveOutbox;
     @Autowired LiveResponseService liveResponses;
     @Autowired LiveRoundScoringService liveScoring;
+    @Autowired LiveStandingsService standings;
+    @Autowired LiveStandingsEvidence standingEvidence;
     @Autowired QuizLiveSourceService liveContent;
     @Autowired QuizRepository quizzes;
     @Autowired QuestionRepository questions;
@@ -332,6 +343,7 @@ class QuizPublicationMySqlIntegrationTest {
             sql.update("DELETE FROM auth_rate_limits WHERE dimension='live-join'");
             sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
             for (String table : List.of("live_round_outbox_streams", "live_round_outbox_events",
+                    "live_standings_score_revisions", "live_standings_publications",
                     "live_round_scores", "live_round_responses", "live_round_transitions",
                     "live_memberships", "live_join_grants", "live_sessions",
                     "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
@@ -1557,6 +1569,247 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(CountingSource.selectedQuestions.get()).isOne();
     }
 
+    private static final LiveStandingsService.Paging FIRST_STANDINGS_PAGE = new LiveStandingsService.Paging(0, 50, null);
+
+    @Test void liveStandingsReleaseClosedReadyRoundsAndRebuildCorrectionsUnderCurrentAuthority() {
+        var first = standingsFixture(StandingsPolicy.END_OF_ROUND, 2);
+        var session = first.session();
+        var opened = first.open().round().openedAt();
+        var anna = acceptLiveAnswer(first, true, true, opened.plusSeconds(10));
+        var boris = acceptLiveAnswer(first, false, true, opened.plusSeconds(12));
+        liveScoring.score(anna).orElseThrow();
+        assertThat(participantStandings(first).entries()).isEmpty();
+        var closed = closeStandingsRound(first);
+        assertThat(participantStandings(first).visibility()).isEqualTo(LiveStandingsService.Visibility.PENDING);
+        liveScoring.score(boris).orElseThrow();
+        var firstRelease = participantStandings(first);
+        assertThat(firstRelease.entries()).extracting(LiveStanding::tieTimeMicros)
+                .containsExactly(10_000_000L, 12_000_000L);
+
+        authenticateLive(username);
+        var next = rounds.openNext(roundCommand(session, closed.version()));
+        var second = new LiveAnswerFixture(session, next, first.firstGrant(), first.secondGrant(), first.firstQuestion());
+        var wrong = acceptLiveAnswer(second, false, false, next.round().openedAt().plusSeconds(1));
+        liveScoring.score(wrong).orElseThrow();
+        assertThat(participantStandings(first)).isEqualTo(firstRelease);
+        assertThat(closeStandingsRound(second).phase()).isEqualTo(LiveRoundProgress.Phase.FINISHED);
+
+        var finalRelease = participantStandings(first);
+        assertThat(finalRelease.entries()).extracting(LiveStanding::points).containsExactly(1, 1);
+        assertThat(finalRelease.entries()).extracting(LiveStanding::tieTimeMicros)
+                .containsExactly(40_000_000L, 42_000_000L);
+        assertThat(finalRelease.entries()).extracting(LiveStanding::pseudonym)
+                .containsExactlyElementsOf(firstRelease.entries().stream().map(LiveStanding::pseudonym).toList());
+        var firstPage = standings.participant(session.id(), first.firstGrant().credential(),
+                new LiveStandingsService.Paging(0, 1, null));
+        assertThat(firstPage.entries()).containsExactly(finalRelease.entries().get(0));
+        assertThat(firstPage.nextOffset()).isOne();
+        assertThat(standings.participant(session.id(), first.firstGrant().credential(),
+                new LiveStandingsService.Paging(firstPage.nextOffset(), 1, firstPage.version())).entries())
+                .containsExactly(finalRelease.entries().get(1));
+
+        standingEvidence.recordRevision(session.id(), wrong, 2, 1);
+        standingEvidence.recordRevision(session.id(), wrong, 1, null);
+        standingEvidence.recordRevision(session.id(), wrong, 2, 1);
+        assertThatThrownBy(() -> standingEvidence.recordRevision(session.id(), wrong, 2, 0))
+                .isInstanceOfSatisfying(LiveStandingsException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(LiveStandingsException.Reason.CONFLICT));
+        assertThatThrownBy(() -> standings.participant(session.id(), first.firstGrant().credential(),
+                new LiveStandingsService.Paging(firstPage.nextOffset(), 1, firstPage.version())))
+                .isInstanceOfSatisfying(LiveStandingsException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(LiveStandingsException.Reason.CONFLICT));
+        var rebuilt = beans.createBean(LiveStandingsServiceImpl.class)
+                .participant(session.id(), first.firstGrant().credential(), FIRST_STANDINGS_PAGE);
+        assertThat(rebuilt).isEqualTo(participantStandings(first));
+        assertThat(rebuilt.entries().get(0)).satisfies(row -> {
+            assertThat(row.pseudonym()).isEqualTo(finalRelease.entries().get(1).pseudonym());
+            assertThat(row.points()).isEqualTo(2);
+            assertThat(row.tieTimeMicros()).isEqualTo(13_000_000);
+        });
+        standingEvidence.recordRevision(session.id(), wrong, 3, null);
+        assertThat(participantStandings(first).entries()).isEqualTo(finalRelease.entries());
+        assertThat(liveScoring.score(wrong).orElseThrow().earnedPoints()).isZero();
+        assertThat(count("live_standings_score_revisions")).isEqualTo(3);
+        assertThat(count("live_round_scores")).isEqualTo(3);
+
+        authenticateLive(username);
+        admission.revoke(quizId, session.id(), first.firstGrant().id());
+        assertThatThrownBy(() -> participantStandings(first)).isInstanceOfSatisfying(LiveAdmissionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(LiveAdmissionException.Reason.NOT_FOUND));
+        authenticateLive("pub-response-second");
+        assertThat(standings.participant(session.id(), first.secondGrant().credential(), FIRST_STANDINGS_PAGE).entries())
+                .isEqualTo(finalRelease.entries());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = StandingsPolicy.class, names = {"CONTINUOUS", "END_OF_SESSION", "NEVER"})
+    void liveStandingsRespectSavedVisibilityPolicy(StandingsPolicy policy) {
+        var fixture = standingsFixture(policy, 1);
+        var accepted = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt().plusSeconds(10));
+        liveScoring.score(accepted).orElseThrow();
+        var open = participantStandings(fixture);
+        authenticateLive(username);
+        var preview = standings.host(quizId, fixture.session().id(), FIRST_STANDINGS_PAGE);
+        assertThat(preview.policy()).isEqualTo(policy);
+        assertThat(preview.page().entries()).hasSize(policy == StandingsPolicy.NEVER ? 0 : 2);
+        assertThat(open.entries()).hasSize(policy == StandingsPolicy.CONTINUOUS ? 2 : 0);
+        closeStandingsRound(fixture);
+        var finished = participantStandings(fixture);
+        assertThat(finished.entries()).hasSize(policy == StandingsPolicy.NEVER ? 0 : 2);
+        authenticateLive("pub-response-second");
+        var otherwiseAuthorized = user("pub-other-author", true);
+        assertThat(otherwiseAuthorized).isNotEqualTo(ownerId);
+        authenticateLive("pub-other-author");
+        assertThatThrownBy(() -> standings.host(quizId, fixture.session().id(), FIRST_STANDINGS_PAGE))
+                .isInstanceOfSatisfying(LiveStandingsException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(LiveStandingsException.Reason.NOT_FOUND));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveStandingsManualReleaseRecoversUnknownCommitAndPinsTheApprovedView(boolean committed) {
+        var fixture = standingsFixture(StandingsPolicy.HOST_RELEASE, 1);
+        var session = fixture.session().id();
+        var response = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt().plusSeconds(10));
+        liveScoring.score(response).orElseThrow();
+        assertThat(participantStandings(fixture).version()).isNull();
+        authenticateLive(username);
+        String preview = standings.host(quizId, session, FIRST_STANDINGS_PAGE).page().version();
+        UUID command = UUID.randomUUID();
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        var service = new LiveStandingsServiceImpl(beans.getBean(uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority.class),
+                liveContent, beans.getBean(uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository.class),
+                beans.getBean(LiveStandingsRepository.class), manager, metrics);
+        var fault = new LiveCommitFault("SELECT COUNT(*) FROM live_standings_publications WHERE command_id=UUID_TO_BIN(?)",
+                command, committed, new AtomicBoolean());
+        CountingSource.liveCommitFault.set(fault);
+        try {
+            assertThatThrownBy(() -> service.publish(quizId, session, command, preview))
+                    .isInstanceOfSatisfying(LiveStandingsException.class,
+                            failure -> assertThat(failure.reason()).isEqualTo(LiveStandingsException.Reason.UNAVAILABLE));
+        } finally {
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        assertThat(count("live_standings_publications")).isEqualTo(committed ? 1 : 0);
+        var restarted = beans.createBean(LiveStandingsServiceImpl.class);
+        String publication = restarted.publish(quizId, session, command, preview);
+        var released = participantStandings(fixture);
+        assertThat(released.version()).isEqualTo(publication);
+        assertThat(released.entries().get(0).points()).isOne();
+        standingEvidence.recordRevision(session, response, 1, 0);
+        assertThat(participantStandings(fixture)).isEqualTo(released);
+        authenticateLive(username);
+        assertThat(restarted.publish(quizId, session, command, preview)).isEqualTo(publication);
+        assertThatThrownBy(() -> restarted.publish(quizId, session, UUID.randomUUID(), preview))
+                .isInstanceOf(LiveStandingsException.class);
+        assertThat(count("live_standings_publications")).isOne();
+    }
+
+    @Test void liveStandingsSerializesOnePublicationWhileAnotherSessionOnTheSameQuizCommits() throws Exception {
+        var first = standingsFixture(StandingsPolicy.HOST_RELEASE, 1);
+        var peer = liveAnswerSession(first.session().revisionId(), first.firstQuestion(), databaseTime().plusSeconds(300),
+                StandingsPolicy.HOST_RELEASE);
+        UUID firstId = first.session().id();
+        UUID peerId = peer.session().id();
+        UUID firstCommand = UUID.randomUUID();
+        authenticateLive(username);
+        String firstPreview = standings.host(quizId, firstId, FIRST_STANDINGS_PAGE).page().version();
+        String peerPreview = standings.host(quizId, peerId, FIRST_STANDINGS_PAGE).page().version();
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var backing = beans.getBean(LiveStandingsRepository.class);
+        var paused = (LiveStandingsRepository) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{LiveStandingsRepository.class}, (proxy, method, args) -> {
+                    final Object result;
+                    try {
+                        result = method.invoke(backing, args);
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                    if (method.getName().equals("publish")) {
+                        reached.countDown();
+                        awaitLiveMembershipTestGate(release, 20);
+                    }
+                    return result;
+                });
+        var holdingService = new LiveStandingsServiceImpl(
+                beans.getBean(uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority.class), liveContent,
+                beans.getBean(uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository.class),
+                paused, transactions, metrics);
+        try (var workers = new TestWorkers()) {
+            var holding = workers.executor.submit(() -> {
+                authenticateLive(username);
+                return holdingService.publish(quizId, firstId, firstCommand, firstPreview);
+            });
+            try {
+                assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+                var replay = workers.executor.submit(() -> {
+                    authenticateLive(username);
+                    return standings.publish(quizId, firstId, firstCommand, firstPreview);
+                });
+                awaitLiveSessionRowWait("X", "X");
+                assertThat(standings.publish(quizId, peerId, UUID.randomUUID(), peerPreview)).isNotBlank();
+                assertThat(count("live_standings_publications")).isOne();
+                assertThat(backing.latestPublication(peerId)).isPresent();
+                assertThat(backing.latestPublication(firstId)).isEmpty();
+                release.countDown();
+                assertThat(replay.get(10, TimeUnit.SECONDS)).isEqualTo(holding.get(10, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+        }
+        assertThat(count("live_standings_publications")).isEqualTo(2);
+    }
+
+    @Test void liveStandingsReadsCommittedSessionFactsWithoutLoadingTheQuestionBank() {
+        var small = liveAnswerFixture(1);
+        var large = liveAnswerFixture(22, small.firstQuestion());
+        for (var fixture : List.of(small, large)) {
+            liveScoring.score(acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt())).orElseThrow();
+            liveScoring.score(acceptLiveAnswer(fixture, false, false, fixture.open().round().openedAt())).orElseThrow();
+        }
+        int smallCalls = measure(() -> assertThat(participantStandings(small).entries()).hasSize(2));
+        var reads = new ArrayList<String>();
+        CountingSource.scoringReads.set(reads);
+        try {
+            assertThat(measure(() -> assertThat(participantStandings(large).entries()).hasSize(2)))
+                    .isPositive().isEqualTo(smallCalls);
+        } finally {
+            CountingSource.scoringReads.remove();
+        }
+        assertThat(CountingSource.selectedQuestions.get()).isZero();
+        assertThat(reads).hasSize(1);
+        var responseSql = reads.get(0);
+        assertThat(sql.queryForList(responseSql, small.session().id().toString())).hasSize(2);
+        assertThat(sql.queryForList(responseSql, large.session().id().toString())).hasSize(2);
+        assertThat(sql.queryForObject("EXPLAIN FORMAT=JSON " + responseSql, String.class, large.session().id().toString()))
+                .contains("uq_live_response_round", "eq_ref");
+    }
+
+    private LiveAnswerFixture standingsFixture(StandingsPolicy policy, int items) {
+        authenticate(username);
+        UUID[] questions = new UUID[items];
+        for (int index = 0; index < items; index++) questions[index] = question(QuestionType.TRUE_FALSE, null);
+        UUID revision = service.publish(command(0, questions)).publication().revision().id();
+        user("pub-response-first", false);
+        user("pub-response-second", false);
+        return liveAnswerSession(revision, questions[0], databaseTime().plusSeconds(300), policy);
+    }
+
+    private LiveStandingsService.Page participantStandings(LiveAnswerFixture fixture) {
+        authenticateLive("pub-response-first");
+        return standings.participant(fixture.session().id(), fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE);
+    }
+
+    private LiveRoundProgress closeStandingsRound(LiveAnswerFixture fixture) {
+        authenticateLive(username);
+        return atLiveTime(fixture.open().round().openedAt().plusSeconds(15),
+                () -> rounds.forceClose(roundCommand(fixture.session(), fixture.open().version()), "Close standings fixture"));
+    }
+
     @Test void liveScoringUsesTheOriginalWindowAfterEarlyCloseAndReplaysWithoutRescoring() {
         var fixture = liveAnswerFixture(1);
         var open = fixture.open();
@@ -1879,9 +2132,13 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveAnswerFixture liveAnswerSession(UUID revision, UUID firstQuestion, Instant expiryAt) {
+        return liveAnswerSession(revision, firstQuestion, expiryAt, StandingsPolicy.CONTINUOUS);
+    }
+
+    private LiveAnswerFixture liveAnswerSession(UUID revision, UUID firstQuestion, Instant expiryAt, StandingsPolicy policy) {
         authenticateLive(username);
         var session = responseEnabledLiveService().create(
-                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
+                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), new LiveSession.Settings(100, 30, policy)));
         Instant activeUntil = expiryAt == null ? databaseTime().plusSeconds(90) : expiryAt;
         var firstGrant = admission.issue(quizId, session.id(), "pub-response-first", activeUntil);
         var secondGrant = admission.issue(quizId, session.id(), "pub-response-second", activeUntil);
@@ -3099,9 +3356,10 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(beforeRestart.find("quizmaker.live.outbox.delivery").tag("outcome", "dead_letter").counter()).isNull();
 
         // Recreate V165 on the disposable catalog with the committed quarantine still present.
+        removeLiveStandingsMigration();
         sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
 
         var restartedMetrics = new SimpleMeterRegistry();
@@ -3188,10 +3446,14 @@ class QuizPublicationMySqlIntegrationTest {
         var open = roundCommand(session, 1);
         var opened = rounds.openNext(open);
         // Reconstruct V164 in this disposable catalog while retaining the real round and its receipt.
+        removeLiveStandingsMigration();
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
+                .isEqualTo(StandingsPolicy.CONTINUOUS);
+        assertThat(count("live_standings_publications")).isZero();
         assertThat(restartedRounds().openNext(open)).isEqualTo(opened);
         assertThat(count("live_round_transitions")).isOne();
         assertThat(outboxEventIds(session.id())).isEmpty();
@@ -3202,6 +3464,13 @@ class QuizPublicationMySqlIntegrationTest {
             return LiveEventTransport.Result.ACCEPTED;
         }).deliverBatch(5)).isOne();
         assertThat(sent).containsExactly(close.version());
+    }
+
+    private void removeLiveStandingsMigration() {
+        sql.execute("DROP TABLE live_standings_publications");
+        sql.execute("DROP TABLE live_standings_score_revisions");
+        sql.execute("ALTER TABLE live_sessions DROP CHECK ck_live_standings_policy, DROP COLUMN standings_policy");
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='167'")).isOne();
     }
 
     @Test void liveOutboxUsesAnIndexedHeadAndSkipsALockedStreamWithManyWaitingEvents() throws Exception {

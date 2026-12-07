@@ -80,6 +80,7 @@ computer's localhost.
 | `28 Live admission` | Issue #583: two-seat individual lobby, wrong-account grant, full lobby, exact replay and command conflict |
 | `29 Live membership` | Issue #653: restore an existing membership, leave, remove as host, and check exact replay and denial after termination |
 | `30 Live responses` | Issue #586: accept and replay one answer, reject a foreign grant, an expired round and a changed command |
+| `32 Individual Live standings` | Issue #658: host preview and publication, hidden/released participant pages, grant isolation and exact replay |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -230,6 +231,30 @@ redirects, stored runner values, response persistence and results upload disable
 
 If authentication returns `429` during rapid consecutive runs, wait for the
 indicated `Retry-After` and finish cleanup before preparing another fixture.
+
+## Individual Live standings (#658)
+
+Build the dedicated localhost stack with Live admission, responses and standings
+enabled. The local profile enables them. Run **32 Individual Live standings**
+with one iteration and cookies, redirects, retained runner values, response
+persistence, logs and results upload disabled.
+
+1. Run `python3 -B postman/fixtures/live_responses.py prepare-standings`.
+   It creates two run-owned rooms and submits one real HTTP response. It then
+   seeds the internal scoring and close facts and a second eligible member in
+   the manual-release room. MySQL integration tests exercise the actual scorer
+   and round closure services.
+2. Load `postman/data/LiveResponses.private.json` into the unshared
+   `liveResponseFixtureData` Value, with the existing unshared
+   `accessFixtureData` Value. Both Shared Values stay empty.
+3. The folder checks discovery, the named Live schemas, current account and
+   grant scope, hidden standings before release, the host preview, exact
+   publication replay and conflict, and the two released participant pages
+   after finish. It signs out both users and clears transient values.
+4. Execute `python3 -B postman/fixtures/live_responses.py cleanup` after every
+   run and clear `liveResponseFixtureData`. Cleanup verifies run ownership
+   before removing the publication, score, response and Live fixtures. Use a
+   fresh fixture for a second independent run.
 
 ## Repeatable Auth scenario
 

@@ -28922,6 +28922,731 @@
           ]
         }
       ]
+    },
+    {
+      "name": "32 Individual Live standings",
+      "description": "Live OpenAPI #658. Verify hidden and released HOST_RELEASE views, current authority, exact replay and pagination.",
+      "item": [
+        {
+          "name": "01 Discover the Live API",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "description": "Run-owned Live standings scenario."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The running API discovers the Live group\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "02 Read the standings contract",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "description": "Run-owned Live standings scenario."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The Live contract names the role-specific pages, publication request and errors\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const path = '/api/v2/live/sessions/{sessionId}';",
+                  "    const read = spec.paths[path + '/standings'].get;",
+                  "    const preview = spec.paths[path + '/host/{quizId}/standings'].get;",
+                  "    const release = spec.paths[path + '/host/{quizId}/standings/publish'].post;",
+                  "    pm.expect(read.operationId).to.equal('getLiveParticipantStandings');",
+                  "    pm.expect(preview.operationId).to.equal('getLiveHostStandings');",
+                  "    pm.expect(release.operationId).to.equal('publishLiveHostStandings');",
+                  "    [read, preview, release].forEach(op => {",
+                  "        pm.expect(op.security.some(requirement => 'bearerAuth' in requirement)).to.equal(true);",
+                  "        pm.expect(op.responses['409'].content).to.have.property('application/problem+json');",
+                  "    });",
+                  "    pm.expect(read.responses['200'].content['application/json'].schema.$ref).to.equal('#/components/schemas/ParticipantStandings');",
+                  "    pm.expect(preview.responses['200'].content['application/json'].schema.$ref).to.equal('#/components/schemas/HostStandings');",
+                  "    pm.expect(release.requestBody.content['application/json'].schema.$ref).to.equal('#/components/schemas/PublishStandings');",
+                  "    pm.expect(spec.components.schemas.PublishStandings.required).to.have.members(['commandId', 'previewVersion']);",
+                  "    pm.expect(Object.keys(spec.components.schemas.StandingEntry.properties)).to.have.members([",
+                  "        'rank', 'pseudonym', 'points', 'tieTimeMicros'",
+                  "    ]);",
+                  "    const fixture = JSON.parse(pm.environment.get('liveResponseFixtureData') || 'null');",
+                  "    const access = JSON.parse(pm.environment.get('accessFixtureData') || 'null');",
+                  "    const values = Array.isArray(access) ? access[0] : access;",
+                  "    if (!fixture?.standings || !values?.readerPassword) throw new Error('Prepare the private standings fixture.');",
+                  "    pm.variables.set('stgSession', fixture.sessions.current.id);",
+                  "    pm.variables.set('stgQuiz', fixture.quizId);",
+                  "    pm.variables.set('stgGrant', fixture.sessions.current.grant);",
+                  "    pm.variables.set('stgForeignGrant', fixture.sessions.foreign.grant);",
+                  "    pm.variables.set('stgTie', fixture.tieTimeMicros);",
+                  "    pm.variables.set('stgReaderLogin', JSON.stringify({username: values.readerUsername, password: values.readerPassword}));",
+                  "    pm.variables.set('stgHostLogin', JSON.stringify({username: values.authorAUsername || values.authorUsername,",
+                  "        password: values.authorAPassword || values.authorPassword}));",
+                  "    pm.variables.set('stgCommand', pm.variables.replaceIn('{{$guid}}'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "03 Require participant authentication",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/standings",
+            "description": "OpenAPI Live operation getLiveParticipantStandings."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Anonymous clients receive the documented problem\", () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "04 Sign in the prepared reader",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Run-owned Live standings scenario.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{stgReaderLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The prepared reader can sign in\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const credential = pm.response.json().accessToken;",
+                  "                    pm.expect(credential).to.be.a('string').and.not.be.empty;",
+                  "                    pm.variables.set('stgReader', credential);",
+                  "});",
+                  "pm.variables.unset('stgReaderLogin');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "05 Sign in the prepared host",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Run-owned Live standings scenario.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{stgHostLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The prepared host can sign in\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const credential = pm.response.json().accessToken;",
+                  "                    pm.expect(credential).to.be.a('string').and.not.be.empty;",
+                  "                    pm.variables.set('stgHost', credential);",
+                  "});",
+                  "pm.variables.unset('stgHostLogin');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "06 Hide the finished table before manual release",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{stgGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/standings",
+            "description": "OpenAPI Live operation getLiveParticipantStandings."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Unreleased standings contain only the visibility status\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store').and.include('private');",
+                  "    pm.expect(pm.response.json()).to.deep.equal({visibility:'HIDDEN'});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "07 Deny the grant from another session",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{stgForeignGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/standings",
+            "description": "OpenAPI Live operation getLiveParticipantStandings."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A grant for a different session does not disclose standings\", () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "08 Preview standings as host",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgHost}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/host/{{stgQuiz}}/standings",
+            "description": "OpenAPI Live operation getLiveHostStandings."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The host previews a ready table with distinct ranked pseudonyms\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store').and.include('private');",
+                  "            const page = pm.response.json();",
+                  "            pm.expect(page.policy).to.equal('HOST_RELEASE');",
+                  "            pm.expect(page.visibility).to.equal('PREVIEW');",
+                  "            pm.expect(page.scoringPending).to.equal(false);",
+                  "            pm.expect(page.entries.map(row => row.points)).to.deep.equal([1, 0]);",
+                  "            pm.expect(new Set(page.entries.map(row => row.pseudonym)).size).to.equal(2);",
+                  "            const pattern = /^[0-9a-f]{64}$/;",
+                  "            pm.expect(page.version).to.match(pattern);",
+                  "            pm.variables.set('stgPreview', page.version);",
+                  "            pm.variables.set('stgBody', JSON.stringify({commandId: pm.variables.get('stgCommand'), previewVersion: page.version}));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "09 Publish the preview as host",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgHost}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/host/{{stgQuiz}}/standings/publish",
+            "description": "OpenAPI Live operation publishLiveHostStandings.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{stgBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The host receives the version of the publication\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store').and.include('private');",
+                  "            const version = pm.response.json().version;",
+                  "            pm.expect(version).to.match(/^[0-9a-f]{64}$/);",
+                  "            pm.variables.set('stgReleased', version);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "10 Replay the original publication",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgHost}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/host/{{stgQuiz}}/standings/publish",
+            "description": "OpenAPI Live operation publishLiveHostStandings.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{stgBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"An identical request returns the same publication version\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().version).to.equal(pm.variables.get('stgReleased'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "11 Reject changed reuse of the publication command",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgHost}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/host/{{stgQuiz}}/standings/publish",
+            "description": "OpenAPI Live operation publishLiveHostStandings.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"commandId\": \"{{stgCommand}}\", \"previewVersion\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Changing the body of the same command conflicts\", () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "12 Read the first released page after finish",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{stgGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/standings?limit=1",
+            "description": "OpenAPI Live operation getLiveParticipantStandings."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The participant receives the first released rank after finish\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store').and.include('private');",
+                  "            const page = pm.response.json();",
+                  "            pm.expect(page.visibility).to.equal('RELEASED');",
+                  "            pm.expect(page.version).to.equal(pm.variables.get('stgReleased'));",
+                  "            pm.expect(page.entries).to.have.lengthOf(1);",
+                  "            pm.expect(Object.keys(page.entries[0])).to.have.members(['rank', 'pseudonym', 'points', 'tieTimeMicros']);",
+                  "            pm.expect(page.entries[0].rank).to.equal(1);",
+                  "            pm.expect(page.entries[0].points).to.equal(1);",
+                  "            pm.expect(page.entries[0].tieTimeMicros).to.equal(Number(pm.variables.get('stgTie')));",
+                  "            pm.expect(page.nextOffset).to.equal(1);",
+                  "            pm.variables.set('stgOffset', page.nextOffset);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "13 Continue within the released version",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{stgGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/standings?limit=1&offset={{stgOffset}}&version={{stgReleased}}",
+            "description": "OpenAPI Live operation getLiveParticipantStandings."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Pagination returns rank two and the full tie time for an unanswered round\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.version).to.equal(pm.variables.get('stgReleased'));",
+                  "    pm.expect(page.entries).to.have.lengthOf(1);",
+                  "    pm.expect(page.entries[0].rank).to.equal(2);",
+                  "    pm.expect(page.entries[0].points).to.equal(0);",
+                  "    pm.expect(page.entries[0].tieTimeMicros).to.equal(300000000);",
+                  "    pm.expect(page).not.to.have.property('nextOffset');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "14 Require the released version when continuing",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{stgGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{stgSession}}/standings?limit=1&offset=1&version={{stgPreview}}",
+            "description": "OpenAPI Live operation getLiveParticipantStandings."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A host preview version cannot continue a participant page\", () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "15 Sign out the participant",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{stgGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Run-owned Live standings scenario."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The participant session is closed\", () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});",
+                  "pm.variables.unset('stgReader');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "16 Sign out the host and clear local values",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{stgHost}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Run-owned Live standings scenario."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The host session is closed\", () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});",
+                  "for (const name of ['Host', 'Reader', 'Session', 'Quiz', 'Grant', 'ForeignGrant', 'Tie',",
+                  "    'HostLogin', 'ReaderLogin', 'Command', 'Preview', 'Body', 'Released', 'Offset']) {",
+                  "    pm.variables.unset('stg' + name);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        }
+      ]
     }
   ]
 }
