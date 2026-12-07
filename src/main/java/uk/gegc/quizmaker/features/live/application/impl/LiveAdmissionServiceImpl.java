@@ -37,6 +37,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository.Lobby;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository.LobbyLock;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository.Receipt;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository.Termination;
@@ -144,6 +145,17 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
     }
 
     @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public SnapshotMember lockForSnapshot(UUID sessionId, String credential) {
+        return observe("snapshot", () -> {
+            var membership = lockParticipantMembership(sessionId, credential, LobbyLock.SHARED);
+            if (membership.receipt().termination() != null) throw new LiveAdmissionException(NOT_FOUND);
+            return new SnapshotMember(membership.receipt().id(), membership.lobby().state(),
+                    membership.receipt().admittedAt());
+        });
+    }
+
+    @Override
     public EndedMembership leave(UUID sessionId, Command command, String credential) {
         validateMembershipCommand(sessionId, command);
         return execute("leave", () -> {
@@ -173,7 +185,7 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
         String username = participantUsername();
         byte[] credentialDigest = checkedDigest(credential);
         UUID participant = users.lockActiveUserId(username).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
-        admissions.lockLobby(sessionId, lock).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+        var lobby = admissions.lockLobby(sessionId, lock).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
         var grant = currentGrant(sessionId, participant, credentialDigest);
         var candidate = lockMember ? admissions.lockReceipt(sessionId, participant)
                 : admissions.receipt(sessionId, participant);
@@ -183,7 +195,7 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
         if (lockMember && !grant.expiresAt().isAfter(sessions.currentTime())) {
             throw new LiveAdmissionException(NOT_FOUND);
         }
-        return new ParticipantMembership(participant, receipt);
+        return new ParticipantMembership(participant, receipt, lobby);
     }
 
     private EndedMembership end(UUID sessionId, Receipt membership, Command command, UUID actor,
@@ -384,5 +396,5 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
 
     private record PreparedJoin(String username, UUID meteredParticipant, byte[] credentialDigest) { }
 
-    private record ParticipantMembership(UUID participantId, Receipt receipt) { }
+    private record ParticipantMembership(UUID participantId, Receipt receipt, Lobby lobby) { }
 }
