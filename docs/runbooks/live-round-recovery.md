@@ -58,3 +58,55 @@ membership authority and needs a standalone read transaction. Callers can read
 before starting their own transaction or after it completes. The public
 snapshot, cursor and reconnect contract and its disclosure checks still belong
 to #657 and #671.
+
+## Committed round notifications
+
+V165 adds the internal #587 outbox. A current writer queues one notification
+when it opens or closes a round. A transport outage leaves the committed round
+intact. The dispatch head and retry budget survive process restart. Standings
+and participant reads continue to use their existing sources.
+
+`quizmaker.live.outbox.enabled` defaults to off. An explicitly enabled worker
+requires a `LiveEventTransport` bean. Delivery runs on its own scheduler thread,
+so a blocked adapter leaves the default scheduler available for round recovery.
+Its `batch-size` defaults to 16 and accepts 1–100 heads per poll. Its `poll-delay`
+defaults to 1000 milliseconds. Each claim
+allows 30 seconds for the adapter to finish. An abandoned claim becomes eligible
+after the lease and the applicable backoff. A stale worker cannot acknowledge
+a new claim. For an uncertain handoff, the adapter must reconcile or deduplicate
+using the original event ID, including across adapter restarts. Exhaustion after
+an uncertain handoff preserves that uncertainty in the reason code.
+
+Use the following signals in installations where dispatch has been enabled:
+
+- `quizmaker.live.outbox.delivery` counts accepted publications, retries,
+  uncertain retries, stale claims and dead letters by bounded outcome and reason.
+  The `format` tag is `1` for validated v1 events, `unsupported` for unreadable
+  versions and `unknown` when the event record is missing.
+  Use the dead-letter count to track observed transitions.
+- Alert while `quizmaker.live.outbox.quarantine.present` is `1`. The worker
+  reads persisted quarantine state after polling, even when it finds no work.
+  The signal survives restart and loss of a quarantine commit acknowledgement.
+  V166 indexes the lookup. The stream row retains its reason and quarantine
+  time for an authorized database investigation.
+- `quizmaker.live.outbox.pending.streams` counts streams with a head, capped at
+  1001, including quarantined streams. `quizmaker.live.outbox.oldest.seconds`
+  records the age of the oldest head. A growing backlog or rising age warrants
+  checking the adapter and storage. `quizmaker.live.outbox.publish.lag.seconds`
+  measures age from the saved MySQL enqueue time. The acknowledgement takes
+  the MySQL time sample after acquiring the claim lock, then records it after
+  commit.
+
+For `unsupported_format` or `missing_event`, verify the running writer and
+consumer revisions and retained round evidence. For a permanent, exhausted or
+uncertain transport failure, verify adapter health and the downstream acceptance
+receipt. Keep the affected stream stopped until an authorized recovery path is
+available. Preserve the event and domain evidence for diagnosis. Metrics and
+worker logs omit event, session and participant IDs, credentials and content.
+
+Before public activation, roll out the additive schema and all current round
+writers, verify audience authorization and adapter deduplication, and prove
+snapshot recovery for historical gaps in #657. Confirm enforcement of the
+approved 90-day raw Live event lifecycle from #664 independently of the shorter
+client resume window. #671 owns that activation evidence. Use a forward fix
+while preserving committed evidence if a rollout needs recovery.

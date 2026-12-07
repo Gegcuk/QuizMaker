@@ -7646,6 +7646,35 @@ their existing contracts. #658 owns standings and release, and #671 owns public
 activation. The internal metric reports only bounded outcomes and the algorithm
 version.
 
+### Committed Live round notifications (#587)
+
+Every new round transition written by the current host or recovery service
+appends a Live-owned event in the same writable READ COMMITTED transaction.
+The transition journal still owns phase and timing. Exact command replay returns
+the existing receipt and leaves the event unchanged. V165 adds the queue without
+copying historical transitions or changing retained evidence.
+
+The first envelope carries `ROUND_STATE_CHANGED`, format 1, a stable event ID
+and the saved round-state version as a per-session sequence. The session ID is
+separate routing metadata. The envelope has no phase, item reference, answer,
+score, participant identity or moderation reason. Consumers resolve authorized
+state through a separate read. Old writers may leave gaps during a rolling
+upgrade. #657 owns resync when an event window is incomplete.
+
+Each session has an indexed dispatch head. Workers skip locked or unavailable
+heads and claim in independent READ COMMITTED transactions. Publication happens
+after claim commit. An acknowledged head promotes the next retained event in
+sequence. A claim token prevents an expired worker from changing a reclaimed
+head. The adapter must durably deduplicate the event ID and enforce current
+subscription authority before any public delivery.
+
+Temporary failures retry after 1, 5 and 15 seconds. Permanent failures, invalid
+formats and exhausted attempts quarantine the head and stop dispatch for its
+session. Other sessions keep moving. The [Live runbook](../runbooks/live-round-recovery.md#committed-round-notifications)
+describes uncertain outcomes, observability and the activation gates. Delivery
+is off by default. #657 owns the public snapshot and cursor, #658 owns standings,
+and #671 owns end-to-end activation.
+
 ### Live orchestration
 
 ```text

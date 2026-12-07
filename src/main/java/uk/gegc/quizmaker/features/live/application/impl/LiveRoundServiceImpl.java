@@ -16,6 +16,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Round;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.Operation;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.Transition;
@@ -41,16 +42,18 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
     private final QuizLiveSourceService source;
     private final LiveSessionRepository sessions;
     private final LiveRoundRepository rounds;
+    private final LiveRoundOutboxRepository outbox;
     private final TransactionTemplate transaction;
     private final Clock clock;
     private final MeterRegistry metrics;
 
     public LiveRoundServiceImpl(QuizLiveSourceService source, LiveSessionRepository sessions,
-                                LiveRoundRepository rounds, PlatformTransactionManager manager,
+                                LiveRoundRepository rounds, LiveRoundOutboxRepository outbox, PlatformTransactionManager manager,
                                 Clock clock, MeterRegistry metrics) {
         this.source = source;
         this.sessions = sessions;
         this.rounds = rounds;
+        this.outbox = outbox;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.clock = clock;
@@ -133,6 +136,7 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
                 : close(session, current, position, operation);
         rounds.append(new Transition(session.revisionId(), next.itemPosition(), commandId, operation, actor,
                 auditReason, next.progress()));
+        outbox.append(session.id(), next.progress().version(), UUID.randomUUID());
         return new Outcome(next.progress(), "committed");
     }
 
