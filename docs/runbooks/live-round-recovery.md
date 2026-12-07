@@ -121,8 +121,12 @@ If that key rotates, existing cursors fall back to a new authorized snapshot.
 
 A resume response always includes current state. `REPLAY` carries at most 64
 ordered notifications. `SNAPSHOT` carries an empty event list, including after
-cursor expiry at 15 minutes, an older writer's gap, or an unsupported format.
+cursor expiry at 15 minutes, an older writer's gap, or an unsupported outbox format.
 Use `quizmaker.live.resume.read` by `outcome` and `format` to identify resets,
-gaps, oversized windows, unavailable reads and denied requests. The summary
-`quizmaker.live.resume.oldest.event.lag.seconds` measures the age of the oldest
-event in each nonempty replay. The short cursor window does not delete events.
+gaps, oversized windows, unavailable reads and denied requests. An unsupported
+format in the latest authoritative round transition returns HTTP 503 and records
+`unsupported_transition_version`. An unsupported outbox event records
+`unsupported_version` and returns the current snapshot. The summary
+`quizmaker.live.resume.oldest.event.lag.seconds` measures the age of the first
+event in each nonempty replay using MySQL's UTC clock at the start of the replay
+query. The short cursor window does not delete events.

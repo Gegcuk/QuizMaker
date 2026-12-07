@@ -21,7 +21,6 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository;
 
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -30,6 +29,7 @@ import java.util.function.Supplier;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.INVALID;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.UNAVAILABLE;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.UNSUPPORTED_TRANSACTION;
+import static uk.gegc.quizmaker.features.live.domain.model.LiveRoundException.Reason.UNSUPPORTED_EVENT_VERSION;
 
 @Service
 @ConditionalOnProperty(name = LiveResumeService.HTTP_ENABLED, havingValue = "true")
@@ -80,7 +80,9 @@ public class LiveResumeServiceImpl implements LiveResumeService {
             record(failure.reason() == LiveAdmissionException.Reason.NOT_FOUND ? "denied" : "failed", null);
             throw failure;
         } catch (LiveRoundException | LiveSessionException | DataAccessException | TransactionException failure) {
-            record("unavailable", null);
+            boolean unsupportedTransition = failure instanceof LiveRoundException roundFailure
+                    && roundFailure.reason() == UNSUPPORTED_EVENT_VERSION;
+            record(unsupportedTransition ? "unsupported_transition_version" : "unavailable", null);
             throw new LiveAdmissionException(UNAVAILABLE);
         }
     }
@@ -111,8 +113,8 @@ public class LiveResumeServiceImpl implements LiveResumeService {
         }
         var events = stored.stream().map(event -> new LiveEventTransport.Event(event.eventId(), event.sequence(),
                 event.formatVersion(), LiveEventTransport.Type.ROUND_STATE_CHANGED)).toList();
-        double lag = Math.max(0, Duration.between(stored.get(0).queuedAt(), now).toMillis()) / 1_000.0;
-        return new Outcome(new Result(Mode.REPLAY, snapshot, next, events), "replay", lag);
+        double lagSeconds = stored.get(0).ageMicros() / 1_000_000.0;
+        return new Outcome(new Result(Mode.REPLAY, snapshot, next, events), "replay", lagSeconds);
     }
 
     private static Outcome fallback(Snapshot snapshot, Cursor next, String metric) {

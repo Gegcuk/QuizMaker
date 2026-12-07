@@ -2064,6 +2064,11 @@ class QuizPublicationMySqlIntegrationTest {
         String credential = fixture.firstGrant().credential();
         authenticateLive("pub-response-first");
         assertThat(roundSnapshots.read(open.sessionId(), credential).phase()).isEqualTo(Phase.OPEN);
+        String cursor = liveResume.participant(open.sessionId(), credential, null).cursor().token();
+        var incompatible = metrics.counter("quizmaker.live.resume.read", "outcome", "unsupported_transition_version", "format", "1");
+        var unavailable = metrics.counter("quizmaker.live.resume.read", "outcome", "unavailable", "format", "1");
+        double incompatibleBefore = incompatible.count();
+        double unavailableBefore = unavailable.count();
         sql.execute("ALTER TABLE live_round_transitions ALTER CHECK ck_live_round_version NOT ENFORCED");
         try {
             assertThat(sql.update("UPDATE live_round_transitions SET event_version=2 WHERE session_id=UUID_TO_BIN(?)",
@@ -2071,6 +2076,10 @@ class QuizPublicationMySqlIntegrationTest {
             assertThatThrownBy(() -> roundSnapshots.read(open.sessionId(), credential))
                     .isInstanceOfSatisfying(LiveAdmissionException.class,
                             failure -> assertThat(failure.reason()).isEqualTo(LiveAdmissionException.Reason.UNAVAILABLE));
+            rejectAdmission(() -> liveResume.participant(open.sessionId(), credential, cursor),
+                    LiveAdmissionException.Reason.UNAVAILABLE);
+            assertThat(incompatible.count()).isEqualTo(incompatibleBefore + 1);
+            assertThat(unavailable.count()).isEqualTo(unavailableBefore);
             assertThat(liveRecovery.runBatch(5, null).failed()).isOne();
             assertThat(count("live_round_transitions")).isOne();
             assertThat(dueRounds(5)).hasSize(1);
@@ -2080,6 +2089,7 @@ class QuizPublicationMySqlIntegrationTest {
         }
         assertThat(liveRecovery.runBatch(5, null).closed()).isOne();
         assertThat(roundSnapshots.read(open.sessionId(), credential).phase()).isEqualTo(Phase.CLOSED);
+        assertThat(liveResume.participant(open.sessionId(), credential, cursor).snapshot().phase()).isEqualTo(Phase.CLOSED);
     }
 
     @Test void liveRecoverySkipsAHostCloseInFlightAndCompletesAnIndependentSession() throws Exception {
@@ -2643,10 +2653,47 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(count("live_round_outbox_events")).isEqualTo(65);
     }
 
+    @Test void liveResumeMeasuresEventAgeOnTheDatabaseClockDespiteApplicationClockSkew() {
+        var session = startedLiveRoundSession();
+        var slowClock = Clock.fixed(databaseTime().minusSeconds(60), ZoneOffset.UTC);
+        var registry = new SimpleMeterRegistry();
+        new ApplicationContextRunner().withUserConfiguration(LiveResumeServiceImpl.class)
+                .withPropertyValues(LiveResumeService.HTTP_ENABLED + "=true")
+                .withBean(LiveSnapshotProjection.class, () -> beans.getBean(LiveSnapshotProjection.class))
+                .withBean(LiveResumeCursor.class, () -> beans.getBean(LiveResumeCursor.class))
+                .withBean(LiveRoundOutboxRepository.class, () -> liveOutbox)
+                .withBean(PlatformTransactionManager.class, () -> transactions)
+                .withBean(Clock.class, () -> slowClock)
+                .withBean(SimpleMeterRegistry.class, () -> registry)
+                .run(context -> {
+                    var resume = context.getBean(LiveResumeService.class);
+                    String cursor = resume.host(quizId, session.id(), null).cursor().token();
+                    var open = rounds.openNext(roundCommand(session, 1));
+                    assertThat(sql.update("""
+                            UPDATE live_round_outbox_events SET queued_at=UTC_TIMESTAMP(6)-INTERVAL 20 SECOND
+                            WHERE session_id=UUID_TO_BIN(?) AND round_version=?
+                            """, session.id().toString(), open.version())).isOne();
+                    Instant queuedAt = sql.queryForObject("""
+                            SELECT queued_at FROM live_round_outbox_events WHERE session_id=UUID_TO_BIN(?) AND round_version=?
+                            """, LocalDateTime.class, session.id().toString(), open.version()).toInstant(ZoneOffset.UTC);
+                    var before = databaseTime();
+                    assertThat(resume.host(quizId, session.id(), cursor).events())
+                            .extracting(LiveEventTransport.Event::sequence).containsExactly(open.version());
+                    var after = databaseTime();
+
+                    var lag = registry.get("quizmaker.live.resume.oldest.event.lag.seconds").tag("format", "1").summary();
+                    assertThat(lag.count()).isOne();
+                    assertThat(lag.totalAmount()).isBetween(Duration.between(queuedAt, before).toNanos() / 1_000_000_000.0,
+                            Duration.between(queuedAt, after).toNanos() / 1_000_000_000.0);
+                });
+    }
+
     @Test void liveResumeUsesABoundedFailureWhenTheReplayQueryCannotReadCommittedEvents() {
         var session = startedLiveRoundSession();
         var cursor = liveResume.host(quizId, session.id(), null).cursor().token();
         var open = rounds.openNext(roundCommand(session, 1));
+        var unavailable = metrics.counter("quizmaker.live.resume.read", "outcome", "unavailable", "format", "1");
+        double unavailableBefore = unavailable.count();
         var probe = new ResumeQueryProbe(true);
         CountingSource.resumeReads.set(probe);
         try {
@@ -2659,6 +2706,7 @@ class QuizPublicationMySqlIntegrationTest {
             CountingSource.resumeReads.remove();
         }
         assertThat(probe.statements).hasSize(1);
+        assertThat(unavailable.count()).isEqualTo(unavailableBefore + 1);
         var replay = liveResume.host(quizId, session.id(), cursor);
         assertThat(replay.snapshot().roundVersion()).isEqualTo(open.version());
         assertThat(replay.events()).singleElement().satisfies(event ->
