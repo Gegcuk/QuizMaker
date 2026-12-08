@@ -1171,11 +1171,17 @@ class QuizPublicationMySqlIntegrationTest {
 
     @Test void liveTeamsStayOutsideIndividualGameplayAndReadOperations() {
         var lobby = teamLobby(4);
+        assertThatThrownBy(() -> rounds.read(quizId, lobby.id()))
+                .isInstanceOfSatisfying(LiveRoundException.class, error -> assertThat(error.reason())
+                        .isEqualTo(LiveRoundException.Reason.NOT_FOUND));
         var first = teamMember(lobby, "pub-team-private-first");
         teamMember(lobby, "pub-team-private-second");
         liveTeams.allocateRandomly(teamCommand(lobby, 0));
         liveTeams.lock(teamCommand(lobby, 1));
         live.start(new LiveSessionService.Start(quizId, lobby.id(), UUID.randomUUID(), 0));
+        assertThatThrownBy(() -> rounds.read(quizId, lobby.id()))
+                .isInstanceOfSatisfying(LiveRoundException.class, error -> assertThat(error.reason())
+                        .isEqualTo(LiveRoundException.Reason.NOT_FOUND));
         rejectAdmission(() -> liveResume.host(quizId, lobby.id(), null), LiveAdmissionException.Reason.NOT_FOUND);
         rejectAdmission(() -> membership.remove(quizId, lobby.id(), first.id(), membershipCommand()),
                 LiveAdmissionException.Reason.NOT_FOUND);
@@ -1296,6 +1302,63 @@ class QuizPublicationMySqlIntegrationTest {
         var first = teamMember(lobby, "pub-team-trace-first");
         var second = teamMember(lobby, "pub-team-trace-second");
         var command = teamCommand(lobby, 0);
+        var messages = captureJdbcTrace(() -> {
+            var allocated = liveTeams.allocateRandomly(command);
+            assertThat(liveTeams.read(quizId, lobby.id()).roster().assignments()).isEqualTo(allocated.allocation());
+            assertThat(liveTeams.allocateRandomly(command)).isEqualTo(allocated);
+        });
+        assertJdbcStatementReached(messages, "INSERT INTO live_team_receipts");
+        assertJdbcStatementReached(messages, "FROM live_team_receipts");
+        assertPrivateJdbcValuesAbsent(messages, first.id().toString(), second.id().toString(), command.commandId().toString());
+    }
+
+    @Test void liveTeamsKeepJoinAndRemovalIdentifiersOutOfJdbcTrace() {
+        var lobby = teamLobby(4);
+        String account = "pub-team-join-remove-trace";
+        var grant = invite(lobby, account);
+        var accountId = sql.queryForObject("SELECT BIN_TO_UUID(user_id) FROM users WHERE username=?", String.class, account);
+        var credentialDigest = sql.queryForObject("SELECT HEX(credential_digest) FROM live_join_grants WHERE id=UUID_TO_BIN(?)",
+                String.class, grant.id().toString());
+        var join = UUID.randomUUID();
+        var joined = new AtomicReference<LiveAdmissionService.Membership>();
+        authenticateLive(account);
+        var joinTrace = captureJdbcTrace(() -> {
+            joined.set(admission.joinTeam(lobby.id(), join, grant.credential()));
+            assertThat(admission.joinTeam(lobby.id(), join, grant.credential())).isEqualTo(joined.get());
+        });
+        var quotaDigest = sql.queryForObject("SELECT key_digest FROM auth_rate_limits WHERE dimension='live-join'", String.class);
+        var remove = membershipCommand();
+        authenticateLive(username);
+        var removeTrace = captureJdbcTrace(() -> {
+            var removed = membership.removeFromTeam(quizId, lobby.id(), joined.get().id(), remove);
+            assertThat(removed.state()).isEqualTo(LiveMembershipEnd.REMOVED);
+            assertThat(membership.removeFromTeam(quizId, lobby.id(), joined.get().id(), remove)).isEqualTo(removed);
+        });
+        assertJdbcStatementReached(joinTrace, "INSERT INTO live_memberships");
+        assertJdbcStatementReached(joinTrace, "FROM live_join_grants");
+        assertJdbcStatementReached(removeTrace, "UPDATE live_memberships");
+        assertJdbcStatementReached(removeTrace, "FROM live_memberships");
+        assertThat(endedMemberships()).isOne();
+        var trace = new ArrayList<>(joinTrace);
+        trace.addAll(removeTrace);
+        assertPrivateJdbcValuesAbsent(trace, account, accountId, joined.get().id().toString(), join.toString(),
+                remove.commandId().toString(), ownerId.toString(), grant.id().toString(), grant.credential(),
+                credentialDigest, credentialDigest.toLowerCase(Locale.ROOT), quotaDigest);
+    }
+
+    private static void assertJdbcStatementReached(List<String> messages, String statement) {
+        assertThat(messages.stream().anyMatch(message -> message.contains(statement)))
+                .as("JDBC logged the statement matching %s", statement)
+                .isTrue();
+    }
+
+    private static void assertPrivateJdbcValuesAbsent(List<String> messages, String... values) {
+        assertThat(messages.stream().anyMatch(message -> Arrays.stream(values).anyMatch(message::contains)))
+                .as("Neither a private identifier nor a credential is included in JDBC TRACE")
+                .isFalse();
+    }
+
+    private List<String> captureJdbcTrace(Runnable work) {
         var loggers = List.of((Logger) LoggerFactory.getLogger(JdbcTemplate.class),
                 (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class));
         var levels = loggers.stream().map(Logger::getLevel).toList();
@@ -1312,9 +1375,7 @@ class QuizPublicationMySqlIntegrationTest {
             assertThat(sql.queryForObject("SELECT LENGTH(?)", Integer.class, probe)).isEqualTo(probe.length());
             assertThat(captured.list).anyMatch(event -> event.getFormattedMessage().contains(probe));
             captured.list.clear();
-            var allocated = liveTeams.allocateRandomly(command);
-            assertThat(liveTeams.read(quizId, lobby.id()).roster().assignments()).isEqualTo(allocated.allocation());
-            assertThat(liveTeams.allocateRandomly(command)).isEqualTo(allocated);
+            work.run();
         } finally {
             for (int index = 0; index < loggers.size(); index++) {
                 var logger = loggers.get(index);
@@ -1324,11 +1385,7 @@ class QuizPublicationMySqlIntegrationTest {
             }
             captured.stop();
         }
-        var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
-        assertThat(messages).anyMatch(message -> message.contains("INSERT INTO live_team_receipts"))
-                .anyMatch(message -> message.contains("FROM live_team_receipts"))
-                .noneMatch(message -> message.contains(first.id().toString()) || message.contains(second.id().toString())
-                        || message.contains(command.commandId().toString()));
+        return captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
     }
 
     @ParameterizedTest

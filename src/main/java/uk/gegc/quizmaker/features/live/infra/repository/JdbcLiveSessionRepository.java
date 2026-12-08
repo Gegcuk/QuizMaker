@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -117,7 +118,7 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
                 .orElseThrow(() -> new LiveSessionException(UNAVAILABLE));
     }
 
-    private Optional<StartState> find(String query, Map<String, String> key) {
+    private Optional<StartState> find(String query, Map<String, ?> key) {
         return safe(() -> sql.query(query, key, (row, index) -> mapped(row))).stream().findFirst();
     }
 
@@ -147,8 +148,8 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
         return Map.of("host", host.toString(), "command", command.toString());
     }
 
-    private static Map<String, String> sessionKey(UUID quiz, UUID session, UUID host) {
-        return Map.of("quiz", quiz.toString(), "id", session.toString(), "host", host.toString());
+    private static Map<String, ?> sessionKey(UUID quiz, UUID session, UUID host) {
+        return Map.of("quiz", quiz.toString(), "id", session.toString(), "host", PrivateSqlText.of(host.toString()));
     }
 
     private static <T> T safe(Supplier<T> operation) {

@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -114,7 +115,7 @@ public class LiveTeamServiceImpl implements LiveTeamService {
                     teams.assign(lobby.id(), member, team);
                 }
                 case ALLOCATE -> {
-                    allocation = allocate(active, teamCount);
+                    allocation = allocate(active, teamCount, random);
                     teams.advance(lobby.id(), version, false);
                     teams.replaceAssignments(lobby.id(), allocation);
                 }
@@ -133,7 +134,7 @@ public class LiveTeamServiceImpl implements LiveTeamService {
         });
     }
 
-    private Map<UUID, Integer> allocate(List<UUID> active, int teamCount) {
+    static Map<UUID, Integer> allocate(List<UUID> active, int teamCount, Random random) {
         if (active.size() < teamCount) throw new LiveSessionException(TEAM_ROSTER_NOT_READY);
         var shuffled = new ArrayList<>(active);
         Collections.shuffle(shuffled, random);

@@ -5,7 +5,7 @@
 Use JDK 17, the offline test environment and disposable MySQL 8.4.
 
 ```sh
-./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest#liveTeams*+liveAdmissionLastSeat*+liveMembershipReconnectAndRemove*,LiveAdmissionOpenApiContractTest'
+./mvnw -o test '-Dtest=LiveTeamAllocationTest,MySqlAuthRateLimitStoreTest,QuizPublicationMySqlIntegrationTest#liveTeams*+liveAdmissionLastSeat*+liveMembershipReconnectAndRemove*,LiveAdmissionOpenApiContractTest'
 ```
 
 The fixtures use real publication, grants and membership commands. Check every
@@ -18,8 +18,10 @@ lost acknowledgement and retry the original command. Check that caller rollback
 and a caught command conflict leave no roster, assignments or receipt. Roster
 reads use bounded Live membership and assignment rows through JDBC. The upgrade fixture
 retains an individual lobby and verifies the previous writer's insert shape.
-The JDBC TRACE fixture reaches the allocation write, private read and receipt
-replay, and checks that the captured logs omit member and command identifiers.
+The JDBC TRACE fixtures reach membership admission, removal and their exact
+replays alongside allocation and private roster reads. They check that logs
+omit private identifiers, grants and quota keys. A fixed random test supplies
+a known swap sequence so alternating the original member order fails.
 
 Finish with the standard four-worker clean verification. The focused OpenAPI
 suite covers the existing individual routes. Verify team preparation at the
