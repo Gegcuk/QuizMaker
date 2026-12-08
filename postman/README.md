@@ -84,6 +84,7 @@ computer's localhost.
 | `33 Authorized question copy` | Issue #91 with an explicit copy grant, exact replay, revocation and guarded cleanup |
 | `34 Live roster` | Issue #654 with individual host and participant views, paging, and current membership checks |
 | `35 Private Flashcards` | Issue #497 with ordered private decks, shared owned attachments, immutable card history, and archive |
+| `36 Bulk question updates` | Issue #90 checks partial success, retained tags, repeated input, and guarded cleanup |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -324,6 +325,26 @@ After revocation, an older grant replay cannot restore permission and the
 existing copy remains readable. The scenario verifies both identities before
 deletion, checks the original draft question count after cleanup, and ends
 both sessions. Each run generates fresh command IDs.
+
+## Bulk question updates (#90)
+
+Run **36 Bulk question updates** with the local `accessFixtureData` value
+created by the fixture helper. Set the local environment value
+`bulkQuestionAuthorQuizId` to `javaQuizId` from the `author_a` entry in
+`postman/data/Personas.private.json`. The scenario checks that both prepared
+authors own their respective private drafts before it creates questions.
+
+The folder reads discovery and the live Questions, Quizzes, and Auth specs
+first. It creates two run-marked tags and three temporary questions. A mixed
+request updates the author's two questions, gives the same `NOT_FOUND`
+outcome for an inaccessible or missing question, and retains the existing
+tag. Repeating the same request returns `UNCHANGED` for both authorized
+questions. The folder also checks the nullable options, duplicate IDs,
+anonymous requests, and a signed-in reader without `QUESTION_UPDATE`.
+
+Run the folder twice, one iteration each. Each run verifies the marker and
+resource identity before deletion, checks the original question counts of
+both drafts, and signs out all four local sessions.
 
 ## Repeatable Auth scenario
 

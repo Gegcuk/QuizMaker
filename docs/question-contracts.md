@@ -44,6 +44,29 @@ question contract.
 - Media asset IDs use canonical 36-character UUID text, accepting either hex case.
   Shortened forms accepted by Java's UUID parser do not satisfy the published format.
 
+## Bulk question updates (#90)
+
+`PATCH /api/v1/questions/bulk-update` is an authenticated online authoring
+operation in the `questions` OpenAPI group. Supply 1–50 distinct question IDs, a
+difficulty, 1–50 distinct existing tag IDs to add, or both changes. The
+request must use `application/json`. Existing tags and published question
+revisions are preserved. Other question fields use the existing single-question
+operations.
+
+The operation checks `QUESTION_UPDATE`, then evaluates access to each question
+using its current active quiz memberships. A detached question uses confirmed
+source ownership. Existing moderation permissions retain their authority.
+Missing, deleted, and inaccessible questions share `NOT_FOUND`.
+
+A valid request returns `200` with one result per question in input order.
+Each item commits separately. A bad request or a nonexistent tag detected before
+processing produces `400` without writes. A tag lost during processing produces
+`TAGS_UNAVAILABLE` for the affected item. `CONFLICT` is retryable, and
+`UNAVAILABLE` can also indicate an uncertain commit. Read current state before
+retrying an uncertain write if concurrent edits could supersede the original
+change. Reapplying existing tags does not duplicate them. Reapplying an already
+satisfied change returns `UNCHANGED`.
+
 ## Authorized question copies (#91)
 
 An author can copy a question into the same editable draft quiz. The caller

@@ -17,13 +17,18 @@ import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import uk.gegc.quizmaker.features.attempt.api.AttemptController;
+import uk.gegc.quizmaker.features.attempt.api.AttemptOpenApiSchema;
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
+import uk.gegc.quizmaker.features.question.application.QuestionBulkUpdateService;
+import uk.gegc.quizmaker.features.question.application.QuestionBulkUpdateService.Item;
+import uk.gegc.quizmaker.features.question.application.QuestionBulkUpdateService.Outcome;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.question.application.QuestionCopyException;
 import uk.gegc.quizmaker.features.question.application.QuestionCopyService;
 import uk.gegc.quizmaker.features.question.application.QuestionSchemaService;
 import uk.gegc.quizmaker.features.question.application.QuestionService;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.OpenApiConfig;
@@ -39,10 +44,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 
-@WebMvcTest(controllers = {QuestionController.class, QuestionCopyController.class, AttemptController.class, ApiDiscoveryController.class})
+@WebMvcTest(controllers = {QuestionController.class, QuestionCopyController.class, QuestionBulkUpdateController.class,
+        AttemptController.class, ApiDiscoveryController.class})
 @Import({OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
-        QuestionContractsOpenApiTest.SpringDocTestConfig.class, QuestionCopyJsonConfig.class})
+        QuestionContractsOpenApiTest.SpringDocTestConfig.class, QuestionCopyJsonConfig.class, QuestionBulkUpdateJsonConfig.class})
 class QuestionContractsOpenApiTest {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableConfigurationProperties(SpringDocConfigProperties.class)
@@ -52,8 +58,97 @@ class QuestionContractsOpenApiTest {
     @Autowired ObjectMapper json;
     @MockitoBean QuestionService questions;
     @MockitoBean QuestionCopyService questionCopies;
+    @MockitoBean QuestionBulkUpdateService bulkUpdates;
     @MockitoBean QuestionSchemaService questionSchemas;
     @MockitoBean AttemptService attempts;
+
+    private static final String BULK_PATH = "/api/v1/questions/bulk-update";
+
+    @Test
+    @WithMockUser
+    void bulkQuestionUpdatePublishesExamplesAndMatchesTheActualPartialResponse() throws Exception {
+        UUID owned = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        UUID tag = UUID.randomUUID();
+        String body = """
+                {"questionIds":["%s","%s"],"difficulty":"HARD","addTagIds":["%s"]}
+                """.formatted(owned, foreign, tag);
+        when(bulkUpdates.update(List.of(owned, foreign), Difficulty.HARD, List.of(tag)))
+                .thenReturn(List.of(new Item(owned, Outcome.UPDATED), new Item(foreign, Outcome.NOT_FOUND)));
+        var response = mvc.perform(patch(BULK_PATH).with(csrf()).contentType("application/json").content(body))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.items[0].questionId").value(owned.toString()))
+                .andExpect(jsonPath("$.items[0].outcome").value("UPDATED"))
+                .andExpect(jsonPath("$.items[1].questionId").value(foreign.toString()))
+                .andExpect(jsonPath("$.items[1].outcome").value("NOT_FOUND"))
+                .andReturn().getResponse();
+        for (String url : List.of("/v3/api-docs/questions", "/v3/api-docs")) {
+            var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString());
+            var patch = spec.path("paths").path(BULK_PATH).path("patch");
+            var request = patch.at("/requestBody/content/application~1json");
+            var success = patch.at("/responses/200/content/application~1json");
+            assertThat(patch.path("operationId").asText()).isEqualTo("bulkUpdateQuestions");
+            assertThat(AttemptOpenApiSchema.matches(spec, request.path("schema"), json.readTree(body))).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, request.path("schema"),
+                    request.at("/examples/Set difficulty and add a tag/value"))).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, success.path("schema"),
+                    success.at("/examples/Partial success/value"))).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, success.path("schema"),
+                    json.readTree(response.getContentAsString()))).isTrue();
+            var dto = spec.at("/components/schemas/BulkQuestionUpdateRequest");
+            assertThat(dto.path("additionalProperties").isBoolean()).isTrue();
+            assertThat(dto.path("additionalProperties").asBoolean()).isFalse();
+            assertThat(dto.at("/properties/questionIds/maxItems").asInt()).isEqualTo(50);
+            assertThat(dto.at("/properties/questionIds/uniqueItems").asBoolean()).isTrue();
+            var nullableDifficulty = dto.at("/properties/difficulty/anyOf");
+            assertThat(nullableDifficulty.get(0).path("enum").toString()).contains("HARD", "MEDIUM", "EASY");
+            assertThat(nullableDifficulty.get(1).path("type").asText()).isEqualTo("null");
+            var nullableTags = dto.at("/properties/addTagIds/anyOf");
+            assertThat(nullableTags.get(0).path("minItems").asInt()).isEqualTo(1);
+            assertThat(nullableTags.get(0).path("maxItems").asInt()).isEqualTo(50);
+            assertThat(nullableTags.get(1).path("type").asText()).isEqualTo("null");
+            assertThat(dto.at("/anyOf/0/required/0").asText()).isEqualTo("difficulty");
+            assertThat(dto.at("/anyOf/1/required/0").asText()).isEqualTo("addTagIds");
+            assertThat(dto.at("/anyOf/0/properties/difficulty/type").asText()).isEqualTo("string");
+            assertThat(dto.at("/anyOf/1/properties/addTagIds/type").asText()).isEqualTo("array");
+            assertThat(patch.at("/responses/400/description").asText()).contains("duplicate IDs", "unavailable tag");
+            for (String code : List.of("400", "401", "403", "415", "503")) {
+                assertThat(patch.path("responses").path(code).at("/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/ProblemDetail");
+            }
+            assertThat(spec.path("paths").path("/api/v1/questions/{id}").has("patch")).isTrue();
+        }
+        var summary = mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(summary).path("groups").findValuesAsText("specUrl")).contains("/v3/api-docs/questions");
+    }
+
+    @Test
+    @WithMockUser
+    void bulkQuestionUpdateRejectsBadShapesBeforeCallingTheService() throws Exception {
+        String id = UUID.randomUUID().toString();
+        String wellFormed = """
+                {"questionIds":["%s"],"difficulty":"HARD"}
+                """.formatted(id).trim();
+        for (String body : List.of(
+                wellFormed.replace("\"HARD\"", "1"),
+                wellFormed.replace("\"HARD\"", "\"invalid\""),
+                wellFormed.replace("\"HARD\"", "\"HARD\",\"questionText\":\"private marker\""),
+                wellFormed.replace("\"HARD\"", "\"HARD\",\"difficulty\":\"EASY\""),
+                wellFormed.replace("\"" + id + "\"", "null"),
+                wellFormed.replace(id, "AQIDBAUGBwgJCgsMDQ4PEA=="),
+                wellFormed.replace("\"" + id + "\"", ""),
+                wellFormed + " {}",
+                " ".repeat(8193) + wellFormed)) {
+            var response = mvc.perform(patch(BULK_PATH).with(csrf()).contentType("application/json").content(body))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400)).andReturn().getResponse();
+            assertThat(response.getContentAsString()).doesNotContain("private marker");
+        }
+        mvc.perform(patch(BULK_PATH).with(csrf()).contentType("application/vnd.question+json").content(wellFormed))
+                .andExpect(status().isUnsupportedMediaType());
+        verifyNoInteractions(bulkUpdates);
+    }
 
     @Test
     @WithMockUser

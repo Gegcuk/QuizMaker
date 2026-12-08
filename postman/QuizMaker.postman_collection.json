@@ -34323,6 +34323,2487 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "36 Bulk question updates",
+      "description": "Issue #90, operation bulkUpdateQuestions. Reads the live Questions contract, uses two synthetic private draft fixtures, and deletes only run-marked questions and tags.",
+      "item": [
+        {
+          "name": "01 Discover the local contracts",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "Object.keys(pm.variables.toObject()).filter(key => key.startsWith('q90_')).forEach(key => pm.variables.unset(key));",
+                  "const input = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "const fixture = Array.isArray(input) && input.length === 1 ? input[0] : input;",
+                  "const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+                  "const authorQuiz = pm.environment.get('bulkQuestionAuthorQuizId');",
+                  "if (!uuid.test(authorQuiz) || !uuid.test(fixture.targetQuizId) || authorQuiz === fixture.targetQuizId ||",
+                  "    fixture.targetOwnerId !== fixture.authorBUserId) throw new Error('Select the two prepared local private draft quizzes.');",
+                  "const accounts = { A: ['author', 'qmfx_author_a'], B: ['authorB', 'qmfx_author_b'],",
+                  "    Reader: ['reader', 'qmfx_reader'], Admin: ['admin', 'qmfx_admin'] };",
+                  "for (const [role, [key, username]] of Object.entries(accounts)) {",
+                  "    if (fixture[key + 'Username'] !== username || !fixture[key + 'Password'] || !uuid.test(fixture[key + 'UserId'])) {",
+                  "        throw new Error('Unexpected local fixture identity.');",
+                  "    }",
+                  "    pm.variables.set('q90_login' + role, JSON.stringify({ username, password: fixture[key + 'Password'] }));",
+                  "    pm.variables.set('q90_user' + role, fixture[key + 'UserId']);",
+                  "}",
+                  "pm.variables.set('q90_quizA', authorQuiz);",
+                  "pm.variables.set('q90_quizB', fixture.targetQuizId);",
+                  "pm.variables.set('q90_run', pm.variables.replaceIn('{{$guid}}'));",
+                  "pm.variables.set('q90_missing', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    pm.test('Questions, Quizzes and Authentication are discoverable', () => {",
+                  "        const urls = pm.response.json().groups.map(group => group.specUrl);",
+                  "        pm.expect(urls).to.include.members(['/v3/api-docs/questions','/v3/api-docs/quizzes','/v3/api-docs/auth']);",
+                  "    });",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "02 Read the live bulk-question schema",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/questions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const doc = pm.response.json();",
+                  "    const paths = doc.paths;",
+                  "    const op = paths['/api/v1/questions/bulk-update'].patch;",
+                  "    const schemas = doc.components.schemas;",
+                  "    const request = schemas.BulkQuestionUpdateRequest;",
+                  "    const allowsNull = schema => schema.type === 'null' ||",
+                  "        (Array.isArray(schema.type) && schema.type.includes('null')) ||",
+                  "        (schema.anyOf || []).some(allowsNull);",
+                  "    pm.test('The request and result use the named Questions schemas', () => {",
+                  "        pm.expect(op.operationId).to.equal('bulkUpdateQuestions');",
+                  "        pm.expect(op.requestBody.content['application/json'].schema.$ref).to.equal('#/components/schemas/BulkQuestionUpdateRequest');",
+                  "        pm.expect(op.responses['200'].content['application/json'].schema.$ref).to.equal('#/components/schemas/BulkQuestionUpdateResponse');",
+                  "        pm.expect(request.properties.questionIds.maxItems).to.equal(50);",
+                  "        pm.expect(request.properties.questionIds.uniqueItems).to.equal(true);",
+                  "        for (const status of ['400','401','403','415','503']) {",
+                  "            pm.expect(op.responses[status].content['application/problem+json'].schema.$ref).to.equal('#/components/schemas/ProblemDetail');",
+                  "        }",
+                  "    });",
+                  "    pm.test('Optional difficulty and addTagIds admit explicit null as documented', () => {",
+                  "        pm.expect(allowsNull(request.properties.difficulty)).to.equal(true);",
+                  "        pm.expect(allowsNull(request.properties.addTagIds)).to.equal(true);",
+                  "    });",
+                  "    pm.test('Question setup, verification, and removal are documented', () => {",
+                  "        pm.expect(paths['/api/v1/questions'].post.responses).to.have.property('201');",
+                  "        pm.expect(paths['/api/v1/questions/{id}'].get.responses).to.include.keys('200','404');",
+                  "        pm.expect(paths['/api/v1/questions/{id}'].delete.responses).to.have.property('204');",
+                  "    });",
+                  "    pm.variables.set('q90_content', doc.components.schemas.TrueFalseAuthorContentV1.example);",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "03 Read the supporting quiz and tag contracts",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const paths = pm.response.json().paths;",
+                  "    pm.test('Fixture quiz reads and tag setup and cleanup are documented', () => {",
+                  "        pm.expect(paths['/api/v1/quizzes/{quizId}'].get.responses).to.have.property('200');",
+                  "        pm.expect(paths['/api/v1/tags'].post.responses).to.have.property('201');",
+                  "        pm.expect(paths['/api/v1/tags/{tagId}'].get.responses).to.include.keys('200','404');",
+                  "        pm.expect(paths['/api/v1/tags/{tagId}'].delete.responses).to.have.property('204');",
+                  "    });",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "04 Read the Auth contract",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/auth"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const paths = pm.response.json().paths;",
+                  "    pm.test('Sign in, current identity and sign out are documented', () => {",
+                  "        pm.expect(paths['/api/v1/auth/login'].post.responses).to.have.property('200');",
+                  "        pm.expect(paths['/api/v1/auth/me'].get.responses).to.have.property('200');",
+                  "        pm.expect(paths['/api/v1/auth/logout'].post.responses).to.have.property('204');",
+                  "    });",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign in as the updating author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_loginA}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_loginA\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const token = pm.response.json()['access' + 'Token'];",
+                  "    pm.variables.unset('q90_loginA');",
+                  "    const authenticated = typeof token === 'string' && token.length > 0;",
+                  "    pm.test('An authenticated session is returned', () => pm.expect(authenticated).to.equal(true));",
+                  "    if (authenticated) pm.variables.set('q90_tokenA', token);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the updating author identity",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const me = pm.response.json();",
+                  "    const matches = me.id === pm.variables.get('q90_userA') && me.isActive === true;",
+                  "    pm.test('The prepared active account is signed in', () => pm.expect(matches).to.equal(true));",
+                  "    if (!matches) pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign in as the second author",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_loginB}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_loginB\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const token = pm.response.json()['access' + 'Token'];",
+                  "    pm.variables.unset('q90_loginB');",
+                  "    const authenticated = typeof token === 'string' && token.length > 0;",
+                  "    pm.test('An authenticated session is returned', () => pm.expect(authenticated).to.equal(true));",
+                  "    if (authenticated) pm.variables.set('q90_tokenB', token);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the second author identity",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const me = pm.response.json();",
+                  "    const matches = me.id === pm.variables.get('q90_userB') && me.isActive === true;",
+                  "    pm.test('The prepared active account is signed in', () => pm.expect(matches).to.equal(true));",
+                  "    if (!matches) pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign in as the read-only account",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_loginReader}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_loginReader\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const token = pm.response.json()['access' + 'Token'];",
+                  "    pm.variables.unset('q90_loginReader');",
+                  "    const authenticated = typeof token === 'string' && token.length > 0;",
+                  "    pm.test('An authenticated session is returned', () => pm.expect(authenticated).to.equal(true));",
+                  "    if (authenticated) pm.variables.set('q90_tokenReader', token);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the read-only account identity",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenReader}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenReader\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const me = pm.response.json();",
+                  "    const matches = me.id === pm.variables.get('q90_userReader') && me.isActive === true;",
+                  "    pm.test('The prepared active account is signed in', () => pm.expect(matches).to.equal(true));",
+                  "    if (!matches) pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign in as the local tag administrator",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_loginAdmin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_loginAdmin\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const token = pm.response.json()['access' + 'Token'];",
+                  "    pm.variables.unset('q90_loginAdmin');",
+                  "    const authenticated = typeof token === 'string' && token.length > 0;",
+                  "    pm.test('An authenticated session is returned', () => pm.expect(authenticated).to.equal(true));",
+                  "    if (authenticated) pm.variables.set('q90_tokenAdmin', token);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the local tag administrator identity",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const me = pm.response.json();",
+                  "    const matches = me.id === pm.variables.get('q90_userAdmin') && me.isActive === true;",
+                  "    pm.test('The prepared active account is signed in', () => pm.expect(matches).to.equal(true));",
+                  "    if (!matches) pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Read author A private draft before setup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q90_quizA}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_quizA\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const quiz = pm.response.json();",
+                  "    const allowed = quiz.id === pm.variables.get('q90_quizA') &&",
+                  "        quiz.creatorId === pm.variables.get('q90_userA') && quiz.visibility === 'PRIVATE' &&",
+                  "        quiz.status === 'DRAFT' && Number.isInteger(quiz.questionCount);",
+                  "    pm.test('The prepared quiz is the author’s private draft', () => pm.expect(allowed).to.equal(true));",
+                  "    if (allowed) pm.variables.set('q90_countA', quiz.questionCount);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Read author B private draft before setup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q90_quizB}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\") || !pm.variables.get(\"q90_quizB\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const quiz = pm.response.json();",
+                  "    const allowed = quiz.id === pm.variables.get('q90_quizB') &&",
+                  "        quiz.creatorId === pm.variables.get('q90_userB') && quiz.visibility === 'PRIVATE' &&",
+                  "        quiz.status === 'DRAFT' && Number.isInteger(quiz.questionCount);",
+                  "    pm.test('The prepared quiz is the author’s private draft', () => pm.expect(allowed).to.equal(true));",
+                  "    if (allowed) pm.variables.set('q90_countB', quiz.questionCount);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Create the disposable original tag",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/tags",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_run\")) pm.execution.skipRequest();",
+                  "",
+                  "             const name = 'qm90-' + pm.variables.get('q90_run') + '-old';",
+                  "             pm.variables.set('q90_tagNameOld', name);",
+                  "             pm.variables.set('q90_body', JSON.stringify({name,description:'Temporary bulk-question verification tag'}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 201 matches the documented response\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const id = pm.response.json().tagId;",
+                  "    const valid = /^[0-9a-f-]{36}$/i.test(id);",
+                  "    pm.test('Tag creation returns its identifier', () => pm.expect(valid).to.equal(true));",
+                  "    if (valid) pm.variables.set('q90_tagOld', id);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 201) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Create the disposable new tag",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/tags",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_run\")) pm.execution.skipRequest();",
+                  "",
+                  "             const name = 'qm90-' + pm.variables.get('q90_run') + '-new';",
+                  "             pm.variables.set('q90_tagNameNew', name);",
+                  "             pm.variables.set('q90_body', JSON.stringify({name,description:'Temporary bulk-question verification tag'}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 201 matches the documented response\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const id = pm.response.json().tagId;",
+                  "    const valid = /^[0-9a-f-]{36}$/i.test(id);",
+                  "    pm.test('Tag creation returns its identifier', () => pm.expect(valid).to.equal(true));",
+                  "    if (valid) pm.variables.set('q90_tagNew', id);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 201) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Create the first synthetic question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_content\") || !pm.variables.get(\"q90_tagOld\") || !pm.variables.get(\"q90_quizA\")) pm.execution.skipRequest();",
+                  "",
+                  "             pm.variables.set('q90_body', JSON.stringify({",
+                  "                 contractVersion:1,type:'TRUE_FALSE',difficulty:'EASY',",
+                  "                 questionText:'Bulk90 ' + pm.variables.get('q90_run') + ' One',",
+                  "                 content:pm.variables.get('q90_content'),",
+                  "                 quizIds:[pm.variables.get('q90_quizA')],tagIds:[pm.variables.get('q90_tagOld')]",
+                  "             }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 201 matches the documented response\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const ids = Object.values(pm.response.json()).filter(id => typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id));",
+                  "    pm.test('Question creation returns one identifier', () => pm.expect(ids).to.have.lengthOf(1));",
+                  "    if (ids.length === 1) pm.variables.set('q90_questionOne', ids[0]);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 201) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Create the second synthetic question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_content\") || !pm.variables.get(\"q90_tagOld\") || !pm.variables.get(\"q90_quizA\")) pm.execution.skipRequest();",
+                  "",
+                  "             pm.variables.set('q90_body', JSON.stringify({",
+                  "                 contractVersion:1,type:'TRUE_FALSE',difficulty:'EASY',",
+                  "                 questionText:'Bulk90 ' + pm.variables.get('q90_run') + ' Two',",
+                  "                 content:pm.variables.get('q90_content'),",
+                  "                 quizIds:[pm.variables.get('q90_quizA')],tagIds:[pm.variables.get('q90_tagOld')]",
+                  "             }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 201 matches the documented response\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const ids = Object.values(pm.response.json()).filter(id => typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id));",
+                  "    pm.test('Question creation returns one identifier', () => pm.expect(ids).to.have.lengthOf(1));",
+                  "    if (ids.length === 1) pm.variables.set('q90_questionTwo', ids[0]);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 201) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Create the foreign synthetic question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\") || !pm.variables.get(\"q90_content\") || !pm.variables.get(\"q90_tagOld\") || !pm.variables.get(\"q90_quizB\")) pm.execution.skipRequest();",
+                  "",
+                  "             pm.variables.set('q90_body', JSON.stringify({",
+                  "                 contractVersion:1,type:'TRUE_FALSE',difficulty:'EASY',",
+                  "                 questionText:'Bulk90 ' + pm.variables.get('q90_run') + ' Foreign',",
+                  "                 content:pm.variables.get('q90_content'),",
+                  "                 quizIds:[pm.variables.get('q90_quizB')],tagIds:[pm.variables.get('q90_tagOld')]",
+                  "             }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 201 matches the documented response\", () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "    const ids = Object.values(pm.response.json()).filter(id => typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id));",
+                  "    pm.test('Question creation returns one identifier', () => pm.expect(ids).to.have.lengthOf(1));",
+                  "    if (ids.length === 1) pm.variables.set('q90_questionForeign', ids[0]);",
+                  "    else pm.execution.setNextRequest('90 Verify the first question before cleanup');",
+                  "}",
+                  "if (pm.response.code !== 201) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Deny an unauthenticated update",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/bulk-update",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_questionOne\")) pm.execution.skipRequest();",
+                  "",
+                  "             pm.variables.set('q90_body', JSON.stringify({questionIds:[pm.variables.get('q90_questionOne')],difficulty:'MEDIUM'}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 401 matches the documented response\", () => pm.response.to.have.status(401));",
+                  "if (pm.response.code === 401) {",
+                  "    pm.test('A bounded problem is returned', () => pm.expect(pm.response.json().status).to.equal(401));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Deny an account without QUESTION_UPDATE",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenReader}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/bulk-update",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenReader\") || !pm.variables.get(\"q90_questionOne\")) pm.execution.skipRequest();",
+                  "",
+                  "             pm.variables.set('q90_body', JSON.stringify({questionIds:[pm.variables.get('q90_questionOne')],difficulty:'MEDIUM'}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 403 matches the documented response\", () => pm.response.to.have.status(403));",
+                  "if (pm.response.code === 403) {",
+                  "    pm.test('A bounded problem is returned', () => pm.expect(pm.response.json().status).to.equal(403));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Apply the mixed-owner batch",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/bulk-update",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_batch}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_questionOne\") || !pm.variables.get(\"q90_questionForeign\") || !pm.variables.get(\"q90_missing\") || !pm.variables.get(\"q90_questionTwo\") || !pm.variables.get(\"q90_tagNew\")) pm.execution.skipRequest();",
+                  "",
+                  "             pm.variables.set('q90_targets', ['questionOne','questionForeign','missing','questionTwo'].map(key => pm.variables.get('q90_' + key)));",
+                  "             pm.variables.set('q90_batch',JSON.stringify({questionIds:pm.variables.get('q90_targets'),difficulty:'HARD',addTagIds:[pm.variables.get('q90_tagNew')]}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    pm.test('Every item returns the expected bounded outcome in request order', () => {",
+                  "        const ids = pm.variables.get('q90_targets');",
+                  "        const outcomes = [\"UPDATED\", \"NOT_FOUND\", \"NOT_FOUND\", \"UPDATED\"];",
+                  "        pm.expect(pm.response.json().items).to.eql(ids.map((questionId, i) => ({questionId,outcome:outcomes[i]})));",
+                  "        pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    });",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Repeat the identical batch",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/bulk-update",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_batch}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_questionOne\") || !pm.variables.get(\"q90_questionForeign\") || !pm.variables.get(\"q90_missing\") || !pm.variables.get(\"q90_questionTwo\") || !pm.variables.get(\"q90_tagNew\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    pm.test('Every item returns the expected bounded outcome in request order', () => {",
+                  "        const ids = pm.variables.get('q90_targets');",
+                  "        const outcomes = [\"UNCHANGED\", \"NOT_FOUND\", \"NOT_FOUND\", \"UNCHANGED\"];",
+                  "        pm.expect(pm.response.json().items).to.eql(ids.map((questionId, i) => ({questionId,outcome:outcomes[i]})));",
+                  "        pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    });",
+                  "}",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify the first question before cleanup\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Accept null difficulty in a tag-only reapplication",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/bulk-update",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_questionTwo\") || !pm.variables.get(\"q90_tagNew\")) pm.execution.skipRequest();",
+                  "",
+                  "         pm.variables.set('q90_body', JSON.stringify({",
+                  "             questionIds:[pm.variables.get('q90_questionTwo')],difficulty:null,addTagIds:[pm.variables.get('q90_tagNew')]",
+                  "         }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    pm.test('The runtime accepts explicit null and retains the existing assignment', () => {",
+                  "        pm.expect(pm.response.json().items).to.eql([{questionId:pm.variables.get('q90_questionTwo'),outcome:'UNCHANGED'}]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Reject duplicate question IDs before writing",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/bulk-update",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_questionOne\")) pm.execution.skipRequest();",
+                  "",
+                  "         const id = pm.variables.get('q90_questionOne');",
+                  "         pm.variables.set('q90_body', JSON.stringify({questionIds:[id,id],difficulty:'MEDIUM'}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 400 matches the documented response\", () => pm.response.to.have.status(400));",
+                  "if (pm.response.code === 400) {",
+                  "    pm.test('Duplicate IDs receive a 400 problem', () => pm.expect(pm.response.json().status).to.equal(400));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "90 Verify the first question before cleanup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionOne}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_questionOne\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const question = pm.response.json();",
+                  "    const owned = question.id === pm.variables.get('q90_questionOne') &&",
+                  "        question.questionText === 'Bulk90 ' + pm.variables.get('q90_run') + ' One' &&",
+                  "        JSON.stringify(question.quizIds) === JSON.stringify([pm.variables.get('q90_quizA')]);",
+                  "    pm.test('The question identity, source quiz, and original content match', () => {",
+                  "        pm.expect(owned).to.equal(true);",
+                  "        pm.expect(question.content).to.eql(pm.variables.get('q90_content'));",
+                  "    });",
+                  "    if (owned) pm.variables.set('q90_removeOne', true);",
+                  "    pm.test('Difficulty and tag membership match the update outcome', () => {",
+                  "        pm.expect(question.difficulty).to.equal(\"HARD\");",
+                  "        pm.expect(question.tagIds).to.have.members([pm.variables.get(\"q90_tagOld\"),pm.variables.get(\"q90_tagNew\")]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Delete only the verified first question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionOne}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_removeOne\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the first question is gone",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionOne}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_removeOne\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 404 matches the documented response\", () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the second question before cleanup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionTwo}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_questionTwo\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const question = pm.response.json();",
+                  "    const owned = question.id === pm.variables.get('q90_questionTwo') &&",
+                  "        question.questionText === 'Bulk90 ' + pm.variables.get('q90_run') + ' Two' &&",
+                  "        JSON.stringify(question.quizIds) === JSON.stringify([pm.variables.get('q90_quizA')]);",
+                  "    pm.test('The question identity, source quiz, and original content match', () => {",
+                  "        pm.expect(owned).to.equal(true);",
+                  "        pm.expect(question.content).to.eql(pm.variables.get('q90_content'));",
+                  "    });",
+                  "    if (owned) pm.variables.set('q90_removeTwo', true);",
+                  "    pm.test('Difficulty and tag membership match the update outcome', () => {",
+                  "        pm.expect(question.difficulty).to.equal(\"HARD\");",
+                  "        pm.expect(question.tagIds).to.have.members([pm.variables.get(\"q90_tagOld\"),pm.variables.get(\"q90_tagNew\")]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Delete only the verified second question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionTwo}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_removeTwo\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the second question is gone",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionTwo}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_removeTwo\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 404 matches the documented response\", () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the foreign question before cleanup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionForeign}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\") || !pm.variables.get(\"q90_questionForeign\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const question = pm.response.json();",
+                  "    const owned = question.id === pm.variables.get('q90_questionForeign') &&",
+                  "        question.questionText === 'Bulk90 ' + pm.variables.get('q90_run') + ' Foreign' &&",
+                  "        JSON.stringify(question.quizIds) === JSON.stringify([pm.variables.get('q90_quizB')]);",
+                  "    pm.test('The question identity, source quiz, and original content match', () => {",
+                  "        pm.expect(owned).to.equal(true);",
+                  "        pm.expect(question.content).to.eql(pm.variables.get('q90_content'));",
+                  "    });",
+                  "    if (owned) pm.variables.set('q90_removeForeign', true);",
+                  "    pm.test('Difficulty and tag membership match the update outcome', () => {",
+                  "        pm.expect(question.difficulty).to.equal(\"EASY\");",
+                  "        pm.expect(question.tagIds).to.have.members([pm.variables.get(\"q90_tagOld\")]);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Delete only the verified foreign question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionForeign}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\") || !pm.variables.get(\"q90_removeForeign\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the foreign question is gone",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q90_questionForeign}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\") || !pm.variables.get(\"q90_removeForeign\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 404 matches the documented response\", () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the original tag before cleanup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/tags/{{q90_tagOld}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_tagOld\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const tag = pm.response.json();",
+                  "    const matches = tag.id === pm.variables.get('q90_tagOld') && tag.name === pm.variables.get('q90_tagNameOld');",
+                  "    pm.test('Only this run’s tag is eligible for removal', () => pm.expect(matches).to.equal(true));",
+                  "    if (matches) pm.variables.set('q90_removeTagOld', true);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Delete only the verified original tag",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/tags/{{q90_tagOld}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_removeTagOld\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the original tag is gone",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/tags/{{q90_tagOld}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_removeTagOld\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 404 matches the documented response\", () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the new tag before cleanup",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/tags/{{q90_tagNew}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_tagNew\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    const tag = pm.response.json();",
+                  "    const matches = tag.id === pm.variables.get('q90_tagNew') && tag.name === pm.variables.get('q90_tagNameNew');",
+                  "    pm.test('Only this run’s tag is eligible for removal', () => pm.expect(matches).to.equal(true));",
+                  "    if (matches) pm.variables.set('q90_removeTagNew', true);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Delete only the verified new tag",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/tags/{{q90_tagNew}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_removeTagNew\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify the new tag is gone",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/tags/{{q90_tagNew}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\") || !pm.variables.get(\"q90_removeTagNew\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 404 matches the documented response\", () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify author A quiz is restored",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q90_quizA}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    pm.test('The quiz has its original question count', () => pm.expect(pm.response.json().questionCount).to.equal(pm.variables.get('q90_countA')));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Verify author B quiz is restored",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q90_quizB}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    pm.test('The quiz has its original question count', () => pm.expect(pm.response.json().questionCount).to.equal(pm.variables.get('q90_countB')));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign out of the A session",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));",
+                  "if (pm.response.code === 204) {",
+                  "    pm.variables.unset('q90_tokenA');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign out of the B session",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenB}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenB\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));",
+                  "if (pm.response.code === 204) {",
+                  "    pm.variables.unset('q90_tokenB');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign out of the Reader session",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenReader}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenReader\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));",
+                  "if (pm.response.code === 204) {",
+                  "    pm.variables.unset('q90_tokenReader');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Sign out of the Admin session",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenAdmin}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenAdmin\")) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204 matches the documented response\", () => pm.response.to.have.status(204));",
+                  "if (pm.response.code === 204) {",
+                  "    pm.variables.unset('q90_tokenAdmin');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "99 Clear transient runner values",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200 matches the documented response\", () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "    Object.keys(pm.variables.toObject()).filter(key => key.startsWith('q90_')).forEach(key => pm.variables.unset(key));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        }
+      ]
     }
   ]
 }
