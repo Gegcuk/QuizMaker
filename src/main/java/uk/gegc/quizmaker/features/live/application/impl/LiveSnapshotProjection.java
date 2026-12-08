@@ -45,6 +45,7 @@ public class LiveSnapshotProjection {
     AuthorizedSnapshot host(UUID quizId, UUID sessionId) {
         UUID host = quizzes.lockHost(quizId).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
         var session = sessions.lockForHostSnapshot(quizId, sessionId, host)
+                .filter(lobby -> lobby.settings().mode() == LiveSession.Mode.INDIVIDUAL)
                 .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
         return new AuthorizedSnapshot(host, project(sessionId, session.state(), null));
     }

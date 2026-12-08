@@ -13,6 +13,7 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
@@ -43,11 +44,11 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
             case EXCLUSIVE -> "FOR UPDATE";
         };
         return find("""
-                SELECT started_at, capacity, created_at FROM live_sessions
+                SELECT started_at, capacity, created_at, mode FROM live_sessions
                 WHERE id=UUID_TO_BIN(?)
                 """ + clause, (row, index) -> new Lobby(
                 row.getObject("started_at") == null ? State.CREATED : State.STARTED,
-                row.getInt("capacity"), instant(row, "created_at")), sessionId.toString());
+                row.getInt("capacity"), instant(row, "created_at"), Mode.valueOf(row.getString("mode"))), sessionId.toString());
     }
 
     @Override

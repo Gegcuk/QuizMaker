@@ -10,6 +10,9 @@ public interface LiveAdmissionService {
 
     Membership join(UUID sessionId, UUID commandId, String credential);
 
+    /** Internal admission for a team lobby. Existing HTTP admission uses {@link #join}. */
+    Membership joinTeam(UUID sessionId, UUID commandId, String credential);
+
     record IssuedGrant(UUID id, String credential, Instant expiresAt) {
         @Override
         public String toString() {

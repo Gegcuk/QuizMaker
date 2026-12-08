@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.live.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -10,9 +11,11 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.live.application.LiveSessionService;
+import uk.gegc.quizmaker.features.live.application.LiveTeamService;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveTeamRepository;
 import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
@@ -34,14 +37,20 @@ import static uk.gegc.quizmaker.features.live.domain.model.LiveSessionException.
 public class LiveSessionServiceImpl implements LiveSessionService {
     private final QuizLiveSourceService source;
     private final LiveSessionRepository sessions;
+    private final LiveTeamRepository teams;
+    private final boolean teamCreationEnabled;
     private final TransactionTemplate transaction;
     private final Clock clock;
     private final MeterRegistry metrics;
 
     public LiveSessionServiceImpl(QuizLiveSourceService source, LiveSessionRepository sessions,
-                                  PlatformTransactionManager manager, Clock clock, MeterRegistry metrics) {
+                                  PlatformTransactionManager manager, Clock clock, MeterRegistry metrics,
+                                  LiveTeamRepository teams,
+                                  @Value("${" + LiveTeamService.INTERNAL_ENABLED + ":false}") boolean teamCreationEnabled) {
         this.source = source;
         this.sessions = sessions;
+        this.teams = teams;
+        this.teamCreationEnabled = teamCreationEnabled;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.clock = clock;
@@ -58,6 +67,9 @@ public class LiveSessionServiceImpl implements LiveSessionService {
             UUID host = host(command.quizId());
             var saved = sessions.findCreated(host, command.commandId()).orElse(null);
             if (saved != null) return created(saved, command, "replayed");
+            if (command.settings().mode() == LiveSession.Mode.TEAM && !teamCreationEnabled) {
+                throw new LiveSessionException(NOT_FOUND);
+            }
             if (!source.hasPublishedFlatContent(command.quizId(), command.revisionId())) {
                 throw new LiveSessionException(UNSUPPORTED_CONTENT);
             }
@@ -90,6 +102,12 @@ public class LiveSessionServiceImpl implements LiveSessionService {
             if (session.state() == LiveSession.State.STARTED) {
                 if (!command.commandId().equals(saved.commandId())) throw new LiveSessionException(CONFLICT);
                 return new Outcome(session, "replayed");
+            }
+            if (session.settings().mode() == LiveSession.Mode.TEAM) {
+                var roster = teams.roster(session.id());
+                if (!roster.locked() || !roster.covers(teams.activeMembers(session.id()), session.settings().teamCount())) {
+                    throw new LiveSessionException(TEAM_ROSTER_NOT_READY);
+                }
             }
             return new Outcome(sessions.start(session, command.commandId()), "started");
         });

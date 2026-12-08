@@ -1,5 +1,30 @@
 # QuizMaker Testing Guide
 
+## Internal Live team rosters (#584)
+
+Use JDK 17, the offline test environment and disposable MySQL 8.4.
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest#liveTeams*+liveAdmissionLastSeat*+liveMembershipReconnectAndRemove*,LiveAdmissionOpenApiContractTest'
+```
+
+The fixtures use real publication, grants and membership commands. Check every
+assignment for ten and eleven participants, the original allocation on replay
+after a move, and conflict on changed command input. Observe the InnoDB wait
+when a lock races admission or a move, and when a start races removal. Confirm
+the durable result after each race. A second lobby on the same quiz can commit
+while the competing transaction waits. Exercise both commit outcomes behind a
+lost acknowledgement and retry the original command. Check that caller rollback
+and a caught command conflict leave no roster, assignments or receipt. Roster
+reads use bounded Live membership and assignment rows through JDBC. The upgrade fixture
+retains an individual lobby and verifies the previous writer's insert shape.
+The JDBC TRACE fixture reaches the allocation write, private read and receipt
+replay, and checks that the captured logs omit member and command identifiers.
+
+Finish with the standard four-worker clean verification. The focused OpenAPI
+suite covers the existing individual routes. Verify team preparation at the
+internal application boundary.
+
 ## Authorized question copies (#91)
 
 Run the HTTP contract and retained-image MySQL suites on JDK 17 in the offline

@@ -118,6 +118,7 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
 
     private Outcome transition(LiveSession session, UUID commandId, long expectedVersion,
                                Operation operation, UUID actor, String auditReason) {
+        if (session.settings().mode() != LiveSession.Mode.INDIVIDUAL) throw new LiveRoundException(NOT_FOUND);
         var receipt = rounds.receipt(session.id(), commandId).orElse(null);
         if (receipt != null) {
             if (receipt.operation() != operation || receipt.progress().version() - 1 != expectedVersion
