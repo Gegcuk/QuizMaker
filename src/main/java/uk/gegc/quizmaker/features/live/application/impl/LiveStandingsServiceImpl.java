@@ -31,7 +31,7 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Supplier;
 
-import static uk.gegc.quizmaker.features.live.application.impl.LiveStandingsProjection.digest;
+import static uk.gegc.quizmaker.features.live.application.impl.LiveProjectionIdentity.digest;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveStandingsException.Reason.*;
 
 @Service

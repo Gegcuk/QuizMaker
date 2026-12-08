@@ -30,7 +30,7 @@ public interface LiveAdmissionRepository {
 
     enum LobbyLock { SHARED, EXCLUSIVE }
 
-    record Lobby(State state, int capacity, Instant createdAt, Mode mode) { }
+    record Lobby(State state, int capacity, Instant createdAt, Optional<Mode> mode, int configVersion, Integer teamCount) { }
 
     record Grant(UUID id, Instant expiresAt, Instant revokedAt, Instant checkedAt) { }
 

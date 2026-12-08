@@ -11,6 +11,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.ObjectProvider;
@@ -178,6 +179,18 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
     }
 
     @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public RosterMember lockForRoster(UUID sessionId, String credential) {
+        // Authenticate the grant and membership before reporting corrupt session settings.
+        var member = lockParticipantMembership(sessionId, credential, LobbyLock.SHARED, lobby -> true, false);
+        if (member.receipt().termination() != null) throw new LiveAdmissionException(NOT_FOUND);
+        var lobby = member.lobby();
+        if (lobby.configVersion() != LiveSession.Settings.VERSION) throw new LiveAdmissionException(UNAVAILABLE);
+        if (lobby.state() == State.STARTED) requireOngoingSession(sessionId);
+        return new RosterMember(member.receipt().id(), lobby.state(), requireMode(lobby), lobby.capacity(), lobby.teamCount());
+    }
+
+    @Override
     public EndedMembership leave(UUID sessionId, Command command, String credential) {
         return leave(sessionId, command, credential, Mode.INDIVIDUAL);
     }
@@ -219,10 +232,15 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
 
     private ParticipantMembership lockParticipantMembership(UUID sessionId, String credential, LobbyLock lock,
                                                             Mode mode, boolean lockMember) {
+        return lockParticipantMembership(sessionId, credential, lock, lobby -> requireMode(lobby) == mode, lockMember);
+    }
+
+    private ParticipantMembership lockParticipantMembership(UUID sessionId, String credential, LobbyLock lock,
+                                                            Predicate<Lobby> allowedLobby, boolean lockMember) {
         String username = participantUsername();
         byte[] credentialDigest = checkedDigest(credential);
         UUID participant = users.lockActiveUserId(username).orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
-        var lobby = lockLobby(sessionId, lock, mode);
+        var lobby = lockLobby(sessionId, lock, allowedLobby);
         var grant = currentGrant(sessionId, participant, credentialDigest);
         var candidate = lockMember ? admissions.lockReceipt(sessionId, participant)
                 : admissions.receipt(sessionId, participant);
@@ -307,7 +325,7 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
         if (prepared.meteredParticipant() != null && !prepared.meteredParticipant().equals(participant)) {
             throw new LiveAdmissionException(NOT_FOUND);
         }
-        var lobby = lockLobby(sessionId, LobbyLock.EXCLUSIVE, mode);
+        var lobby = lockLobby(sessionId, LobbyLock.EXCLUSIVE, candidate -> requireMode(candidate) == mode);
         // Read the MySQL clock after taking the lobby lock, including after any wait.
         var grant = currentGrant(sessionId, participant, prepared.credentialDigest());
 
@@ -343,9 +361,13 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
                 .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
     }
 
-    private Lobby lockLobby(UUID sessionId, LobbyLock lock, Mode mode) {
-        return admissions.lockLobby(sessionId, lock).filter(lobby -> lobby.mode() == mode)
+    private Lobby lockLobby(UUID sessionId, LobbyLock lock, Predicate<Lobby> allowedLobby) {
+        return admissions.lockLobby(sessionId, lock).filter(allowedLobby)
                 .orElseThrow(() -> new LiveAdmissionException(NOT_FOUND));
+    }
+
+    private static Mode requireMode(Lobby lobby) {
+        return lobby.mode().orElseThrow(() -> new LiveAdmissionException(UNAVAILABLE));
     }
 
     private LiveSession lockHostSession(UUID quizId, UUID sessionId) {

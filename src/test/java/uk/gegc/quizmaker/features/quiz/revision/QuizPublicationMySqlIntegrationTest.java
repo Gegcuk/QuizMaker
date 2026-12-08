@@ -108,6 +108,10 @@ import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
 import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
 import uk.gegc.quizmaker.features.live.application.LiveSessionService;
 import uk.gegc.quizmaker.features.live.application.LiveTeamService;
+import uk.gegc.quizmaker.features.live.application.LiveRosterService;
+import uk.gegc.quizmaker.features.live.application.impl.LiveRosterServiceImpl;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRosterException;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRosterRepository;
 import uk.gegc.quizmaker.features.live.application.impl.LiveTeamServiceImpl;
 import uk.gegc.quizmaker.features.live.application.LiveEventDelivery;
 import uk.gegc.quizmaker.features.live.application.LiveResumeService;
@@ -220,7 +224,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository.class,
         FixedFormServiceImpl.class, JdbcFixedFormRepository.class, LiveSessionServiceImpl.class,
         JdbcLiveSessionRepository.class, LiveAdmissionServiceImpl.class, JdbcLiveAdmissionRepository.class,
-        LiveTeamServiceImpl.class, JdbcLiveTeamRepository.class,
+        LiveTeamServiceImpl.class, JdbcLiveTeamRepository.class, LiveRosterServiceImpl.class, JdbcLiveRosterRepository.class,
         LiveJoinQuota.class, LiveRoundServiceImpl.class, JdbcLiveRoundRepository.class, JdbcLiveRoundOutboxRepository.class,
         LiveRoundRecoveryServiceImpl.class, LiveRoundSnapshotSourceImpl.class,
         LiveSnapshotProjection.class, LiveResumeServiceImpl.class, LiveResumeCursor.class,
@@ -295,6 +299,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired FixedFormService forms;
     @Autowired LiveSessionService live;
     @Autowired LiveTeamService liveTeams;
+    @Autowired LiveRosterService liveRoster;
     @Autowired LiveTeamRepository teamFacts;
     @Autowired LiveAdmissionService admission;
     @Autowired LiveMembershipService membership;
@@ -1067,6 +1072,259 @@ class QuizPublicationMySqlIntegrationTest {
         return sql.queryForObject("SELECT COUNT(*) FROM live_memberships WHERE membership_version=1", Integer.class);
     }
 
+    private static final LiveRosterService.Paging FIRST_ROSTER_PAGE = new LiveRosterService.Paging(0, 50, null);
+
+    @Test void liveRosterIndividualPlayersSeeActivePseudonymsAndPagesRecheckAccess() {
+        var lobby = openTwoSeatLobby();
+        String anna = "pub-roster-anna";
+        String boris = "pub-roster-boris";
+        var annaGrant = invite(lobby, anna);
+        var borisGrant = invite(lobby, boris);
+        assertThat(attemptJoin(anna, lobby, UUID.randomUUID(), annaGrant)).isInstanceOf(LiveAdmissionService.Membership.class);
+        var borisMembership = (LiveAdmissionService.Membership) attemptJoin(boris, lobby, UUID.randomUUID(), borisGrant);
+
+        authenticateLive(username);
+        var host = liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE);
+        assertThat(host.mode()).isEqualTo(LiveSession.Mode.INDIVIDUAL);
+        assertThat(host.locked()).isNull();
+        assertThat(host.page().entries()).hasSize(2).allMatch(row -> row.teamNumber() == null);
+        assertThat(count("live_team_rosters")).isZero();
+
+        authenticateLive(anna);
+        var first = liveRoster.participant(lobby.id(), annaGrant.credential(), new LiveRosterService.Paging(0, 1, null));
+        assertThat(first.visibility()).isEqualTo(LiveRosterService.Visibility.INDIVIDUAL);
+        assertThat(first.teamNumber()).isNull();
+        assertThat(first.page().nextOffset()).isEqualTo(1);
+        var next = new LiveRosterService.Paging(first.page().nextOffset(), 1, first.page().version());
+        var last = liveRoster.participant(lobby.id(), annaGrant.credential(), next);
+        assertThat(last.page().nextOffset()).isNull();
+        var both = List.of(first.page().entries().get(0), last.page().entries().get(0));
+        assertThat(both).extracting(LiveRosterService.ParticipantEntry::pseudonym)
+                .containsExactlyElementsOf(host.page().entries().stream().map(LiveRosterService.HostEntry::pseudonym).toList());
+        assertThat(both.stream().filter(LiveRosterService.ParticipantEntry::self)).hasSize(1);
+        rejectRoster(() -> liveRoster.participant(lobby.id(), borisGrant.credential(), next), LiveRosterException.Reason.NOT_FOUND);
+        rejectRoster(() -> liveRoster.participant(UUID.randomUUID(), annaGrant.credential(), next), LiveRosterException.Reason.NOT_FOUND);
+        rejectRoster(() -> liveRoster.participant(lobby.id(), annaGrant.credential(), new LiveRosterService.Paging(1, 1, null)),
+                LiveRosterException.Reason.INVALID);
+        rejectRoster(() -> liveRoster.participant(lobby.id(), annaGrant.credential(), new LiveRosterService.Paging(0, 101, null)),
+                LiveRosterException.Reason.INVALID);
+
+        authenticateLive(username);
+        membership.remove(quizId, lobby.id(), borisMembership.id(), membershipCommand());
+        authenticateLive(boris);
+        rejectRoster(() -> liveRoster.participant(lobby.id(), borisGrant.credential(), FIRST_ROSTER_PAGE),
+                LiveRosterException.Reason.NOT_FOUND);
+        authenticateLive(anna);
+        rejectRoster(() -> liveRoster.participant(lobby.id(), annaGrant.credential(), next), LiveRosterException.Reason.CONFLICT);
+        assertThat(liveRoster.participant(lobby.id(), annaGrant.credential(), FIRST_ROSTER_PAGE).page().entries())
+                .hasSize(1).allMatch(LiveRosterService.ParticipantEntry::self);
+
+        String otherHost = "pub-roster-other-host";
+        user(otherHost, true);
+        authenticateLive(otherHost);
+        rejectRoster(() -> liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE), LiveRosterException.Reason.NOT_FOUND);
+        authenticateLive(username);
+        admission.revoke(quizId, lobby.id(), annaGrant.id());
+        authenticateLive(anna);
+        rejectRoster(() -> liveRoster.participant(lobby.id(), annaGrant.credential(), FIRST_ROSTER_PAGE),
+                LiveRosterException.Reason.NOT_FOUND);
+        assertThat(endedMemberships()).isOne();
+    }
+
+    @Test void liveRosterTeamsHideDraftAndOpponentsIncludingAcrossPagesAndRemoval() {
+        var lobby = teamLobby(12);
+        var anna = teamMember(lobby, "pub-roster-team-anna");
+        var teammate = teamMember(lobby, "pub-roster-team-boris");
+        var opponent = teamMember(lobby, "pub-roster-team-opponent");
+        liveTeams.assign(teamCommand(lobby, 0), anna.id(), 1);
+        liveTeams.assign(teamCommand(lobby, 1), teammate.id(), 1);
+        liveTeams.assign(teamCommand(lobby, 2), opponent.id(), 2);
+        var draftHost = liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE);
+        assertThat(draftHost.locked()).isFalse();
+        assertThat(draftHost.page().entries()).extracting(LiveRosterService.HostEntry::teamNumber)
+                .containsExactlyInAnyOrder(1, 1, 2);
+
+        authenticateLive(anna.account());
+        var before = liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE);
+        assertThat(before.visibility()).isEqualTo(LiveRosterService.Visibility.SELF);
+        assertThat(before.teamNumber()).isNull();
+        assertThat(before.page().entries()).hasSize(1).allMatch(LiveRosterService.ParticipantEntry::self);
+        assertThat(before.page().nextOffset()).isNull();
+        authenticateLive(username);
+        liveTeams.assign(teamCommand(lobby, 3), anna.id(), 2);
+        authenticateLive(anna.account());
+        assertThat(liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE)).isEqualTo(before);
+        authenticateLive(username);
+        liveTeams.assign(teamCommand(lobby, 4), anna.id(), 1);
+        liveTeams.lock(teamCommand(lobby, 5));
+        live.start(new LiveSessionService.Start(quizId, lobby.id(), UUID.randomUUID(), 0));
+        assertThat(liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE).locked()).isTrue();
+        String opponentLabel = draftHost.page().entries().stream().filter(row -> row.teamNumber() == 2)
+                .findFirst().orElseThrow().pseudonym();
+
+        authenticateLive(anna.account());
+        assertThat(membership.reconnectTeam(lobby.id(), anna.grant().credential()).membershipId()).isEqualTo(anna.id());
+        rejectRoster(() -> liveRoster.participant(lobby.id(), anna.grant().credential(),
+                new LiveRosterService.Paging(0, 1, before.page().version())), LiveRosterException.Reason.CONFLICT);
+        var locked = liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE);
+        assertThat(locked.visibility()).isEqualTo(LiveRosterService.Visibility.TEAMMATES);
+        assertThat(locked.teamNumber()).isEqualTo(1);
+        assertThat(locked.page().entries()).hasSize(2).noneMatch(row -> row.pseudonym().equals(opponentLabel));
+        assertThat(locked.page().entries().stream().filter(LiveRosterService.ParticipantEntry::self))
+                .containsExactly(before.page().entries().get(0));
+
+        authenticateLive(username);
+        membership.removeFromTeam(quizId, lobby.id(), opponent.id(), membershipCommand());
+        authenticateLive(anna.account());
+        assertThat(liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE)).isEqualTo(locked);
+        authenticateLive(username);
+        membership.removeFromTeam(quizId, lobby.id(), teammate.id(), membershipCommand());
+        authenticateLive(anna.account());
+        var current = liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE);
+        assertThat(current.page().entries()).isEqualTo(before.page().entries());
+        assertThat(current.page().version()).isNotEqualTo(locked.page().version());
+    }
+
+    @Test void liveRosterFailsClosedForAnInvalidLockedAssignment() {
+        var lobby = teamLobby(4);
+        var anna = teamMember(lobby, "pub-roster-corruption-anna");
+        teamMember(lobby, "pub-roster-corruption-boris");
+        liveTeams.allocateRandomly(teamCommand(lobby, 0));
+        liveTeams.lock(teamCommand(lobby, 1));
+        assertThat(sql.update("DELETE FROM live_team_assignments WHERE membership_id=UUID_TO_BIN(?)", anna.id().toString()))
+                .isOne();
+        rejectRoster(() -> liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE), LiveRosterException.Reason.UNAVAILABLE);
+        authenticateLive(anna.account());
+        rejectRoster(() -> liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE),
+                LiveRosterException.Reason.UNAVAILABLE);
+        assertThat(count("live_team_assignments")).isOne();
+        assertThat(count("live_team_receipts")).isEqualTo(2);
+    }
+
+    @Test void liveRosterFailsClosedForUnreadableStoredSessionSettings() {
+        var lobby = openTwoSeatLobby();
+        String account = "pub-roster-settings-reader";
+        var grant = invite(lobby, account);
+        assertThat(attemptJoin(account, lobby, UUID.randomUUID(), grant)).isInstanceOf(LiveAdmissionService.Membership.class);
+        authenticateLive(account);
+        assertThat(liveRoster.participant(lobby.id(), grant.credential(), FIRST_ROSTER_PAGE).page().entries())
+                .hasSize(1);
+        authenticateLive(username);
+        assertThat(liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE).page().entries()).hasSize(1);
+
+        String session = lobby.id().toString();
+        try {
+            assertThat(sql.update("UPDATE live_sessions SET standings_policy='CONTINUOUS ' WHERE id=UUID_TO_BIN(?)", session))
+                    .isOne();
+            assertThat(sql.queryForObject("SELECT standings_policy FROM live_sessions WHERE id=UUID_TO_BIN(?)",
+                    String.class, session)).isEqualTo("CONTINUOUS ");
+            assertUnreadableRoster(() -> liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE));
+
+            assertThat(sql.update("""
+                    UPDATE live_sessions SET standings_policy='CONTINUOUS', mode='INDIVIDUAL ' WHERE id=UUID_TO_BIN(?)
+                    """, session)).isOne();
+            assertThat(sql.queryForObject("SELECT mode FROM live_sessions WHERE id=UUID_TO_BIN(?)",
+                    String.class, session)).isEqualTo("INDIVIDUAL ");
+            assertUnreadableRoster(() -> liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE));
+            authenticateLive(account);
+            rejectRoster(() -> liveRoster.participant(lobby.id(), "Q".repeat(43), FIRST_ROSTER_PAGE),
+                    LiveRosterException.Reason.NOT_FOUND);
+            assertUnreadableRoster(() -> liveRoster.participant(lobby.id(), grant.credential(), FIRST_ROSTER_PAGE));
+        } finally {
+            sql.update("UPDATE live_sessions SET standings_policy='CONTINUOUS', mode='INDIVIDUAL' WHERE id=UUID_TO_BIN(?)",
+                    session);
+        }
+    }
+
+    private static void assertUnreadableRoster(Runnable read) {
+        assertThatThrownBy(read::run).isInstanceOfSatisfying(LiveRosterException.class, failure -> {
+            assertThat(failure.reason()).isEqualTo(LiveRosterException.Reason.UNAVAILABLE);
+            assertThat(failure).hasMessage("UNAVAILABLE").hasNoCause();
+        });
+    }
+
+    @Test void liveRosterReadsBoundedJdbcRowsWithoutLoggingPrivateValues() {
+        var lobby = teamLobby(16);
+        var anna = teamMember(lobby, "pub-roster-jdbc-anna");
+        var small = captureJdbcTrace(() -> {
+            assertThat(liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE).page().entries()).hasSize(1);
+            authenticateLive(anna.account());
+            assertThat(liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE).page().entries()).hasSize(1);
+        });
+        authenticateLive(username);
+        IntStream.range(0, 10).forEach(number -> teamMember(lobby, "pub-roster-jdbc-" + number));
+        liveTeams.allocateRandomly(teamCommand(lobby, 0));
+        var large = captureJdbcTrace(() -> {
+            assertThat(liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE).page().entries()).hasSize(11);
+            authenticateLive(anna.account());
+            assertThat(liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE).page().entries()).hasSize(1);
+        });
+        assertJdbcStatementReached(large, "LEFT JOIN live_team_assignments");
+        assertJdbcStatementReached(large, "LIMIT 501");
+        assertJdbcStatementReached(large, "FROM live_join_grants");
+        assertThat(large.stream().filter(event -> event.contains("Executing prepared SQL statement")).count())
+                .isEqualTo(small.stream().filter(event -> event.contains("Executing prepared SQL statement")).count())
+                .isPositive();
+        assertPrivateJdbcValuesAbsent(large, anna.account(), anna.id().toString(), anna.grant().credential(),
+                anna.grant().id().toString(), ownerId.toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveRosterWaitsForRemovalOrLockWhileAnotherLobbyCommits(boolean locking) throws Exception {
+        var lobby = teamLobby(4);
+        var anna = teamMember(lobby, "pub-roster-race-anna");
+        teamMember(lobby, "pub-roster-race-boris");
+        liveTeams.allocateRandomly(teamCommand(lobby, 0));
+        var peer = live.create(new LiveSessionService.Create(quizId, lobby.revisionId(), UUID.randomUUID(), lobby.settings()));
+        var peerMember = teamMember(peer, "pub-roster-race-peer");
+        var gate = new Gate();
+        try (var workers = new TestWorkers()) {
+            var writer = workers.executor.submit(() -> {
+                authenticateLive(username);
+                try {
+                    rc().executeWithoutResult(status -> {
+                        if (locking) liveTeams.lock(teamCommand(lobby, 1));
+                        else membership.removeFromTeam(quizId, lobby.id(), anna.id(), membershipCommand());
+                        gate.entered.countDown();
+                        awaitLiveMembershipTestGate(gate.release, 20);
+                    });
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            try {
+                awaitLiveMembershipTestGate(gate.entered, 12);
+                var reader = workers.executor.submit(() -> {
+                    authenticateLive(anna.account());
+                    try { return liveRoster.participant(lobby.id(), anna.grant().credential(), FIRST_ROSTER_PAGE); }
+                    finally { SecurityContextHolder.clearContext(); }
+                });
+                awaitLiveSessionRowWait("S", "X");
+                assertThat(teamFacts.locked(lobby.id())).isFalse();
+                assertThat(endedMemberships()).isZero();
+                liveTeams.assign(teamCommand(peer, 0), peerMember.id(), 1);
+                assertThat(liveRoster.host(quizId, peer.id(), FIRST_ROSTER_PAGE).page().entries())
+                        .hasSize(1).allMatch(row -> row.teamNumber() == 1);
+                assertThat(reader.isDone()).isFalse();
+                gate.release.countDown();
+                writer.get(12, TimeUnit.SECONDS);
+                if (locking) {
+                    assertThat(reader.get(12, TimeUnit.SECONDS).visibility()).isEqualTo(LiveRosterService.Visibility.TEAMMATES);
+                    assertThat(teamFacts.locked(lobby.id())).isTrue();
+                } else {
+                    assertThatThrownBy(() -> reader.get(12, TimeUnit.SECONDS)).hasCauseInstanceOf(LiveRosterException.class)
+                            .cause().isInstanceOfSatisfying(LiveRosterException.class,
+                                    error -> assertThat(error.reason()).isEqualTo(LiveRosterException.Reason.NOT_FOUND));
+                    assertThat(endedMemberships()).isOne();
+                }
+            } finally { gate.release.countDown(); }
+        }
+    }
+
+    private static void rejectRoster(Runnable read, LiveRosterException.Reason expected) {
+        assertThatThrownBy(read::run).isInstanceOfSatisfying(LiveRosterException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(expected));
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {10, 11})
     void liveTeamsAllocateEveryMemberAndReplayTheOriginalAllocationAfterEditing(int participants) {
@@ -1827,6 +2085,11 @@ class QuizPublicationMySqlIntegrationTest {
             @Override
             public SnapshotMember lockForSnapshot(UUID sessionId, String grant) {
                 return authority.lockForSnapshot(sessionId, grant);
+            }
+
+            @Override
+            public RosterMember lockForRoster(UUID sessionId, String grant) {
+                return authority.lockForRoster(sessionId, grant);
             }
         };
         var responses = new LiveResponseServiceImpl(delayedAuthority,

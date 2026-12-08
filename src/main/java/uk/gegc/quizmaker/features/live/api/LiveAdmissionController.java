@@ -86,10 +86,7 @@ public class LiveAdmissionController {
     }
 
     static String grantHeader(HttpServletRequest http) {
-        // MVC can log resolved controller arguments at TRACE.
-        var grants = http.getHeaders(GRANT_HEADER);
-        String grant = grants.hasMoreElements() ? grants.nextElement() : null;
-        return grants.hasMoreElements() ? null : grant;
+        return LiveRequestPrivacy.grant(http);
     }
 
     public record LiveJoinRequest(@NotNull UUID commandId) { }

@@ -1,5 +1,31 @@
 # QuizMaker Testing Guide
 
+## Live roster views (#654)
+
+Use JDK 17, the offline test environment and disposable MySQL 8.4.
+
+```sh
+./mvnw -o test '-Dtest=LiveAdmissionOpenApiContractTest,QuizPublicationMySqlIntegrationTest#liveRoster*+liveTeams*+liveMembership*+liveResume*+liveStandings*'
+```
+
+Check the draft, locked, removed and individual views from real membership and
+assignment commands. Test paging against the visible rows, including stale
+versions and versions that must remain stable when a hidden row changes. The
+race fixtures observe the roster read waiting for the actual InnoDB row lock;
+a different lobby of the same quiz can commit while the first writer holds
+its transaction. Compare the JDBC queries for one and eleven participants and
+check TRACE for private membership and grant values. Exercise MVC and Spring
+Security logging at DEBUG and TRACE, with request details enabled and disabled.
+A harmless control header reaches detailed TRACE, while bearer credentials,
+single and duplicate Live grants, and the version returned by the first roster
+page stay private. Continue with that actual version through the JWT filter
+and check both viewer routes. Cover regular and error dispatches for grants.
+On MySQL, use the stored mode and standings policy with trailing spaces to
+exercise the corrupt-data failure without changing the schema. A valid roster
+viewer receives unavailable, and a foreign grant is denied before the corrupt
+mode is disclosed. Finish with the four-worker clean verification and the
+focused local Postman scenario.
+
 ## Internal Live team rosters (#584)
 
 Use JDK 17, the offline test environment and disposable MySQL 8.4.

@@ -6,15 +6,11 @@ import uk.gegc.quizmaker.features.live.domain.repository.LiveStandingsRepository
 import uk.gegc.quizmaker.features.live.domain.repository.LiveStandingsRepository.Response;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveStandingsRepository.Round;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -44,7 +40,7 @@ final class LiveStandingsProjection {
             closedWindows[index + 1] = elapsedClosedWindows;
         }
         for (var member : members) {
-            var total = new Total("Player " + digest("member:" + session + ":" + member.id()).substring(0, 20));
+            var total = new Total(LiveProjectionIdentity.pseudonym(session, member.id()));
             int first = boundary(rounds, through, round -> round.window().openedAt().isBefore(member.admittedAt()));
             int end = member.endedAt() == null ? through
                     : boundary(rounds, through, round -> closedDuringMembership(member, round));
@@ -116,15 +112,6 @@ final class LiveStandingsProjection {
             else high = middle;
         }
         return low;
-    }
-
-    static String digest(String material) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(material.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException failure) {
-            throw new IllegalStateException(failure);
-        }
     }
 
     private static LiveStandingsException unavailable() {
