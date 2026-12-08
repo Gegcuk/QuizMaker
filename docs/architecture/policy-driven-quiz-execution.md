@@ -7710,7 +7710,11 @@ unavailable until that history can be interpreted. Admission takes effect from
 the next eligible opening. Leaving or removal ends coverage for future rounds,
 and an already accepted result remains attributable to the same session-local
 pseudonym. The captured answer window and the committed acceptance remain
-authoritative after a backward clock step at close or removal. A missing
+authoritative after a backward clock step at close or removal. Termination
+captures the current committed round version under the same session lock as
+round closure. An eligible round closed before termination retains its
+unanswered time. Receipts written before version capture retain the legacy
+timestamp comparison. A missing
 score for an accepted answer is pending. An eligible unanswered closed round
 uses the window fixed at opening, including after force-close. Standings sort by
 total points, total tie time in microseconds, last accepted completion, and
@@ -7732,7 +7736,8 @@ session lock. The manual command serializes on that session and captures a
 versioned, bounded snapshot and command receipt in one commit. Identical retries
 return the original receipt after current host authorization. Pages are scoped
 to the role, session and visible version, so a changed view requires restarting
-at the first page.
+at the first page. The standings counter distinguishes pending reads, released
+pages, acknowledged publications and exact replays using bounded outcome labels.
 
 Confirmed score revisions enter through a trusted internal port. A higher source
 version supersedes the earlier evidence, while an exact replay is safe and a

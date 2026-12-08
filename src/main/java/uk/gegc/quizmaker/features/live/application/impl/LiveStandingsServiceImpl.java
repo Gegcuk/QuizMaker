@@ -59,13 +59,14 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
         return execute("participant", () -> {
             memberships.lockForSnapshot(session, credential);
             var policy = standings.policy(session);
-            return switch (policy) {
+            var page = switch (policy) {
                 case NEVER -> blocked(Visibility.HIDDEN, paging);
                 case HOST_RELEASE -> standings.latestPublication(session)
                         .map(saved -> page(Visibility.RELEASED, publishedVersion(session, saved), saved.rows(), paging))
                         .orElseGet(() -> blocked(Visibility.HIDDEN, paging));
                 default -> automatic(session, policy, projection(session), paging);
             };
+            return new Outcome<>(page, page.visibility().name().toLowerCase(Locale.ROOT));
         });
     }
 
@@ -73,11 +74,14 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
     public HostPage host(UUID quiz, UUID session, Paging paging) {
         return execute("host", () -> {
             var policy = hostPolicy(quiz, session, false);
-            if (policy == StandingsPolicy.NEVER) return new HostPage(policy, false, blocked(Visibility.HIDDEN, paging));
+            if (policy == StandingsPolicy.NEVER) {
+                return new Outcome<>(new HostPage(policy, false, blocked(Visibility.HIDDEN, paging)), "hidden");
+            }
             var projection = projection(session);
             var rows = projection.rows(projection.rounds.size());
             var preview = page(Visibility.PREVIEW, previewVersion(session, projection, rows), rows, paging);
-            return new HostPage(policy, projection.pending(), preview);
+            boolean pending = projection.pending();
+            return new Outcome<>(new HostPage(policy, pending, preview), pending ? "pending" : "preview");
         });
     }
 
@@ -90,7 +94,7 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
             var replay = standings.publication(session, command);
             if (replay.isPresent()) {
                 if (!previewVersion.equals(replay.get().previewVersion())) throw new LiveStandingsException(CONFLICT);
-                return publishedVersion(session, replay.get());
+                return new Outcome<>(publishedVersion(session, replay.get()), "replayed");
             }
             var projection = projection(session);
             var rows = projection.rows(projection.rounds.size());
@@ -100,7 +104,7 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
             long sequence = standings.latestPublication(session).map(Publication::sequence).orElse(0L) + 1;
             var publication = new Publication(sequence, previewVersion, rows);
             standings.publish(session, command, publication);
-            return publishedVersion(session, publication);
+            return new Outcome<>(publishedVersion(session, publication), "published");
         });
     }
 
@@ -116,9 +120,12 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
             }
             var candidate = new Revision(sourceVersion, earnedPoints);
             var saved = standings.revision(response, sourceVersion);
-            if (saved.isEmpty()) standings.appendRevision(response, candidate);
-            else if (!saved.get().equals(candidate)) throw new LiveStandingsException(CONFLICT);
-            return null;
+            if (saved.isPresent()) {
+                if (!saved.get().equals(candidate)) throw new LiveStandingsException(CONFLICT);
+                return new Outcome<>(null, "replayed");
+            }
+            standings.appendRevision(response, candidate);
+            return new Outcome<>(null, "recorded");
         });
     }
 
@@ -197,12 +204,12 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
         return digest(material.toString());
     }
 
-    private <T> T execute(String operation, Supplier<T> action) {
+    private <T> T execute(String operation, Supplier<Outcome<T>> action) {
         try {
             if (TransactionSynchronizationManager.isActualTransactionActive()) throw new LiveStandingsException(UNAVAILABLE);
             var result = transaction.execute(status -> action.get());
-            record(operation, "completed");
-            return result;
+            record(operation, result.label());
+            return result.value();
         } catch (LiveAdmissionException failure) {
             record(operation, failure.reason().name().toLowerCase(Locale.ROOT));
             throw failure;
@@ -222,6 +229,8 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
             // Metrics are secondary to the result of the committed operation.
         }
     }
+
+    private record Outcome<T>(T value, String label) { }
 
     private record Projection(UUID session, List<LiveStandingsRepository.Member> members,
                               List<Round> rounds, List<Response> responses, int firstPending) {

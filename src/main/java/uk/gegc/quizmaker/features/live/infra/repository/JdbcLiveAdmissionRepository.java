@@ -99,14 +99,14 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     }
 
     @Override
-    public boolean endMembership(UUID sessionId, UUID membershipId, Termination termination) {
+    public boolean endMembership(UUID sessionId, UUID membershipId, Termination termination, long roundVersion) {
         return update("""
                 UPDATE live_memberships
                 SET membership_version=1, terminal_kind=?, terminal_command_id=UUID_TO_BIN(?),
-                    terminal_actor_id=UUID_TO_BIN(?), terminal_at=?
+                    terminal_actor_id=UUID_TO_BIN(?), terminal_at=?, terminal_round_version=?
                 WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?) AND membership_version=0
                 """, termination.reason().name(), termination.commandId().toString(), termination.actorId().toString(),
-                utc(termination.endedAt()), membershipId.toString(), sessionId.toString()) == 1;
+                utc(termination.endedAt()), roundVersion, membershipId.toString(), sessionId.toString()) == 1;
     }
 
     private static Receipt membership(ResultSet row, int index) throws SQLException {

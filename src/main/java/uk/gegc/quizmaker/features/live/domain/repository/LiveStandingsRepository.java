@@ -21,7 +21,7 @@ public interface LiveStandingsRepository {
     Optional<Publication> latestPublication(UUID session);
     void publish(UUID session, UUID command, Publication publication);
 
-    record Member(UUID id, Instant admittedAt, Instant endedAt) { }
+    record Member(UUID id, Instant admittedAt, Instant endedAt, Long terminalRoundVersion) { }
     record Round(int number, long version, OpeningWindow window, Instant closedAt, boolean finished) { }
     record Response(UUID member, int round, long roundVersion, Instant acceptedAt, Fact score, Revision revision) { }
     record Fact(int algorithm, int configuration, int points, int possible, long fullWindow, long tieMicros) { }

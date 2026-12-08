@@ -17,8 +17,12 @@ service. Equal-score, equal-duration cases exercise both accepted completion
 time and pseudonym ordering. The final read rejects unknown opening and
 closing formats and preserves committed answers across a backward clock step
 at close or removal. The final standings require a current grant and original
-membership. MVC rejects a second JSON document before dispatching publication.
-Manual publication verifies both possible outcomes of a lost commit
+membership. Membership termination on either side of round closure keeps
+omission time consistent even when clock order disagrees with committed round
+order. A V167 receipt keeps its original timestamp across V168. MVC rejects a
+second JSON document before dispatching publication. Standings metrics
+distinguish pending and released reads, and acknowledged publication from
+replay. Manual publication verifies both possible outcomes of a lost commit
 acknowledgement. A same-session retry waits for the holder while another session
 on the same quiz publishes and commits. The scalar JDBC projection compares
 one- and 22-item publications and explains the actual response query. Read work

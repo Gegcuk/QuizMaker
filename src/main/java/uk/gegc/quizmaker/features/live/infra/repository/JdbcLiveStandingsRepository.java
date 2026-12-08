@@ -59,10 +59,10 @@ public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
     @Override
     public List<Member> members(UUID session) {
         return query("""
-                SELECT BIN_TO_UUID(id), admitted_at, terminal_at
+                SELECT BIN_TO_UUID(id), admitted_at, terminal_at, terminal_round_version
                 FROM live_memberships WHERE session_id=UUID_TO_BIN(?)
                 """, (row, index) -> new Member(UUID.fromString(row.getString(1)), instant(row, "admitted_at"),
-                instant(row, "terminal_at")), session);
+                instant(row, "terminal_at"), row.getObject("terminal_round_version", Long.class)), session);
     }
 
     @Override

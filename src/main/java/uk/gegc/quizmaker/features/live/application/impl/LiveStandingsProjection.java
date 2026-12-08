@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 import static uk.gegc.quizmaker.features.live.application.LiveStandingsService.MAX_PARTICIPANTS;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveStandingsException.Reason.UNAVAILABLE;
@@ -44,8 +45,9 @@ final class LiveStandingsProjection {
         }
         for (var member : members) {
             var total = new Total("Player " + digest("member:" + session + ":" + member.id()).substring(0, 20));
-            int first = boundary(rounds, through, member.admittedAt(), false);
-            int end = member.endedAt() == null ? through : boundary(rounds, through, member.endedAt(), true);
+            int first = boundary(rounds, through, round -> round.window().openedAt().isBefore(member.admittedAt()));
+            int end = member.endedAt() == null ? through
+                    : boundary(rounds, through, round -> closedDuringMembership(member, round));
             total.time = closedWindows[Math.max(first, end)] - closedWindows[first];
             total.visible = first < end;
             totals.put(member.id(), total);
@@ -78,8 +80,7 @@ final class LiveStandingsProjection {
                 || accepted.isBefore(window.openedAt()) || !accepted.isBefore(window.deadline())) throw unavailable();
         long full = window.fullDurationMicros();
         long elapsed = Duration.between(window.openedAt(), accepted).toNanos() / 1_000;
-        long defaultTime = round.closedAt() != null
-                && (member.endedAt() == null || member.endedAt().isAfter(round.closedAt())) ? full : 0;
+        long defaultTime = closedDuringMembership(member, round) ? full : 0;
         var fact = response.score();
         if (fact == null) {
             total.time -= defaultTime;
@@ -96,15 +97,22 @@ final class LiveStandingsProjection {
         if (total.completion == null || accepted.isAfter(total.completion)) total.completion = accepted;
     }
 
-    // Admission is evaluated at opening. Omission time ends when membership ends or the round is still open.
-    private static int boundary(List<Round> rounds, int through, Instant time, boolean byClose) {
+    private static boolean closedDuringMembership(Member member, Round round) {
+        if (round.closedAt() == null) return false;
+        if (member.terminalRoundVersion() != null) {
+            // The closing transition is the version immediately after this round's opening.
+            return round.version() < member.terminalRoundVersion();
+        }
+        // A terminal receipt written before version capture retains its timestamp interpretation.
+        return member.endedAt() == null || round.closedAt().isBefore(member.endedAt());
+    }
+
+    private static int boundary(List<Round> rounds, int through, Predicate<Round> beforeBoundary) {
         int low = 0;
         int high = through;
         while (low < high) {
             int middle = (low + high) >>> 1;
-            var round = rounds.get(middle);
-            Instant boundary = byClose ? round.closedAt() : round.window().openedAt();
-            if (boundary != null && boundary.isBefore(time)) low = middle + 1;
+            if (beforeBoundary.test(rounds.get(middle))) low = middle + 1;
             else high = middle;
         }
         return low;
