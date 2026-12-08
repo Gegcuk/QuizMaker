@@ -1,5 +1,23 @@
 # QuizMaker Testing Guide
 
+## Authorized question copies (#91)
+
+Run the HTTP contract and retained-image MySQL suites on JDK 17 in the offline
+test environment.
+
+```sh
+./mvnw -o test -Dtest=QuestionContractsOpenApiTest,RetainedImageMySqlIntegrationTest
+```
+
+The copy fixtures use separate source and quiz owners, actual question
+authoring and retained image bindings. They cover a revoked grant and its
+older acknowledgement, a different quiz linked to the same question, edited
+copy content, source revision evidence, a reached failure after binding, and
+a fresh observer after a concurrent revocation. The copy writes use bounded
+scalar queries for the source, scope and receipt and set-based tag copying.
+Image asset, binding and version reads run in bounded batches. Use the standard
+four-worker clean verification and the dedicated local Postman scenario.
+
 ## Individual Live standings (#658)
 
 Use JDK 17, the offline environment and disposable MySQL. Start with the Live

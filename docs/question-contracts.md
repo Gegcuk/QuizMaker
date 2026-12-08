@@ -44,6 +44,35 @@ question contract.
 - Media asset IDs use canonical 36-character UUID text, accepting either hex case.
   Shortened forms accepted by Java's UUID parser do not satisfy the published format.
 
+## Authorized question copies (#91)
+
+An author can copy a question into the same editable draft quiz. The caller
+must have current authoring access to that quiz and `QUESTION_READ`,
+`QUESTION_CREATE` and `QUIZ_UPDATE`. Authoring access uses the existing quiz
+ownership, `QUIZ_MODERATE` or `QUESTION_ADMIN` rules. For a question owned by
+another author, the recorded source owner uses
+`PUT /api/v1/questions/{questionId}/copy-grants/{recipientId}` to grant permission.
+Revocation uses `POST /api/v1/questions/{questionId}/copy-grants/{recipientId}/revoke`.
+Both grant operations require `QUESTION_READ` and `QUESTION_UPDATE` from the
+recorded source owner and return `204`.
+
+`POST /api/v1/questions/{questionId}/copies` returns `201` with the new authoring
+`questionId` and the exact `sourceQuestionRevisionId`. A copy has its own source
+ownership and can be edited independently. An existing copy keeps its retained
+image version if the owner later removes the original image from the library.
+A new copy requires a current, authorized saved image binding. Legacy sources
+without confirmed ownership are unavailable. An unsupported question or image returns `422`.
+
+All three operations are online only and use one JSON object with `quizId` and
+`commandId`. An exact retry returns the original acknowledgement while the
+caller retains access. An older grant or revocation replay never re-applies the
+operation. Reusing an actor's command ID with changed inputs returns `409` when
+the requested scope is authorized. Missing or unauthorized resources and
+revoked grants return the same `404` problem. A revocation prevents future
+copies and access to copy receipts through the former grant. Recipients retain
+ordinary authoring access to copies they already hold. The `questions` OpenAPI
+group documents the operations and response schemas.
+
 ## Availability and review
 
 Question DTOs include `contractVersion` and `contentAvailability`:

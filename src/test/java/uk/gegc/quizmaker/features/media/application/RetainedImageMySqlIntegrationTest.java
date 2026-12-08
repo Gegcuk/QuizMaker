@@ -39,15 +39,23 @@ import uk.gegc.quizmaker.features.media.domain.model.*;
 import uk.gegc.quizmaker.features.media.domain.repository.*;
 import uk.gegc.quizmaker.features.media.infra.mapping.MediaAssetMapper;
 import uk.gegc.quizmaker.features.question.api.dto.*;
+import uk.gegc.quizmaker.features.question.application.QuestionContracts;
+import uk.gegc.quizmaker.features.question.application.QuestionCopyException;
+import uk.gegc.quizmaker.features.question.application.QuestionCopyService;
+import uk.gegc.quizmaker.features.question.application.QuestionCopyService.Scope;
 import uk.gegc.quizmaker.features.question.application.QuestionService;
+import uk.gegc.quizmaker.features.question.application.impl.QuestionCopyServiceImpl;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionServiceImpl;
 import uk.gegc.quizmaker.features.question.domain.model.*;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
-import uk.gegc.quizmaker.features.question.infra.handler.TrueFalseHandler;
+import uk.gegc.quizmaker.features.question.infra.handler.*;
 import uk.gegc.quizmaker.features.question.infra.mapping.QuestionMediaResolver;
+import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionCopyRepository;
 import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRepository;
+import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuestionSourceScopeRepository;
+import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPublicationRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.exception.*;
@@ -74,7 +82,10 @@ import static org.mockito.Mockito.verifyNoInteractions;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Import({ArticleServiceImpl.class, ArticleMapper.class, RetainedImageServiceImpl.class, MediaAssetServiceImpl.class, MediaAssetMapper.class, QuestionServiceImpl.class,
         QuestionMediaResolver.class, QuestionHandlerFactory.class, TrueFalseHandler.class, AppPermissionEvaluator.class,
-        RetainedImageMySqlIntegrationTest.Config.class})
+        McqSingleHandler.class, McqMultiHandler.class, OpenQuestionHandler.class, FillGapHandler.class,
+        OrderingHandler.class, ComplianceHandler.class, HotspotHandler.class, MatchingHandler.class,
+        QuestionCopyServiceImpl.class, JdbcQuestionCopyRepository.class, JdbcQuestionSourceScopeRepository.class,
+        JdbcQuizPublicationRepository.class, RetainedImageMySqlIntegrationTest.Config.class})
 class RetainedImageMySqlIntegrationTest {
     static final String schema = "retained_images_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
@@ -110,6 +121,7 @@ class RetainedImageMySqlIntegrationTest {
     @Autowired RetainedImageService images;
     @Autowired MediaAssetService library;
     @Autowired QuestionService questionService;
+    @Autowired QuestionCopyService questionCopies;
     @Autowired ArticleService articles;
     @Autowired SavedImageVersionRepository versions;
     @Autowired SavedImageBindingRepository bindings;
@@ -137,6 +149,7 @@ class RetainedImageMySqlIntegrationTest {
         tx = new TransactionTemplate(manager);
         storage.reset();
         failure.armed = false; failure.reached.set(false); failure.expectedBindings = 1;
+        failure.failCopy = false; failure.copyReached.set(false); failure.copyGate = null;
         username = "img-" + UUID.randomUUID().toString().substring(0, 12);
         tx.executeWithoutResult(s -> {
             User owner = new User(); owner.setUsername(username); owner.setEmail(username + "@example.invalid");
@@ -161,6 +174,9 @@ class RetainedImageMySqlIntegrationTest {
         // This class owns its isolated schema; every assertion precedes fixture cleanup.
         tx.executeWithoutResult(s -> {
             sql.update("DELETE FROM articles");
+            sql.update("DELETE FROM question_copy_grants");
+            sql.update("DELETE FROM question_revisions WHERE id IN (SELECT source_revision_id FROM question_copy_commands)");
+            sql.update("DELETE FROM question_copy_commands");
             sql.update("DELETE FROM saved_image_bindings");
             sql.update("DELETE FROM saved_image_versions");
             sql.update("DELETE FROM quiz_questions");
@@ -848,6 +864,278 @@ class RetainedImageMySqlIntegrationTest {
         assertThat(storage.calls.get()).isZero();
     }
 
+    @Test void questionCopyGrantIsSpecificAndPreservesAnEditableImageBoundCopy() {
+        var fixture = copyFixture();
+        var scope = fixture.scope();
+        authenticate(fixture.recipient());
+        UUID command = UUID.randomUUID();
+        assertCopyDenied(() -> questionCopies.copy(scope, command));
+
+        authenticate(username);
+        UUID grant = UUID.randomUUID();
+        questionCopies.grant(scope, fixture.recipientId(), grant);
+        authenticate(fixture.recipient());
+        var copy = questionCopies.copy(scope, command);
+        assertThat(copy.questionId()).isNotEqualTo(scope.questionId());
+        assertThat(questionCopies.copy(scope, command)).isEqualTo(copy);
+        var copiedImage = bindings.findAllByQuestionId(copy.questionId());
+        assertThat(copiedImage).singleElement().satisfies(binding ->
+                assertThat(binding.getImageVersionId()).isEqualTo(fixture.imageVersion()));
+        assertThat(sql.queryForObject("SELECT question_text FROM question_revisions WHERE id=UUID_TO_BIN(?)",
+                String.class, copy.sourceQuestionRevisionId().toString())).isEqualTo(request(assetId).getQuestionText());
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(quiz_id) FROM quiz_questions WHERE question_id=UUID_TO_BIN(?)",
+                String.class, copy.questionId().toString())).containsExactly(scope.quizId().toString());
+        String editedText = "The independent copy has been edited";
+        var update = update(assetId);
+        update.setQuestionText(editedText);
+        questionService.updateQuestion(fixture.recipient(), copy.questionId(), update);
+        assertThat(questions.findById(copy.questionId()).orElseThrow().getQuestionText()).isEqualTo(editedText);
+        assertThat(questions.findById(scope.questionId()).orElseThrow().getQuestionText()).isEqualTo(request(assetId).getQuestionText());
+
+        authenticate(username);
+        library.delete(assetId, username);
+        UUID revoke = UUID.randomUUID();
+        questionCopies.revoke(scope, fixture.recipientId(), revoke);
+        questionCopies.grant(scope, fixture.recipientId(), grant); // Old acknowledgement cannot restore authority.
+        authenticate(fixture.recipient());
+        assertCopyDenied(() -> questionCopies.copy(scope, command));
+        assertCopyDenied(() -> questionCopies.copy(scope, UUID.randomUUID()));
+        assertThat(images.acquireForPublication(copy.questionId(), Set.of(assetId), () ->
+                assertThat(questions.findById(copy.questionId()).orElseThrow().getSourceOwnerId())
+                        .isEqualTo(fixture.recipientId())).get(assetId).versionId()).isEqualTo(fixture.imageVersion());
+        assertThat(storage.copies.get()).isEqualTo(1);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(QuestionType.class)
+    void questionCopyRetainsTheAuthoringPayloadForEverySupportedFamily(QuestionType type) throws Exception {
+        grantImportPermission();
+        var request = request(type == QuestionType.HOTSPOT ? assetId : null);
+        request.setType(type);
+        request.setContent(QuestionContracts.example(type, QuestionContracts.View.AUTHOR));
+        UUID original = questionService.createQuestion(username, request);
+        var copy = questionCopies.copy(new Scope(quizId, original), UUID.randomUUID());
+        var originalQuestion = questions.findById(original).orElseThrow();
+        var copyQuestion = questions.findById(copy.questionId()).orElseThrow();
+        var mapper = new ObjectMapper();
+        assertThat(copyQuestion.getType()).isEqualTo(type);
+        assertThat(mapper.readTree(copyQuestion.getContent())).isEqualTo(mapper.readTree(originalQuestion.getContent()));
+        if (type == QuestionType.HOTSPOT) {
+            assertThat(bindings.findAllByQuestionId(copy.questionId())).singleElement().satisfies(binding ->
+                    assertThat(binding.getImageVersionId()).isEqualTo(bindings.findAllByQuestionId(original).get(0).getImageVersionId()));
+        }
+    }
+
+    @Test void questionCopyReadsRetainedImagesInBatchesInsteadOfPerBinding() {
+        grantImportPermission();
+        UUID oneImage = questionService.createQuestion(username, request(assetId));
+        var manyImages = request(assetId);
+        manyImages.setType(QuestionType.MCQ_SINGLE);
+        var content = new ObjectMapper().createObjectNode();
+        var options = content.putArray("options");
+        for (int i = 0; i < 5; i++) {
+            UUID optionImage = tx.execute(s -> insertAsset(username));
+            options.addObject().put("id", "option-" + i).put("text", "Option " + i).put("correct", i == 0)
+                    .putObject("media").put("assetId", optionImage.toString());
+        }
+        manyImages.setContent(content);
+        UUID sixImages = questionService.createQuestion(username, manyImages);
+
+        var statistics = emf.unwrap(SessionFactory.class).getStatistics();
+        statistics.clear();
+        var oneCopy = questionCopies.copy(new Scope(quizId, oneImage), UUID.randomUUID());
+        long oneBindingStatements = statistics.getPrepareStatementCount();
+        assertThat(statistics.getEntityInsertCount()).isEqualTo(1);
+        statistics.clear();
+        var sixCopy = questionCopies.copy(new Scope(quizId, sixImages), UUID.randomUUID());
+        assertThat(statistics.getEntityInsertCount()).isEqualTo(6);
+        assertThat(statistics.getPrepareStatementCount()).isEqualTo(oneBindingStatements).isLessThanOrEqualTo(5);
+        assertThat(bindings.findAllByQuestionId(oneCopy.questionId())).hasSize(1);
+        assertThat(bindings.findAllByQuestionId(sixCopy.questionId())).hasSize(6);
+    }
+
+    @Test void questionCopyDoesNotChangeTheQuestionListOfAPublishedLegacyQuiz() {
+        grantImportPermission();
+        UUID original = questionService.createQuestion(username, request(null));
+        var scope = new Scope(quizId, original);
+        UUID command = UUID.randomUUID();
+        var existing = questionCopies.copy(scope, command);
+        tx.executeWithoutResult(s -> quizzes.findById(quizId).orElseThrow().setStatus(QuizStatus.PUBLISHED));
+        assertCopyDenied(() -> questionCopies.copy(scope, UUID.randomUUID()));
+        assertThat(questionCopies.copy(scope, command)).isEqualTo(existing);
+        assertThat(questions.findAllByQuizId_IdOrderById(quizId)).extracting(Question::getId)
+                .containsExactlyInAnyOrder(original, existing.questionId());
+    }
+
+    @Test void questionCopyRequiresTheSourceGrantEvenWithExistingModeratorAuthoringAccess() {
+        var fixture = copyFixture();
+        tx.executeWithoutResult(s -> {
+            var owner = users.findByUsername(username).orElseThrow();
+            sql.update("UPDATE quizzes SET creator_id=UUID_TO_BIN(?) WHERE quiz_id=UUID_TO_BIN(?)",
+                    owner.getId().toString(), quizId.toString());
+            users.findById(fixture.recipientId()).orElseThrow().getRoles()
+                    .add(roles.findByRoleNameWithPermissions("ROLE_MODERATOR").orElseThrow());
+        });
+        authenticate(fixture.recipient());
+        UUID command = UUID.randomUUID();
+        assertCopyDenied(() -> questionCopies.copy(fixture.scope(), command));
+        authenticate(username);
+        questionCopies.grant(fixture.scope(), fixture.recipientId(), UUID.randomUUID());
+        authenticate(fixture.recipient());
+        var copy = questionCopies.copy(fixture.scope(), command);
+        assertThat(questions.findById(copy.questionId()).orElseThrow().getSourceOwnerId()).isEqualTo(fixture.recipientId());
+    }
+
+    @Test void questionCopyRevokeReplayCannotDisableANewerGrantAndChangedCommandConflicts() {
+        var fixture = copyFixture();
+        var scope = fixture.scope();
+        UUID initialGrant = UUID.randomUUID();
+        questionCopies.grant(scope, fixture.recipientId(), initialGrant);
+        assertThatThrownBy(() -> questionCopies.revoke(scope, fixture.recipientId(), initialGrant))
+                .isInstanceOfSatisfying(QuestionCopyException.class,
+                        error -> assertThat(error.reason()).isEqualTo(QuestionCopyException.Reason.CONFLICT));
+        UUID revoke = UUID.randomUUID();
+        questionCopies.revoke(scope, fixture.recipientId(), revoke);
+        questionCopies.grant(scope, fixture.recipientId(), UUID.randomUUID());
+        questionCopies.revoke(scope, fixture.recipientId(), revoke);
+        authenticate(fixture.recipient());
+        UUID otherQuiz = tx.execute(s -> {
+            Quiz quiz = new Quiz();
+            quiz.setTitle("Different copy scope"); quiz.setDescription("Same question, separate quiz");
+            quiz.setCreator(users.findById(fixture.recipientId()).orElseThrow());
+            quiz.setCategory(quizzes.findById(quizId).orElseThrow().getCategory());
+            quiz.setDifficulty(Difficulty.EASY); quiz.setEstimatedTime(5);
+            quiz.setStatus(QuizStatus.DRAFT); quiz.setVisibility(Visibility.PRIVATE);
+            quiz.setIsTimerEnabled(false); quiz.setIsRepetitionEnabled(false);
+            var id = quizzes.saveAndFlush(quiz).getId();
+            sql.update("INSERT INTO quiz_questions VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?))",
+                    id.toString(), scope.questionId().toString());
+            return id;
+        });
+        UUID command = UUID.randomUUID();
+        assertCopyDenied(() -> questionCopies.copy(new Scope(otherQuiz, scope.questionId()), command));
+        assertThat(questionCopies.copy(scope, command).questionId()).isNotNull();
+        assertThat(questions.count()).isEqualTo(2);
+    }
+
+    @Test void questionCopyFailureAfterBindingRollsBackAllWritesAndExactRetryCommits() {
+        var fixture = copyFixture();
+        questionCopies.grant(fixture.scope(), fixture.recipientId(), UUID.randomUUID());
+        authenticate(fixture.recipient());
+        UUID command = UUID.randomUUID();
+        failure.failCopy = true;
+        assertThatThrownBy(() -> questionCopies.copy(fixture.scope(), command))
+                .isInstanceOf(IllegalStateException.class).hasMessage("injected after question copy binding");
+        assertThat(failure.copyReached).isTrue();
+        assertThat(questions.count()).isEqualTo(1);
+        assertThat(bindings.count()).isEqualTo(1);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_revisions", Integer.class)).isZero();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_copy_commands WHERE operation='COPY'", Integer.class)).isZero();
+        failure.failCopy = false;
+        assertThat(questionCopies.copy(fixture.scope(), command).questionId()).isNotNull();
+        assertThat(questions.count()).isEqualTo(2);
+        assertThat(bindings.count()).isEqualTo(2);
+    }
+
+    @Test void questionCopyHoldingTheSourceLockCommitsBeforeConcurrentRevocation() throws Exception {
+        var fixture = copyFixture();
+        questionCopies.grant(fixture.scope(), fixture.recipientId(), UUID.randomUUID());
+        authenticate(fixture.recipient());
+        UUID sibling = questionService.createQuestion(fixture.recipient(), request(null));
+        authenticate(username);
+        var gate = new Gate();
+        var revokeStarted = new CountDownLatch(1);
+        failure.copyHeldQuestion = fixture.scope().questionId();
+        failure.copyGate = gate;
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var copying = pool.submit(() -> {
+                authenticate(fixture.recipient());
+                try {
+                    return questionCopies.copy(fixture.scope(), UUID.randomUUID());
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            });
+            await(gate.entered);
+            var revoking = pool.submit(() -> {
+                authenticate(username);
+                try {
+                    revokeStarted.countDown();
+                    questionCopies.revoke(fixture.scope(), fixture.recipientId(), UUID.randomUUID());
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            });
+            await(revokeStarted);
+            awaitQuestionLockWait();
+            assertThat(revoking.isDone()).isFalse();
+            var siblingCopy = pool.submit(() -> {
+                authenticate(fixture.recipient());
+                try {
+                    return questionCopies.copy(new Scope(quizId, sibling), UUID.randomUUID());
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            }).get(10, TimeUnit.SECONDS);
+            assertThat(questions.findById(siblingCopy.questionId())).isPresent();
+            assertThat(copying.isDone()).isFalse();
+            assertThat(questions.count()).isEqualTo(3);
+            gate.release.countDown();
+            var copy = copying.get(10, TimeUnit.SECONDS);
+            revoking.get(10, TimeUnit.SECONDS);
+            assertThat(questions.findById(copy.questionId())).isPresent();
+            authenticate(fixture.recipient());
+            assertCopyDenied(() -> questionCopies.copy(fixture.scope(), UUID.randomUUID()));
+        } finally {
+            gate.release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private void awaitQuestionLockWait() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        do {
+            boolean blocked = Boolean.TRUE.equals(admin.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='questions'
+                    )
+                    """, Boolean.class, schema));
+            if (blocked) return;
+            Thread.sleep(20);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Revocation did not reach the locked question row");
+    }
+
+    private CopyFixture copyFixture() {
+        grantImportPermission();
+        UUID question = questionService.createQuestion(username, request(assetId));
+        String recipient = "recipient-" + username;
+        UUID recipientId = tx.execute(s -> {
+            var user = new User();
+            user.setUsername(recipient); user.setEmail(recipient + "@example.invalid");
+            user.setHashedPassword("test-only"); user.setActive(true);
+            user.setCreatedAt(LocalDateTime.of(2026, 10, 23, 12, 0)); user.setPasswordChangedAt(user.getCreatedAt());
+            user.setRoles(new HashSet<>(List.of(roles.findByRoleNameWithPermissions("ROLE_QUIZ_CREATOR").orElseThrow())));
+            var saved = users.saveAndFlush(user);
+            sql.update("UPDATE quizzes SET creator_id=UUID_TO_BIN(?) WHERE quiz_id=UUID_TO_BIN(?)",
+                    saved.getId().toString(), quizId.toString());
+            return saved.getId();
+        });
+        UUID version = bindings.findAllByQuestionId(question).get(0).getImageVersionId();
+        return new CopyFixture(new Scope(quizId, question), recipient, recipientId, version);
+    }
+
+    private static void assertCopyDenied(Runnable action) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(QuestionCopyException.class,
+                error -> assertThat(error.reason()).isEqualTo(QuestionCopyException.Reason.NOT_FOUND));
+    }
+
+    private record CopyFixture(Scope scope, String recipient, UUID recipientId, UUID imageVersion) { }
+
     private void grantImportPermission() {
         tx.executeWithoutResult(s -> users.findByUsername(username).orElseThrow().getRoles()
                 .add(roles.findByRoleNameWithPermissions("ROLE_QUIZ_CREATOR").orElseThrow()));
@@ -1000,6 +1288,29 @@ class RetainedImageMySqlIntegrationTest {
             }
             return result;
         }
+        volatile boolean failCopy;
+        volatile Gate copyGate;
+        volatile UUID copyHeldQuestion;
+        final AtomicBoolean copyReached = new AtomicBoolean();
+
+        @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.media.application.RetainedImageService.copyBindings(..))")
+        public Object afterCopyBinding(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
+            Object result = call.proceed();
+            if (failCopy) {
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM questions", Integer.class)).isEqualTo(2);
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_revisions", Integer.class)).isEqualTo(1);
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM saved_image_bindings", Integer.class)).isEqualTo(2);
+                copyReached.set(true);
+                throw new IllegalStateException("injected after question copy binding");
+            }
+            var gate = copyGate;
+            if (gate != null && call.getArgs()[0].equals(copyHeldQuestion)) {
+                gate.entered.countDown();
+                await(gate.release);
+            }
+            return result;
+        }
+
         @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.media.application.RetainedImageService.bind(..))")
         public Object afterRealWrites(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
             Object result = call.proceed();

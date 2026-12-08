@@ -18,6 +18,8 @@ import org.springframework.test.web.servlet.MockMvc;
 import uk.gegc.quizmaker.features.attempt.api.AttemptController;
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
+import uk.gegc.quizmaker.features.question.application.QuestionCopyException;
+import uk.gegc.quizmaker.features.question.application.QuestionCopyService;
 import uk.gegc.quizmaker.features.question.application.QuestionSchemaService;
 import uk.gegc.quizmaker.features.question.application.QuestionService;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
@@ -26,15 +28,18 @@ import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.OpenApiConfig;
 import uk.gegc.quizmaker.shared.config.OpenApiGroupConfig;
 
+import java.util.UUID;
+
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 
-@WebMvcTest(controllers = {QuestionController.class, AttemptController.class, ApiDiscoveryController.class})
+@WebMvcTest(controllers = {QuestionController.class, QuestionCopyController.class, AttemptController.class, ApiDiscoveryController.class})
 @Import({OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
-        QuestionContractsOpenApiTest.SpringDocTestConfig.class})
+        QuestionContractsOpenApiTest.SpringDocTestConfig.class, QuestionCopyJsonConfig.class})
 class QuestionContractsOpenApiTest {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableConfigurationProperties(SpringDocConfigProperties.class)
@@ -43,6 +48,7 @@ class QuestionContractsOpenApiTest {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @MockitoBean QuestionService questions;
+    @MockitoBean QuestionCopyService questionCopies;
     @MockitoBean QuestionSchemaService questionSchemas;
     @MockitoBean AttemptService attempts;
 
@@ -86,6 +92,68 @@ class QuestionContractsOpenApiTest {
         }
         var summary = json.readTree(mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
         assertThat(summary.path("groups").findValuesAsText("specUrl")).contains("/v3/api-docs/questions", "/v3/api-docs/attempts");
+    }
+
+    @Test
+    @WithMockUser
+    void questionCopyOperationsPublishTypedContractsInQuestionsAndFullOnly() throws Exception {
+        for (String url : new String[]{"/v3/api-docs/questions", "/v3/api-docs"}) {
+            var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString());
+            var paths = spec.path("paths");
+            var base = "/api/v1/questions/{questionId}";
+            var copy = paths.path(base + "/copies").path("post");
+            assertThat(copy.path("operationId").asText()).isEqualTo("createQuestionCopy");
+            assertThat(copy.at("/requestBody/content/application~1json/schema/$ref").asText())
+                    .endsWith("/QuestionCopyCommand");
+            assertThat(copy.at("/responses/201/content/application~1json/schema/$ref").asText())
+                    .endsWith("/QuestionCopyResponse");
+            var schemas = spec.at("/components/schemas");
+            assertThat(schemas.path("QuestionCopyCommand").path("additionalProperties").isBoolean()).isTrue();
+            assertThat(schemas.path("QuestionCopyCommand").path("additionalProperties").asBoolean()).isFalse();
+            assertThat(schemas.path("QuestionCopyCommand").path("required").toString()).contains("quizId", "commandId");
+            assertThat(schemas.path("QuestionCopyResponse").path("required").toString())
+                    .contains("questionId", "sourceQuestionRevisionId");
+            for (String code : new String[]{"400", "401", "404", "409", "422", "503"}) {
+                assertThat(copy.path("responses").path(code).at("/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/ProblemDetail");
+            }
+            assertThat(paths.path(base + "/copy-grants/{recipientId}").path("put").path("responses").has("204")).isTrue();
+            assertThat(paths.path(base + "/copy-grants/{recipientId}/revoke").path("post").path("responses").has("204")).isTrue();
+        }
+        var attemptsSpec = json.readTree(mvc.perform(get("/v3/api-docs/attempts")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        assertThat(attemptsSpec.path("paths").has("/api/v1/questions/{questionId}/copies")).isFalse();
+    }
+
+    @Test
+    @WithMockUser
+    void questionCopyBoundaryReturnsOnlyCopyAndProvenanceIdsAndAClosedScopeProblem() throws Exception {
+        UUID source = UUID.randomUUID();
+        UUID quiz = UUID.randomUUID();
+        UUID command = UUID.randomUUID();
+        UUID copy = UUID.randomUUID();
+        UUID revision = UUID.randomUUID();
+        var scope = new QuestionCopyService.Scope(quiz, source);
+        when(questionCopies.copy(scope, command)).thenReturn(new QuestionCopyService.CopyReceipt(copy, revision))
+                .thenThrow(new QuestionCopyException(QuestionCopyException.Reason.NOT_FOUND));
+        var body = json.createObjectNode().put("quizId", quiz.toString()).put("commandId", command.toString());
+        mvc.perform(post("/api/v1/questions/{id}/copies", source).with(csrf()).contentType("application/json")
+                        .content(body.toString())).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.questionId").value(copy.toString()))
+                .andExpect(jsonPath("$.sourceQuestionRevisionId").value(revision.toString()))
+                .andExpect(header().string("Cache-Control", "no-store"));
+        mvc.perform(post("/api/v1/questions/{id}/copies", source).with(csrf()).contentType("application/json")
+                        .content(body.toString())).andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("QUESTION_COPY_NOT_FOUND"))
+                .andExpect(header().string("Cache-Control", "no-store"));
+        for (String malformed : new String[]{"{}", body + " {}", body.deepCopy().put("unexpected", true).toString(),
+                "{\"quizId\":\"" + quiz + "\",\"quizId\":\"" + quiz + "\",\"commandId\":\"" + command + "\"}"}) {
+            mvc.perform(post("/api/v1/questions/{id}/copies", source).with(csrf()).contentType("application/json")
+                            .content(malformed)).andExpect(status().isBadRequest());
+        }
+        verify(questionCopies, times(2)).copy(scope, command);
+        verifyNoMoreInteractions(questionCopies);
     }
 
     @Test

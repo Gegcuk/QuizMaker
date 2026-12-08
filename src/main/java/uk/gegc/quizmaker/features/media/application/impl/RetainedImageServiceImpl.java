@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.media.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.persistence.EntityManagerFactory;
+import org.springframework.orm.jpa.EntityManagerFactoryUtils;
 import org.springframework.orm.jpa.EntityManagerHolder;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
@@ -187,6 +188,34 @@ public class RetainedImageServiceImpl implements RetainedImageService {
             });
             return Map.copyOf(result);
         });
+    }
+
+    @Override
+    public void copyBindings(UUID sourceId, UUID copyId, Set<UUID> ids, String sourceOwner, String copyOwner) {
+        if (ids.isEmpty()) return;
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) throw new SavedImageException(CONFLICT);
+        var sorted = ordered(ids);
+        for (int i = 0; i < sorted.size(); i += 100) {
+            var batch = sorted.subList(i, Math.min(i + 100, sorted.size()));
+            var current = assets.findSelectionStatesForUpdate(batch);
+            if (current.size() != batch.size()) throw unavailableBinding();
+            for (var state : current) {
+                // A question grant cannot redistribute an image owned by an unrelated account.
+                if (!(sourceOwner.equals(state.getCreatedBy()) || copyOwner.equals(state.getCreatedBy()))
+                        || state.getType() != MediaAssetType.IMAGE || state.getStatus() != MediaAssetStatus.READY
+                        || state.isLibraryRemoved() || state.getWidth() == null || state.getHeight() == null
+                        || state.getWidth() <= 0 || state.getHeight() <= 0) throw unavailableBinding();
+            }
+        }
+        var references = acquireForPublication(sourceId, ids, () -> { });
+        var now = clock.instant();
+        var entityManager = Objects.requireNonNull(EntityManagerFactoryUtils.getTransactionalEntityManager(entityManagers));
+        // The copy and its assigned binding IDs are new. Persist directly without per-ID merge reads.
+        for (UUID id : sorted) {
+            var image = references.get(id);
+            entityManager.persist(new SavedImageBinding(copyId, image.assetId(), image.versionId(), now));
+        }
+        entityManager.flush();
     }
 
     @Override
