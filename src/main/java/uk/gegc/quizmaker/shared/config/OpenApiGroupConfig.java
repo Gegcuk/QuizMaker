@@ -29,6 +29,12 @@ public class OpenApiGroupConfig {
     }
 
     @Bean
+    public GroupedOpenApi flashcardsGroup() {
+        return GroupedOpenApi.builder().group("flashcards").displayName("Private Flashcards")
+                .pathsToMatch("/api/v1/flashcards/**").build();
+    }
+
+    @Bean
     public GroupedOpenApi authGroup() {
         return GroupedOpenApi.builder()
                 .group("auth")

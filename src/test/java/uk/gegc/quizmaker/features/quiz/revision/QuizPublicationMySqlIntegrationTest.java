@@ -1536,7 +1536,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
 
         removeLiveTeamMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
 
         assertThat(restartedLive().read(quizId, before.id())).isEqualTo(before);
         authenticateLive("pub-team-v169");
@@ -2600,7 +2600,7 @@ class QuizPublicationMySqlIntegrationTest {
                     """, command.commandId().toString(), ownerId.toString(), LocalDateTime.ofInstant(endedAt, ZoneOffset.UTC),
                     member.toString(), session.toString())).isOne();
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
         }
 
         assertThat(sql.queryForObject("SELECT terminal_round_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
@@ -4510,7 +4510,7 @@ class QuizPublicationMySqlIntegrationTest {
         removeLiveStandingsMigration();
         sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(6);
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
 
         var restartedMetrics = new SimpleMeterRegistry();
@@ -4601,7 +4601,7 @@ class QuizPublicationMySqlIntegrationTest {
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(6);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
         assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
                 .isEqualTo(StandingsPolicy.CONTINUOUS);
         assertThat(count("live_standings_publications")).isZero();
@@ -4618,6 +4618,12 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private void removeLiveTeamMigration() {
+        // Rewind the entire disposable catalog, including the later Flashcards migration.
+        assertThat(count("flashcard_deck")).isZero();
+        assertThat(count("flashcard")).isZero();
+        assertThat(count("flashcard_command")).isZero();
+        sql.execute("DROP TABLE flashcard_command, flashcard_attachment, flashcard_revision, flashcard, flashcard_deck");
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='171'")).isOne();
         assertThat(count("live_team_rosters")).isZero();
         sql.execute("DROP TABLE live_team_receipts");
         sql.execute("DROP TABLE live_team_assignments");

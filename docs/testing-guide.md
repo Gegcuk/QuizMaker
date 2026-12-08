@@ -1,5 +1,26 @@
 # QuizMaker Testing Guide
 
+## Private flashcard authoring (#497)
+
+Use JDK 17, the offline test environment and disposable MySQL 8.4:
+
+```sh
+./mvnw -o test -Dtest=FlashcardMySqlIntegrationTest,FlashcardOpenApiTest,LearningConformanceMySqlIntegrationTest
+```
+
+The MySQL fixture exercises the actual flashcard commands, immutable revisions,
+independent deck attachments, conflict and rollback. An observed InnoDB deck
+lock wait demonstrates conflicting command order. A separate deck commits before
+the held transaction releases its lock. A fresh database read after the reached
+revision-write fault proves the rollback and the exact retry uses the original
+command. The card page selects attachments and current card text in one indexed
+JDBC query after a scoped deck lock. Compare one-card and multi-card decks;
+there is no ORM relationship traversal. The existing Learning flow exercises
+quiz/question-based review on its own persisted sources.
+
+Finish with the full four-worker clean verification and the focused Postman
+scenario on the dedicated localhost stack.
+
 ## Live roster views (#654)
 
 Use JDK 17, the offline test environment and disposable MySQL 8.4.

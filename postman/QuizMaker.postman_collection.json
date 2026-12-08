@@ -32584,6 +32584,1708 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "35 Private Flashcards",
+      "description": "Issue #497. Online owner-only authoring, immutable card history, ordered membership and archive. Run the local fixture helper before and after each iteration.",
+      "item": [
+        {
+          "name": "01 Discover private Flashcards and Auth",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const fixture = JSON.parse(pm.environment.get(\"flashcardFixture\"));",
+                  "const [accounts] = JSON.parse(pm.environment.get(\"accessFixtureData\"));",
+                  "const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "if (!uuid.test(fixture.marker) || !uuid.test(fixture.ownerId) || fixture.ownerId !== accounts.readerUserId",
+                  "    || fixture.ownerId === accounts.authorUserId || !accounts.readerUsername || !accounts.readerPassword",
+                  "    || !accounts.authorUsername || !accounts.authorPassword || Object.keys(fixture.commands).length !== 10",
+                  "    || !Object.values(fixture.commands).every(id => uuid.test(id))) {",
+                  "    pm.execution.skipRequest();",
+                  "    throw new Error(\"Prepare the private local flashcard fixture before running.\");",
+                  "}",
+                  "pm.variables.set(\"fcMarker\", fixture.marker);",
+                  "pm.variables.set(\"fcCommands\", JSON.stringify(fixture.commands));",
+                  "pm.variables.set(\"fcOwnerLogin\", JSON.stringify({username: accounts.readerUsername, password: accounts.readerPassword}));",
+                  "pm.variables.set(\"fcOtherLogin\", JSON.stringify({username: accounts.authorUsername, password: accounts.authorPassword}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Discover private Flashcards and Auth\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const groups = pm.response.json().groups;",
+                  "    pm.expect(groups.find(group => group.group === \"flashcards\").specUrl).to.equal(\"/v3/api-docs/flashcards\");",
+                  "    pm.expect(groups.find(group => group.group === \"auth\").specUrl).to.equal(\"/v3/api-docs/auth\");",
+                  "    pm.variables.set(\"fcDiscovered\", \"yes\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "response": []
+        },
+        {
+          "name": "02 Read the live Flashcards contract",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDiscovered\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read the live Flashcards contract\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const expected = {\"readFlashcard\":[\"/api/v1/flashcards/cards/{cardId}\",\"get\",\"Flashcard\"],\"editFlashcard\":[\"/api/v1/flashcards/cards/{cardId}\",\"put\",\"FlashcardCommandReceipt\"],\"listFlashcardDecks\":[\"/api/v1/flashcards/decks\",\"get\",\"FlashcardDeckPage\"],\"createFlashcardDeck\":[\"/api/v1/flashcards/decks\",\"post\",\"FlashcardCommandReceipt\"],\"listFlashcardDeckCards\":[\"/api/v1/flashcards/decks/{deckId}/cards\",\"get\",\"FlashcardDeckEntryPage\"],\"createFlashcard\":[\"/api/v1/flashcards/decks/{deckId}/cards\",\"post\",\"FlashcardCommandReceipt\"],\"moveFlashcard\":[\"/api/v1/flashcards/decks/{deckId}/cards/{cardId}/move\",\"post\",\"FlashcardCommandReceipt\"],\"detachFlashcard\":[\"/api/v1/flashcards/decks/{deckId}/cards/{cardId}/detach\",\"post\",\"FlashcardCommandReceipt\"],\"attachFlashcard\":[\"/api/v1/flashcards/decks/{deckId}/cards/{cardId}/attach\",\"post\",\"FlashcardCommandReceipt\"],\"archiveFlashcardDeck\":[\"/api/v1/flashcards/decks/{deckId}/archive\",\"post\",\"FlashcardCommandReceipt\"],\"readFlashcardDeck\":[\"/api/v1/flashcards/decks/{deckId}\",\"get\",\"FlashcardDeck\"],\"renameFlashcardDeck\":[\"/api/v1/flashcards/decks/{deckId}\",\"patch\",\"FlashcardCommandReceipt\"],\"listFlashcards\":[\"/api/v1/flashcards/cards\",\"get\",\"FlashcardPage\"]};",
+                  "    for (const [operationId, [path, method, schema]] of Object.entries(expected)) {",
+                  "        const operation = spec.paths[path][method];",
+                  "        pm.expect(operation.operationId).to.equal(operationId);",
+                  "        pm.expect(operation.security.some(item => \"bearerAuth\" in item)).to.equal(true);",
+                  "        pm.expect(operation.responses[\"200\"].content[\"application/json\"].schema.$ref).to.equal(\"#/components/schemas/\" + schema);",
+                  "        pm.expect(operation.responses[\"404\"].content).to.have.property(\"application/problem+json\");",
+                  "    }",
+                  "    pm.expect(spec.components.schemas.SaveFlashcardRequest.required).to.have.members([\"commandId\", \"expectedVersion\", \"content\"]);",
+                  "    pm.expect(spec.components.schemas.FlashcardDeckEntryPage.properties.items.items.$ref).to.include(\"FlashcardDeckEntry\");",
+                  "    pm.variables.set(\"fcSpec\", \"yes\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/flashcards"
+          },
+          "response": []
+        },
+        {
+          "name": "03 Require authentication",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcSpec\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Require authentication\", () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.equal(401);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks"
+          },
+          "response": []
+        },
+        {
+          "name": "04 Log in as an ordinary owner",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcSpec\", \"fcOwnerLogin\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", pm.variables.get(\"fcOwnerLogin\"));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Log in as an ordinary owner\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(data.accessToken).to.be.a(\"string\").and.not.empty;",
+                  "    pm.variables.set(\"fcOwnerToken\", data.accessToken);",
+                  "    pm.variables.unset(\"fcOwnerLogin\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "05 Log in as a different active account",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcSpec\", \"fcOtherLogin\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", pm.variables.get(\"fcOtherLogin\"));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Log in as a different active account\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(data.accessToken).to.be.a(\"string\").and.not.empty;",
+                  "    pm.variables.set(\"fcOtherToken\", data.accessToken);",
+                  "    pm.variables.unset(\"fcOtherLogin\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "06 Create the private Anatomy deck",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"deck\"], title: \"Local Anatomy \" + pm.variables.get(\"fcMarker\")}));",
+                  "    pm.variables.set(\"fcCreateBody\", pm.variables.get(\"fcBody\"));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Create the private Anatomy deck\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(1);",
+                  "    pm.expect(receipt.deckId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "        pm.variables.set(\"fcDeck\", receipt.deckId);",
+                  "        pm.variables.set(\"fcCreateReceipt\", JSON.stringify(receipt));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "07 Replay the original create command and body",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcCreateReceipt\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", pm.variables.get(\"fcCreateBody\"));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Replay the original create command and body\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get(\"fcCreateReceipt\")));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "08 Reject changed input for the same command ID",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcCreateReceipt\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({...JSON.parse(pm.variables.get(\"fcCreateBody\")), title: \"Changed replay\"}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Reject changed input for the same command ID\", () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.equal(409);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "09 Rename the active deck",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"rename\"], title: \"Local Cardiovascular anatomy \" + pm.variables.get(\"fcMarker\"), expectedVersion: 1}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Rename the active deck\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(2);",
+                  "    pm.expect(receipt.deckId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "10 Create an independent review deck",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"peer\"], title: \"Local Quick review \" + pm.variables.get(\"fcMarker\")}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Create an independent review deck\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(1);",
+                  "    pm.expect(receipt.deckId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "         pm.variables.set(\"fcPeer\", receipt.deckId);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "11 Create and attach the first card atomically",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"card\"], expectedVersion: 2, content: {front: \"Where does the right ventricle pump blood? \" + pm.variables.get(\"fcMarker\"), back: \"To the lungs.\", hint: \"Pulmonary circulation\"}}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Create and attach the first card atomically\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(3);",
+                  "    pm.expect(receipt.cardId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "         pm.expect(receipt.cardVersion).to.equal(1);",
+                  "         pm.variables.set(\"fcCard\", receipt.cardId);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "12 Append a second card",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"second-card\"], expectedVersion: 3, content: {front: \"What valve opens into the aorta? \" + pm.variables.get(\"fcMarker\"), back: \"The aortic valve.\"}}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Append a second card\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(4);",
+                  "    pm.expect(receipt.cardId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "        pm.variables.set(\"fcSecond\", receipt.cardId);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "13 Read the first ordered page and capture its continuation",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcCard\", \"fcSecond\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read the first ordered page and capture its continuation\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.items.map(item => item.card.cardId)).to.deep.equal([pm.variables.get(\"fcCard\")]);",
+                  "    pm.expect(page.nextPosition).to.equal(1);",
+                  "    pm.variables.set(\"fcBeforeVersion\", String(page.deckVersion));",
+                  "    pm.variables.set(\"fcAfterPosition\", String(page.nextPosition));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards?limit=1"
+          },
+          "response": []
+        },
+        {
+          "name": "14 Move the second card to the first position",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcSecond\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"move\"], expectedVersion: 4, position: 1}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Move the second card to the first position\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(5);",
+                  "    pm.expect(receipt.cardId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards/{{fcSecond}}/move",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "15 Reject the continuation from before the move",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcAfterPosition\", \"fcBeforeVersion\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Reject the continuation from before the move\", () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.equal(409);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards?afterPosition={{fcAfterPosition}}&deckVersion={{fcBeforeVersion}}&limit=1"
+          },
+          "response": []
+        },
+        {
+          "name": "16 Check the reordered active deck",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcCard\", \"fcSecond\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Check the reordered active deck\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.items.map(item => item.card.cardId)).to.deep.equal([pm.variables.get(\"fcSecond\"), pm.variables.get(\"fcCard\")]);",
+                  "    pm.expect(page.items.map(item => item.position)).to.deep.equal([1, 2]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards"
+          },
+          "response": []
+        },
+        {
+          "name": "17 Reuse the first card in the other owned deck",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcPeer\", \"fcCard\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"attach\"], expectedVersion: 1}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Reuse the first card in the other owned deck\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(2);",
+                  "    pm.expect(receipt.cardId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcPeer}}/cards/{{fcCard}}/attach",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "18 Write a new immutable revision",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcCard\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"edit\"], expectedVersion: 1, content: {front: \"Where does the right ventricle pump blood? \" + pm.variables.get(\"fcMarker\"), back: \"To the lungs via the pulmonary artery.\", hint: null}}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Write a new immutable revision\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.cardVersion).to.equal(2);",
+                  "    pm.expect(receipt.cardId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PUT",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/cards/{{fcCard}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "19 Read the original card revision",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcCard\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read the original card revision\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const card = pm.response.json();",
+                  "    pm.expect(card.version).to.equal(1);",
+                  "    pm.expect(card.back).to.equal(\"To the lungs.\");",
+                  "    pm.expect(card.hint).to.equal(\"Pulmonary circulation\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/cards/{{fcCard}}?version=1"
+          },
+          "response": []
+        },
+        {
+          "name": "20 Hide card history from another active account",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcCard\", \"fcOtherToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Hide card history from another active account\", () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.equal(404);",
+                  "        pm.expect(pm.response.json()).not.to.have.property(\"back\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOtherToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/cards/{{fcCard}}?version=1"
+          },
+          "response": []
+        },
+        {
+          "name": "21 Hide deck contents from another active account",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcOtherToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Hide deck contents from another active account\", () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.equal(404);",
+                  "        pm.expect(pm.response.json()).not.to.have.property(\"items\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOtherToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards"
+          },
+          "response": []
+        },
+        {
+          "name": "22 Detach only the Anatomy attachment",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcCard\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"detach\"], expectedVersion: 5}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Detach only the Anatomy attachment\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(6);",
+                  "    pm.expect(receipt.cardId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards/{{fcCard}}/detach",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "23 Read the current revision in the other deck",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcPeer\", \"fcCard\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read the current revision in the other deck\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.items.map(item => item.card.cardId)).to.deep.equal([pm.variables.get(\"fcCard\")]);",
+                  "    pm.expect(page.items[0].card.version).to.equal(2);",
+                  "    pm.expect(page.items[0].card.back).to.equal(\"To the lungs via the pulmonary artery.\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcPeer}}/cards"
+          },
+          "response": []
+        },
+        {
+          "name": "24 Archive the Anatomy deck",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set(\"fcBody\", JSON.stringify({commandId: JSON.parse(pm.variables.get(\"fcCommands\"))[\"archive\"], expectedVersion: 6}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Archive the Anatomy deck\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.deckVersion).to.equal(7);",
+                  "    pm.expect(receipt.deckId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/archive",
+            "body": {
+              "mode": "raw",
+              "raw": "{{fcBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "25 Exclude the archived deck from active listing",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcPeer\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Exclude the archived deck from active listing\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const items = pm.response.json().items;",
+                  "    pm.expect(items.some(deck => deck.deckId === pm.variables.get(\"fcPeer\"))).to.equal(true);",
+                  "    pm.expect(items.some(deck => deck.deckId === pm.variables.get(\"fcDeck\"))).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks?limit=100"
+          },
+          "response": []
+        },
+        {
+          "name": "26 List the archived deck for its owner",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"List the archived deck for its owner\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const deck = pm.response.json().items.find(item => item.deckId === pm.variables.get(\"fcDeck\"));",
+                  "    pm.expect(deck.archived).to.equal(true);",
+                  "    pm.expect(deck.title).to.equal(\"Local Cardiovascular anatomy \" + pm.variables.get(\"fcMarker\"));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks?archived=true&limit=100"
+          },
+          "response": []
+        },
+        {
+          "name": "27 Read the archived deck and its remaining attachment",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcDeck\", \"fcSecond\", \"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Read the archived deck and its remaining attachment\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.deckVersion).to.equal(7);",
+                  "    pm.expect(page.items.map(item => item.card.cardId)).to.deep.equal([pm.variables.get(\"fcSecond\")]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/flashcards/decks/{{fcDeck}}/cards"
+          },
+          "response": []
+        },
+        {
+          "name": "28 Log out the owner",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcOwnerToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Log out the owner\", () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});",
+                  "pm.variables.unset(\"fcOwnerToken\");"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOwnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "29 Log out the other account",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"fcOtherToken\"].every(key => pm.variables.get(key))) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Log out the other account\", () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});",
+                  "pm.variables.unset(\"fcOtherToken\");"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{fcOtherToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "30 Clear the runner values",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Clear the runner values\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "const keys = [\"Marker\", \"Commands\", \"OwnerLogin\", \"OtherLogin\", \"Discovered\", \"Spec\", \"OwnerToken\", \"OtherToken\",",
+                  "    \"Body\", \"Deck\", \"Peer\", \"Card\", \"Second\", \"CreateBody\", \"CreateReceipt\", \"BeforeVersion\", \"AfterPosition\"];",
+                  "for (const key of keys) pm.variables.unset(\"fc\" + key);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
