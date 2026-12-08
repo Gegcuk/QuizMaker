@@ -67,9 +67,10 @@ public class QuestionCopyController {
     @PostMapping(path = "/copies", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "createQuestionCopy", summary = "Create an independently editable copy of a question",
             description = "Online only. Requires current read and authoring access to the quiz and QUESTION_READ, QUESTION_CREATE and QUIZ_UPDATE. "
-                    + "The question must belong to that exact editable draft quiz. Questions owned by another author require that author's "
+                    + "A new copy requires that exact editable draft quiz. Questions owned by another author require that author's "
                     + "current grant. A new copy attaches only to the specified quiz and does not change any publication. "
-                    + "Retry with the same command ID and body to receive the original identifiers while access still holds.")
+                    + "Retry with the same command ID and body to receive the original identifiers while permissions and any required "
+                    + "grant still hold. After publication, a public quiz provides the read access needed for an exact retry.")
     @ApiResponse(responseCode = "201", description = "Editable copy created or its original acknowledgement replayed",
             content = @Content(mediaType = "application/json", schema = @Schema(implementation = QuestionCopyResponse.class)))
     @ApiResponse(responseCode = "422", description = "The source content or its retained images cannot be copied",

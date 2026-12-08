@@ -117,6 +117,7 @@ class QuestionContractsOpenApiTest {
             assertThat(schemas.path("QuestionCopyCommand").path("required").toString()).contains("quizId", "commandId");
             assertThat(schemas.path("QuestionCopyResponse").path("required").toString())
                     .contains("questionId", "sourceQuestionRevisionId");
+            assertThat(copy.path("description").asText()).contains("public quiz", "exact retry");
             for (String code : new String[]{"400", "401", "404", "409", "415", "422", "503"}) {
                 assertThat(copy.path("responses").path(code).at("/content/application~1problem+json/schema/$ref").asText())
                         .endsWith("/ProblemDetail");
@@ -134,6 +135,7 @@ class QuestionContractsOpenApiTest {
             var question = schemas.path("QuestionDto");
             assertThat(question.at("/properties/copied/type").asText()).isEqualTo("boolean");
             assertThat(question.at("/properties/copied/readOnly").asBoolean()).isTrue();
+            assertThat(question.at("/properties/copied/description").asText()).contains("caller created the copy");
             assertThat(question.path("required").toString()).doesNotContain("copied");
         }
         var attemptsSpec = json.readTree(mvc.perform(get("/v3/api-docs/attempts")).andExpect(status().isOk())

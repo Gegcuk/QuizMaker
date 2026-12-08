@@ -81,11 +81,14 @@ public class QuestionCopyServiceImpl implements QuestionCopyService {
     public CopyReceipt copy(Scope scope, UUID commandId) {
         var current = lockContext(scope, commandId);
         UUID actorId = current.actor().id();
-        if (!canCreateReadableCopy(current.actor(), current.quizOwnerId())
+        if (!canAuthorCopy(current.actor(), current.quizOwnerId())
                 || (!actorId.equals(current.sourceOwnerId()) && !copies.activeGrant(scope, current.sourceOwnerId(), actorId))) {
             throw new QuestionCopyException(NOT_FOUND);
         }
         var command = new Command(actorId, commandId, scope, actorId, Operation.COPY);
+        if (!canReadPrivateQuiz(current.actor(), current.quizOwnerId())) {
+            return copies.publishedCopyReceipt(command).orElseThrow(() -> new QuestionCopyException(NOT_FOUND));
+        }
         var reserved = reserve(command);
         if (reserved.completed()) return reserved.copy();
         if (!copies.isEditableDraft(scope.quizId())) throw new QuestionCopyException(NOT_FOUND);
@@ -107,12 +110,17 @@ public class QuestionCopyServiceImpl implements QuestionCopyService {
     }
 
     private static boolean canCreateReadableCopy(Actor actor, UUID quizOwner) {
+        return canAuthorCopy(actor, quizOwner) && canReadPrivateQuiz(actor, quizOwner);
+    }
+
+    private static boolean canAuthorCopy(Actor actor, UUID quizOwner) {
         var permissions = actor.permissions();
-        boolean ownsQuiz = actor.id().equals(quizOwner);
-        boolean canReadQuiz = ownsQuiz || actor.elevated();
-        boolean canAuthorInQuiz = ownsQuiz || permissions.contains("QUIZ_MODERATE")
-                || permissions.contains("QUESTION_ADMIN");
-        return permissions.containsAll(COPY_PERMISSIONS) && canReadQuiz && canAuthorInQuiz;
+        return permissions.containsAll(COPY_PERMISSIONS) && (actor.id().equals(quizOwner)
+                || permissions.contains("QUIZ_MODERATE") || permissions.contains("QUESTION_ADMIN"));
+    }
+
+    private static boolean canReadPrivateQuiz(Actor actor, UUID quizOwner) {
+        return actor.id().equals(quizOwner) || actor.elevated();
     }
 
     private Context lockContext(Scope scope, UUID commandId) {

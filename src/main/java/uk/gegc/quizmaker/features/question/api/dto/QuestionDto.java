@@ -34,7 +34,7 @@ public class QuestionDto {
     private String questionText;
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    @Schema(description = "Present and true on a copy when the caller can edit the question",
+    @Schema(description = "Present and true when the caller created the copy or can edit it",
             accessMode = Schema.AccessMode.READ_ONLY, example = "true")
     private Boolean copied;
 

@@ -126,6 +126,22 @@ public class JdbcQuestionCopyRepository implements QuestionCopyRepository {
     }
 
     @Override
+    public Optional<CopyReceipt> publishedCopyReceipt(Command command) {
+        var parameters = scope(command.scope()).addValues(commandKey(command).getValues())
+                .addValue("recipient", id(command.recipientId()));
+        return safe(() -> sql.query("""
+                SELECT BIN_TO_UUID(receipt.copy_id) copy, BIN_TO_UUID(receipt.source_revision_id) revision
+                FROM question_copy_commands receipt
+                JOIN quizzes quiz ON quiz.quiz_id=receipt.quiz_id
+                WHERE receipt.actor_id=UUID_TO_BIN(:actor) AND receipt.command_id=UUID_TO_BIN(:command)
+                  AND receipt.quiz_id=UUID_TO_BIN(:quiz) AND receipt.question_id=UUID_TO_BIN(:question)
+                  AND receipt.recipient_id=UUID_TO_BIN(:recipient) AND receipt.operation='COPY' AND receipt.completed=TRUE
+                  AND quiz.visibility='PUBLIC' AND quiz.status='PUBLISHED' AND quiz.is_deleted=FALSE
+                """, parameters, (rs, row) -> new CopyReceipt(uuid(rs, "copy"), uuid(rs, "revision")))
+                .stream().findFirst());
+    }
+
+    @Override
     public CommandReceipt reserve(Command command, Instant now) {
         return safe(() -> {
             var key = commandKey(command);

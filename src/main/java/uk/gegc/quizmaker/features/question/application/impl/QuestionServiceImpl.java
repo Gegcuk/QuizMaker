@@ -423,18 +423,20 @@ public class QuestionServiceImpl implements QuestionService {
     }
 
     private Set<UUID> visibleCopyIds(User user, List<Question> questions) {
-        if (questions.isEmpty() || !appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_UPDATE)) {
+        if (questions.isEmpty() || user == null || user.getId() == null) {
             return Set.of();
         }
-        boolean canEditOtherQuizzes = appPermissionEvaluator.hasPermission(user, PermissionName.QUIZ_MODERATE)
-                || appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_ADMIN);
-        var editableIds = questions.stream()
-                .filter(question -> canEditOtherQuizzes || (!question.getQuizId().isEmpty()
-                        && question.getQuizId().stream().allMatch(quiz ->
-                                quiz.getCreator() != null && user.getId().equals(quiz.getCreator().getId()))))
+        UUID callerId = user.getId();
+        boolean canUpdate = appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_UPDATE);
+        boolean canEditOtherQuizzes = canUpdate && (appPermissionEvaluator.hasPermission(user, PermissionName.QUIZ_MODERATE)
+                || appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_ADMIN));
+        var visibleIds = questions.stream()
+                .filter(question -> callerId.equals(question.getSourceOwnerId()) || canEditOtherQuizzes
+                        || (canUpdate && !question.getQuizId().isEmpty() && question.getQuizId().stream().allMatch(quiz ->
+                                quiz.getCreator() != null && callerId.equals(quiz.getCreator().getId()))))
                 .map(Question::getId)
                 .toList();
-        return editableIds.isEmpty() ? Set.of() : questionRepository.findCopiedQuestionIds(editableIds);
+        return visibleIds.isEmpty() ? Set.of() : questionRepository.findCopiedQuestionIds(visibleIds);
     }
 
     private QuestionDto enrichQuestionDtoWithMedia(QuestionDto dto, Question question) {

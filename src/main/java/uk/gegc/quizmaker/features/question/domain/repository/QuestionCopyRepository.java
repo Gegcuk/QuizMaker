@@ -22,6 +22,8 @@ public interface QuestionCopyRepository {
 
     CopyReceipt insertCopy(Command command, Instant now);
 
+    Optional<CopyReceipt> publishedCopyReceipt(Command command);
+
     CommandReceipt reserve(Command command, Instant now);
 
     void complete(Command command, CopyReceipt copy);

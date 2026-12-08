@@ -56,6 +56,8 @@ import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuestionSourceScopeRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPublicationRepository;
+import uk.gegc.quizmaker.features.user.domain.model.Permission;
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.exception.*;
@@ -1058,11 +1060,82 @@ class RetainedImageMySqlIntegrationTest {
                 .getContent()).hasSize(2).allSatisfy(item -> assertThat(item.getCopied()).isNull());
     }
 
-    private void addPermissionRole(UUID recipient, String permissionName) {
+    @Test void publishedPublicQuizLetsAnAuthorizedRecipientRecoverOnlyTheExactCopyReceipt() {
+        var fixture = copyFixture();
+        var scope = fixture.scope();
+        Long moderationRole = tx.execute(s -> {
+            var owner = users.findByUsername(username).orElseThrow();
+            sql.update("UPDATE quizzes SET creator_id=UUID_TO_BIN(?) WHERE quiz_id=UUID_TO_BIN(?)",
+                    owner.getId().toString(), quizId.toString());
+            addPermissionRole(fixture.recipientId(), "QUESTION_ADMIN");
+            return addPermissionRole(fixture.recipientId(), "QUIZ_ADMIN");
+        });
+        questionCopies.grant(scope, fixture.recipientId(), UUID.randomUUID());
+        authenticate(fixture.recipient());
+        UUID command = UUID.randomUUID();
+        var receipt = questionCopies.copy(scope, command);
+
+        tx.executeWithoutResult(s -> {
+            quizzes.findById(quizId).orElseThrow().setStatus(QuizStatus.PUBLISHED);
+            users.findById(fixture.recipientId()).orElseThrow().getRoles()
+                    .removeIf(role -> role.getRoleId().equals(moderationRole));
+        });
+        assertCopyDenied(() -> questionCopies.copy(scope, command));
+        tx.executeWithoutResult(s -> quizzes.findById(quizId).orElseThrow().setVisibility(Visibility.PUBLIC));
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        var page = org.springframework.data.domain.PageRequest.of(0, 10);
+        assertThat(questionService.getQuestion(scope.questionId(), auth).getId()).isEqualTo(scope.questionId());
+        assertThat(questionService.getQuestion(receipt.questionId(), auth).getId()).isEqualTo(receipt.questionId());
+        assertThat(questionService.listQuestions(quizId, page, auth).getTotalElements()).isEqualTo(2);
+        assertThat(questionCopies.copy(scope, command)).isEqualTo(receipt);
+        assertCopyDenied(() -> questionCopies.copy(scope, UUID.randomUUID()));
+        assertThat(questions.findAllByQuizId_IdOrderById(quizId)).extracting(Question::getId)
+                .containsExactlyInAnyOrder(scope.questionId(), receipt.questionId());
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_copy_commands WHERE operation='COPY'",
+                Integer.class)).isOne();
+
+        authenticate(username);
+        questionCopies.revoke(scope, fixture.recipientId(), UUID.randomUUID());
+        authenticate(fixture.recipient());
+        assertThat(questionService.getQuestion(receipt.questionId(), auth).getId()).isEqualTo(receipt.questionId());
+        assertCopyDenied(() -> questionCopies.copy(scope, command));
+    }
+
+    @Test void copyCreatorWithoutQuestionUpdateSeesTheMarkerOnTheCardAndList() {
+        grantImportPermission();
+        UUID original = questionService.createQuestion(username, request(null));
+        tx.executeWithoutResult(s -> {
+            var creator = users.findByUsername(username).orElseThrow();
+            creator.getRoles().clear();
+            addPermissionRole(creator.getId(), "QUESTION_READ", "QUESTION_CREATE", "QUIZ_UPDATE");
+        });
+        assertThat(permissions.hasPermission(PermissionName.QUESTION_UPDATE)).isFalse();
+        var copy = questionCopies.copy(new Scope(quizId, original), UUID.randomUUID());
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        var page = org.springframework.data.domain.PageRequest.of(0, 10);
+        var source = questionService.getQuestion(original, auth);
+        var copied = questionService.getQuestion(copy.questionId(), auth);
+        assertThat(source.getCopied()).isNull();
+        assertThat(copied.getQuestionText()).isEqualTo(source.getQuestionText());
+        assertThat(copied.getCopied()).isTrue();
+        assertThat(questionService.listQuestions(quizId, page, auth).getContent()).hasSize(2).allSatisfy(item -> {
+            if (item.getId().equals(copy.questionId())) {
+                assertThat(item.getCopied()).isTrue();
+            } else {
+                assertThat(item.getId()).isEqualTo(original);
+                assertThat(item.getCopied()).isNull();
+            }
+        });
+    }
+
+    private Long addPermissionRole(UUID recipient, String... permissionNames) {
         var role = new uk.gegc.quizmaker.features.user.domain.model.Role();
         role.setRoleName("copy-review-" + UUID.randomUUID());
-        role.setPermissions(Set.of(importPermissions.findByPermissionName(permissionName).orElseThrow()));
+        var granted = new HashSet<Permission>();
+        for (String name : permissionNames) granted.add(importPermissions.findByPermissionName(name).orElseThrow());
+        role.setPermissions(granted);
         users.findById(recipient).orElseThrow().getRoles().add(roles.saveAndFlush(role));
+        return role.getRoleId();
     }
 
     @Test void questionCopyRevokeReplayCannotDisableANewerGrantAndChangedCommandConflicts() {

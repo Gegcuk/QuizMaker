@@ -63,16 +63,18 @@ ownership and can be edited independently. An existing copy keeps its retained
 image version if the owner later removes the original image from the library.
 A new copy requires a current, authorized saved image binding. Legacy sources
 without confirmed ownership are unavailable. An unsupported question or image
-returns `422`. The authoring list, detail and update responses expose the optional read-only
-`copied: true` marker on copies for callers who can edit the question.
+returns `422`. The list, detail and update responses expose the optional read-only
+`copied: true` marker to the copy creator and to callers who can edit the copy.
 
 All three operations are online only and use one JSON object with `quizId` and
 `commandId`. The server requires `application/json` and returns `415` for
-other media types. An exact retry returns the original acknowledgement while
-the caller retains access. An older grant or revocation replay never re-applies the
-operation. Reusing an actor's command ID with changed inputs returns `409` when
-the requested scope is authorized. Missing or unauthorized resources and
-revoked grants return the same `404` problem. A revocation prevents future
+other media types. An exact copy retry returns the original acknowledgement while
+the caller retains quiz read access, authoring permissions and any required grant.
+A public, published quiz satisfies the read condition for that retry. An older
+grant or revocation replay never re-applies the operation. Reusing an actor's
+command ID with changed inputs returns `409` when the requested scope is
+authorized. Missing or unauthorized resources and revoked grants return the
+same `404` problem. A revocation prevents future
 copies and access to copy receipts through the former grant. Recipients retain
 ordinary authoring access to copies they already hold. The `questions` OpenAPI
 group documents the operations and response schemas.
