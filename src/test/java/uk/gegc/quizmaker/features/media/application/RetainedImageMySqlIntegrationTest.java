@@ -1060,7 +1060,7 @@ class RetainedImageMySqlIntegrationTest {
                 .getContent()).hasSize(2).allSatisfy(item -> assertThat(item.getCopied()).isNull());
     }
 
-    @Test void publishedPublicQuizLetsAnAuthorizedRecipientRecoverOnlyTheExactCopyReceipt() {
+    @Test void publishedPublicQuizPreservesCopyReceiptsAndConflictsAfterLosingQuizAdmin() {
         var fixture = copyFixture();
         var scope = fixture.scope();
         Long moderationRole = tx.execute(s -> {
@@ -1070,35 +1070,50 @@ class RetainedImageMySqlIntegrationTest {
             addPermissionRole(fixture.recipientId(), "QUESTION_ADMIN");
             return addPermissionRole(fixture.recipientId(), "QUIZ_ADMIN");
         });
+        UUID secondSource = questionService.createQuestion(username, request(null));
+        var secondScope = new Scope(quizId, secondSource);
         questionCopies.grant(scope, fixture.recipientId(), UUID.randomUUID());
+        questionCopies.grant(secondScope, fixture.recipientId(), UUID.randomUUID());
         authenticate(fixture.recipient());
         UUID command = UUID.randomUUID();
+        UUID secondCommand = UUID.randomUUID();
         var receipt = questionCopies.copy(scope, command);
+        var secondReceipt = questionCopies.copy(secondScope, secondCommand);
 
         tx.executeWithoutResult(s -> {
-            quizzes.findById(quizId).orElseThrow().setStatus(QuizStatus.PUBLISHED);
-            users.findById(fixture.recipientId()).orElseThrow().getRoles()
-                    .removeIf(role -> role.getRoleId().equals(moderationRole));
+            var quiz = quizzes.findById(quizId).orElseThrow();
+            quiz.setStatus(QuizStatus.PUBLISHED);
+            quiz.setVisibility(Visibility.PUBLIC);
         });
-        assertCopyDenied(() -> questionCopies.copy(scope, command));
-        tx.executeWithoutResult(s -> quizzes.findById(quizId).orElseThrow().setVisibility(Visibility.PUBLIC));
+        assertCopyConflict(() -> questionCopies.copy(secondScope, command));
+        tx.executeWithoutResult(s -> users.findById(fixture.recipientId()).orElseThrow().getRoles()
+                .removeIf(role -> role.getRoleId().equals(moderationRole)));
         var auth = SecurityContextHolder.getContext().getAuthentication();
         var page = org.springframework.data.domain.PageRequest.of(0, 10);
         assertThat(questionService.getQuestion(scope.questionId(), auth).getId()).isEqualTo(scope.questionId());
         assertThat(questionService.getQuestion(receipt.questionId(), auth).getId()).isEqualTo(receipt.questionId());
-        assertThat(questionService.listQuestions(quizId, page, auth).getTotalElements()).isEqualTo(2);
+        assertThat(questionService.listQuestions(quizId, page, auth).getTotalElements()).isEqualTo(4);
         assertThat(questionCopies.copy(scope, command)).isEqualTo(receipt);
+        assertThat(questionCopies.copy(secondScope, secondCommand)).isEqualTo(secondReceipt);
+        assertCopyConflict(() -> questionCopies.copy(secondScope, command));
         assertCopyDenied(() -> questionCopies.copy(scope, UUID.randomUUID()));
         assertThat(questions.findAllByQuizId_IdOrderById(quizId)).extracting(Question::getId)
-                .containsExactlyInAnyOrder(scope.questionId(), receipt.questionId());
+                .containsExactlyInAnyOrder(scope.questionId(), receipt.questionId(), secondSource, secondReceipt.questionId());
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_copy_commands WHERE operation='COPY'",
-                Integer.class)).isOne();
+                Integer.class)).isEqualTo(2);
+
+        tx.executeWithoutResult(s -> quizzes.findById(quizId).orElseThrow().setVisibility(Visibility.PRIVATE));
+        assertCopyDenied(() -> questionCopies.copy(scope, command));
+        assertCopyDenied(() -> questionCopies.copy(secondScope, command));
+        tx.executeWithoutResult(s -> quizzes.findById(quizId).orElseThrow().setVisibility(Visibility.PUBLIC));
 
         authenticate(username);
-        questionCopies.revoke(scope, fixture.recipientId(), UUID.randomUUID());
+        questionCopies.revoke(secondScope, fixture.recipientId(), UUID.randomUUID());
         authenticate(fixture.recipient());
-        assertThat(questionService.getQuestion(receipt.questionId(), auth).getId()).isEqualTo(receipt.questionId());
-        assertCopyDenied(() -> questionCopies.copy(scope, command));
+        assertThat(questionService.getQuestion(secondReceipt.questionId(), auth).getId()).isEqualTo(secondReceipt.questionId());
+        assertCopyDenied(() -> questionCopies.copy(secondScope, secondCommand));
+        assertCopyDenied(() -> questionCopies.copy(secondScope, command));
+        assertThat(questionCopies.copy(scope, command)).isEqualTo(receipt);
     }
 
     @Test void copyCreatorWithoutQuestionUpdateSeesTheMarkerOnTheCardAndList() {
@@ -1284,6 +1299,11 @@ class RetainedImageMySqlIntegrationTest {
     private static void assertCopyDenied(Runnable action) {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(QuestionCopyException.class,
                 error -> assertThat(error.reason()).isEqualTo(QuestionCopyException.Reason.NOT_FOUND));
+    }
+
+    private static void assertCopyConflict(Runnable action) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(QuestionCopyException.class,
+                error -> assertThat(error.reason()).isEqualTo(QuestionCopyException.Reason.CONFLICT));
     }
 
     private record CopyFixture(Scope scope, String recipient, UUID recipientId, UUID imageVersion) { }

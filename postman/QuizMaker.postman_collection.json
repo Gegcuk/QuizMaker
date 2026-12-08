@@ -29819,6 +29819,7 @@
                   "    }",
                   "    const copyOperation = spec.paths['/api/v1/questions/{questionId}/copies'].post;",
                   "    pm.expect(copyOperation.description).to.include('public quiz').and.to.include('exact retry');",
+                  "    pm.expect(copyOperation.description).to.include('returns 409 after authorization for the requested question');",
                   "    const acknowledgement = spec.paths[\"/api/v1/questions/{questionId}/copies\"].post.responses['201'].content['application/json'].schema;",
                   "    pm.expect(acknowledgement.$ref).to.equal('#/components/schemas/QuestionCopyResponse');",
                   "    pm.expect(spec.components.schemas.QuestionCopyCommand.additionalProperties).to.equal(false);",

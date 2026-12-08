@@ -117,7 +117,8 @@ class QuestionContractsOpenApiTest {
             assertThat(schemas.path("QuestionCopyCommand").path("required").toString()).contains("quizId", "commandId");
             assertThat(schemas.path("QuestionCopyResponse").path("required").toString())
                     .contains("questionId", "sourceQuestionRevisionId");
-            assertThat(copy.path("description").asText()).contains("public quiz", "exact retry");
+            assertThat(copy.path("description").asText()).contains("public quiz", "exact retry",
+                    "returns 409 after authorization for the requested question");
             for (String code : new String[]{"400", "401", "404", "409", "415", "422", "503"}) {
                 assertThat(copy.path("responses").path(code).at("/content/application~1problem+json/schema/$ref").asText())
                         .endsWith("/ProblemDetail");
@@ -153,7 +154,8 @@ class QuestionContractsOpenApiTest {
         UUID revision = UUID.randomUUID();
         var scope = new QuestionCopyService.Scope(quiz, source);
         when(questionCopies.copy(scope, command)).thenReturn(new QuestionCopyService.CopyReceipt(copy, revision))
-                .thenThrow(new QuestionCopyException(QuestionCopyException.Reason.NOT_FOUND));
+                .thenThrow(new QuestionCopyException(QuestionCopyException.Reason.NOT_FOUND))
+                .thenThrow(new QuestionCopyException(QuestionCopyException.Reason.CONFLICT));
         var body = json.createObjectNode().put("quizId", quiz.toString()).put("commandId", command.toString());
         mvc.perform(post("/api/v1/questions/{id}/copies", source).with(csrf()).contentType("application/json")
                         .content(body.toString())).andExpect(status().isCreated())
@@ -164,12 +166,18 @@ class QuestionContractsOpenApiTest {
                         .content(body.toString())).andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("QUESTION_COPY_NOT_FOUND"))
                 .andExpect(header().string("Cache-Control", "no-store"));
+        mvc.perform(post("/api/v1/questions/{id}/copies", source).with(csrf()).contentType("application/json")
+                        .content(body.toString())).andExpect(status().isConflict())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.code").value("QUESTION_COPY_CONFLICT"))
+                .andExpect(jsonPath("$.questionId").doesNotExist())
+                .andExpect(jsonPath("$.sourceQuestionRevisionId").doesNotExist());
         for (String malformed : new String[]{"{}", body + " {}", body.deepCopy().put("unexpected", true).toString(),
                 "{\"quizId\":\"" + quiz + "\",\"quizId\":\"" + quiz + "\",\"commandId\":\"" + command + "\"}"}) {
             mvc.perform(post("/api/v1/questions/{id}/copies", source).with(csrf()).contentType("application/json")
                             .content(malformed)).andExpect(status().isBadRequest());
         }
-        verify(questionCopies, times(2)).copy(scope, command);
+        verify(questionCopies, times(3)).copy(scope, command);
         verifyNoMoreInteractions(questionCopies);
     }
 

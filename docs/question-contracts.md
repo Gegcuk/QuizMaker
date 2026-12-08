@@ -72,11 +72,12 @@ other media types. An exact copy retry returns the original acknowledgement whil
 the caller retains quiz read access, authoring permissions and any required grant.
 A public, published quiz satisfies the read condition for that retry. An older
 grant or revocation replay never re-applies the operation. Reusing an actor's
-command ID with changed inputs returns `409` when the requested scope is
-authorized. Missing or unauthorized resources and revoked grants return the
-same `404` problem. A revocation prevents future
-copies and access to copy receipts through the former grant. Recipients retain
-ordinary authoring access to copies they already hold. The `questions` OpenAPI
+command ID with changed inputs returns `409` once the requested scope is
+authorized, including when access comes from a public, published quiz.
+Missing or unauthorized resources and revoked grants return the same `404`
+problem. A revocation prevents future copies and access to copy receipts
+through the former grant. Recipients retain ordinary authoring access to copies
+they already hold. The `questions` OpenAPI
 group documents the operations and response schemas.
 
 ## Availability and review

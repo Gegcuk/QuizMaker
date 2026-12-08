@@ -16,6 +16,7 @@ import uk.gegc.quizmaker.features.question.application.QuestionCopyService;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionCopyRepository;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionCopyRepository.Command;
+import uk.gegc.quizmaker.features.question.domain.repository.QuestionCopyRepository.CommandReceipt;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionCopyRepository.Operation;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Actor;
@@ -87,7 +88,10 @@ public class QuestionCopyServiceImpl implements QuestionCopyService {
         }
         var command = new Command(actorId, commandId, scope, actorId, Operation.COPY);
         if (!canReadPrivateQuiz(current.actor(), current.quizOwnerId())) {
-            return copies.publishedCopyReceipt(command).orElseThrow(() -> new QuestionCopyException(NOT_FOUND));
+            return copies.publishedCommandReceipt(command)
+                    .map(receipt -> matchingCommand(command, receipt))
+                    .filter(CommandReceipt::completed)
+                    .orElseThrow(() -> new QuestionCopyException(NOT_FOUND)).copy();
         }
         var reserved = reserve(command);
         if (reserved.completed()) return reserved.copy();
@@ -147,8 +151,11 @@ public class QuestionCopyServiceImpl implements QuestionCopyService {
         return new Context(actor, quiz.ownerId(), ownerId, owner);
     }
 
-    private QuestionCopyRepository.CommandReceipt reserve(Command command) {
-        var receipt = copies.reserve(command, clock.instant());
+    private CommandReceipt reserve(Command command) {
+        return matchingCommand(command, copies.reserve(command, clock.instant()));
+    }
+
+    private static CommandReceipt matchingCommand(Command command, CommandReceipt receipt) {
         if (!command.equals(receipt.command())) throw new QuestionCopyException(CONFLICT);
         return receipt;
     }

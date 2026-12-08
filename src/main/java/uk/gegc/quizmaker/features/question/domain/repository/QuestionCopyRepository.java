@@ -22,7 +22,7 @@ public interface QuestionCopyRepository {
 
     CopyReceipt insertCopy(Command command, Instant now);
 
-    Optional<CopyReceipt> publishedCopyReceipt(Command command);
+    Optional<CommandReceipt> publishedCommandReceipt(Command command);
 
     CommandReceipt reserve(Command command, Instant now);
 

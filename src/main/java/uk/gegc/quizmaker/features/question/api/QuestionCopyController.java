@@ -70,7 +70,8 @@ public class QuestionCopyController {
                     + "A new copy requires that exact editable draft quiz. Questions owned by another author require that author's "
                     + "current grant. A new copy attaches only to the specified quiz and does not change any publication. "
                     + "Retry with the same command ID and body to receive the original identifiers while permissions and any required "
-                    + "grant still hold. After publication, a public quiz provides the read access needed for an exact retry.")
+                    + "grant still hold. After publication, a public quiz provides the read access needed for an exact retry. "
+                    + "Reusing an actor's command ID with different inputs returns 409 after authorization for the requested question.")
     @ApiResponse(responseCode = "201", description = "Editable copy created or its original acknowledgement replayed",
             content = @Content(mediaType = "application/json", schema = @Schema(implementation = QuestionCopyResponse.class)))
     @ApiResponse(responseCode = "422", description = "The source content or its retained images cannot be copied",

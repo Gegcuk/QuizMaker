@@ -24,6 +24,14 @@ import java.util.function.Supplier;
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcQuestionCopyRepository implements QuestionCopyRepository {
+    private static final String SELECT_COMMAND = """
+            SELECT BIN_TO_UUID(quiz_id) quiz, BIN_TO_UUID(question_id) question,
+                   BIN_TO_UUID(recipient_id) recipient, operation, completed,
+                   BIN_TO_UUID(copy_id) copy, BIN_TO_UUID(source_revision_id) revision
+            FROM question_copy_commands
+            WHERE actor_id=UUID_TO_BIN(:actor) AND command_id=UUID_TO_BIN(:command)
+            """;
+
     private final NamedParameterJdbcTemplate sql;
 
     public JdbcQuestionCopyRepository(NamedParameterJdbcTemplate sql) {
@@ -126,18 +134,15 @@ public class JdbcQuestionCopyRepository implements QuestionCopyRepository {
     }
 
     @Override
-    public Optional<CopyReceipt> publishedCopyReceipt(Command command) {
-        var parameters = scope(command.scope()).addValues(commandKey(command).getValues())
-                .addValue("recipient", id(command.recipientId()));
-        return safe(() -> sql.query("""
-                SELECT BIN_TO_UUID(receipt.copy_id) copy, BIN_TO_UUID(receipt.source_revision_id) revision
-                FROM question_copy_commands receipt
-                JOIN quizzes quiz ON quiz.quiz_id=receipt.quiz_id
-                WHERE receipt.actor_id=UUID_TO_BIN(:actor) AND receipt.command_id=UUID_TO_BIN(:command)
-                  AND receipt.quiz_id=UUID_TO_BIN(:quiz) AND receipt.question_id=UUID_TO_BIN(:question)
-                  AND receipt.recipient_id=UUID_TO_BIN(:recipient) AND receipt.operation='COPY' AND receipt.completed=TRUE
-                  AND quiz.visibility='PUBLIC' AND quiz.status='PUBLISHED' AND quiz.is_deleted=FALSE
-                """, parameters, (rs, row) -> new CopyReceipt(uuid(rs, "copy"), uuid(rs, "revision")))
+    public Optional<CommandReceipt> publishedCommandReceipt(Command command) {
+        var parameters = commandKey(command).addValue("requestedQuiz", id(command.scope().quizId()));
+        return safe(() -> sql.query(SELECT_COMMAND + """
+                AND EXISTS (
+                    SELECT 1 FROM quizzes
+                    WHERE quiz_id=UUID_TO_BIN(:requestedQuiz)
+                      AND visibility='PUBLIC' AND status='PUBLISHED' AND is_deleted=FALSE
+                )
+                """, parameters, (rs, row) -> readCommandReceipt(command, rs))
                 .stream().findFirst());
     }
 
@@ -155,21 +160,16 @@ public class JdbcQuestionCopyRepository implements QuestionCopyRepository {
                             UUID_TO_BIN(:recipient), :operation, :at)
                     ON DUPLICATE KEY UPDATE command_id=question_copy_commands.command_id
                     """, parameters);
-            return sql.queryForObject("""
-                    SELECT BIN_TO_UUID(quiz_id) quiz, BIN_TO_UUID(question_id) question,
-                           BIN_TO_UUID(recipient_id) recipient, operation, completed,
-                           BIN_TO_UUID(copy_id) copy, BIN_TO_UUID(source_revision_id) revision
-                    FROM question_copy_commands
-                    WHERE actor_id=UUID_TO_BIN(:actor) AND command_id=UUID_TO_BIN(:command) FOR UPDATE
-                    """, key, (rs, row) -> {
-                var stored = new Command(command.actorId(), command.commandId(),
-                        new Scope(uuid(rs, "quiz"), uuid(rs, "question")), uuid(rs, "recipient"),
-                        Operation.valueOf(rs.getString("operation")));
-                UUID copyId = uuid(rs, "copy");
-                return new CommandReceipt(stored, rs.getBoolean("completed"),
-                        copyId == null ? null : new CopyReceipt(copyId, uuid(rs, "revision")));
-            });
+            return sql.queryForObject(SELECT_COMMAND + "FOR UPDATE", key, (rs, row) -> readCommandReceipt(command, rs));
         });
+    }
+
+    private static CommandReceipt readCommandReceipt(Command key, ResultSet row) throws SQLException {
+        var stored = new Command(key.actorId(), key.commandId(), new Scope(uuid(row, "quiz"), uuid(row, "question")),
+                uuid(row, "recipient"), Operation.valueOf(row.getString("operation")));
+        UUID copyId = uuid(row, "copy");
+        var copy = copyId == null ? null : new CopyReceipt(copyId, uuid(row, "revision"));
+        return new CommandReceipt(stored, row.getBoolean("completed"), copy);
     }
 
     @Override
