@@ -14,26 +14,26 @@ import static uk.gegc.quizmaker.features.flashcard.domain.Flashcards.*;
 final class FlashcardRequests {
     private FlashcardRequests() {}
 
-    @Schema(name = "CreateFlashcardDeckRequest")
+    @Schema(name = "CreateFlashcardDeckRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     record CreateDeck(@NotNull UUID commandId,
                       @NotBlank @Schema(maxLength = TITLE_MAX, example = "Anatomy") String title) {
         @Override public String toString() { return "CreateFlashcardDeck"; }
     }
 
-    @Schema(name = "RenameFlashcardDeckRequest")
-    record RenameDeck(@NotNull UUID commandId, @NotNull @Positive Long expectedVersion,
+    @Schema(name = "RenameFlashcardDeckRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
+    record RenameDeck(@NotNull UUID commandId, @NotNull @Positive @Schema(minimum = "1") Long expectedVersion,
                       @NotBlank @Schema(maxLength = TITLE_MAX, example = "Cardiovascular anatomy") String title) {
         @Override public String toString() { return "RenameFlashcardDeck"; }
     }
 
-    @Schema(name = "FlashcardVersionCommand")
-    record ChangeVersion(@NotNull UUID commandId, @NotNull @Positive Long expectedVersion) {}
+    @Schema(name = "FlashcardVersionCommand", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
+    record ChangeVersion(@NotNull UUID commandId, @NotNull @Positive @Schema(minimum = "1") Long expectedVersion) {}
 
-    @Schema(name = "SaveFlashcardRequest")
-    record SaveCard(@NotNull UUID commandId, @NotNull @Positive Long expectedVersion,
+    @Schema(name = "SaveFlashcardRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
+    record SaveCard(@NotNull UUID commandId, @NotNull @Positive @Schema(minimum = "1") Long expectedVersion,
                     @NotNull @Valid CardContent content) {}
 
-    @Schema(name = "FlashcardContentInput")
+    @Schema(name = "FlashcardContentInput", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     record CardContent(
             @NotBlank @Schema(maxLength = SIDE_MAX, example = "Where does the right ventricle pump blood?") String front,
             @NotBlank @Schema(maxLength = SIDE_MAX, example = "To the lungs through the pulmonary artery.") String back,
@@ -42,7 +42,7 @@ final class FlashcardRequests {
         @Override public String toString() { return "FlashcardContent"; }
     }
 
-    @Schema(name = "MoveFlashcardRequest")
-    record MoveCard(@NotNull UUID commandId, @NotNull @Positive Long expectedVersion,
-                    @NotNull @Positive Integer position) {}
+    @Schema(name = "MoveFlashcardRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
+    record MoveCard(@NotNull UUID commandId, @NotNull @Positive @Schema(minimum = "1") Long expectedVersion,
+                    @NotNull @Positive @Schema(minimum = "1") Integer position) {}
 }

@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.flashcard.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpMethod;
 import org.springdoc.core.configuration.SpringDocConfiguration;
 import org.springdoc.core.properties.SpringDocConfigProperties;
 import org.springdoc.webmvc.core.configuration.MultipleOpenApiSupportConfiguration;
@@ -50,6 +51,7 @@ class FlashcardOpenApiTest {
 
     private static final String ROOT = "/api/v1/flashcards";
     private static final UUID CMD = UUID.fromString("11111111-1111-4111-8111-111111111111");
+    private static final UUID EDIT_CMD = UUID.fromString("22222222-2222-4222-8222-222222222222");
     private static final UUID DECK = UUID.randomUUID();
     private static final UUID CARD = UUID.randomUUID();
     private static final String CREATE = """
@@ -143,20 +145,21 @@ class FlashcardOpenApiTest {
         var latest = new Card(CARD, 2, "Question", "Revised answer", null);
         var deck = new Deck(DECK, "Anatomy", 1, false);
         when(cards.createDeck(CMD, "Anatomy")).thenReturn(new Receipt(CMD, DECK, 1L, null, null));
-        when(cards.editCard(CMD, CARD, 1L, new Text("Question", "Revised answer", null)))
-                .thenReturn(new Receipt(CMD, null, null, CARD, 2L));
+        when(cards.editCard(EDIT_CMD, CARD, 1L, new Text("Question", "Revised answer", null)))
+                .thenReturn(new Receipt(EDIT_CMD, null, null, CARD, 2L));
         when(cards.decks(false, null, 20)).thenReturn(new DeckPage(List.of(deck), null));
         when(cards.cards(null, 20)).thenReturn(new CardPage(List.of(latest), null));
         when(cards.entries(DECK, null, null, 20)).thenReturn(new EntryPage(1L, List.of(new Entry(1, latest)), null));
         when(cards.card(CARD, null)).thenReturn(latest);
         String edit = """
-                {"commandId":"11111111-1111-4111-8111-111111111111","expectedVersion":1,
-                 "content":{"front":"Question","back":"Revised answer","hint":null}}
-                """;
+                {"commandId":"%s","expectedVersion":1,"content":{"front":"Question","back":"Revised answer","hint":null}}
+                """.formatted(EDIT_CMD);
         var deckReceipt = json.readTree(mvc.perform(post(ROOT + "/decks").contentType("application/json").content(CREATE))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+                .andExpect(status().isOk()).andExpect(jsonPath("$.commandId").value(CMD.toString()))
+                .andReturn().getResponse().getContentAsString());
         var cardReceipt = json.readTree(mvc.perform(put(ROOT + "/cards/{cardId}", CARD).contentType("application/json").content(edit))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+                .andExpect(status().isOk()).andExpect(jsonPath("$.commandId").value(EDIT_CMD.toString()))
+                .andReturn().getResponse().getContentAsString());
         var decks = doc(ROOT + "/decks");
         var library = doc(ROOT + "/cards");
         var entries = doc(ROOT + "/decks/" + DECK + "/cards");
@@ -179,6 +182,44 @@ class FlashcardOpenApiTest {
             assertResponseSchema(spec, "/decks/{deckId}/cards", "get", entries);
             assertResponseSchema(spec, "/cards/{cardId}", "get", card);
         }
+    }
+
+    @Test
+    @WithMockUser
+    void documentedInputConstraintsRejectTheSameRequestsAsMvc() throws Exception {
+        record Case(HttpMethod method, String path, String valid, String invalid, Object... ids) {}
+        String change = """
+                {"commandId":"11111111-1111-4111-8111-111111111111","expectedVersion":1}
+                """;
+        String rename = change.replace("}", ",\"title\":\"Anatomy\"}");
+        String save = change.replace("}", ",\"content\":{\"front\":\"Question\",\"back\":\"Answer\"}}");
+        String move = change.replace("}", ",\"position\":1}");
+        List<Case> cases = List.of(
+                new Case(HttpMethod.POST, "/decks", CREATE, CREATE.replace("}", ",\"color\":\"blue\"}")),
+                new Case(HttpMethod.PATCH, "/decks/{deckId}", rename, rename.replace("Version\":1", "Version\":0"), DECK),
+                new Case(HttpMethod.POST, "/decks/{deckId}/archive", change, change.replace("Version\":1", "Version\":0"), DECK),
+                new Case(HttpMethod.PUT, "/cards/{cardId}", save, save.replace("Version\":1", "Version\":0"), CARD),
+                new Case(HttpMethod.PUT, "/cards/{cardId}", save, save.replace("\"Answer\"", "\"Answer\",\"color\":\"blue\""), CARD),
+                new Case(HttpMethod.POST, "/decks/{deckId}/cards/{cardId}/move", move,
+                        move.replace("position\":1", "position\":0"), DECK, CARD),
+                new Case(HttpMethod.POST, "/decks/{deckId}/cards/{cardId}/move", move,
+                        move.replace("Version\":1", "Version\":0"), DECK, CARD));
+        var specs = List.of(doc("/v3/api-docs/flashcards"), doc("/v3/api-docs"));
+        for (var example : cases) {
+            for (var spec : specs) {
+                var schema = spec.path("paths").path(ROOT + example.path())
+                        .path(example.method().name().toLowerCase(java.util.Locale.ROOT))
+                        .at("/requestBody/content/application~1json/schema");
+                assertThat(AttemptOpenApiSchema.matches(spec, schema, json.readTree(example.valid())))
+                        .as("%s %s accepts the positive control", example.method(), example.path()).isTrue();
+                assertThat(AttemptOpenApiSchema.matches(spec, schema, json.readTree(example.invalid())))
+                        .as("%s %s rejects %s", example.method(), example.path(), example.invalid()).isFalse();
+            }
+            mvc.perform(request(example.method(), ROOT + example.path(), example.ids())
+                            .contentType("application/json").content(example.invalid()))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(cards);
     }
 
     private static void assertResponseSchema(JsonNode spec, String path, String method, JsonNode actual) {
