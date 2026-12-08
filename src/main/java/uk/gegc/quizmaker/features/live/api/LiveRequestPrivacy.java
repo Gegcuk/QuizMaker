@@ -1,0 +1,145 @@
+package uk.gegc.quizmaker.features.live.api;
+
+import jakarta.servlet.DispatcherType;
+import jakarta.servlet.Filter;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+import org.springframework.http.HttpHeaders;
+import org.springframework.web.util.ServletRequestPathUtils;
+import org.springframework.web.util.WebUtils;
+import org.springframework.web.util.pattern.PathPattern;
+import org.springframework.web.util.pattern.PathPatternParser;
+
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
+import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.PREFIX;
+
+@Configuration(proxyBeanMethods = false)
+class LiveRequestPrivacy {
+    private static final String VERSION_PARAMETER = "version";
+    private static final String REDACTED = "[redacted]";
+    private static final PathPattern LIVE_SESSIONS = PathPatternParser.defaultInstance.parse(PREFIX + "/**");
+    private static final PathPattern PARTICIPANT_ROSTER = PathPatternParser.defaultInstance.parse(PREFIX + "/{sessionId}/roster");
+    private static final PathPattern HOST_ROSTER = PathPatternParser.defaultInstance.parse(PREFIX + "/{sessionId}/host/{quizId}/roster");
+
+    @Bean
+    FilterRegistrationBean<Filter> liveRequestPrivacyFilter() {
+        Filter filter = (request, response, chain) -> {
+            chain.doFilter(request instanceof HttpServletRequest http ? protect(http) : request, response);
+        };
+        var registration = new FilterRegistrationBean<>(filter);
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 20);
+        registration.setDispatcherTypes(EnumSet.allOf(DispatcherType.class));
+        return registration;
+    }
+
+    private static HttpServletRequest protect(HttpServletRequest request) {
+        boolean grant = request.getHeader(GRANT_HEADER) != null;
+        boolean bearer = request.getHeader(HttpHeaders.AUTHORIZATION) != null;
+        boolean query = request.getQueryString() != null;
+        if (!grant && !bearer && !query) return request;
+        var scope = scope(request);
+        boolean redactAuthorization = bearer && scope.live();
+        boolean redactVersion = query && scope.roster();
+        return grant || redactAuthorization || redactVersion
+                ? new ProtectedRequest(request, redactAuthorization, redactVersion) : request;
+    }
+
+    private static RequestScope scope(HttpServletRequest request) {
+        Object previousPath = request.getAttribute(ServletRequestPathUtils.PATH_ATTRIBUTE);
+        try {
+            var path = ServletRequestPathUtils.parseAndCache(request).pathWithinApplication();
+            return new RequestScope(LIVE_SESSIONS.matches(path), PARTICIPANT_ROSTER.matches(path) || HOST_ROSTER.matches(path));
+        } catch (IllegalArgumentException invalidPath) {
+            // Mask diagnostics for malformed paths and let the normal firewall and routing handle them.
+            return new RequestScope(true, true);
+        } finally {
+            request.setAttribute(ServletRequestPathUtils.PATH_ATTRIBUTE, previousPath);
+        }
+    }
+
+    static String grant(HttpServletRequest request) {
+        var protectedRequest = WebUtils.getNativeRequest(request, ProtectedRequest.class);
+        return protectedRequest == null ? singleGrant(request) : protectedRequest.grant;
+    }
+
+    private static String singleGrant(HttpServletRequest request) {
+        var headers = request.getHeaders(GRANT_HEADER);
+        if (headers == null || !headers.hasMoreElements()) return null;
+        String grant = headers.nextElement();
+        return headers.hasMoreElements() ? null : grant;
+    }
+
+    private record RequestScope(boolean live, boolean roster) { }
+
+    private static final class ProtectedRequest extends HttpServletRequestWrapper {
+        private final String grant;
+        private final boolean redactAuthorization;
+        private final boolean redactVersion;
+
+        private ProtectedRequest(HttpServletRequest request, boolean redactAuthorization, boolean redactVersion) {
+            super(request);
+            this.grant = grant(request);
+            this.redactAuthorization = redactAuthorization;
+            this.redactVersion = redactVersion;
+        }
+
+        @Override
+        public Enumeration<String> getHeaderNames() {
+            // DispatcherServlet formats enumerated headers when detailed logging is enabled.
+            var names = super.getHeaderNames();
+            if (names == null) return null;
+            return Collections.enumeration(Collections.list(names).stream()
+                    .filter(name -> !privateHeader(name)).toList());
+        }
+
+        @Override public String getHeader(String name) {
+            // JwtAuthenticationFilter reads Authorization directly by name.
+            return GRANT_HEADER.equalsIgnoreCase(name) ? null : super.getHeader(name);
+        }
+
+        @Override public Enumeration<String> getHeaders(String name) {
+            return privateHeader(name) ? Collections.emptyEnumeration() : super.getHeaders(name);
+        }
+
+        @Override public int getIntHeader(String name) {
+            return privateHeader(name) ? -1 : super.getIntHeader(name);
+        }
+
+        @Override public long getDateHeader(String name) {
+            return privateHeader(name) ? -1 : super.getDateHeader(name);
+        }
+
+        @Override public String getQueryString() {
+            String query = super.getQueryString();
+            return redactVersion && query != null ? REDACTED : query;
+        }
+
+        @Override public Map<String, String[]> getParameterMap() {
+            // MVC formats this map for detailed logs. Direct lookup still supplies the paging input.
+            var original = super.getParameterMap();
+            if (!redactVersion || !original.containsKey(VERSION_PARAMETER)) return original;
+            var visible = new LinkedHashMap<>(original);
+            visible.remove(VERSION_PARAMETER);
+            return Collections.unmodifiableMap(visible);
+        }
+
+        @Override public Enumeration<String> getParameterNames() {
+            return redactVersion ? Collections.enumeration(getParameterMap().keySet()) : super.getParameterNames();
+        }
+
+        private boolean privateHeader(String name) {
+            return GRANT_HEADER.equalsIgnoreCase(name) || redactAuthorization && HttpHeaders.AUTHORIZATION.equalsIgnoreCase(name);
+        }
+
+    }
+}

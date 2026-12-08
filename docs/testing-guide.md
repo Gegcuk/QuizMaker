@@ -14,10 +14,12 @@ versions and versions that must remain stable when a hidden row changes. The
 race fixtures observe the roster read waiting for the actual InnoDB row lock;
 a different lobby of the same quiz can commit while the first writer holds
 its transaction. Compare the JDBC queries for one and eleven participants and
-check TRACE for private membership and grant values. Keep detailed
-`DispatcherServlet` logging enabled for the privacy regression. A harmless
-control header must reach the request log, while neither a single Live grant
-nor duplicate grant values may appear. Exercise regular and error dispatches.
+check TRACE for private membership and grant values. Exercise MVC and Spring
+Security logging at DEBUG and TRACE, with request details enabled and disabled.
+A harmless control header reaches detailed TRACE, while bearer credentials,
+single and duplicate Live grants, and the version returned by the first roster
+page stay private. Continue with that actual version through the JWT filter
+and check both viewer routes. Cover regular and error dispatches for grants.
 On MySQL, use the stored mode and standings policy with trailing spaces to
 exercise the corrupt-data failure without changing the schema. A valid roster
 viewer receives unavailable, and a foreign grant is denied before the corrupt

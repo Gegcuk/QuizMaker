@@ -6,6 +6,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.DispatcherType;
+import java.net.URI;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,6 +14,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springdoc.core.configuration.SpringDocConfiguration;
@@ -33,6 +35,9 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.test.context.support.WithMockUser;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.web.FilterChainProxy;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -68,10 +73,12 @@ import uk.gegc.quizmaker.shared.config.SecurityConfig;
 import uk.gegc.quizmaker.shared.util.TrustedProxyUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.containsString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -87,7 +94,7 @@ import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_
         LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true",
         LiveStandingsService.HTTP_ENABLED + "=true", LiveRosterService.HTTP_ENABLED + "=true"})
 @Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class,
-        LiveJoinJsonConfig.class, LiveGrantHeaderPrivacy.class,
+        LiveJoinJsonConfig.class, LiveRequestPrivacy.class,
         LiveResumeErrorHandler.class, LiveRosterErrorHandler.class, LiveStandingsErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, LiveAdmissionOpenApiContractTest.DocConfig.class})
@@ -138,6 +145,103 @@ class LiveAdmissionOpenApiContractTest {
         mvc.perform(get(ROSTER, SESSION).header(GRANT_HEADER, GRANT)).andExpect(status().isUnauthorized());
         mvc.perform(get(HOST_ROSTER, SESSION, UUID.randomUUID())).andExpect(status().isUnauthorized());
         verifyNoInteractions(rosters);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DEBUG,false", "DEBUG,true", "TRACE,false", "TRACE,true"})
+    void rosterContinuationHidesBearerAndPageVersionInSecurityAndMvcLogs(String level, boolean details) throws Exception {
+        String bearer = "synthetic-roster-authorization-log-probe";
+        String version = "7".repeat(64);
+        String headerControl = "visible-roster-header";
+        String pseudonym = "Player 00123456789abcdefabc";
+        UUID quiz = UUID.randomUUID();
+        var auth = User.withUsername("roster-log-viewer").password("unused").authorities("ROLE_USER").build();
+        when(authSessions.authenticateAccessToken(bearer))
+                .thenReturn(UsernamePasswordAuthenticationToken.authenticated(auth, null, auth.getAuthorities()));
+        var firstPage = new LiveRosterService.Paging(0, 1, null);
+        var nextPage = new LiveRosterService.Paging(1, 1, version);
+        when(rosters.participant(SESSION, GRANT, firstPage)).thenReturn(new LiveRosterService.ParticipantRoster(
+                LiveRosterService.Visibility.INDIVIDUAL, null, new LiveRosterService.Page<>(version, 1,
+                List.of(new LiveRosterService.ParticipantEntry(pseudonym, true)))));
+        when(rosters.participant(SESSION, GRANT, nextPage)).thenReturn(new LiveRosterService.ParticipantRoster(
+                LiveRosterService.Visibility.INDIVIDUAL, null, new LiveRosterService.Page<>(version, null,
+                List.of(new LiveRosterService.ParticipantEntry(pseudonym, false)))));
+        when(rosters.host(quiz, SESSION, firstPage)).thenReturn(new LiveRosterService.HostRoster(Mode.INDIVIDUAL, null,
+                new LiveRosterService.Page<>(version, 1, List.of(new LiveRosterService.HostEntry(pseudonym, null)))));
+        when(rosters.host(quiz, SESSION, nextPage)).thenReturn(new LiveRosterService.HostRoster(Mode.INDIVIDUAL, null,
+                new LiveRosterService.Page<>(version, null, List.of(new LiveRosterService.HostEntry(pseudonym, null)))));
+
+        var dispatcher = mvc.getDispatcherServlet();
+        var loggers = List.of((Logger) LoggerFactory.getLogger(dispatcher.getClass()),
+                (Logger) LoggerFactory.getLogger(FilterChainProxy.class));
+        var originalLevels = loggers.stream().map(Logger::getLevel).toList();
+        var originalAdditivity = loggers.stream().map(Logger::isAdditive).toList();
+        boolean originalDetails = dispatcher.isEnableLoggingRequestDetails();
+        var thread = Thread.currentThread();
+        var captured = new ListAppender<ILoggingEvent>() {
+            @Override protected void append(ILoggingEvent event) {
+                if (Thread.currentThread() == thread) {
+                    event.prepareForDeferredProcessing();
+                    super.append(event);
+                }
+            }
+        };
+        captured.start();
+        try {
+            for (String path : List.of(ROSTER.replace("{sessionId}", SESSION.toString()),
+                    HOST_ROSTER.replace("{sessionId}", SESSION.toString()).replace("{quizId}", quiz.toString()))) {
+                boolean participant = !path.contains("/host/");
+                var firstRequest = get(path).queryParam("limit", "1").header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer);
+                if (participant) firstRequest.header(GRANT_HEADER, GRANT);
+                var first = json.readTree(mvc.perform(firstRequest)
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+                var continuation = URI.create(path + "?offset=" + first.path("nextOffset").asInt()
+                        + "&limit=1&%76ersion=" + first.path("version").asText());
+                loggers.forEach(logger -> {
+                    logger.addAppender(captured);
+                    logger.setAdditive(false);
+                    logger.setLevel(Level.toLevel(level));
+                });
+                dispatcher.setEnableLoggingRequestDetails(details);
+                var nextRequest = get(continuation).header("authorization", "Bearer " + bearer)
+                        .header("X-Roster-Log-Control", headerControl);
+                if (participant) nextRequest.header(GRANT_HEADER, GRANT);
+                mvc.perform(nextRequest)
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.version").value(first.path("version").asText()))
+                        .andExpect(jsonPath("$.nextOffset").doesNotExist());
+                loggers.forEach(logger -> logger.detachAppender(captured));
+            }
+            verify(authSessions, times(4)).authenticateAccessToken(bearer);
+            verify(rosters).participant(SESSION, GRANT, nextPage);
+            verify(rosters).host(quiz, SESSION, nextPage);
+            var mvcMessages = captured.list.stream().filter(event -> event.getLoggerName().equals(loggers.get(0).getName()))
+                    .map(ILoggingEvent::getFormattedMessage).toList();
+            var securityMessages = captured.list.stream().filter(event -> event.getLoggerName().equals(loggers.get(1).getName()))
+                    .map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(mvcMessages.stream().filter(message -> message.startsWith("GET "))).hasSize(2);
+            assertThat(securityMessages.stream().filter(message -> message.startsWith("Securing GET "))).hasSize(2);
+            if (details && level.equals("TRACE")) {
+                assertThat(mvcMessages.stream().filter(message -> message.contains(headerControl))).hasSize(2);
+            }
+            assertSoftly(softly -> {
+                softly.assertThat(mvcMessages.stream().anyMatch(message -> message.contains(bearer)))
+                        .as("MVC never logs the authorization value").isFalse();
+                softly.assertThat(mvcMessages.stream().anyMatch(message -> message.contains(version)))
+                        .as("MVC never logs the returned page version").isFalse();
+                softly.assertThat(securityMessages.stream().anyMatch(message -> message.contains(version) || message.contains(bearer)))
+                        .as("Security never logs either request value").isFalse();
+            });
+        } finally {
+            dispatcher.setEnableLoggingRequestDetails(originalDetails);
+            for (int i = 0; i < loggers.size(); i++) {
+                var logger = loggers.get(i);
+                logger.detachAppender(captured);
+                logger.setLevel(originalLevels.get(i));
+                logger.setAdditive(originalAdditivity.get(i));
+            }
+            captured.stop();
+        }
     }
 
     @Test @WithMockUser

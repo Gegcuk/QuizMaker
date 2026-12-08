@@ -86,7 +86,7 @@ public class LiveAdmissionController {
     }
 
     static String grantHeader(HttpServletRequest http) {
-        return LiveGrantHeaderPrivacy.grant(http);
+        return LiveRequestPrivacy.grant(http);
     }
 
     public record LiveJoinRequest(@NotNull UUID commandId) { }
