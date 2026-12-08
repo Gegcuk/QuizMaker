@@ -213,23 +213,24 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
             recordAfterCommit(operation, "replayed");
             return new EndedMembership(membership.id(), membership.version(), terminal.reason(), terminal.endedAt());
         }
-        requireOngoingSession(sessionId);
+        long roundVersion = requireOngoingSession(sessionId);
         if (command.expectedVersion() != membership.version()) throw new LiveAdmissionException(COMMAND_CONFLICT);
         Instant now = sessions.currentTime();
         Instant endedAt = now.isBefore(membership.admittedAt()) ? membership.admittedAt() : now;
         var termination = new Termination(command.commandId(), actor, reason, endedAt);
-        if (!admissions.endMembership(sessionId, membership.id(), termination)) {
+        if (!admissions.endMembership(sessionId, membership.id(), termination, roundVersion)) {
             throw new LiveAdmissionException(COMMAND_CONFLICT);
         }
         recordAfterCommit(operation, "committed");
         return new EndedMembership(membership.id(), Receipt.ENDED_VERSION, reason, endedAt);
     }
 
-    private void requireOngoingSession(UUID sessionId) {
+    private long requireOngoingSession(UUID sessionId) {
         try {
-            if (rounds.latest(sessionId).filter(round -> round.progress().phase() == Phase.FINISHED).isPresent()) {
-                throw new LiveAdmissionException(NOT_FOUND);
-            }
+            var transition = rounds.latest(sessionId).orElse(null);
+            if (transition == null) return LiveSession.CREATED_VERSION;
+            if (transition.progress().phase() == Phase.FINISHED) throw new LiveAdmissionException(NOT_FOUND);
+            return transition.progress().version();
         } catch (LiveRoundException failure) {
             throw new LiveAdmissionException(UNAVAILABLE);
         }

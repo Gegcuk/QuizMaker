@@ -25,7 +25,7 @@ import static uk.gegc.quizmaker.features.live.domain.model.LiveSessionException.
 public class JdbcLiveSessionRepository implements LiveSessionRepository {
     private static final String COLUMNS = """
             SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(host_id) host_id, BIN_TO_UUID(quiz_id) quiz_id,
-                   BIN_TO_UUID(revision_id) revision_id, mode, config_version, capacity, round_seconds,
+                   BIN_TO_UUID(revision_id) revision_id, mode, config_version, capacity, round_seconds, standings_policy,
                    state_version, created_at, started_at, BIN_TO_UUID(start_command_id) start_command_id
             FROM live_sessions
             """;
@@ -56,15 +56,17 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
         // The host/command unique key arbitrates concurrent creates. The winner's fields are immutable.
         safe(() -> sql.update("""
                 INSERT INTO live_sessions (id, host_id, quiz_id, revision_id, create_command_id,
-                    mode, config_version, capacity, round_seconds, created_at)
+                    mode, config_version, capacity, round_seconds, standings_policy, created_at)
                 VALUES (UUID_TO_BIN(:id), UUID_TO_BIN(:host), UUID_TO_BIN(:quiz), UUID_TO_BIN(:revision),
-                    UUID_TO_BIN(:command), :mode, :format, :capacity, :roundSeconds, :created)
+                    UUID_TO_BIN(:command), :mode, :format, :capacity, :roundSeconds, :policy, :created)
                 ON DUPLICATE KEY UPDATE id=id
-                """, Map.of("id", candidate.id().toString(), "host", candidate.hostId().toString(),
-                "quiz", candidate.quizId().toString(), "revision", candidate.revisionId().toString(),
-                "command", commandId.toString(), "mode", candidate.settings().mode().name(),
-                "format", LiveSession.Settings.VERSION, "capacity", candidate.settings().capacity(),
-                "roundSeconds", candidate.settings().roundSeconds(), "created", utc(candidate.createdAt()))));
+                """, Map.ofEntries(Map.entry("id", candidate.id().toString()), Map.entry("host", candidate.hostId().toString()),
+                Map.entry("quiz", candidate.quizId().toString()), Map.entry("revision", candidate.revisionId().toString()),
+                Map.entry("command", commandId.toString()), Map.entry("mode", candidate.settings().mode().name()),
+                Map.entry("format", LiveSession.Settings.VERSION), Map.entry("capacity", candidate.settings().capacity()),
+                Map.entry("roundSeconds", candidate.settings().roundSeconds()),
+                Map.entry("policy", candidate.settings().standingsPolicy().name()),
+                Map.entry("created", utc(candidate.createdAt())))));
         return find(BY_CREATE + " FOR UPDATE", createKey(candidate.hostId(), commandId))
                 .map(StartState::session).orElseThrow(() -> new LiveSessionException(UNAVAILABLE));
     }
@@ -123,7 +125,8 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
                 || !LiveSession.Mode.INDIVIDUAL.name().equals(row.getString("mode"))) {
             throw new LiveSessionException(UNAVAILABLE);
         }
-        var settings = new LiveSession.Settings(row.getInt("capacity"), row.getInt("round_seconds"));
+        var settings = new LiveSession.Settings(row.getInt("capacity"), row.getInt("round_seconds"),
+                LiveSession.StandingsPolicy.valueOf(row.getString("standings_policy")));
         var started = row.getObject("started_at", LocalDateTime.class);
         var session = new LiveSession(id(row, "id"), id(row, "host_id"), id(row, "quiz_id"),
                 id(row, "revision_id"), settings, row.getLong("state_version"),

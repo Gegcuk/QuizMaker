@@ -21,7 +21,7 @@ public interface LiveAdmissionRepository {
 
     Optional<Receipt> receiptByMembership(UUID sessionId, UUID membershipId);
 
-    boolean endMembership(UUID sessionId, UUID membershipId, Termination termination);
+    boolean endMembership(UUID sessionId, UUID membershipId, Termination termination, long roundVersion);
 
     int occupiedSeats(UUID sessionId);
 

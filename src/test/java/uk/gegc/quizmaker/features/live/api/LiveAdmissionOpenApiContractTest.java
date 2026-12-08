@@ -48,6 +48,7 @@ import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.features.live.application.LiveResumeService;
+import uk.gegc.quizmaker.features.live.application.LiveStandingsService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
@@ -75,11 +76,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 
 @WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, LiveResponseController.class,
-        LiveResumeController.class, ApiDiscoveryController.class})
+        LiveResumeController.class, LiveStandingsController.class, ApiDiscoveryController.class})
 @TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true",
-        LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true"})
+        LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true",
+        LiveStandingsService.HTTP_ENABLED + "=true"})
 @Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class, LiveJoinJsonConfig.class,
-        LiveResumeErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
+        LiveResumeErrorHandler.class, LiveStandingsErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, LiveAdmissionOpenApiContractTest.DocConfig.class})
 class LiveAdmissionOpenApiContractTest {
@@ -107,6 +109,7 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean LiveMembershipService memberships;
     @MockitoBean LiveResponseService responses;
     @MockitoBean LiveResumeService resumes;
+    @MockitoBean LiveStandingsService standings;
     @MockitoBean AuthSessionService authSessions;
     @MockitoBean AuthSessionMetricsService authMetrics;
     @MockitoBean TrustedProxyUtil proxy;
@@ -115,6 +118,68 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean OAuth2AuthenticationFailureHandler oauthFailure;
     @MockitoBean OAuth2LoginAuthorizationRequestResolver oauthResolver;
     @MockitoBean OAuth2AuthorizationRequestContextRepository oauthRequests;
+
+    @Test void standingsRequireAuthenticationAndStayDisabledByDefault() throws Exception {
+        new ApplicationContextRunner().withUserConfiguration(LiveStandingsController.class)
+                .withPropertyValues(LiveJoinProperties.ENABLED + "=true")
+                .withBean(LiveStandingsService.class, () -> standings)
+                .run(context -> assertThat(context).doesNotHaveBean(LiveStandingsController.class));
+        mvc.perform(get(LiveAdmissionController.PREFIX + "/{sessionId}/standings", SESSION).header(GRANT_HEADER, GRANT))
+                .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        verifyNoInteractions(standings);
+    }
+
+    @Test @WithMockUser
+    void hiddenStandingsOmitEntriesVersionAndContainNoPrivateData() throws Exception {
+        var paging = new LiveStandingsService.Paging(0, 50, null);
+        when(standings.participant(SESSION, GRANT, paging))
+                .thenReturn(new LiveStandingsService.Page(LiveStandingsService.Visibility.HIDDEN, null, null, List.of()));
+        mvc.perform(get(LiveAdmissionController.PREFIX + "/{sessionId}/standings", SESSION).header(GRANT_HEADER, GRANT))
+                .andExpect(status().isOk()).andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
+                .andExpect(content().json("{\"visibility\":\"HIDDEN\"}", true));
+        when(standings.participant(SESSION, GRANT, paging))
+                .thenThrow(new LiveAdmissionException(LiveAdmissionException.Reason.NOT_FOUND));
+        mvc.perform(get(LiveAdmissionController.PREFIX + "/{sessionId}/standings", SESSION).header(GRANT_HEADER, GRANT))
+                .andExpect(status().isNotFound()).andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.detail").value("Live standings are unavailable"));
+    }
+
+    @Test @WithMockUser
+    void standingsPublicationRejectsATrailingDocumentBeforeInvokingTheCommand() throws Exception {
+        UUID quiz = UUID.randomUUID();
+        String version = "a".repeat(64);
+        String path = LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings/publish";
+        String command = """
+                {"commandId":"%s","previewVersion":"%s"}
+                """.formatted(COMMAND, version);
+        when(standings.publish(quiz, SESSION, COMMAND, version)).thenReturn("b".repeat(64));
+
+        mvc.perform(post(path, SESSION, quiz).contentType(MediaType.APPLICATION_JSON).content(command + "{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.detail").value("Invalid standings request"));
+        verifyNoInteractions(standings);
+
+        mvc.perform(post(path, SESSION, quiz).contentType(MediaType.APPLICATION_JSON).content(command))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.version").value("b".repeat(64)));
+        verify(standings).publish(quiz, SESSION, COMMAND, version);
+    }
+
+    @Test @WithMockUser
+    void liveOpenApiNamesTheStandingsRoutesAndResponseTypes() throws Exception {
+        String base = LiveAdmissionController.PREFIX + "/{sessionId}";
+        var response = mvc.perform(get("/v3/api-docs/live")).andExpect(status().isOk()).andReturn().getResponse();
+        var spec = json.readTree(response.getContentAsString());
+        assertThat(spec.path("paths").path(base + "/standings").path("get").path("operationId").asText())
+                .isEqualTo("getLiveParticipantStandings");
+        assertThat(spec.path("paths").path(base + "/host/{quizId}/standings/publish").path("post")
+                .path("operationId").asText()).isEqualTo("publishLiveHostStandings");
+        var schemas = spec.path("components").path("schemas");
+        assertThat(schemas.has("ParticipantStandings")).isTrue();
+        assertThat(schemas.has("HostStandings")).isTrue();
+        assertThat(schemas.path("StandingEntry").path("properties").has("tieTimeMicros")).isTrue();
+        assertThat(schemas.path("StandingEntry").path("properties").has("membershipId")).isFalse();
+    }
 
     @Test void theOffSwitchHidesRouteAndDiscoveryByDefault() {
         new ApplicationContextRunner().withUserConfiguration(LiveAdmissionController.class, OpenApiGroupConfig.class,
@@ -454,7 +519,10 @@ class LiveAdmissionOpenApiContractTest {
         var actualPaths = new java.util.ArrayList<String>();
         paths.fieldNames().forEachRemaining(actualPaths::add);
         assertThat(actualPaths).containsExactlyInAnyOrder(PATH, RECONNECT, LEAVE, REMOVE, RESPONSE, SNAPSHOT, RESUME,
-                HOST_RESUME, LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot");
+                HOST_RESUME, LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot",
+                LiveAdmissionController.PREFIX + "/{sessionId}/standings",
+                LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings",
+                LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings/publish");
         var operation = paths.path(PATH).path("post");
         assertThat(operation.path("operationId").asText()).isEqualTo("joinLiveSession");
         assertThat(all.path("paths").path(PATH).path("post").path("operationId").asText()).isEqualTo("joinLiveSession");

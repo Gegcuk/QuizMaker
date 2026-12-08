@@ -21,6 +21,7 @@ import uk.gegc.quizmaker.features.live.api.LiveAdmissionController.LiveJoinReque
 import uk.gegc.quizmaker.features.live.api.LiveMembershipController.LiveLeaveRequest;
 import uk.gegc.quizmaker.features.live.api.LiveMembershipController.LiveRemoveRequest;
 import uk.gegc.quizmaker.features.live.api.LiveResponseController.LiveResponseRequest;
+import uk.gegc.quizmaker.features.live.api.LiveStandingsController.PublishStandings;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
@@ -64,7 +65,7 @@ class LiveJoinJsonConfig implements WebMvcConfigurer {
 
         private static boolean isLiveCommand(Type type) {
             return type == LiveJoinRequest.class || type == LiveLeaveRequest.class || type == LiveRemoveRequest.class
-                    || type == LiveResponseRequest.class;
+                    || type == LiveResponseRequest.class || type == PublishStandings.class;
         }
 
         @Override

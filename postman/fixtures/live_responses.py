@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare and remove synthetic response and resume fixtures in the dedicated local stack."""
+"""Prepare and remove synthetic Live fixtures in the dedicated local stack."""
 
 import copy
 import fcntl
@@ -20,11 +20,13 @@ import local_api_fixtures as local
 STATE = local.ROOT / 'postman/data/LiveResponses.private.json'
 
 
-def prepare(groups, state, owner, token, resume=False):
+def prepare(groups, state, owner, token, resume=False, standings=False):
     local.require(not STATE.exists(), 'Clean up the previous Live response fixture first.')
     swagger = local.api('GET', '/v3/api-docs/live')
     relative_path, method, operation_id = ('snapshot', 'get', 'getLiveParticipantSnapshot') if resume else (
         'responses', 'post', 'submitLiveRoundResponse')
+    if standings:
+        relative_path, method, operation_id = 'standings', 'get', 'getLiveParticipantStandings'
     operation = swagger['paths'].get(f'/api/v2/live/sessions/{{sessionId}}/{relative_path}', {}).get(method, {})
     local.require(operation.get('operationId') == operation_id, 'The requested Live operation must be enabled.')
     template = next(group for group in groups if group['key'] == 'java-basics')
@@ -32,6 +34,8 @@ def prepare(groups, state, owner, token, resume=False):
     title = 'Local Live response ' + marker
     quiz = local.api('POST', '/api/v1/quizzes', {**template['quiz'], 'title': title}, token, expected=201)['quizId']
     run = {'quizId': quiz, 'hostId': owner['id'], 'marker': marker, 'sessions': {}}
+    if standings:
+        run['standings'] = True
     local.save_private(STATE, run)
 
     question = copy.deepcopy(next(q['request'] for q in template['questions'] if q['request']['type'] == 'TRUE_FALSE'))
@@ -60,6 +64,8 @@ def prepare(groups, state, owner, token, resume=False):
         'question.true-false.binary', 1, {local.text_literal(fingerprint)});"""]
     participant = local.identifier(state['users']['reader']['id'])
     second = ('gap', 'UTC_TIMESTAMP(6)') if resume else ('expired', 'UTC_TIMESTAMP(6) - INTERVAL 320 SECOND')
+    if standings:
+        second = ('foreign', 'UTC_TIMESTAMP(6)')
     for role, opened in [('current', 'UTC_TIMESTAMP(6)'), second]:
         prepared = {'id': str(uuid.uuid4()), 'marker': str(uuid.uuid4()), 'grant': secrets.token_urlsafe(32)}
         run['sessions'][role] = prepared
@@ -70,6 +76,8 @@ def prepare(groups, state, owner, token, resume=False):
     local.sql('START TRANSACTION;\n' + '\n'.join(statements) + '\nCOMMIT;')
     if resume:
         prepare_resume_openings(run, state['users']['reader'], revision)
+    if standings:
+        prepare_standings_facts(run, state['users'], question['content']['answer'])
     print('Live fixture ready. Load the private file into the local environment Value.')
 
 
@@ -133,6 +141,55 @@ def prepare_resume_openings(run, reader, revision):
         COMMIT;""")
 
 
+def prepare_standings_facts(run, users, correct_answer):
+    current = run['sessions']['current']
+    command = {'commandId': str(uuid.uuid4()), 'roundNumber': 1, 'expectedRoundVersion': 2,
+               'itemId': run['itemId'], 'response': {'type': 'TRUE_FALSE', 'answer': correct_answer}}
+    reader_token = local.login(users['reader'])
+    try:
+        path = '/api/v2/live/sessions/' + str(uuid.UUID(current['id'])) + '/responses'
+        request = urllib.request.Request(local.BASE_URL + path, method='POST', data=json.dumps(command).encode(),
+                                         headers={'Content-Type': 'application/json',
+                                                  'Authorization': f'Bearer {reader_token}',
+                                                  'X-Live-Join-Grant': current['grant']})
+        with local.HTTP.open(request, timeout=30) as response:
+            accepted = local.identifier(json.load(response)['responseId'])
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=reader_token, expected=204)
+
+    # The scorer and close command are internal. Seed only their committed prerequisites for the HTTP scenario.
+    ids = local.identifier
+    sid, host, marker, peer = map(ids, (current['id'], run['hostId'], current['marker'], users['author_b']['id']))
+    grant, membership, join, close = (ids(str(uuid.uuid4())) for _ in range(4))
+    digest = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
+    result = local.sql(f"""START TRANSACTION;
+        UPDATE live_sessions SET standings_policy='HOST_RELEASE'
+        WHERE id={sid} AND host_id={host} AND create_command_id={marker};
+        INSERT INTO live_join_grants (id, session_id, participant_id, credential_digest, expires_at)
+        VALUES ({grant}, {sid}, {peer}, UNHEX('{digest}'), UTC_TIMESTAMP(6) + INTERVAL 20 MINUTE);
+        INSERT INTO live_memberships (id, session_id, participant_id, grant_id, command_id, admitted_at)
+        SELECT {membership}, {sid}, {peer}, {grant}, {join}, opened_at - INTERVAL 1 SECOND
+        FROM live_round_transitions WHERE session_id={sid} AND state_version=2;
+        INSERT INTO live_round_scores (response_id, algorithm_version, configuration_version, scoring_contract_id,
+            scoring_contract_version, earned_points, possible_points, full_window_us, tie_time_us)
+        SELECT r.id, 1, 1, 'question.true-false.binary', 1, 1, 1,
+               TIMESTAMPDIFF(MICROSECOND, t.opened_at, t.deadline),
+               TIMESTAMPDIFF(MICROSECOND, t.opened_at, r.received_at)
+        FROM live_round_responses r JOIN live_round_transitions t ON t.session_id=r.session_id
+             AND t.state_version=r.round_version WHERE r.id={accepted} AND r.session_id={sid};
+        INSERT INTO live_round_transitions (session_id, revision_id, state_version, command_id, operation,
+            actor_id, audit_reason, phase, round_number, item_id, item_position, opened_at, deadline, closed_at)
+        SELECT t.session_id, t.revision_id, 3, {close}, 'FORCE_CLOSE', {host}, 'Local standings fixture',
+               'FINISHED', t.round_number, t.item_id, t.item_position, t.opened_at, t.deadline, r.received_at
+        FROM live_round_transitions t JOIN live_round_responses r ON r.session_id=t.session_id
+             AND r.round_version=t.state_version WHERE r.id={accepted} AND t.session_id={sid};
+        SELECT tie_time_us FROM live_round_scores WHERE response_id={accepted};
+        COMMIT;""")
+    local.require(len(result) == 1 and result[0].isdigit(), 'Expected a single scored Live response fixture.')
+    run['tieTimeMicros'] = int(result[0])
+    local.save_private(STATE, run)
+
+
 def cleanup(owner, token):
     local.require(STATE.is_file() and STATE.stat().st_mode & 0o077 == 0, 'Expected private Live response state.')
     run = json.loads(STATE.read_text())
@@ -152,10 +209,18 @@ def cleanup(owner, token):
         local.require(local.sql(f'SELECT COUNT(*) FROM live_sessions WHERE {scope};') == ['1'],
                       'Live response session UUID, owner or marker does not match.')
         child = f'session_id IN (SELECT id FROM live_sessions WHERE {scope})'
+        standings_cleanup = ''
+        if run.get('standings'):
+            child_scores = f'response_id IN (SELECT id FROM live_round_responses WHERE {child})'
+            standings_cleanup = f"""
+                DELETE FROM live_standings_publications WHERE {child};
+                DELETE FROM live_standings_score_revisions WHERE {child_scores};
+                DELETE FROM live_round_scores WHERE {child_scores};"""
         response_count, member_count, event_count, remaining = local.sql(f"""START TRANSACTION;
             SELECT COUNT(*) FROM live_round_responses WHERE {child};
             SELECT COUNT(*) FROM live_memberships WHERE {child};
             SELECT COUNT(*) FROM live_round_outbox_events WHERE {child};
+            {standings_cleanup}
             DELETE FROM live_round_responses WHERE {child};
             DELETE FROM live_round_outbox_streams WHERE {child};
             DELETE FROM live_round_outbox_events WHERE {child};
@@ -185,7 +250,8 @@ def cleanup(owner, token):
 
 
 def main():
-    local.require(sys.argv[1:] in (['prepare'], ['prepare-resume'], ['cleanup']), 'Choose prepare, prepare-resume or cleanup.')
+    local.require(len(sys.argv) == 2 and sys.argv[1] in ('prepare', 'prepare-resume', 'prepare-standings', 'cleanup'),
+                  'Choose prepare, prepare-resume, prepare-standings or cleanup.')
     descriptor = os.open(local.ROOT / 'server/local/fixtures.lock', os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(descriptor, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -196,8 +262,9 @@ def main():
         owner = state['users']['author_a']
         token = local.login(owner)
         try:
-            if sys.argv[1] in ('prepare', 'prepare-resume'):
-                prepare(groups, state, owner, token, resume=sys.argv[1] == 'prepare-resume')
+            if sys.argv[1] != 'cleanup':
+                prepare(groups, state, owner, token, resume=sys.argv[1] == 'prepare-resume',
+                        standings=sys.argv[1] == 'prepare-standings')
             else:
                 cleanup(owner, token)
         finally:
