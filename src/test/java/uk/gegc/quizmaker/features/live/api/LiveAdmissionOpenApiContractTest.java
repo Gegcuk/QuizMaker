@@ -5,6 +5,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.DispatcherType;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -85,7 +86,8 @@ import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_
 @TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true",
         LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true",
         LiveStandingsService.HTTP_ENABLED + "=true", LiveRosterService.HTTP_ENABLED + "=true"})
-@Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class, LiveJoinJsonConfig.class,
+@Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class,
+        LiveJoinJsonConfig.class, LiveGrantHeaderPrivacy.class,
         LiveResumeErrorHandler.class, LiveRosterErrorHandler.class, LiveStandingsErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, LiveAdmissionOpenApiContractTest.DocConfig.class})
@@ -181,6 +183,77 @@ class LiveAdmissionOpenApiContractTest {
                     .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
                     .andExpect(jsonPath("$.entries").doesNotExist())
                     .andExpect(jsonPath("$.version").doesNotExist());
+        }
+    }
+
+    @ParameterizedTest @WithMockUser
+    @EnumSource(value = DispatcherType.class, names = {"REQUEST", "ERROR"})
+    void rosterProtectsSingleAndDuplicateGrantsInDetailedDispatcherTrace(DispatcherType dispatch) throws Exception {
+        String grant = "P".repeat(43);
+        String duplicate = "Q".repeat(43);
+        String visibleHeader = "roster-trace-control";
+        String version = "2".repeat(64);
+        var nextPage = new LiveRosterService.Paging(1, 1, version);
+        when(rosters.participant(SESSION, grant, FIRST_ROSTER_PAGE)).thenReturn(new LiveRosterService.ParticipantRoster(
+                LiveRosterService.Visibility.INDIVIDUAL, null, new LiveRosterService.Page<>(version, 1,
+                List.of(new LiveRosterService.ParticipantEntry("Player 00123456789abcdefabc", true)))));
+        when(rosters.participant(SESSION, grant, nextPage)).thenReturn(new LiveRosterService.ParticipantRoster(
+                LiveRosterService.Visibility.INDIVIDUAL, null, new LiveRosterService.Page<>(version, null,
+                List.of(new LiveRosterService.ParticipantEntry("Player 11123456789abcdefabc", false)))));
+        when(rosters.participant(SESSION, null, nextPage))
+                .thenThrow(new LiveRosterException(LiveRosterException.Reason.NOT_FOUND));
+        var first = json.readTree(mvc.perform(get(ROSTER, SESSION).header(GRANT_HEADER, grant))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+
+        var dispatcher = mvc.getDispatcherServlet();
+        var logger = (Logger) LoggerFactory.getLogger(dispatcher.getClass());
+        var previousLevel = logger.getLevel();
+        boolean previousAdditivity = logger.isAdditive();
+        boolean previousDetails = dispatcher.isEnableLoggingRequestDetails();
+        var thread = Thread.currentThread();
+        var captured = new ListAppender<ILoggingEvent>() {
+            @Override protected void append(ILoggingEvent event) {
+                if (Thread.currentThread() == thread) {
+                    event.prepareForDeferredProcessing();
+                    super.append(event);
+                }
+            }
+        };
+        captured.start();
+        logger.addAppender(captured);
+        logger.setAdditive(false);
+        logger.setLevel(Level.TRACE);
+        dispatcher.setEnableLoggingRequestDetails(true);
+        try {
+            for (boolean duplicated : List.of(false, true)) {
+                var request = get(ROSTER, SESSION).queryParam("offset", first.path("nextOffset").asText())
+                        .queryParam("limit", "1").queryParam("version", first.path("version").asText())
+                        .header("X-Roster-Trace-Control", visibleHeader).header("x-live-join-grant", grant)
+                        .with(mockRequest -> {
+                            mockRequest.setDispatcherType(dispatch);
+                            return mockRequest;
+                        });
+                if (duplicated) request.header(GRANT_HEADER, duplicate);
+                var result = mvc.perform(request);
+                if (duplicated) {
+                    result.andExpect(status().isNotFound()).andExpect(jsonPath("$.entries").doesNotExist());
+                } else {
+                    result.andExpect(status().isOk()).andExpect(jsonPath("$.entries[0].self").value(false));
+                }
+            }
+            verify(rosters).participant(SESSION, grant, nextPage);
+            verify(rosters).participant(SESSION, null, nextPage);
+            var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(messages.stream().filter(message -> message.contains("GET ") && message.contains(visibleHeader)))
+                    .as("DispatcherServlet logged detailed headers for both continuation requests").hasSize(2);
+            assertThat(messages.stream().anyMatch(message -> message.contains(grant) || message.contains(duplicate)))
+                    .as("Detailed dispatcher logs omit both grant values").isFalse();
+        } finally {
+            dispatcher.setEnableLoggingRequestDetails(previousDetails);
+            logger.detachAppender(captured);
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+            captured.stop();
         }
     }
 

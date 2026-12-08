@@ -1201,6 +1201,48 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(count("live_team_receipts")).isEqualTo(2);
     }
 
+    @Test void liveRosterFailsClosedForUnreadableStoredSessionSettings() {
+        var lobby = openTwoSeatLobby();
+        String account = "pub-roster-settings-reader";
+        var grant = invite(lobby, account);
+        assertThat(attemptJoin(account, lobby, UUID.randomUUID(), grant)).isInstanceOf(LiveAdmissionService.Membership.class);
+        authenticateLive(account);
+        assertThat(liveRoster.participant(lobby.id(), grant.credential(), FIRST_ROSTER_PAGE).page().entries())
+                .hasSize(1);
+        authenticateLive(username);
+        assertThat(liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE).page().entries()).hasSize(1);
+
+        String session = lobby.id().toString();
+        try {
+            assertThat(sql.update("UPDATE live_sessions SET standings_policy='CONTINUOUS ' WHERE id=UUID_TO_BIN(?)", session))
+                    .isOne();
+            assertThat(sql.queryForObject("SELECT standings_policy FROM live_sessions WHERE id=UUID_TO_BIN(?)",
+                    String.class, session)).isEqualTo("CONTINUOUS ");
+            assertUnreadableRoster(() -> liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE));
+
+            assertThat(sql.update("""
+                    UPDATE live_sessions SET standings_policy='CONTINUOUS', mode='INDIVIDUAL ' WHERE id=UUID_TO_BIN(?)
+                    """, session)).isOne();
+            assertThat(sql.queryForObject("SELECT mode FROM live_sessions WHERE id=UUID_TO_BIN(?)",
+                    String.class, session)).isEqualTo("INDIVIDUAL ");
+            assertUnreadableRoster(() -> liveRoster.host(quizId, lobby.id(), FIRST_ROSTER_PAGE));
+            authenticateLive(account);
+            rejectRoster(() -> liveRoster.participant(lobby.id(), "Q".repeat(43), FIRST_ROSTER_PAGE),
+                    LiveRosterException.Reason.NOT_FOUND);
+            assertUnreadableRoster(() -> liveRoster.participant(lobby.id(), grant.credential(), FIRST_ROSTER_PAGE));
+        } finally {
+            sql.update("UPDATE live_sessions SET standings_policy='CONTINUOUS', mode='INDIVIDUAL' WHERE id=UUID_TO_BIN(?)",
+                    session);
+        }
+    }
+
+    private static void assertUnreadableRoster(Runnable read) {
+        assertThatThrownBy(read::run).isInstanceOfSatisfying(LiveRosterException.class, failure -> {
+            assertThat(failure.reason()).isEqualTo(LiveRosterException.Reason.UNAVAILABLE);
+            assertThat(failure).hasMessage("UNAVAILABLE").hasNoCause();
+        });
+    }
+
     @Test void liveRosterReadsBoundedJdbcRowsWithoutLoggingPrivateValues() {
         var lobby = teamLobby(16);
         var anna = teamMember(lobby, "pub-roster-jdbc-anna");

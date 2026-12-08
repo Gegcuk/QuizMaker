@@ -14,8 +14,15 @@ versions and versions that must remain stable when a hidden row changes. The
 race fixtures observe the roster read waiting for the actual InnoDB row lock;
 a different lobby of the same quiz can commit while the first writer holds
 its transaction. Compare the JDBC queries for one and eleven participants and
-check TRACE for private membership and grant values. Finish with the four-worker
-clean verification and the focused local Postman scenario.
+check TRACE for private membership and grant values. Keep detailed
+`DispatcherServlet` logging enabled for the privacy regression. A harmless
+control header must reach the request log, while neither a single Live grant
+nor duplicate grant values may appear. Exercise regular and error dispatches.
+On MySQL, use the stored mode and standings policy with trailing spaces to
+exercise the corrupt-data failure without changing the schema. A valid roster
+viewer receives unavailable, and a foreign grant is denied before the corrupt
+mode is disclosed. Finish with the four-worker clean verification and the
+focused local Postman scenario.
 
 ## Internal Live team rosters (#584)
 

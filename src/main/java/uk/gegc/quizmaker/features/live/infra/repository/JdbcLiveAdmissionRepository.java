@@ -49,8 +49,15 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
                 WHERE id=UUID_TO_BIN(?)
                 """ + clause, keys(sessionId), (row, index) -> new Lobby(
                 row.getObject("started_at") == null ? State.CREATED : State.STARTED,
-                row.getInt("capacity"), instant(row, "created_at"), Mode.valueOf(row.getString("mode")),
+                row.getInt("capacity"), instant(row, "created_at"), storedMode(row.getString("mode")),
                 row.getInt("config_version"), row.getObject("team_count", Integer.class)));
+    }
+
+    private static Optional<Mode> storedMode(String value) {
+        for (Mode mode : Mode.values()) {
+            if (mode.name().equals(value)) return Optional.of(mode);
+        }
+        return Optional.empty();
     }
 
     @Override

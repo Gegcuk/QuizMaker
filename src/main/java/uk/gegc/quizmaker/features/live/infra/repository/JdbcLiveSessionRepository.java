@@ -4,6 +4,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.StandingsPolicy;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
@@ -125,7 +126,7 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
     private static StartState mapped(ResultSet row) throws SQLException {
         if (row.getInt("config_version") != LiveSession.Settings.VERSION) throw new LiveSessionException(UNAVAILABLE);
         var settings = new LiveSession.Settings(row.getInt("capacity"), row.getInt("round_seconds"),
-                LiveSession.StandingsPolicy.valueOf(row.getString("standings_policy")), row.getObject("team_count", Integer.class));
+                standingsPolicy(row.getString("standings_policy")), row.getObject("team_count", Integer.class));
         if (!settings.mode().name().equals(row.getString("mode"))) throw new LiveSessionException(UNAVAILABLE);
         var started = row.getObject("started_at", LocalDateTime.class);
         var session = new LiveSession(id(row, "id"), id(row, "host_id"), id(row, "quiz_id"),
@@ -133,6 +134,13 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
                 row.getObject("created_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
                 started == null ? null : started.toInstant(ZoneOffset.UTC));
         return new StartState(session, id(row, "start_command_id"));
+    }
+
+    private static StandingsPolicy standingsPolicy(String value) {
+        for (StandingsPolicy policy : StandingsPolicy.values()) {
+            if (policy.name().equals(value)) return policy;
+        }
+        throw new LiveSessionException(UNAVAILABLE);
     }
 
     private static UUID id(ResultSet row, String column) throws SQLException {
