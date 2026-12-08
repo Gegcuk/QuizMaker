@@ -82,6 +82,7 @@ computer's localhost.
 | `30 Live responses` | Issue #586: accept and replay one answer, reject a foreign grant, an expired round and a changed command |
 | `32 Individual Live standings` | Issue #658: host preview and publication, hidden/released participant pages, grant isolation and exact replay |
 | `33 Authorized question copy` | Issue #91 with an explicit copy grant, exact replay, revocation and guarded cleanup |
+| `34 Live roster` | Issue #654 with individual host and participant views, paging, and current membership checks |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -257,6 +258,30 @@ persistence, logs and results upload disabled.
    run and clear `liveResponseFixtureData`. Cleanup verifies run ownership
    before removing the publication, score, response and Live fixtures. Use a
    fresh fixture for a second independent run.
+
+## Individual Live roster (#654)
+
+Use the verified localhost build with Live admission, membership and roster
+enabled. The local profile enables those routes. Run `34 Live roster` for one
+iteration with redirects, cookies, retained runner values, response persistence
+and results upload disabled.
+
+1. Run `python3 -B tools/local_api_fixtures.py live-prepare`. Use its
+   `postman/data/LiveAdmission.private.json` in the unshared
+   `liveAdmissionFixture` Value and the existing unshared `accessFixtureData`.
+2. The scenario discovers the `live` OpenAPI group, checks both roster page
+   schemas and requires `entries` in each. Two users join the room through HTTP.
+   The host and participant views must agree on the pseudonyms across both
+   pages. A foreign grant, an ended membership and the stale page version each
+   exercise their documented problem response. The scenario signs out all three
+   users and clears the transient values.
+3. Run `python3 -B tools/local_api_fixtures.py live-cleanup` after every run and
+   clear the local `liveAdmissionFixture` value. Check cleanup before preparing
+   a fresh fixture for a second run. The team visibility transitions are covered
+   by the MySQL application tests.
+
+If cleanup login is rate limited, wait for `Retry-After` and repeat cleanup
+before preparing another fixture.
 
 ## Authorized question copy (#91)
 

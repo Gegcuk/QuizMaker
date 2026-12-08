@@ -6,6 +6,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -48,12 +49,15 @@ import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.features.live.application.LiveResumeService;
+import uk.gegc.quizmaker.features.live.application.LiveRosterService;
 import uk.gegc.quizmaker.features.live.application.LiveStandingsService;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveResponseException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRosterException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
 import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.CorsConfig;
@@ -65,6 +69,7 @@ import uk.gegc.quizmaker.shared.util.TrustedProxyUtil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.containsString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
@@ -76,12 +81,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 
 @WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, LiveResponseController.class,
-        LiveResumeController.class, LiveStandingsController.class, ApiDiscoveryController.class})
+        LiveResumeController.class, LiveRosterController.class, LiveStandingsController.class, ApiDiscoveryController.class})
 @TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true",
         LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true",
-        LiveStandingsService.HTTP_ENABLED + "=true"})
+        LiveStandingsService.HTTP_ENABLED + "=true", LiveRosterService.HTTP_ENABLED + "=true"})
 @Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class, LiveJoinJsonConfig.class,
-        LiveResumeErrorHandler.class, LiveStandingsErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
+        LiveResumeErrorHandler.class, LiveRosterErrorHandler.class, LiveStandingsErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
         ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, LiveAdmissionOpenApiContractTest.DocConfig.class})
 class LiveAdmissionOpenApiContractTest {
@@ -93,6 +98,9 @@ class LiveAdmissionOpenApiContractTest {
     private static final String SNAPSHOT = LiveAdmissionController.PREFIX + "/{sessionId}/snapshot";
     private static final String RESUME = LiveAdmissionController.PREFIX + "/{sessionId}/resume";
     private static final String HOST_RESUME = LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/resume";
+    private static final String ROSTER = LiveAdmissionController.PREFIX + "/{sessionId}/roster";
+    private static final String HOST_ROSTER = LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/roster";
+    private static final LiveRosterService.Paging FIRST_ROSTER_PAGE = new LiveRosterService.Paging(0, 50, null);
     private static final String CURSOR_HEADER = "X-Live-Resume-Cursor";
     private static final String GRANT = "A".repeat(43);
     private static final UUID SESSION = UUID.randomUUID();
@@ -109,6 +117,7 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean LiveMembershipService memberships;
     @MockitoBean LiveResponseService responses;
     @MockitoBean LiveResumeService resumes;
+    @MockitoBean LiveRosterService rosters;
     @MockitoBean LiveStandingsService standings;
     @MockitoBean AuthSessionService authSessions;
     @MockitoBean AuthSessionMetricsService authMetrics;
@@ -118,6 +127,92 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean OAuth2AuthenticationFailureHandler oauthFailure;
     @MockitoBean OAuth2LoginAuthorizationRequestResolver oauthResolver;
     @MockitoBean OAuth2AuthorizationRequestContextRepository oauthRequests;
+
+    @Test void rosterIsOptInAndBothRoutesRequireAuthentication() throws Exception {
+        new ApplicationContextRunner().withUserConfiguration(LiveRosterController.class)
+                .withPropertyValues(LiveJoinProperties.ENABLED + "=true")
+                .withBean(LiveRosterService.class, () -> rosters)
+                .run(context -> assertThat(context).doesNotHaveBean(LiveRosterController.class));
+        mvc.perform(get(ROSTER, SESSION).header(GRANT_HEADER, GRANT)).andExpect(status().isUnauthorized());
+        mvc.perform(get(HOST_ROSTER, SESSION, UUID.randomUUID())).andExpect(status().isUnauthorized());
+        verifyNoInteractions(rosters);
+    }
+
+    @Test @WithMockUser
+    void rosterSerializesOnlyTheFieldsAllowedForEachViewAndDisablesCaching() throws Exception {
+        String pseudonym = "Player 00123456789abcdefabc";
+        String version = "1".repeat(64);
+        UUID quiz = UUID.randomUUID();
+        when(rosters.host(quiz, SESSION, FIRST_ROSTER_PAGE))
+                .thenReturn(new LiveRosterService.HostRoster(Mode.TEAM, false,
+                        new LiveRosterService.Page<>(version, null, List.of(new LiveRosterService.HostEntry(pseudonym, 2)))));
+        mvc.perform(get(HOST_ROSTER, SESSION, quiz)).andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("private")))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
+                .andExpect(content().json("""
+                        {"mode":"TEAM","locked":false,"version":"%s",
+                         "entries":[{"pseudonym":"%s","teamNumber":2}]}
+                        """.formatted(version, pseudonym), true));
+        when(rosters.participant(SESSION, GRANT, FIRST_ROSTER_PAGE))
+                .thenReturn(new LiveRosterService.ParticipantRoster(LiveRosterService.Visibility.SELF, null,
+                        new LiveRosterService.Page<>(version, null, List.of(new LiveRosterService.ParticipantEntry(pseudonym, true)))));
+        mvc.perform(get(ROSTER, SESSION).header(GRANT_HEADER, GRANT)).andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
+                .andExpect(content().json("""
+                        {"visibility":"SELF","version":"%s","entries":[{"pseudonym":"%s","self":true}]}
+                        """.formatted(version, pseudonym), true));
+    }
+
+    @Test @WithMockUser
+    void rosterRejectsDuplicatePageParametersAndReturnsBoundedNonEnumeratingProblems() throws Exception {
+        mvc.perform(get(ROSTER, SESSION).param("limit", "1", "2")).andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        verifyNoInteractions(rosters);
+        for (var reason : List.of(LiveRosterException.Reason.NOT_FOUND, LiveRosterException.Reason.CONFLICT,
+                LiveRosterException.Reason.UNAVAILABLE)) {
+            doThrow(new LiveRosterException(reason)).when(rosters).participant(SESSION, GRANT, FIRST_ROSTER_PAGE);
+            int expected = switch (reason) {
+                case NOT_FOUND -> 404;
+                case CONFLICT -> 409;
+                default -> 503;
+            };
+            mvc.perform(get(ROSTER, SESSION).header(GRANT_HEADER, GRANT)).andExpect(status().is(expected))
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
+                    .andExpect(jsonPath("$.entries").doesNotExist())
+                    .andExpect(jsonPath("$.version").doesNotExist());
+        }
+    }
+
+    @Test @WithMockUser
+    void rosterOperationsAndDistinctPageTypesAreDocumentedInLive() throws Exception {
+        var spec = json.readTree(mvc.perform(get("/v3/api-docs/live")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        var paths = spec.path("paths");
+        for (var route : List.of(ROSTER, HOST_ROSTER)) {
+            boolean participant = route.equals(ROSTER);
+            var operation = paths.path(route).path("get");
+            assertThat(operation.path("operationId").asText())
+                    .isEqualTo(participant ? "getLiveParticipantRoster" : "getLiveHostRoster");
+            assertThat(operation.path("security").path(0).has("bearerAuth")).isTrue();
+            assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .endsWith(participant ? "/ParticipantLiveRoster" : "/HostLiveRoster");
+            assertThat(operation.at("/responses/404/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/RosterProblem");
+        }
+        var schemas = spec.path("components").path("schemas");
+        for (String name : List.of("ParticipantLiveRoster", "HostLiveRoster")) {
+            var schema = schemas.path(name);
+            assertThat(schema.path("required")).anyMatch(field -> field.asText().equals("entries"));
+            assertThat(schema.path("properties").path("entries").path("maxItems").asInt()).isEqualTo(100);
+        }
+        var participantFields = new ArrayList<String>();
+        schemas.path("ParticipantLiveRosterEntry").path("properties").fieldNames().forEachRemaining(participantFields::add);
+        assertThat(participantFields).containsExactlyInAnyOrder("pseudonym", "self");
+        var hostFields = new ArrayList<String>();
+        schemas.path("HostLiveRosterEntry").path("properties").fieldNames().forEachRemaining(hostFields::add);
+        assertThat(hostFields).containsExactlyInAnyOrder("pseudonym", "teamNumber");
+    }
 
     @Test void standingsRequireAuthenticationAndStayDisabledByDefault() throws Exception {
         new ApplicationContextRunner().withUserConfiguration(LiveStandingsController.class)
@@ -519,7 +614,7 @@ class LiveAdmissionOpenApiContractTest {
         var actualPaths = new java.util.ArrayList<String>();
         paths.fieldNames().forEachRemaining(actualPaths::add);
         assertThat(actualPaths).containsExactlyInAnyOrder(PATH, RECONNECT, LEAVE, REMOVE, RESPONSE, SNAPSHOT, RESUME,
-                HOST_RESUME, LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot",
+                HOST_RESUME, ROSTER, HOST_ROSTER, LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot",
                 LiveAdmissionController.PREFIX + "/{sessionId}/standings",
                 LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings",
                 LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings/publish");

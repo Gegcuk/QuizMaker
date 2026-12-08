@@ -31405,6 +31405,1185 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "34 Live roster",
+      "description": "Issue #654. Validate the role-specific roster contract from the local live OpenAPI group. Join two accounts, page the individual roster, end one membership, and check current access and stale pagination. Use the guarded admission fixture and clean up after the run.",
+      "item": [
+        {
+          "name": "01 Discover the Live roster group",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "try {",
+                  "    const fixture = JSON.parse(pm.environment.get('liveAdmissionFixture'));",
+                  "    const [accounts] = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "    const roles = ['author', 'reader', 'authorB'];",
+                  "    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "    if (!['sessionId', 'quizId', 'hostId', 'marker'].every(key => uuid.test(fixture[key])) ||",
+                  "            !roles.every(role => accounts[role + 'Username'] && accounts[role + 'Password']) ||",
+                  "            !['reader', 'authorB'].every(role => /^[A-Za-z0-9_-]{43}$/.test(fixture.grants[role]))) {",
+                  "        throw new Error('Invalid local fixture.');",
+                  "    }",
+                  "    for (const role of roles) {",
+                  "        pm.variables.set('lr' + role + 'Login', JSON.stringify({",
+                  "            username: accounts[role + 'Username'], password: accounts[role + 'Password']",
+                  "        }));",
+                  "    }",
+                  "    const commandId = () => pm.variables.replaceIn('{{$guid}}');",
+                  "    for (const role of ['reader', 'authorB']) {",
+                  "        pm.variables.set('lr' + role + 'Grant', fixture.grants[role]);",
+                  "        pm.variables.set('lr' + role + 'Join', JSON.stringify({commandId: commandId()}));",
+                  "    }",
+                  "    pm.variables.set('lrSession', fixture.sessionId);",
+                  "    pm.variables.set('lrQuiz', fixture.quizId);",
+                  "    pm.variables.set('lrReady', true);",
+                  "} catch (_) {",
+                  "    pm.test('A fresh guarded roster fixture is available', () => {",
+                  "        throw new Error('Prepare the Live fixture and select the private local environment.');",
+                  "    });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Discovery links to the Live OpenAPI group\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const group = pm.response.json().groups.find(group => group.group === 'live');",
+                  "pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "pm.variables.set('lrDiscovery', true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "02 Read the roster and membership OpenAPI contract",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Discovery\", \"Ready\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"OpenAPI declares complete role-specific roster pages\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const base = '/api/v2/live/sessions/{sessionId}';",
+                  "    const schemas = spec.components.schemas;",
+                  "    const operations = [",
+                  "        [spec.paths[base + '/roster'].get, 'getLiveParticipantRoster', 'ParticipantLiveRoster'],",
+                  "        [spec.paths[base + '/host/{quizId}/roster'].get, 'getLiveHostRoster', 'HostLiveRoster']",
+                  "    ];",
+                  "    function expand(value) {",
+                  "        if (Array.isArray(value)) return value.map(expand);",
+                  "        if (value === null || typeof value !== 'object') return value;",
+                  "        if (value.$ref) return expand(schemas[value.$ref.split('/').pop()]);",
+                  "        return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, expand(child)]));",
+                  "    }",
+                  "    for (const [op, operationId, schema] of operations) {",
+                  "        pm.expect(op.operationId).to.equal(operationId);",
+                  "        pm.expect(op.security.some(entry => 'bearerAuth' in entry)).to.equal(true);",
+                  "        pm.expect(Object.keys(op.responses)).to.include.members(['200', '400', '401', '404', '409']);",
+                  "        pm.expect(op.responses['200'].content['application/json'].schema.$ref).to.equal('#/components/schemas/' + schema);",
+                  "        pm.expect(op.responses['404'].content).to.have.property('application/problem+json');",
+                  "        pm.expect(op.parameters.find(p => p.name === 'limit').schema.maximum).to.equal(100);",
+                  "        pm.expect(op.parameters.filter(p => p.in === 'query').map(p => p.name)).to.have.members(['offset', 'limit', 'version']);",
+                  "        pm.variables.set('lr' + schema, JSON.stringify(expand(schemas[schema])));",
+                  "    }",
+                  "    pm.expect(operations[0][0].parameters.some(p => p.name === 'X-Live-Join-Grant' && p.required)).to.equal(true);",
+                  "    const join = spec.paths[base + '/join'].post.responses['200'].content['application/json'].schema;",
+                  "    const leave = spec.paths[base + '/leave'].post.responses['200'].content['application/json'].schema;",
+                  "    pm.variables.set('lrLiveJoinAcknowledgement', JSON.stringify(expand(join)));",
+                  "    pm.variables.set('lrLiveMembershipEndAcknowledgement', JSON.stringify(expand(leave)));",
+                  "    pm.variables.set('lrTerminalVersion', expand(leave).properties.version.example);",
+                  "    pm.variables.set('lrLeave', JSON.stringify({commandId: pm.variables.replaceIn('{{$guid}}'), expectedVersion: 0}));",
+                  "    pm.variables.set('lrSpec', true);",
+                  "    for (const [, , schema] of operations) {",
+                  "        pm.expect(schemas[schema].required, schema + ' entries are required').to.include('entries');",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/live"
+          },
+          "response": []
+        },
+        {
+          "name": "03 Require authentication",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"readerGrant\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"An anonymous request cannot read the roster\", () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.equal(401);",
+                  "    pm.expect(body).not.to.have.property('entries');",
+                  "    pm.expect(body).not.to.have.property('version');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/roster"
+          },
+          "response": []
+        },
+        {
+          "name": "04 Login as the host",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"authorLogin\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Local host login succeeds\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const access = pm.response.json().accessToken;",
+                  "if (typeof access !== 'string' || !access) throw new Error('Missing session credential.');",
+                  "pm.variables.set('lrauthorToken', access);",
+                  "});",
+                  "pm.variables.unset('lrauthorLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrauthorLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "05 Login as the first participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"readerLogin\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Local first participant login succeeds\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const access = pm.response.json().accessToken;",
+                  "if (typeof access !== 'string' || !access) throw new Error('Missing session credential.');",
+                  "pm.variables.set('lrreaderToken', access);",
+                  "});",
+                  "pm.variables.unset('lrreaderLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrreaderLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "06 Login as the second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"authorBLogin\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Local second participant login succeeds\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const access = pm.response.json().accessToken;",
+                  "if (typeof access !== 'string' || !access) throw new Error('Missing session credential.');",
+                  "pm.variables.set('lrauthorBToken', access);",
+                  "});",
+                  "pm.variables.unset('lrauthorBLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrauthorBLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "07 Admit the first participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The first participant has a saved admission receipt\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lrLiveJoinAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "pm.variables.set('lrreaderReceipt', JSON.stringify(result));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrreaderGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/join",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrreaderJoin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "08 Admit the second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The second participant has a saved admission receipt\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lrLiveJoinAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "pm.variables.set('lrauthorBReceipt', JSON.stringify(result));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrauthorBGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/join",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrauthorBJoin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "09 Read the host roster",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"authorToken\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The host sees both active pseudonyms without team or profile fields\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get('lrHostLiveRoster')), {",
+                  "        formats: {int32: {type: 'number', validate: Number.isInteger}}",
+                  "    });",
+                  "    const body = pm.response.json();",
+                  "    const cache = pm.response.headers.get('Cache-Control');",
+                  "    pm.expect(cache).to.include('private');",
+                  "    pm.expect(cache).to.include('no-store');",
+                  "    pm.expect(body.mode).to.equal('INDIVIDUAL');",
+                  "    pm.expect(Object.keys(body)).to.have.members(['mode', 'version', 'entries']);",
+                  "    pm.expect(body.entries).to.have.lengthOf(2);",
+                  "    body.entries.forEach(row => pm.expect(Object.keys(row)).to.have.members(['pseudonym']));",
+                  "    const names = body.entries.map(row => row.pseudonym);",
+                  "    pm.expect(new Set(names).size).to.equal(2);",
+                  "    pm.expect(names).to.eql([...names].sort());",
+                  "    pm.variables.set('lrHostNames', JSON.stringify(names));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrauthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/host/{{lrQuiz}}/roster"
+          },
+          "response": []
+        },
+        {
+          "name": "10 Read the first participant page",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"readerToken\", \"readerGrant\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The current participant receives a bounded pseudonym page\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get('lrParticipantLiveRoster')), {",
+                  "        formats: {int32: {type: 'number', validate: Number.isInteger}}",
+                  "    });",
+                  "    const body = pm.response.json();",
+                  "    const cache = pm.response.headers.get('Cache-Control');",
+                  "    pm.expect(cache).to.include('private');",
+                  "    pm.expect(cache).to.include('no-store');",
+                  "    pm.expect(body.visibility).to.equal('INDIVIDUAL');",
+                  "    pm.expect(Object.keys(body)).to.have.members(['visibility', 'version', 'nextOffset', 'entries']);",
+                  "    pm.expect(body.entries).to.have.lengthOf(1);",
+                  "    pm.expect(Object.keys(body.entries[0])).to.have.members(['pseudonym', 'self']);",
+                  "    pm.expect(body.nextOffset).to.equal(1);",
+                  "    pm.variables.set('lrFirstRow', JSON.stringify(body.entries[0]));",
+                  "    pm.variables.set('lrNextOffset', body.nextOffset);",
+                  "    pm.variables.set('lrVersion', body.version);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/roster?limit=1"
+          },
+          "response": []
+        },
+        {
+          "name": "11 Continue using the returned offset and version",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"NextOffset\", \"Version\", \"HostNames\", \"FirstRow\", \"readerToken\", \"readerGrant\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Both pages match the host pseudonyms and identify exactly one self row\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get('lrParticipantLiveRoster')), {",
+                  "        formats: {int32: {type: 'number', validate: Number.isInteger}}",
+                  "    });",
+                  "    const body = pm.response.json();",
+                  "    const cache = pm.response.headers.get('Cache-Control');",
+                  "    pm.expect(cache).to.include('private');",
+                  "    pm.expect(cache).to.include('no-store');",
+                  "    pm.expect(body.visibility).to.equal('INDIVIDUAL');",
+                  "    pm.expect(Object.keys(body)).to.have.members(['visibility', 'version', 'entries']);",
+                  "    pm.expect(body.version).to.equal(pm.variables.get('lrVersion'));",
+                  "    pm.expect(body.entries).to.have.lengthOf(1);",
+                  "    pm.expect(Object.keys(body.entries[0])).to.have.members(['pseudonym', 'self']);",
+                  "    const rows = [JSON.parse(pm.variables.get('lrFirstRow')), body.entries[0]];",
+                  "    pm.expect(rows.map(row => row.pseudonym)).to.eql(JSON.parse(pm.variables.get('lrHostNames')));",
+                  "    const self = rows.filter(row => row.self);",
+                  "    pm.expect(self).to.have.lengthOf(1);",
+                  "    pm.variables.set('lrOwnPseudonym', self[0].pseudonym);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/roster?limit=1&offset={{lrNextOffset}}&version={{lrVersion}}"
+          },
+          "response": []
+        },
+        {
+          "name": "12 Deny a grant issued to another account",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"readerToken\", \"authorBGrant\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Another participant grant yields a non-enumerating problem\", () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.equal(404);",
+                  "    pm.expect(body).not.to.have.property('entries');",
+                  "    pm.expect(body).not.to.have.property('version');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrauthorBGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/roster"
+          },
+          "response": []
+        },
+        {
+          "name": "13 End the second membership voluntarily",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\", \"authorBReceipt\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The participant ends their own membership\", () => {",
+                  "pm.response.to.have.status(200);",
+                  "const schema = JSON.parse(pm.variables.get('lrLiveMembershipEndAcknowledgement'));",
+                  "pm.response.to.have.jsonSchema(schema, {",
+                  "    formats: {",
+                  "        int32: {type: \"number\", validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647}",
+                  "    }",
+                  "});",
+                  "const result = pm.response.json();",
+                  "pm.expect(Object.keys(result)).to.have.members(schema.required);",
+                  "",
+                  "const admission = JSON.parse(pm.variables.get('lrauthorBReceipt'));",
+                  "pm.expect(result.membershipId).to.equal(admission.membershipId);",
+                  "pm.expect(result.state).to.equal('LEFT');",
+                  "pm.expect(result.version).to.equal(Number(pm.variables.get('lrTerminalVersion')));",
+                  "pm.variables.set('lrLeftReceipt', JSON.stringify(result));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrauthorBGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/leave",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{lrLeave}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "14 Reject continuation of the old visible roster",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"NextOffset\", \"Version\", \"LeftReceipt\", \"readerToken\", \"readerGrant\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"An old visible roster version requires the first page again\", () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.equal(409);",
+                  "    pm.expect(body).not.to.have.property('entries');",
+                  "    pm.expect(body).not.to.have.property('version');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/roster?limit=1&offset={{lrNextOffset}}&version={{lrVersion}}"
+          },
+          "response": []
+        },
+        {
+          "name": "15 Deny the member who left",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"LeftReceipt\", \"authorBToken\", \"authorBGrant\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A ended membership cannot read the roster\", () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.equal(404);",
+                  "    pm.expect(body).not.to.have.property('entries');",
+                  "    pm.expect(body).not.to.have.property('version');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrauthorBGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/roster"
+          },
+          "response": []
+        },
+        {
+          "name": "16 Read the current roster after departure",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"Spec\", \"LeftReceipt\", \"OwnPseudonym\", \"Version\", \"readerToken\", \"readerGrant\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Only the remaining pseudonym is visible\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get('lrParticipantLiveRoster')), {",
+                  "        formats: {int32: {type: 'number', validate: Number.isInteger}}",
+                  "    });",
+                  "    const body = pm.response.json();",
+                  "    const cache = pm.response.headers.get('Cache-Control');",
+                  "    pm.expect(cache).to.include('private');",
+                  "    pm.expect(cache).to.include('no-store');",
+                  "    pm.expect(Object.keys(body)).to.have.members(['visibility', 'version', 'entries']);",
+                  "    pm.expect(body.visibility).to.equal('INDIVIDUAL');",
+                  "    pm.expect(body.version).not.to.equal(pm.variables.get('lrVersion'));",
+                  "    pm.expect(body.entries).to.eql([{pseudonym: pm.variables.get('lrOwnPseudonym'), self: true}]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lrreaderGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lrSession}}/roster"
+          },
+          "response": []
+        },
+        {
+          "name": "17 Logout the second participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"authorBToken\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The second participant session is logged out\", () => {",
+                  "pm.response.to.have.status(204);",
+                  "pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('lrauthorBToken');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrauthorBToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "18 Logout the first participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (![\"readerToken\"].every(key => pm.variables.get(\"lr\" + key))) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The first participant session is logged out\", () => {",
+                  "pm.response.to.have.status(204);",
+                  "pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('lrreaderToken');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrreaderToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "19 Logout the host and clear local values",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('lrauthorToken')) {",
+                  "",
+                  "for (const role of ['author', 'reader', 'authorB']) {",
+                  "    for (const suffix of ['Token', 'Login', 'Grant', 'Join', 'Receipt']) pm.variables.unset('lr' + role + suffix);",
+                  "}",
+                  "for (const key of ['Session', 'Quiz', 'Ready', 'Discovery', 'Spec', 'Leave', 'InvalidLeave', 'Remove', 'Member',",
+                  "        'ActiveVersion', 'TerminalVersion', 'ActiveReceipt', 'LeftReceipt', 'RemovedReceipt',",
+                  "        'LiveJoinAcknowledgement', 'ParticipantLiveRoster', 'HostLiveRoster', 'HostNames', 'FirstRow', 'NextOffset', 'Version', 'OwnPseudonym', 'LiveMembershipEndAcknowledgement']) {",
+                  "    pm.variables.unset('lr' + key);",
+                  "}",
+                  "",
+                  "pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The host session is logged out\", () => {",
+                  "pm.response.to.have.status(204);",
+                  "pm.expect(pm.response.text()).to.equal('');",
+                  "});",
+                  "pm.variables.unset('lrauthorToken');",
+                  "",
+                  "for (const role of ['author', 'reader', 'authorB']) {",
+                  "    for (const suffix of ['Token', 'Login', 'Grant', 'Join', 'Receipt']) pm.variables.unset('lr' + role + suffix);",
+                  "}",
+                  "for (const key of ['Session', 'Quiz', 'Ready', 'Discovery', 'Spec', 'Leave', 'InvalidLeave', 'Remove', 'Member',",
+                  "        'ActiveVersion', 'TerminalVersion', 'ActiveReceipt', 'LeftReceipt', 'RemovedReceipt',",
+                  "        'LiveJoinAcknowledgement', 'ParticipantLiveRoster', 'HostLiveRoster', 'HostNames', 'FirstRow', 'NextOffset', 'Version', 'OwnPseudonym', 'LiveMembershipEndAcknowledgement']) {",
+                  "    pm.variables.unset('lr' + key);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{lrauthorToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

@@ -7457,10 +7457,31 @@ session lock. If a team has emptied, the lobby stays unstarted and the host must
 prepare a new one.
 
 The creation flag defaults off. V170 preserves individual rows and permits older
-individual writers during rollout. The existing HTTP routes continue to serve
-individual Live only. Role-specific roster views belong to #654. The team round,
-scoring, transport and activation evidence remain part of the later Live integration.
+individual writers during rollout. The gameplay HTTP routes serve individual Live.
+Role-specific roster views belong to #654. The team round, scoring, transport
+and activation evidence remain part of the later Live integration.
 Keep team lobby creation off in a mixed-version installation.
+
+### Live roster views (#654)
+
+The online roster has separate host and participant GET operations in the Live
+OpenAPI group. The host must be the recorded host and the current quiz owner
+with `QUIZ_UPDATE`. A participant must have an active account, the original
+current Live grant and active membership in an ongoing session.
+
+Individual sessions expose the active participants' session-local pseudonyms
+from the lobby onward. Team participants see their own pseudonym before roster
+lock and the active members of their own team after lock. The host sees current
+draft assignments and lock state. The initial roster policy keeps opponent
+membership and profile data private. A membership termination removes the row
+from current views. The assignments in a locked roster remain historical facts.
+
+Roster reads own a `READ_COMMITTED` transaction and hold the shared session lock
+while reading active membership and assignments. Pagination is sorted by
+pseudonym and scoped to the caller's visible projection. Each continuation
+rechecks access and returns a conflict if the visible version changed. Routes
+require both Live admission and `quizmaker.live.roster.enabled`, which defaults
+to off. Team gameplay and activation require their integration evidence.
 
 ### Individual lobby admission (#583)
 

@@ -1,5 +1,22 @@
 # QuizMaker Testing Guide
 
+## Live roster views (#654)
+
+Use JDK 17, the offline test environment and disposable MySQL 8.4.
+
+```sh
+./mvnw -o test '-Dtest=LiveAdmissionOpenApiContractTest,QuizPublicationMySqlIntegrationTest#liveRoster*+liveTeams*+liveMembership*+liveResume*+liveStandings*'
+```
+
+Check the draft, locked, removed and individual views from real membership and
+assignment commands. Test paging against the visible rows, including stale
+versions and versions that must remain stable when a hidden row changes. The
+race fixtures observe the roster read waiting for the actual InnoDB row lock;
+a different lobby of the same quiz can commit while the first writer holds
+its transaction. Compare the JDBC queries for one and eleven participants and
+check TRACE for private membership and grant values. Finish with the four-worker
+clean verification and the focused local Postman scenario.
+
 ## Internal Live team rosters (#584)
 
 Use JDK 17, the offline test environment and disposable MySQL 8.4.

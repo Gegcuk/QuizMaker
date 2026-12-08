@@ -45,11 +45,12 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
             case EXCLUSIVE -> "FOR UPDATE";
         };
         return find("""
-                SELECT started_at, capacity, created_at, mode FROM live_sessions
+                SELECT started_at, capacity, created_at, mode, config_version, team_count FROM live_sessions
                 WHERE id=UUID_TO_BIN(?)
                 """ + clause, keys(sessionId), (row, index) -> new Lobby(
                 row.getObject("started_at") == null ? State.CREATED : State.STARTED,
-                row.getInt("capacity"), instant(row, "created_at"), Mode.valueOf(row.getString("mode"))));
+                row.getInt("capacity"), instant(row, "created_at"), Mode.valueOf(row.getString("mode")),
+                row.getInt("config_version"), row.getObject("team_count", Integer.class)));
     }
 
     @Override
