@@ -14,16 +14,21 @@ opening the next round without revealing it in an end-of-round view. The
 two-round case checks the exact 40 and 42 second tie times after an early close,
 then applies real confirmed revisions out of order and rebuilds with a fresh
 service. Equal-score, equal-duration cases exercise both accepted completion
-time and pseudonym ordering. The final read rejects unknown opening and
-closing formats and preserves committed answers across a backward clock step
-at close or removal. The final standings require a current grant and original
-membership. Membership termination on either side of round closure keeps
+time and pseudonym ordering. Reads reject unknown opening, closing and
+membership formats. Publication verifies the same membership evidence even when
+the preview version was issued before the unsupported row appeared. The final
+read preserves committed answers across a backward clock step at close or
+removal. The final standings require a current grant and original membership. Membership termination on either side of round closure keeps
 omission time consistent even when clock order disagrees with committed round
 order. A V167 receipt keeps its original timestamp across V168. MVC rejects a
 second JSON document before dispatching publication. Standings metrics
 distinguish pending and released reads, and acknowledged publication from
-replay. Manual publication verifies both possible outcomes of a lost commit
-acknowledgement. A same-session retry waits for the holder while another session
+replay. Lag samples use the oldest accepted response still awaiting a score
+and the MySQL statement clock. The fixtures cover more than ten minutes of
+backlog, clearing the oldest response first, a backward clock step, waiting
+for release alone, and a read with an unacknowledged commit. Manual publication
+verifies both possible outcomes of a lost commit acknowledgement. A same-session
+retry waits for the holder while another session
 on the same quiz publishes and commits. The scalar JDBC projection compares
 one- and 22-item publications and explains the actual response query. Read work
 scales with committed rounds and responses in the session. Unopened questions

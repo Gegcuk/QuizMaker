@@ -1679,6 +1679,60 @@ class QuizPublicationMySqlIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void liveStandingsFailClosedForAnotherMembersUnsupportedFormat(boolean manual) {
+        var fixture = standingsFixture(manual ? StandingsPolicy.HOST_RELEASE : StandingsPolicy.END_OF_ROUND, 2);
+        UUID session = fixture.session().id();
+        var response = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt().plusSeconds(10));
+        liveScoring.score(response).orElseThrow();
+        UUID member = membership.reconnect(session, fixture.firstGrant().credential()).membershipId();
+        var closed = closeStandingsRound(fixture);
+        if (manual) {
+            atLiveTime(closed.round().closedAt().plusSeconds(1),
+                    () -> membership.remove(quizId, session, member, membershipCommand()));
+        }
+        var preview = previewStandings(fixture).page();
+        assertThat(preview.entries().get(0).points()).isOne();
+        UUID command = UUID.randomUUID();
+
+        sql.execute("""
+                ALTER TABLE live_memberships ALTER CHECK ck_live_membership_lifecycle NOT ENFORCED,
+                ALTER CHECK ck_live_membership_terminal_round_version NOT ENFORCED
+                """);
+        String versionUpdate = "UPDATE live_memberships SET membership_version=? WHERE id=UUID_TO_BIN(?)";
+        try {
+            assertThat(sql.update(versionUpdate, 2, member.toString())).isOne();
+            authenticateLive("pub-response-first");
+            assertMembershipUnavailable(() -> membership.reconnect(session, fixture.firstGrant().credential()));
+            if (manual) {
+                authenticateLive(username);
+                assertMembershipUnavailable(() -> standings.host(quizId, session, FIRST_STANDINGS_PAGE));
+                assertMembershipUnavailable(() -> standings.publish(quizId, session, command, preview.version()));
+                assertThat(count("live_standings_publications")).isZero();
+            } else {
+                authenticateLive("pub-response-second");
+                assertMembershipUnavailable(() -> standings.participant(session,
+                        fixture.secondGrant().credential(), FIRST_STANDINGS_PAGE));
+            }
+        } finally {
+            assertThat(sql.update(versionUpdate, manual ? 1 : 0, member.toString())).isOne();
+            sql.execute("""
+                    ALTER TABLE live_memberships ALTER CHECK ck_live_membership_lifecycle ENFORCED,
+                    ALTER CHECK ck_live_membership_terminal_round_version ENFORCED
+                    """);
+        }
+        assertThat(previewStandings(fixture).page()).isEqualTo(preview);
+        if (manual) {
+            assertThat(standings.publish(quizId, session, command, preview.version())).isNotBlank();
+            assertThat(count("live_standings_publications")).isOne();
+        } else {
+            authenticateLive("pub-response-second");
+            assertThat(standings.participant(session, fixture.secondGrant().credential(), FIRST_STANDINGS_PAGE)
+                    .entries()).isEqualTo(preview.entries());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void liveStandingsPreserveAcceptedScoreWhenClockStepsBackBeforeClose(boolean removeMember) {
         var fixture = standingsFixture(StandingsPolicy.END_OF_SESSION, 1);
         var sessionId = fixture.session().id();
@@ -1815,6 +1869,90 @@ class QuizPublicationMySqlIntegrationTest {
                     .counter().count()).isOne();
             assertThat(registry.get("quizmaker.live.standings").tags("operation", "participant", "outcome", "released")
                     .counter().count()).isOne();
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test void liveStandingsMeasuresOldestUnscoredResponseAgainstTheDatabaseClock() {
+        var fixture = standingsFixture(StandingsPolicy.END_OF_ROUND, 1, databaseTime().minusSeconds(610));
+        var opened = fixture.open().round().openedAt();
+        var olderTime = opened.plusSeconds(1);
+        var newerTime = opened.plusSeconds(5);
+        var older = acceptLiveAnswer(fixture, true, true, olderTime);
+        var newer = acceptLiveAnswer(fixture, false, true, newerTime);
+        closeStandingsRound(fixture);
+        var registry = new SimpleMeterRegistry();
+        String metric = "quizmaker.live.standings.scoring.lag.seconds";
+        try {
+            authenticateLive("pub-response-first");
+            var manager = new SafeJpaTransactionManager();
+            manager.setEntityManagerFactory(entityManagers);
+            manager.afterPropertiesSet();
+            var disconnected = standingsWithMetrics(registry, manager);
+            var fault = new LiveCommitFault("SELECT COUNT(*) FROM live_round_responses WHERE id=UUID_TO_BIN(?)",
+                    older, false, new AtomicBoolean());
+            CountingSource.liveCommitFault.set(fault);
+            try {
+                assertThatThrownBy(() -> disconnected.participant(fixture.session().id(),
+                        fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE)).isInstanceOf(LiveStandingsException.class);
+            } finally {
+                CountingSource.liveCommitFault.remove();
+            }
+            assertThat(fault.reached()).isTrue();
+            assertThat(registry.find(metric).summary()).isNull();
+
+            var service = standingsWithMetrics(registry, transactions);
+            var before = databaseTime();
+            assertThat(service.participant(fixture.session().id(), fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE)
+                    .visibility()).isEqualTo(LiveStandingsService.Visibility.PENDING);
+            var after = databaseTime();
+            var participantLag = registry.get(metric).tags("operation", "participant", "policy", "end_of_round").summary();
+            assertThat(participantLag.count()).isOne();
+            assertThat(participantLag.totalAmount()).isBetween(
+                    Duration.between(olderTime, before).toNanos() / 1_000_000_000.0,
+                    Duration.between(olderTime, after).toNanos() / 1_000_000_000.0);
+
+            liveScoring.score(older).orElseThrow();
+            authenticateLive(username);
+            before = databaseTime();
+            assertThat(service.host(quizId, fixture.session().id(), FIRST_STANDINGS_PAGE).scoringPending()).isTrue();
+            after = databaseTime();
+            var hostLag = registry.get(metric).tags("operation", "host", "policy", "end_of_round").summary();
+            assertThat(hostLag.count()).isOne();
+            assertThat(hostLag.totalAmount()).isBetween(
+                    Duration.between(newerTime, before).toNanos() / 1_000_000_000.0,
+                    Duration.between(newerTime, after).toNanos() / 1_000_000_000.0);
+
+            liveScoring.score(newer).orElseThrow();
+            authenticateLive("pub-response-first");
+            assertThat(service.participant(fixture.session().id(), fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE)
+                    .visibility()).isEqualTo(LiveStandingsService.Visibility.RELEASED);
+            assertThat(participantLag.count()).isOne();
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test void liveStandingsDoesNotReportNegativeLagOrSampleWaitingForReleaseAlone() {
+        var fixture = standingsFixture(StandingsPolicy.END_OF_SESSION, 1, databaseTime().plusSeconds(120));
+        var registry = new SimpleMeterRegistry();
+        String metric = "quizmaker.live.standings.scoring.lag.seconds";
+        try {
+            var service = standingsWithMetrics(registry, transactions);
+            authenticateLive("pub-response-first");
+            assertThat(service.participant(fixture.session().id(), fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE)
+                    .visibility()).isEqualTo(LiveStandingsService.Visibility.PENDING);
+            assertThat(registry.find(metric).summary()).isNull();
+
+            var observedReceipt = fixture.open().round().openedAt().plusSeconds(10);
+            acceptLiveAnswer(fixture, true, true, observedReceipt);
+            assertThat(databaseTime()).isBefore(observedReceipt);
+            authenticateLive(username);
+            assertThat(service.host(quizId, fixture.session().id(), FIRST_STANDINGS_PAGE).scoringPending()).isTrue();
+            var lag = registry.get(metric).tags("operation", "host", "policy", "end_of_session", "format", "1").summary();
+            assertThat(lag.count()).isOne();
+            assertThat(lag.totalAmount()).isZero();
         } finally {
             registry.close();
         }
@@ -2036,13 +2174,19 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveAnswerFixture standingsFixture(StandingsPolicy policy, int items) {
+        return standingsFixture(policy, items, null);
+    }
+
+    private LiveAnswerFixture standingsFixture(StandingsPolicy policy, int items, Instant openingTime) {
         authenticate(username);
         UUID[] questions = new UUID[items];
         for (int index = 0; index < items; index++) questions[index] = question(QuestionType.TRUE_FALSE, null);
         UUID revision = service.publish(command(0, questions)).publication().revision().id();
         user("pub-response-first", false);
         user("pub-response-second", false);
-        return liveAnswerSession(revision, questions[0], databaseTime().plusSeconds(300), policy);
+        var expiry = databaseTime().plusSeconds(300);
+        return openingTime == null ? liveAnswerSession(revision, questions[0], expiry, policy)
+                : atLiveTime(openingTime, () -> liveAnswerSession(revision, questions[0], expiry, policy));
     }
 
     private LiveStandingsService.Page participantStandings(LiveAnswerFixture fixture) {

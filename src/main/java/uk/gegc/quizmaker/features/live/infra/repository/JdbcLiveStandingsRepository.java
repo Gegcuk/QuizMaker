@@ -27,6 +27,7 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 import static uk.gegc.quizmaker.features.live.domain.model.LiveStandingsException.Reason.UNAVAILABLE;
+import static uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveAdmissionRepository.MEMBERSHIP_COLUMNS;
 import static uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundRepository.EVENT_VERSION;
 
 @Repository
@@ -58,11 +59,19 @@ public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
 
     @Override
     public List<Member> members(UUID session) {
-        return query("""
-                SELECT BIN_TO_UUID(id), admitted_at, terminal_at, terminal_round_version
-                FROM live_memberships WHERE session_id=UUID_TO_BIN(?)
-                """, (row, index) -> new Member(UUID.fromString(row.getString(1)), instant(row, "admitted_at"),
-                instant(row, "terminal_at"), row.getObject("terminal_round_version", Long.class)), session);
+        return query("SELECT " + MEMBERSHIP_COLUMNS + """
+                , terminal_round_version FROM live_memberships WHERE session_id=UUID_TO_BIN(?)
+                """, JdbcLiveStandingsRepository::member, session);
+    }
+
+    private static Member member(ResultSet row, int index) throws SQLException {
+        var receipt = JdbcLiveAdmissionRepository.membership(row, index);
+        var end = receipt.termination();
+        Long roundVersion = row.getObject("terminal_round_version", Long.class);
+        if (roundVersion != null && (end == null || roundVersion < 0)) {
+            throw new LiveStandingsException(UNAVAILABLE);
+        }
+        return new Member(receipt.id(), receipt.admittedAt(), end == null ? null : end.endedAt(), roundVersion);
     }
 
     @Override
@@ -97,7 +106,10 @@ public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
         return query("""
                 SELECT BIN_TO_UUID(r.membership_id), r.round_number, r.round_version, r.received_at,
                        s.algorithm_version, s.configuration_version, s.earned_points, s.possible_points,
-                       s.full_window_us, s.tie_time_us, c.source_version, c.earned_points AS revised_points
+                       s.full_window_us, s.tie_time_us, c.source_version, c.earned_points AS revised_points,
+                       CASE WHEN s.response_id IS NULL
+                            THEN GREATEST(TIMESTAMPDIFF(MICROSECOND, r.received_at, UTC_TIMESTAMP(6)), 0)
+                            ELSE 0 END AS pending_age_us
                 FROM live_round_responses r
                 LEFT JOIN live_round_scores s ON s.response_id=r.id
                 LEFT JOIN live_standings_score_revisions c ON c.response_id=s.response_id
@@ -110,7 +122,8 @@ public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
                         row.getInt("earned_points"), row.getInt("possible_points"),
                         row.getLong("full_window_us"), row.getLong("tie_time_us")),
                 row.getObject("source_version") == null ? null :
-                        new Revision(row.getLong("source_version"), row.getObject("revised_points", Integer.class))), session);
+                        new Revision(row.getLong("source_version"), row.getObject("revised_points", Integer.class)),
+                row.getLong("pending_age_us")), session);
     }
 
     @Override

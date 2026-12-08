@@ -59,15 +59,24 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
         return execute("participant", () -> {
             memberships.lockForSnapshot(session, credential);
             var policy = standings.policy(session);
-            var page = switch (policy) {
-                case NEVER -> blocked(Visibility.HIDDEN, paging);
-                case HOST_RELEASE -> standings.latestPublication(session)
-                        .map(saved -> page(Visibility.RELEASED, publishedVersion(session, saved), saved.rows(), paging))
-                        .orElseGet(() -> blocked(Visibility.HIDDEN, paging));
-                default -> automatic(session, policy, projection(session), paging);
+            return switch (policy) {
+                case NEVER -> participantOutcome(blocked(Visibility.HIDDEN, paging), null);
+                case HOST_RELEASE -> {
+                    var page = standings.latestPublication(session)
+                            .map(saved -> page(Visibility.RELEASED, publishedVersion(session, saved), saved.rows(), paging))
+                            .orElseGet(() -> blocked(Visibility.HIDDEN, paging));
+                    yield participantOutcome(page, null);
+                }
+                default -> {
+                    var projection = projection(session);
+                    yield participantOutcome(automatic(session, policy, projection, paging), projection.scoringLag(policy));
+                }
             };
-            return new Outcome<>(page, page.visibility().name().toLowerCase(Locale.ROOT));
         });
+    }
+
+    private static Outcome<Page> participantOutcome(Page page, ScoringLag lag) {
+        return new Outcome<>(page, page.visibility().name().toLowerCase(Locale.ROOT), lag);
     }
 
     @Override
@@ -81,7 +90,8 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
             var rows = projection.rows(projection.rounds.size());
             var preview = page(Visibility.PREVIEW, previewVersion(session, projection, rows), rows, paging);
             boolean pending = projection.pending();
-            return new Outcome<>(new HostPage(policy, pending, preview), pending ? "pending" : "preview");
+            return new Outcome<>(new HostPage(policy, pending, preview), pending ? "pending" : "preview",
+                    projection.scoringLag(policy));
         });
     }
 
@@ -138,13 +148,17 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
 
     private Projection projection(UUID session) {
         var rounds = standings.rounds(session);
-        var firstPending = Integer.MAX_VALUE;
+        int firstPending = Integer.MAX_VALUE;
+        long oldestPendingMicros = 0;
         var responses = standings.responses(session);
         for (var response : responses) {
             if (response.round() < 1 || response.round() > rounds.size()) throw new LiveStandingsException(UNAVAILABLE);
-            if (response.score() == null) firstPending = Math.min(firstPending, response.round());
+            if (response.score() == null) {
+                firstPending = Math.min(firstPending, response.round());
+                oldestPendingMicros = Math.max(oldestPendingMicros, response.pendingAgeMicros());
+            }
         }
-        return new Projection(session, standings.members(session), rounds, responses, firstPending);
+        return new Projection(session, standings.members(session), rounds, responses, firstPending, oldestPendingMicros);
     }
 
     private static Page automatic(UUID session, StandingsPolicy policy, Projection projection, Paging paging) {
@@ -209,6 +223,7 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
             if (TransactionSynchronizationManager.isActualTransactionActive()) throw new LiveStandingsException(UNAVAILABLE);
             var result = transaction.execute(status -> action.get());
             record(operation, result.label());
+            recordScoringLag(operation, result.scoringLag());
             return result.value();
         } catch (LiveAdmissionException failure) {
             record(operation, failure.reason().name().toLowerCase(Locale.ROOT));
@@ -230,11 +245,29 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
         }
     }
 
-    private record Outcome<T>(T value, String label) { }
+    private void recordScoringLag(String operation, ScoringLag lag) {
+        if (lag == null) return;
+        try {
+            metrics.summary("quizmaker.live.standings.scoring.lag.seconds", "operation", operation,
+                    "policy", lag.policy().name().toLowerCase(Locale.ROOT), "format", "1")
+                    .record(lag.micros() / 1_000_000.0);
+        } catch (RuntimeException ignored) {
+            // Observability is secondary to the result of the committed read.
+        }
+    }
+
+    private record ScoringLag(StandingsPolicy policy, long micros) { }
+
+    private record Outcome<T>(T value, String label, ScoringLag scoringLag) {
+        Outcome(T value, String label) { this(value, label, null); }
+    }
 
     private record Projection(UUID session, List<LiveStandingsRepository.Member> members,
-                              List<Round> rounds, List<Response> responses, int firstPending) {
+                              List<Round> rounds, List<Response> responses, int firstPending, long oldestPendingMicros) {
         boolean pending() { return firstPending != Integer.MAX_VALUE; }
+        ScoringLag scoringLag(StandingsPolicy policy) {
+            return pending() ? new ScoringLag(policy, oldestPendingMicros) : null;
+        }
         List<LiveStanding> rows(int through) { return LiveStandingsProjection.rank(session, members, rounds, responses, through); }
     }
 }

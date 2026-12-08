@@ -21,11 +21,13 @@ import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionExceptio
 
 @Repository
 public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
-    private static final String MEMBERSHIP = """
-            SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(grant_id) grant_id, BIN_TO_UUID(command_id) command_id,
+    static final String MEMBERSHIP_COLUMNS = """
+            BIN_TO_UUID(id) id, BIN_TO_UUID(grant_id) grant_id, BIN_TO_UUID(command_id) command_id,
                    admitted_at, membership_version, terminal_kind, BIN_TO_UUID(participant_id) participant_id,
                    BIN_TO_UUID(terminal_command_id) terminal_command_id,
                    BIN_TO_UUID(terminal_actor_id) terminal_actor_id, terminal_at
+            """;
+    private static final String MEMBERSHIP = "SELECT " + MEMBERSHIP_COLUMNS + """
             FROM live_memberships WHERE session_id=UUID_TO_BIN(?) AND
             """;
     private final JdbcTemplate jdbc;
@@ -109,7 +111,7 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
                 utc(termination.endedAt()), roundVersion, membershipId.toString(), sessionId.toString()) == 1;
     }
 
-    private static Receipt membership(ResultSet row, int index) throws SQLException {
+    static Receipt membership(ResultSet row, int index) throws SQLException {
         int version = row.getInt("membership_version");
         if (row.wasNull()) throw new LiveAdmissionException(UNAVAILABLE);
         var admittedAt = instant(row, "admitted_at");

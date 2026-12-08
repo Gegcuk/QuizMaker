@@ -23,7 +23,8 @@ public interface LiveStandingsRepository {
 
     record Member(UUID id, Instant admittedAt, Instant endedAt, Long terminalRoundVersion) { }
     record Round(int number, long version, OpeningWindow window, Instant closedAt, boolean finished) { }
-    record Response(UUID member, int round, long roundVersion, Instant acceptedAt, Fact score, Revision revision) { }
+    record Response(UUID member, int round, long roundVersion, Instant acceptedAt, Fact score, Revision revision,
+                    long pendingAgeMicros) { }
     record Fact(int algorithm, int configuration, int points, int possible, long fullWindow, long tieMicros) { }
     record Revision(long version, Integer points) { }
     record Publication(long sequence, String previewVersion, List<LiveStanding> rows) { }

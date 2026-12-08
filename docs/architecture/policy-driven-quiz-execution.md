@@ -7705,9 +7705,9 @@ including enabled writers, transport authorization, and retained-event evidence.
 
 Live derives each view from the session's committed opening and closing
 transitions, membership history, accepted response times, and immutable
-provisional scores. Unknown opening or closing formats make a derived view
-unavailable until that history can be interpreted. Admission takes effect from
-the next eligible opening. Leaving or removal ends coverage for future rounds,
+provisional scores. Unknown opening, closing or membership formats make a
+derived view unavailable until that history can be interpreted. Admission
+takes effect from the next eligible opening. Leaving or removal ends coverage for future rounds,
 and an already accepted result remains attributable to the same session-local
 pseudonym. The captured answer window and the committed acceptance remain
 authoritative after a backward clock step at close or removal. Termination
@@ -7738,6 +7738,10 @@ return the original receipt after current host authorization. Pages are scoped
 to the role, session and visible version, so a changed view requires restarting
 at the first page. The standings counter distinguishes pending reads, released
 pages, acknowledged publications and exact replays using bounded outcome labels.
+A successful read that examines pending scores records the age of the oldest
+accepted unscored response in seconds, using the MySQL statement clock. The
+sample carries only the operation, policy and format. It can capture scoring
+delay even while a previously released range remains visible.
 
 Confirmed score revisions enter through a trusted internal port. A higher source
 version supersedes the earlier evidence, while an exact replay is safe and a
