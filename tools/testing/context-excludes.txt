@@ -347,6 +347,10 @@ uk/gegc/quizmaker/features/documentProcess/infra/repository/NormalizedDocumentRe
 uk/gegc/quizmaker/features/documentProcess/infra/repository/NormalizedDocumentRepositoryTest$*.java
 uk/gegc/quizmaker/features/documentProcess/integration/NormalizedDocumentSourceVersionMigrationTest.java
 uk/gegc/quizmaker/features/documentProcess/integration/NormalizedDocumentSourceVersionMigrationTest$*.java
+uk/gegc/quizmaker/features/flashcard/FlashcardMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/flashcard/FlashcardMySqlIntegrationTest$*.java
+uk/gegc/quizmaker/features/flashcard/api/FlashcardOpenApiTest.java
+uk/gegc/quizmaker/features/flashcard/api/FlashcardOpenApiTest$*.java
 uk/gegc/quizmaker/features/learning/FsrsSpringCompatibilityTest.java
 uk/gegc/quizmaker/features/learning/FsrsSpringCompatibilityTest$*.java
 uk/gegc/quizmaker/features/learning/LearningConformanceMySqlIntegrationTest.java

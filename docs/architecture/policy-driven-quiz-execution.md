@@ -7394,6 +7394,36 @@ Implementation preparation requires a precise transition table with dated exampl
 
 ---
 
+### Private flashcard authoring (#497)
+
+The Flashcards feature owns private decks, a library of the owner's cards,
+immutable text revisions, and ordered membership. Its online API is discoverable
+as `flashcards` under `/api/v1/api-summary`. Active authenticated accounts can
+author their own content. Foreign and missing resources share the same response.
+
+Creating a card in a deck writes its first revision and attachment together.
+An existing owned card can appear once in each of several owned decks. Editing
+advances only the current card revision. Historical reads use the explicit
+card ID and version. Detach leaves the card in the owner's library. Archive
+removes the deck from the active listing and freezes its membership and title;
+the owner can still read its entries via the archive listing. Cards in an
+archived deck remain independent and deck entries resolve their current revision.
+
+Deck mutations serialize by deck and card edits by card. Mutations on existing
+resources require the current deck or card version. Each authenticated owner
+can repeat the same command UUID and input to recover the original receipt.
+Reusing the UUID with changed input conflicts. Successful receipts record only
+protected identifiers, operation, timestamp, versions and the input fingerprint.
+They commit with the mutation. Application diagnostics omit card content; metric labels contain only bounded
+operations and outcomes. Deck and library listing uses bounded keyset pages. An order
+page is valid for the returned deck version and must restart after changes.
+
+Flashcards are a separate content source. Current quiz/question Learning
+sessions continue to bind their own immutable sources. A future card-backed
+session can pin an exact card revision without copying current authoring text.
+The migration is additive and has no backfill. Forward fixes preserve written
+revisions, attachments and receipts.
+
 ## Live and Team Sessions
 
 Live execution is a separate bounded context.

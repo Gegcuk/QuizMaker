@@ -41,6 +41,13 @@ public class ApiDocumentationService {
                     122
             ),
             ApiGroupSummary.of(
+                    "flashcards",
+                    "Private Flashcards",
+                    "Author private decks and immutable card revisions",
+                    "📚",
+                    13
+            ),
+            ApiGroupSummary.of(
                     "questions",
                     "Questions",
                     "Create and manage questions, question types, and content schemas",

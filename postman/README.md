@@ -83,6 +83,7 @@ computer's localhost.
 | `32 Individual Live standings` | Issue #658: host preview and publication, hidden/released participant pages, grant isolation and exact replay |
 | `33 Authorized question copy` | Issue #91 with an explicit copy grant, exact replay, revocation and guarded cleanup |
 | `34 Live roster` | Issue #654 with individual host and participant views, paging, and current membership checks |
+| `35 Private Flashcards` | Issue #497 with ordered private decks, shared owned attachments, immutable card history, and archive |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -119,6 +120,32 @@ and redirects. Smoke uses `No Auth`; Auth sends Bearer credentials only where
 needed. Keep tokens and user passwords out of exported files. After later
 collection edits, export it back into this directory and review the diff before
 committing.
+
+## Private Flashcards (#497)
+
+Use the local stack containing the verified Flashcards build and the existing
+prepared reader and author accounts. The reader creates owned content with
+ordinary authenticated access. The author is a separately authorized account
+used for the wrong-owner checks.
+
+1. Run `python3 -B postman/fixtures/flashcards.py prepare`. It checks the local
+   contract and writes an ignored, private CLI environment at
+   `postman/data/FlashcardRunner.private.json`.
+2. Run **35 Private Flashcards** once with the bundled Postman CLI using that
+   environment, redirect following disabled and payload uploads disabled.
+   For the desktop Runner, use only the unshared local values and disable
+   response persistence, retained values, cookies and Runner logs.
+3. Run `python3 -B postman/fixtures/flashcards.py cleanup` even after a failed
+   iteration. The helper matches the authenticated fixture owner, unique run
+   marker and original command IDs before deleting synthetic data from the
+   dedicated local Docker database. It verifies that the run's decks, cards and
+   receipts are gone.
+4. Repeat from preparation to cleanup with fresh identifiers.
+
+The scenario reads live API discovery and the `flashcards` OpenAPI contract.
+It covers exact and changed create retries, editing and reading an older
+revision, ordering and stale continuation, attaching a card to two owned
+decks, detaching one membership, wrong-owner reads and owner-readable archive.
 
 ## Individual Live admission (#583)
 
