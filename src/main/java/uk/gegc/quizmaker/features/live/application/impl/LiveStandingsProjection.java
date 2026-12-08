@@ -72,10 +72,10 @@ final class LiveStandingsProjection {
     private static void apply(Total total, Member member, Round round, Response response) {
         var accepted = response.acceptedAt();
         var window = round.window();
+        // The Live writer serialized acceptance against close and removal. Later clock samples
+        // can regress while the captured opening and deadline still validate the accepted response.
         if (response.roundVersion() != round.version() || member.admittedAt().isAfter(window.openedAt())
-                || accepted.isBefore(window.openedAt()) || !accepted.isBefore(window.deadline())
-                || round.closedAt() != null && accepted.isAfter(round.closedAt())
-                || member.endedAt() != null && accepted.isAfter(member.endedAt())) throw unavailable();
+                || accepted.isBefore(window.openedAt()) || !accepted.isBefore(window.deadline())) throw unavailable();
         long full = window.fullDurationMicros();
         long elapsed = Duration.between(window.openedAt(), accepted).toNanos() / 1_000;
         long defaultTime = round.closedAt() != null

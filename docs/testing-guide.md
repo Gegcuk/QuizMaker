@@ -13,7 +13,11 @@ The fixtures cover all five saved modes, a scored and a pending response, and
 opening the next round without revealing it in an end-of-round view. The
 two-round case checks the exact 40 and 42 second tie times after an early close,
 then applies real confirmed revisions out of order and rebuilds with a fresh
-service. The final standings require a current grant and original membership.
+service. Equal-score, equal-duration cases exercise both accepted completion
+time and pseudonym ordering. The final read rejects unknown opening and
+closing formats and preserves committed answers across a backward clock step
+at close or removal. The final standings require a current grant and original
+membership. MVC rejects a second JSON document before dispatching publication.
 Manual publication verifies both possible outcomes of a lost commit
 acknowledgement. A same-session retry waits for the holder while another session
 on the same quiz publishes and commits. The scalar JDBC projection compares

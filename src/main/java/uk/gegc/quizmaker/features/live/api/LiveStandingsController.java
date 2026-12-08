@@ -114,7 +114,8 @@ public class LiveStandingsController {
     @Operation(operationId = "publishLiveHostStandings", summary = "Publish a ready individual standings version",
             description = HOST_SCOPE + """
                     Only for HOST_RELEASE with a current nonempty preview and no accepted answers awaiting scores.
-                    Repeat the same commandId and previewVersion after an uncertain outcome. Exact replay returns
+                    Send a single JSON command document. Repeat the same commandId and previewVersion after an uncertain
+                    outcome. Exact replay returns
                     the original publication version after checking current host authority. Online, private, no-store.
                     """)
     @ApiResponse(responseCode = "200", description = "Publication receipt", content = @Content(

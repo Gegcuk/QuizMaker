@@ -145,6 +145,27 @@ class LiveAdmissionOpenApiContractTest {
     }
 
     @Test @WithMockUser
+    void standingsPublicationRejectsATrailingDocumentBeforeInvokingTheCommand() throws Exception {
+        UUID quiz = UUID.randomUUID();
+        String version = "a".repeat(64);
+        String path = LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings/publish";
+        String command = """
+                {"commandId":"%s","previewVersion":"%s"}
+                """.formatted(COMMAND, version);
+        when(standings.publish(quiz, SESSION, COMMAND, version)).thenReturn("b".repeat(64));
+
+        mvc.perform(post(path, SESSION, quiz).contentType(MediaType.APPLICATION_JSON).content(command + "{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.detail").value("Invalid standings request"));
+        verifyNoInteractions(standings);
+
+        mvc.perform(post(path, SESSION, quiz).contentType(MediaType.APPLICATION_JSON).content(command))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.version").value("b".repeat(64)));
+        verify(standings).publish(quiz, SESSION, COMMAND, version);
+    }
+
+    @Test @WithMockUser
     void liveOpenApiNamesTheStandingsRoutesAndResponseTypes() throws Exception {
         String base = LiveAdmissionController.PREFIX + "/{sessionId}";
         var response = mvc.perform(get("/v3/api-docs/live")).andExpect(status().isOk()).andReturn().getResponse();

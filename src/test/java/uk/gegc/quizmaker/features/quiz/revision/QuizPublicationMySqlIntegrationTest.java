@@ -1642,6 +1642,122 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveStandingsFailClosedForUnsupportedOpeningOrClosingFormats(boolean opening) {
+        var fixture = standingsFixture(StandingsPolicy.END_OF_SESSION, 1);
+        var response = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt().plusSeconds(10));
+        liveScoring.score(response).orElseThrow();
+        var finished = closeStandingsRound(fixture);
+        var published = participantStandings(fixture);
+        assertThat(published.visibility()).isEqualTo(LiveStandingsService.Visibility.RELEASED);
+        assertThat(published.entries().get(0).points()).isOne();
+
+        long affected = opening ? fixture.open().version() : finished.version();
+        String versionUpdate = "UPDATE live_round_transitions SET event_version=? WHERE session_id=UUID_TO_BIN(?) AND state_version=?";
+        sql.execute("ALTER TABLE live_round_transitions ALTER CHECK ck_live_round_version NOT ENFORCED");
+        try {
+            assertThat(sql.update(versionUpdate, 2, fixture.session().id().toString(), affected)).isOne();
+            assertThatThrownBy(() -> participantStandings(fixture))
+                    .isInstanceOfSatisfying(LiveStandingsException.class,
+                            failure -> assertThat(failure.reason()).isEqualTo(LiveStandingsException.Reason.UNAVAILABLE));
+            authenticateLive(username);
+            assertThatThrownBy(() -> standings.host(quizId, fixture.session().id(), FIRST_STANDINGS_PAGE))
+                    .isInstanceOfSatisfying(LiveStandingsException.class,
+                            failure -> assertThat(failure.reason()).isEqualTo(LiveStandingsException.Reason.UNAVAILABLE));
+        } finally {
+            assertThat(sql.update(versionUpdate, 1, fixture.session().id().toString(), affected)).isOne();
+            sql.execute("ALTER TABLE live_round_transitions ALTER CHECK ck_live_round_version ENFORCED");
+        }
+        assertThat(participantStandings(fixture)).isEqualTo(published);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveStandingsPreserveAcceptedScoreWhenClockStepsBackBeforeClose(boolean removeMember) {
+        var fixture = standingsFixture(StandingsPolicy.END_OF_SESSION, 1);
+        var sessionId = fixture.session().id();
+        var opened = fixture.open().round().openedAt();
+        var received = opened.plusSeconds(10);
+        var response = acceptLiveAnswer(fixture, true, true, received);
+        var stored = liveScoring.score(response).orElseThrow();
+        var preview = previewStandings(fixture);
+        var original = preview.page().entries().get(0);
+
+        if (removeMember) {
+            authenticateLive("pub-response-first");
+            UUID memberId = membership.reconnect(sessionId, fixture.firstGrant().credential()).membershipId();
+            authenticateLive(username);
+            var removal = atLiveTime(opened.plusSeconds(8),
+                    () -> membership.remove(quizId, sessionId, memberId, membershipCommand()));
+            assertThat(removal.endedAt()).isBefore(received);
+        }
+        authenticateLive(username);
+        var closed = atLiveTime(opened.plusSeconds(9),
+                () -> rounds.forceClose(roundCommand(fixture.session(), fixture.open().version()), "Close after clock step"));
+        assertThat(closed.phase()).isEqualTo(Phase.FINISHED);
+        assertThat(closed.round().closedAt()).isBefore(received);
+
+        authenticateLive("pub-response-second");
+        var peerView = standings.participant(sessionId, fixture.secondGrant().credential(), FIRST_STANDINGS_PAGE);
+        assertThat(peerView.visibility()).isEqualTo(LiveStandingsService.Visibility.RELEASED);
+        assertThat(peerView.entries().get(0)).isEqualTo(original);
+        assertThat(peerView.entries().get(0).tieTimeMicros()).isEqualTo(10_000_000);
+        assertThat(liveScoring.score(response)).contains(stored);
+        if (removeMember) {
+            assertThatThrownBy(() -> participantStandings(fixture)).isInstanceOfSatisfying(LiveAdmissionException.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(LiveAdmissionException.Reason.NOT_FOUND));
+        }
+    }
+
+    @Test void liveStandingsUseCompletionAndPseudonymForEqualPointsAndTime() {
+        var first = standingsFixture(StandingsPolicy.END_OF_ROUND, 3);
+        var firstReceipt = first.open().round().openedAt().plusSeconds(10);
+        liveScoring.score(acceptLiveAnswer(first, true, true, firstReceipt)).orElseThrow();
+        String firstName = previewStandings(first).page().entries().get(0).pseudonym();
+        liveScoring.score(acceptLiveAnswer(first, false, true, firstReceipt)).orElseThrow();
+        closeStandingsRound(first);
+
+        var tied = participantStandings(first).entries();
+        assertThat(tied).extracting(LiveStanding::points).containsExactly(1, 1);
+        assertThat(tied).extracting(LiveStanding::tieTimeMicros).containsExactly(10_000_000L, 10_000_000L);
+        assertThat(tied).extracting(LiveStanding::pseudonym).isSorted();
+        String lower = tied.get(0).pseudonym();
+        String higher = tied.get(1).pseudonym();
+        assertThat(higher).isNotEqualTo(lower);
+        boolean higherIsFirst = higher.equals(firstName);
+
+        var second = openStandingsRound(first);
+        var secondOpen = second.open().round().openedAt();
+        liveScoring.score(acceptLiveAnswer(second, higherIsFirst, true, secondOpen.plusSeconds(10))).orElseThrow();
+        liveScoring.score(acceptLiveAnswer(second, !higherIsFirst, false, secondOpen.plusSeconds(1))).orElseThrow();
+        closeStandingsRound(second);
+
+        var third = openStandingsRound(second);
+        var thirdOpen = third.open().round().openedAt();
+        liveScoring.score(acceptLiveAnswer(third, higherIsFirst, false, thirdOpen.plusSeconds(1))).orElseThrow();
+        liveScoring.score(acceptLiveAnswer(third, !higherIsFirst, true, thirdOpen.plusSeconds(10))).orElseThrow();
+        closeStandingsRound(third);
+
+        var completed = participantStandings(first).entries();
+        assertThat(completed).extracting(LiveStanding::points).containsExactly(2, 2);
+        assertThat(completed).extracting(LiveStanding::tieTimeMicros).containsExactly(50_000_000L, 50_000_000L);
+        assertThat(completed).extracting(LiveStanding::pseudonym).containsExactly(higher, lower);
+    }
+
+    private LiveStandingsService.HostPage previewStandings(LiveAnswerFixture fixture) {
+        authenticateLive(username);
+        return standings.host(quizId, fixture.session().id(), FIRST_STANDINGS_PAGE);
+    }
+
+    private LiveAnswerFixture openStandingsRound(LiveAnswerFixture previous) {
+        authenticateLive(username);
+        var current = rounds.read(quizId, previous.session().id());
+        var opened = rounds.openNext(roundCommand(previous.session(), current.version()));
+        return new LiveAnswerFixture(previous.session(), opened, previous.firstGrant(), previous.secondGrant(),
+                previous.firstQuestion());
+    }
+
+    @ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value = StandingsPolicy.class, names = {"CONTINUOUS", "END_OF_SESSION", "NEVER"})
     void liveStandingsRespectSavedVisibilityPolicy(StandingsPolicy policy) {
         var fixture = standingsFixture(policy, 1);

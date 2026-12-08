@@ -27,6 +27,7 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 import static uk.gegc.quizmaker.features.live.domain.model.LiveStandingsException.Reason.UNAVAILABLE;
+import static uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRoundRepository.EVENT_VERSION;
 
 @Repository
 public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
@@ -68,6 +69,7 @@ public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
     public List<Round> rounds(UUID session) {
         return query("""
                 SELECT opening.round_number, opening.state_version, opening.opened_at, opening.deadline,
+                       opening.event_version AS opening_format, closing.event_version AS closing_format,
                        closing.closed_at, closing.phase
                 FROM live_round_transitions opening
                 LEFT JOIN live_round_transitions closing
@@ -75,9 +77,18 @@ public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
                      AND closing.round_number=opening.round_number AND closing.operation<>'OPEN_NEXT'
                 WHERE opening.session_id=UUID_TO_BIN(?) AND opening.operation='OPEN_NEXT'
                 ORDER BY opening.state_version
-                """, (row, index) -> new Round(row.getInt(1), row.getLong(2),
+                """, JdbcLiveStandingsRepository::round, session);
+    }
+
+    private static Round round(ResultSet row, int index) throws SQLException {
+        Integer closingFormat = row.getObject("closing_format", Integer.class);
+        // Keep an unsupported transition visible to the decoder rather than filtering it into an open round.
+        if (row.getInt("opening_format") != EVENT_VERSION || closingFormat != null && closingFormat != EVENT_VERSION) {
+            throw new LiveStandingsException(UNAVAILABLE);
+        }
+        return new Round(row.getInt("round_number"), row.getLong("state_version"),
                 new OpeningWindow(instant(row, "opened_at"), instant(row, "deadline")),
-                instant(row, "closed_at"), "FINISHED".equals(row.getString("phase"))), session);
+                instant(row, "closed_at"), "FINISHED".equals(row.getString("phase")));
     }
 
     @Override

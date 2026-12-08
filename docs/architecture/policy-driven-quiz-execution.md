@@ -7705,9 +7705,12 @@ including enabled writers, transport authorization, and retained-event evidence.
 
 Live derives each view from the session's committed opening and closing
 transitions, membership history, accepted response times, and immutable
-provisional scores. Admission takes effect from the next eligible opening.
-Leaving or removal ends coverage for future rounds, and an already accepted
-result remains attributable to the same session-local pseudonym. A missing
+provisional scores. Unknown opening or closing formats make a derived view
+unavailable until that history can be interpreted. Admission takes effect from
+the next eligible opening. Leaving or removal ends coverage for future rounds,
+and an already accepted result remains attributable to the same session-local
+pseudonym. The captured answer window and the committed acceptance remain
+authoritative after a backward clock step at close or removal. A missing
 score for an accepted answer is pending. An eligible unanswered closed round
 uses the window fixed at opening, including after force-close. Standings sort by
 total points, total tie time in microseconds, last accepted completion, and

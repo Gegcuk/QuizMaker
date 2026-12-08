@@ -22,7 +22,7 @@ import java.util.UUID;
 
 @Repository
 public class JdbcLiveRoundRepository implements LiveRoundRepository {
-    private static final int EVENT_VERSION = 1;
+    static final int EVENT_VERSION = 1;
     private static final String COLUMNS = """
             SELECT BIN_TO_UUID(session_id) session_id, BIN_TO_UUID(revision_id) revision_id,
                    event_version, state_version, BIN_TO_UUID(command_id) command_id, operation,

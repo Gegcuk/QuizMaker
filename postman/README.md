@@ -248,9 +248,10 @@ persistence, logs and results upload disabled.
    `liveResponseFixtureData` Value, with the existing unshared
    `accessFixtureData` Value. Both Shared Values stay empty.
 3. The folder checks discovery, the named Live schemas, current account and
-   grant scope, hidden standings before release, the host preview, exact
-   publication replay and conflict, and the two released participant pages
-   after finish. It signs out both users and clears transient values.
+   grant scope, hidden standings before release, the host preview, rejection of
+   a second JSON document before publication, exact replay and conflict, and
+   the two released participant pages after finish. It signs out both users
+   and clears transient values.
 4. Execute `python3 -B postman/fixtures/live_responses.py cleanup` after every
    run and clear `liveResponseFixtureData`. Cleanup verifies run ownership
    before removing the publication, score, response and Live fixtures. Use a
