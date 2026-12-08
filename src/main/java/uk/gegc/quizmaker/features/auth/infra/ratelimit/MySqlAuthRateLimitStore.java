@@ -71,9 +71,9 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
                     execute(status -> {
                         // Do not range-delete through the expiry index: that can invert admission's primary/index locks.
                         for (String digest : expired.stream().sorted().toList()) {
-                            jdbc.queryForList("SELECT key_digest FROM auth_rate_limits WHERE key_digest = ? FOR UPDATE", digest);
-                            jdbc.update("DELETE FROM auth_rate_limits WHERE key_digest = ? AND expires_at < ?",
-                                    PrivateSqlText.of(digest), cutoff);
+                            var key = PrivateSqlText.of(digest);
+                            jdbc.queryForList("SELECT key_digest FROM auth_rate_limits WHERE key_digest = ? FOR UPDATE", key);
+                            jdbc.update("DELETE FROM auth_rate_limits WHERE key_digest = ? AND expires_at < ?", key, cutoff);
                         }
                         return null;
                     });

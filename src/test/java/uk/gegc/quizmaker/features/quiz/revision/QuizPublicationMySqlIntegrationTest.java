@@ -1319,6 +1319,13 @@ class QuizPublicationMySqlIntegrationTest {
         var accountId = sql.queryForObject("SELECT BIN_TO_UUID(user_id) FROM users WHERE username=?", String.class, account);
         var credentialDigest = sql.queryForObject("SELECT HEX(credential_digest) FROM live_join_grants WHERE id=UUID_TO_BIN(?)",
                 String.class, grant.id().toString());
+        var expiredDigest = sql.queryForObject("SELECT SHA2('expired-live-trace-fixture', 256)", String.class);
+        var quotaClock = beans.getBean("authAdmissionClock", Clock.class);
+        var expiredAt = LocalDateTime.ofInstant(quotaClock.instant().minusSeconds(1), ZoneOffset.UTC);
+        assertThat(sql.update("""
+                INSERT INTO auth_rate_limits (key_digest, dimension, admissions, expires_at)
+                VALUES (?, 'live-join', '[]', ?)
+                """, expiredDigest, expiredAt)).isOne();
         var join = UUID.randomUUID();
         var joined = new AtomicReference<LiveAdmissionService.Membership>();
         authenticateLive(account);
@@ -1326,6 +1333,11 @@ class QuizPublicationMySqlIntegrationTest {
             joined.set(admission.joinTeam(lobby.id(), join, grant.credential()));
             assertThat(admission.joinTeam(lobby.id(), join, grant.credential())).isEqualTo(joined.get());
         });
+        assertJdbcStatementReached(joinTrace, "SELECT key_digest FROM auth_rate_limits WHERE key_digest = ? FOR UPDATE");
+        assertJdbcStatementReached(joinTrace, "DELETE FROM auth_rate_limits WHERE key_digest = ? AND expires_at < ?");
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM auth_rate_limits WHERE key_digest = ?", Integer.class,
+                expiredDigest)).isZero();
+        assertPrivateJdbcValuesAbsent(joinTrace, expiredDigest);
         var quotaDigest = sql.queryForObject("SELECT key_digest FROM auth_rate_limits WHERE dimension='live-join'", String.class);
         var remove = membershipCommand();
         authenticateLive(username);
