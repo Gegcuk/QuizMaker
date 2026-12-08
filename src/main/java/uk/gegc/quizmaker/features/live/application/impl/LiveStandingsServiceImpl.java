@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.features.live.application.LiveStandingsService;
 import uk.gegc.quizmaker.features.live.domain.model.LiveStanding;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundScoringException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.StandingsPolicy;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveStandingsException;
@@ -143,7 +144,8 @@ public class LiveStandingsServiceImpl implements LiveStandingsService, LiveStand
         UUID host = quizzes.lockHost(quiz).orElseThrow(() -> new LiveStandingsException(NOT_FOUND));
         var current = write ? sessions.lockForStart(quiz, session, host).map(LiveSessionRepository.StartState::session)
                 : sessions.lockForHostSnapshot(quiz, session, host);
-        return current.orElseThrow(() -> new LiveStandingsException(NOT_FOUND)).settings().standingsPolicy();
+        return current.filter(lobby -> lobby.settings().mode() == Mode.INDIVIDUAL)
+                .orElseThrow(() -> new LiveStandingsException(NOT_FOUND)).settings().standingsPolicy();
     }
 
     private Projection projection(UUID session) {

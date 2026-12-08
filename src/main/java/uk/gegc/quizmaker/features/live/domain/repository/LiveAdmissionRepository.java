@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 
 public interface LiveAdmissionRepository {
@@ -29,7 +30,7 @@ public interface LiveAdmissionRepository {
 
     enum LobbyLock { SHARED, EXCLUSIVE }
 
-    record Lobby(State state, int capacity, Instant createdAt) { }
+    record Lobby(State state, int capacity, Instant createdAt, Mode mode) { }
 
     record Grant(UUID id, Instant expiresAt, Instant revokedAt, Instant checkedAt) { }
 

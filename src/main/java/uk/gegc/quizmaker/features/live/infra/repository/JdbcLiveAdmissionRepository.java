@@ -9,10 +9,12 @@ import java.util.Optional;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
@@ -43,11 +45,11 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
             case EXCLUSIVE -> "FOR UPDATE";
         };
         return find("""
-                SELECT started_at, capacity, created_at FROM live_sessions
+                SELECT started_at, capacity, created_at, mode FROM live_sessions
                 WHERE id=UUID_TO_BIN(?)
-                """ + clause, (row, index) -> new Lobby(
+                """ + clause, keys(sessionId), (row, index) -> new Lobby(
                 row.getObject("started_at") == null ? State.CREATED : State.STARTED,
-                row.getInt("capacity"), instant(row, "created_at")), sessionId.toString());
+                row.getInt("capacity"), instant(row, "created_at"), Mode.valueOf(row.getString("mode"))));
     }
 
     @Override
@@ -57,7 +59,14 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
                 INSERT INTO live_join_grants(id, session_id, participant_id, credential_digest, expires_at)
                 SELECT UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?
                 WHERE CAST(? AS DATETIME(6)) > UTC_TIMESTAMP(6)
-                """, id.toString(), sessionId.toString(), participantId.toString(), digest, expiry, expiry) == 1;
+                """, statement -> {
+            statement.setString(1, id.toString());
+            statement.setString(2, sessionId.toString());
+            statement.setString(3, participantId.toString());
+            statement.setBytes(4, digest);
+            statement.setObject(5, expiry);
+            statement.setObject(6, expiry);
+        }) == 1;
     }
 
     @Override
@@ -65,10 +74,10 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
         int updated = update("""
                 UPDATE live_join_grants SET revoked_at=UTC_TIMESTAMP(6)
                 WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?) AND revoked_at IS NULL
-                """, grantId.toString(), sessionId.toString());
+                """, keys(grantId, sessionId));
         return updated == 1 || find("""
                 SELECT 1 FROM live_join_grants WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?)
-                """, (row, index) -> row.getInt(1), grantId.toString(), sessionId.toString()).isPresent();
+                """, keys(grantId, sessionId), (row, index) -> row.getInt(1)).isPresent();
     }
 
     @Override
@@ -77,27 +86,30 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
                 SELECT BIN_TO_UUID(id) id, expires_at, revoked_at, UTC_TIMESTAMP(6) checked_at
                 FROM live_join_grants
                 WHERE credential_digest=? AND session_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
-                """, (row, index) -> new Grant(id(row, "id"), instant(row, "expires_at"),
-                instant(row, "revoked_at"), instant(row, "checked_at")),
-                digest, sessionId.toString(), participantId.toString());
+                """, statement -> {
+            statement.setBytes(1, digest);
+            statement.setString(2, sessionId.toString());
+            statement.setString(3, participantId.toString());
+        }, (row, index) -> new Grant(id(row, "id"), instant(row, "expires_at"),
+                instant(row, "revoked_at"), instant(row, "checked_at")));
     }
 
     @Override
     public Optional<Receipt> receipt(UUID sessionId, UUID participantId) {
-        return find(MEMBERSHIP + " participant_id=UUID_TO_BIN(?)", JdbcLiveAdmissionRepository::membership,
-                sessionId.toString(), participantId.toString());
+        return find(MEMBERSHIP + " participant_id=UUID_TO_BIN(?)", keys(sessionId, participantId),
+                JdbcLiveAdmissionRepository::membership);
     }
 
     @Override
     public Optional<Receipt> lockReceipt(UUID sessionId, UUID participantId) {
-        return find(MEMBERSHIP + " participant_id=UUID_TO_BIN(?) FOR UPDATE", JdbcLiveAdmissionRepository::membership,
-                sessionId.toString(), participantId.toString());
+        return find(MEMBERSHIP + " participant_id=UUID_TO_BIN(?) FOR UPDATE", keys(sessionId, participantId),
+                JdbcLiveAdmissionRepository::membership);
     }
 
     @Override
     public Optional<Receipt> receiptByMembership(UUID sessionId, UUID membershipId) {
-        return find(MEMBERSHIP + " id=UUID_TO_BIN(?)", JdbcLiveAdmissionRepository::membership,
-                sessionId.toString(), membershipId.toString());
+        return find(MEMBERSHIP + " id=UUID_TO_BIN(?)", keys(sessionId, membershipId),
+                JdbcLiveAdmissionRepository::membership);
     }
 
     @Override
@@ -107,8 +119,15 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
                 SET membership_version=1, terminal_kind=?, terminal_command_id=UUID_TO_BIN(?),
                     terminal_actor_id=UUID_TO_BIN(?), terminal_at=?, terminal_round_version=?
                 WHERE id=UUID_TO_BIN(?) AND session_id=UUID_TO_BIN(?) AND membership_version=0
-                """, termination.reason().name(), termination.commandId().toString(), termination.actorId().toString(),
-                utc(termination.endedAt()), roundVersion, membershipId.toString(), sessionId.toString()) == 1;
+                """, statement -> {
+            statement.setString(1, termination.reason().name());
+            statement.setString(2, termination.commandId().toString());
+            statement.setString(3, termination.actorId().toString());
+            statement.setObject(4, utc(termination.endedAt()));
+            statement.setLong(5, roundVersion);
+            statement.setString(6, membershipId.toString());
+            statement.setString(7, sessionId.toString());
+        }) == 1;
     }
 
     static Receipt membership(ResultSet row, int index) throws SQLException {
@@ -145,7 +164,7 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     @Override
     public int occupiedSeats(UUID sessionId) {
         return find("SELECT COUNT(*) FROM live_memberships WHERE session_id=UUID_TO_BIN(?)",
-                (row, index) -> row.getInt(1), sessionId.toString()).orElseThrow();
+                keys(sessionId), (row, index) -> row.getInt(1)).orElseThrow();
     }
 
     @Override
@@ -153,21 +172,36 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
         update("""
                 INSERT INTO live_memberships(id, session_id, participant_id, grant_id, command_id, admitted_at)
                 VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?)
-                """, receipt.id().toString(), sessionId.toString(), participantId.toString(), receipt.grantId().toString(),
-                receipt.commandId().toString(), utc(receipt.admittedAt()));
+                """, statement -> {
+            statement.setString(1, receipt.id().toString());
+            statement.setString(2, sessionId.toString());
+            statement.setString(3, participantId.toString());
+            statement.setString(4, receipt.grantId().toString());
+            statement.setString(5, receipt.commandId().toString());
+            statement.setObject(6, utc(receipt.admittedAt()));
+        });
     }
 
-    private <T> Optional<T> find(String sql, RowMapper<T> mapper, Object... args) {
+    // Direct bindings keep membership, account and grant data out of Spring JDBC parameter TRACE.
+    private static PreparedStatementSetter keys(UUID... identifiers) {
+        return statement -> {
+            for (int index = 0; index < identifiers.length; index++) {
+                statement.setString(index + 1, identifiers[index].toString());
+            }
+        };
+    }
+
+    private <T> Optional<T> find(String sql, PreparedStatementSetter parameters, RowMapper<T> mapper) {
         try {
-            return jdbc.query(sql, mapper, args).stream().findFirst();
+            return jdbc.query(sql, parameters, mapper).stream().findFirst();
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
     }
 
-    private int update(String sql, Object... args) {
+    private int update(String sql, PreparedStatementSetter parameters) {
         try {
-            return jdbc.update(sql, args);
+            return jdbc.update(sql, parameters);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

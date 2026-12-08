@@ -15,6 +15,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore;
 import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.time.Instant;
 import java.time.Clock;
@@ -70,8 +71,9 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
                     execute(status -> {
                         // Do not range-delete through the expiry index: that can invert admission's primary/index locks.
                         for (String digest : expired.stream().sorted().toList()) {
-                            jdbc.queryForList("SELECT key_digest FROM auth_rate_limits WHERE key_digest = ? FOR UPDATE", digest);
-                            jdbc.update("DELETE FROM auth_rate_limits WHERE key_digest = ? AND expires_at < ?", digest, cutoff);
+                            var key = PrivateSqlText.of(digest);
+                            jdbc.queryForList("SELECT key_digest FROM auth_rate_limits WHERE key_digest = ? FOR UPDATE", key);
+                            jdbc.update("DELETE FROM auth_rate_limits WHERE key_digest = ? AND expires_at < ?", key, cutoff);
                         }
                         return null;
                     });
@@ -104,12 +106,12 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
                 jdbc.update("INSERT INTO auth_rate_limits "
                                 + "(key_digest, dimension, admissions, expires_at) VALUES (?, ?, '[]', ?) "
                                 + "ON DUPLICATE KEY UPDATE key_digest = key_digest",
-                        quota.digest(), quota.dimension(), utc(now.plus(quota.window())));
+                        PrivateSqlText.of(quota.digest()), quota.dimension(), utc(now.plus(quota.window())));
             }
             List<State> rows = jdbc.query("SELECT admissions, window_started_at FROM auth_rate_limits "
                             + "WHERE key_digest = ?" + (consume ? " FOR UPDATE" : ""),
                     (rs, index) -> new State(quota, decode(rs.getString(1)),
-                            rs.getObject(2, LocalDateTime.class)), quota.digest());
+                            rs.getObject(2, LocalDateTime.class)), PrivateSqlText.of(quota.digest()));
             State state = rows.isEmpty() ? new State(quota, new ArrayList<>(), null) : rows.get(0);
             states.add(state);
         }
@@ -133,7 +135,7 @@ public class MySqlAuthRateLimitStore implements AuthRateLimitStore {
                     : state.started.toInstant(ZoneOffset.UTC).plus(state.quota.window());
             jdbc.update("UPDATE auth_rate_limits SET admissions = ?, window_started_at = ?, expires_at = ? "
                             + "WHERE key_digest = ?", encode(state.admissions), state.started,
-                    utc(expiry), state.quota.digest());
+                    utc(expiry), PrivateSqlText.of(state.quota.digest()));
         }
         return 0;
     }

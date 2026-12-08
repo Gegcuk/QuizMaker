@@ -13,6 +13,12 @@ public interface LiveMembershipService {
 
     EndedMembership remove(UUID quizId, UUID sessionId, UUID membershipId, Command command);
 
+    ActiveMembership reconnectTeam(UUID sessionId, String credential);
+
+    EndedMembership leaveTeam(UUID sessionId, Command command, String credential);
+
+    EndedMembership removeFromTeam(UUID quizId, UUID sessionId, UUID membershipId, Command command);
+
     record Command(UUID commandId, int expectedVersion) { }
 
     record ActiveMembership(UUID membershipId, Instant admittedAt, int version) { }

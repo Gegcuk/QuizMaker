@@ -7,6 +7,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPracticeSourceRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.util.*;
 import java.util.function.Supplier;
@@ -29,7 +30,7 @@ public class JdbcQuizPracticeSourceRepository implements QuizPracticeSourceRepos
                 JOIN role_permissions rp ON rp.role_id=ur.role_id
                 JOIN permissions p ON p.permission_id=rp.permission_id
                 WHERE ur.user_id=UUID_TO_BIN(:id) FOR SHARE
-                """, Map.of("id", id.toString()), (rs, row) -> rs.getString(1))));
+                """, Map.of("id", PrivateSqlText.of(id.toString())), (rs, row) -> rs.getString(1))));
     }
     @Override public Optional<Source> lockQuiz(UUID quizId) {
         // Publication takes the same quiz lock exclusively before changing its head. Locking reads

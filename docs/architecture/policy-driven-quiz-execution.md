@@ -7431,6 +7431,37 @@ Ordinary attempts and Learning keep independent storage and execution. Later sli
 own admission (#583), rounds (#585), transport and individual activation (#671).
 Team activation also requires #584/#654. The internal service has no HTTP entry point.
 
+### Internal Live team rosters (#584)
+
+An opted-in internal caller can create a team lobby with
+`quizmaker.live.teams.internal-enabled=true`. Existing settings create individual
+lobbies. The team count defaults to two and is fixed at lobby creation. The host
+may assign an admitted member to a team or explicitly allocate all current members
+at random. Random allocation uses only the admitted membership identities. Team
+sizes differ by at most one. Before locking, the host can inspect and change the
+draft allocation through `LiveTeamService`.
+
+Roster commands check the recorded host, current quiz ownership and `QUIZ_UPDATE`.
+The session row serializes allocation, admission, membership termination, locking
+and start in `READ_COMMITTED`. A fresh command requires the expected roster version.
+An exact retry by the authorized host returns the original receipt, including the
+original random distribution, after later edits or start. Changing the operation,
+version or assignment with the same command ID conflicts. The roster, assignments
+and receipt commit together in Live-owned tables.
+
+Locking requires every active membership to be assigned and every team to have a
+member. Fresh admissions close at lock. Reconnect still checks current membership
+and the original grant. A departure or removal preserves the locked assignment
+as historical evidence. Start checks the current members again under the same
+session lock. If a team has emptied, the lobby stays unstarted and the host must
+prepare a new one.
+
+The creation flag defaults off. V170 preserves individual rows and permits older
+individual writers during rollout. The existing HTTP routes continue to serve
+individual Live only. Role-specific roster views belong to #654. The team round,
+scoring, transport and activation evidence remain part of the later Live integration.
+Keep team lobby creation off in a mixed-version installation.
+
 ### Individual lobby admission (#583)
 
 The current host can issue or revoke a grant through the Live application service.

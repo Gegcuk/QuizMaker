@@ -67,6 +67,7 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
             UUID host = host(quizId);
             var session = sessions.read(quizId, sessionId, host)
                     .orElseThrow(() -> new LiveRoundException(NOT_FOUND));
+            requireIndividual(session);
             // A lobby read may overlap start. Return that coherent lobby state, without a second read.
             var progress = session.state() == LiveSession.State.CREATED ? initial(session)
                     : rounds.latest(sessionId).map(Transition::progress).orElseGet(() -> initial(session));
@@ -118,6 +119,7 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
 
     private Outcome transition(LiveSession session, UUID commandId, long expectedVersion,
                                Operation operation, UUID actor, String auditReason) {
+        requireIndividual(session);
         var receipt = rounds.receipt(session.id(), commandId).orElse(null);
         if (receipt != null) {
             if (receipt.operation() != operation || receipt.progress().version() - 1 != expectedVersion
@@ -138,6 +140,10 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
                 auditReason, next.progress()));
         outbox.append(session.id(), next.progress().version(), UUID.randomUUID());
         return new Outcome(next.progress(), "committed");
+    }
+
+    private static void requireIndividual(LiveSession session) {
+        if (session.settings().mode() != LiveSession.Mode.INDIVIDUAL) throw new LiveRoundException(NOT_FOUND);
     }
 
     private Next open(LiveSession session, LiveRoundProgress current, int position) {
