@@ -23,22 +23,22 @@ public final class Flashcards {
     }
 
     @Schema(name = "Flashcard")
-    public record Card(UUID cardId, long version, String front, String back, @Schema(nullable = true) String hint) {
+    public record Card(UUID cardId, long version, String front, String back, @Schema(types = {"string", "null"}) String hint) {
         @Override public String toString() { return "Flashcard"; }
     }
 
     @Schema(name = "FlashcardDeckEntry")
     public record Entry(int position, Card card) {}
     @Schema(name = "FlashcardDeckPage")
-    public record DeckPage(List<Deck> items, @Schema(nullable = true) UUID next) {}
+    public record DeckPage(List<Deck> items, @Schema(types = {"string", "null"}, format = "uuid") UUID next) {}
     @Schema(name = "FlashcardPage")
-    public record CardPage(List<Card> items, @Schema(nullable = true) UUID next) {}
+    public record CardPage(List<Card> items, @Schema(types = {"string", "null"}, format = "uuid") UUID next) {}
     @Schema(name = "FlashcardDeckEntryPage")
-    public record EntryPage(long deckVersion, List<Entry> items, @Schema(nullable = true) Integer nextPosition) {}
+    public record EntryPage(long deckVersion, List<Entry> items, @Schema(types = {"integer", "null"}, format = "int32") Integer nextPosition) {}
     @Schema(name = "FlashcardCommandReceipt")
-    public record Receipt(UUID commandId, @Schema(nullable = true) UUID deckId,
-                          @Schema(nullable = true) Long deckVersion, @Schema(nullable = true) UUID cardId,
-                          @Schema(nullable = true) Long cardVersion) {}
+    public record Receipt(UUID commandId, @Schema(types = {"string", "null"}, format = "uuid") UUID deckId,
+                          @Schema(types = {"integer", "null"}, format = "int64") Long deckVersion, @Schema(types = {"string", "null"}, format = "uuid") UUID cardId,
+                          @Schema(types = {"integer", "null"}, format = "int64") Long cardVersion) {}
 
     public static final class Failure extends RuntimeException {
         public enum Reason { INVALID, MISSING, CONFLICT, UNAVAILABLE }

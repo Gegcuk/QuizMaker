@@ -32676,6 +32676,16 @@
                   "    }",
                   "    pm.expect(spec.components.schemas.SaveFlashcardRequest.required).to.have.members([\"commandId\", \"expectedVersion\", \"content\"]);",
                   "    pm.expect(spec.components.schemas.FlashcardDeckEntryPage.properties.items.items.$ref).to.include(\"FlashcardDeckEntry\");",
+                  "    const schemas = spec.components.schemas;",
+                  "    function expand(value) {",
+                  "        if (Array.isArray(value)) return value.map(expand);",
+                  "        if (value === null || typeof value !== \"object\") return value;",
+                  "        if (value.$ref) return expand(schemas[value.$ref.split(\"/\").pop()]);",
+                  "        return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, expand(child)]));",
+                  "    }",
+                  "    for (const name of [\"FlashcardCommandReceipt\", \"FlashcardDeckPage\", \"FlashcardDeckEntryPage\"]) {",
+                  "        pm.variables.set(\"fcSchema\" + name, JSON.stringify(expand(schemas[name])));",
+                  "    }",
                   "    pm.variables.set(\"fcSpec\", \"yes\");",
                   "});"
                 ]
@@ -32881,6 +32891,11 @@
                 "exec": [
                   "pm.test(\"Create the private Anatomy deck\", () => {",
                   "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get(\"fcSchemaFlashcardCommandReceipt\")), {",
+                  "        formats: {int32: {type: \"number\", validate: Number.isInteger}, int64: {type: \"number\", validate: Number.isInteger}}",
+                  "    });",
+                  "    pm.expect(pm.response.json().cardId).to.equal(null);",
+                  "    pm.expect(pm.response.json().cardVersion).to.equal(null);",
                   "    const receipt = pm.response.json();",
                   "    pm.expect(receipt.deckVersion).to.equal(1);",
                   "    pm.expect(receipt.deckId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
@@ -33629,6 +33644,11 @@
                 "exec": [
                   "pm.test(\"Write a new immutable revision\", () => {",
                   "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get(\"fcSchemaFlashcardCommandReceipt\")), {",
+                  "        formats: {int32: {type: \"number\", validate: Number.isInteger}, int64: {type: \"number\", validate: Number.isInteger}}",
+                  "    });",
+                  "    pm.expect(pm.response.json().deckId).to.equal(null);",
+                  "    pm.expect(pm.response.json().deckVersion).to.equal(null);",
                   "    const receipt = pm.response.json();",
                   "    pm.expect(receipt.cardVersion).to.equal(2);",
                   "    pm.expect(receipt.cardId).to.match(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);",
@@ -33911,10 +33931,15 @@
                 "exec": [
                   "pm.test(\"Read the current revision in the other deck\", () => {",
                   "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get(\"fcSchemaFlashcardDeckEntryPage\")), {",
+                  "        formats: {int32: {type: \"number\", validate: Number.isInteger}, int64: {type: \"number\", validate: Number.isInteger}}",
+                  "    });",
+                  "    pm.expect(pm.response.json().nextPosition).to.equal(null);",
                   "    const page = pm.response.json();",
                   "    pm.expect(page.items.map(item => item.card.cardId)).to.deep.equal([pm.variables.get(\"fcCard\")]);",
                   "    pm.expect(page.items[0].card.version).to.equal(2);",
                   "    pm.expect(page.items[0].card.back).to.equal(\"To the lungs via the pulmonary artery.\");",
+                  "    pm.expect(page.items[0].card.hint).to.equal(null);",
                   "});"
                 ]
               }
@@ -34078,6 +34103,10 @@
                 "exec": [
                   "pm.test(\"List the archived deck for its owner\", () => {",
                   "    pm.response.to.have.status(200);",
+                  "    pm.response.to.have.jsonSchema(JSON.parse(pm.variables.get(\"fcSchemaFlashcardDeckPage\")), {",
+                  "        formats: {int32: {type: \"number\", validate: Number.isInteger}, int64: {type: \"number\", validate: Number.isInteger}}",
+                  "    });",
+                  "    pm.expect(pm.response.json().next).to.equal(null);",
                   "    const deck = pm.response.json().items.find(item => item.deckId === pm.variables.get(\"fcDeck\"));",
                   "    pm.expect(deck.archived).to.equal(true);",
                   "    pm.expect(deck.title).to.equal(\"Local Cardiovascular anatomy \" + pm.variables.get(\"fcMarker\"));",
@@ -34266,6 +34295,7 @@
                   "});",
                   "const keys = [\"Marker\", \"Commands\", \"OwnerLogin\", \"OtherLogin\", \"Discovered\", \"Spec\", \"OwnerToken\", \"OtherToken\",",
                   "    \"Body\", \"Deck\", \"Peer\", \"Card\", \"Second\", \"CreateBody\", \"CreateReceipt\", \"BeforeVersion\", \"AfterPosition\"];",
+                  "for (const name of [\"FlashcardCommandReceipt\", \"FlashcardDeckPage\", \"FlashcardDeckEntryPage\"]) pm.variables.unset(\"fcSchema\" + name);",
                   "for (const key of keys) pm.variables.unset(\"fc\" + key);"
                 ]
               }

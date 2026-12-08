@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.flashcard.application.FlashcardService;
@@ -221,8 +222,8 @@ public class FlashcardServiceImpl implements FlashcardService {
     }
 
     private <T> T run(String operation, Function<UUID, T> action) {
-        require(!TransactionSynchronizationManager.isActualTransactionActive()
-                || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+        boolean joined = TransactionSynchronizationManager.isActualTransactionActive();
+        require(!joined || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
                 && Integer.valueOf(TransactionDefinition.ISOLATION_READ_COMMITTED)
                     .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()), UNAVAILABLE);
         var sample = Timer.start(metrics);
@@ -239,19 +240,39 @@ public class FlashcardServiceImpl implements FlashcardService {
                     throw new Failure(UNAVAILABLE);
                 }
             });
-            outcome = "success";
+            if (joined) {
+                if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void afterCompletion(int status) {
+                            observe(sample, operation, switch (status) {
+                                case STATUS_COMMITTED -> "success";
+                                case STATUS_ROLLED_BACK -> "rolled_back";
+                                default -> "unavailable";
+                            });
+                        }
+                    });
+                    outcome = null;
+                }
+            } else {
+                outcome = "success";
+            }
             return result;
-        } catch (TransactionException failure) {
+        } catch (DataAccessException | TransactionException failure) {
             throw new Failure(UNAVAILABLE);
         } catch (Failure failure) {
             outcome = failure.reason().name().toLowerCase(java.util.Locale.ROOT);
             throw failure;
         } finally {
-            try {
-                sample.stop(metrics.timer("quizmaker.flashcards.operation", "operation", operation, "outcome", outcome));
-            } catch (RuntimeException ignored) {
-                // An optional observation cannot change a committed command's outcome.
-            }
+            if (outcome != null) observe(sample, operation, outcome);
+        }
+    }
+
+    private void observe(Timer.Sample sample, String operation, String outcome) {
+        try {
+            sample.stop(metrics.timer("quizmaker.flashcards.operation", "operation", operation, "outcome", outcome));
+        } catch (RuntimeException ignored) {
+            // Optional telemetry cannot change the command's outcome.
         }
     }
 

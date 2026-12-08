@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementSetter;
@@ -13,12 +15,21 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.User;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import uk.gegc.quizmaker.features.flashcard.api.FlashcardController;
+import uk.gegc.quizmaker.features.flashcard.api.FlashcardErrors;
 import uk.gegc.quizmaker.features.flashcard.application.FlashcardService;
 import uk.gegc.quizmaker.features.flashcard.application.impl.FlashcardServiceImpl;
 import uk.gegc.quizmaker.features.flashcard.domain.Flashcards.*;
 import uk.gegc.quizmaker.features.flashcard.infra.FlashcardStore;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.features.user.domain.repository.AuthenticatedUserIdentityQueriesImpl;
+import uk.gegc.quizmaker.shared.api.advice.GlobalExceptionHandler;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import javax.sql.DataSource;
 import java.util.List;
@@ -31,6 +42,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.flashcard.domain.Flashcards.Failure.Reason.*;
 
 @Tag("db-serial")
@@ -202,10 +215,89 @@ class FlashcardMySqlIntegrationTest {
         assertThat(cards.editCard(edit, card, 1, CORRECTED).cardVersion()).isEqualTo(2);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void completionFailureReturns503AndAnExactHttpRetryConverges(boolean committed) throws Exception {
+        String path = "/api/v1/flashcards/decks";
+        UUID command = id();
+        String body = new ObjectMapper().writeValueAsString(java.util.Map.of("commandId", command, "title", "Anatomy"));
+        AtomicBoolean reached = new AtomicBoolean();
+        PlatformTransactionManager completionFault = new PlatformTransactionManager() {
+            @Override
+            public TransactionStatus getTransaction(TransactionDefinition definition) {
+                return transactions.getTransaction(definition);
+            }
+
+            @Override
+            public void commit(TransactionStatus status) {
+                assertThat(count("flashcard_deck")).isOne();
+                assertThat(count("flashcard_command")).isOne();
+                reached.set(true);
+                if (committed) transactions.commit(status);
+                else transactions.rollback(status);
+                throw SafeDataAccess.sanitize(new DataAccessResourceFailureException("simulated private driver diagnostic"));
+            }
+
+            @Override
+            public void rollback(TransactionStatus status) {
+                transactions.rollback(status);
+            }
+        };
+        var fault = MockMvcBuilders.standaloneSetup(new FlashcardController(service(new FlashcardStore(jdbc), completionFault)))
+                .setControllerAdvice(new FlashcardErrors(), new GlobalExceptionHandler()).build();
+        fault.perform(post(path).contentType("application/json").content(body))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.detail").value("Flashcard data is temporarily unavailable."));
+        assertThat(reached).isTrue();
+        assertThat(count("flashcard_deck")).isEqualTo(committed ? 1 : 0);
+        assertThat(count("flashcard_command")).isEqualTo(committed ? 1 : 0);
+        assertThat(metric("success")).isZero();
+        assertThat(metric("unavailable")).isOne();
+
+        String original = committed ? jdbc.queryForObject("SELECT BIN_TO_UUID(deck_id) FROM flashcard_command", String.class) : null;
+        var retry = MockMvcBuilders.standaloneSetup(new FlashcardController(service(new FlashcardStore(jdbc))))
+                .setControllerAdvice(new FlashcardErrors()).build();
+        var acknowledgement = retry.perform(post(path).contentType("application/json").content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.commandId").value(command.toString()))
+                .andReturn().getResponse().getContentAsString();
+        String deck = new ObjectMapper().readTree(acknowledgement).path("deckId").asText();
+        assertThat(count("flashcard_deck")).isOne();
+        assertThat(count("flashcard_command")).isOne();
+        assertThat(deck).isEqualTo(jdbc.queryForObject("SELECT BIN_TO_UUID(deck_id) FROM flashcard_command", String.class));
+        if (committed) assertThat(deck).isEqualTo(original);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void joinedCommandRecordsTheOuterTransactionOutcome(boolean committed) {
+        TransactionTemplate outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        outer.executeWithoutResult(status -> {
+            cards.createDeck(id(), "Anatomy");
+            assertThat(count("flashcard_deck")).isOne();
+            assertThat(count("flashcard_command")).isOne();
+            assertThat(metric("success")).isZero();
+            assertThat(metric("rolled_back")).isZero();
+            if (!committed) status.setRollbackOnly();
+        });
+        assertThat(count("flashcard_deck")).isEqualTo(committed ? 1 : 0);
+        assertThat(count("flashcard_command")).isEqualTo(committed ? 1 : 0);
+        assertThat(metric("success")).isEqualTo(committed ? 1 : 0);
+        assertThat(metric("rolled_back")).isEqualTo(committed ? 0 : 1);
+    }
+
+    private long metric(String outcome) {
+        var timer = metrics.find("quizmaker.flashcards.operation").tags("operation", "create_deck", "outcome", outcome).timer();
+        return timer == null ? 0 : timer.count();
+    }
+
     @Test
     void contendingMovesSerializeWhileAnotherDeckCommits() throws Exception {
         UUID deck = cards.createDeck(id(), "Primary").deckId();
-        UUID card = cards.createCard(id(), deck, 1, ORIGINAL).cardId();
+        UUID first = cards.createCard(id(), deck, 1, ORIGINAL).cardId();
+        UUID second = cards.createCard(id(), deck, 2, ORIGINAL).cardId();
+        UUID third = cards.createCard(id(), deck, 3, CORRECTED).cardId();
         UUID peer = cards.createDeck(id(), "Peer").deckId();
         var reached = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -218,14 +310,17 @@ class FlashcardMySqlIntegrationTest {
         });
         var workers = Executors.newFixedThreadPool(2);
         try {
-            var winner = workers.submit(() -> { login("anna"); return held.move(id(), deck, 2, card, 1); });
+            var winner = workers.submit(() -> { login("anna"); return held.move(id(), deck, 4, third, 1); });
             await(reached);
-            var loser = workers.submit(() -> { login("anna"); fails(CONFLICT, () -> cards.move(id(), deck, 2, card, 1)); });
+            var loser = workers.submit(() -> { login("anna"); fails(CONFLICT, () -> cards.move(id(), deck, 4, first, 3)); });
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             String query = """
                     SELECT COUNT(*) FROM performance_schema.data_lock_waits w
                     JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
-                    WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='flashcard_deck'
+                    JOIN performance_schema.data_locks holder ON holder.ENGINE_LOCK_ID=w.BLOCKING_ENGINE_LOCK_ID
+                    WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='flashcard_deck' AND l.LOCK_TYPE='RECORD'
+                      AND SUBSTRING_INDEX(l.LOCK_MODE, ',', 1)='X'
+                      AND SUBSTRING_INDEX(holder.LOCK_MODE, ',', 1)='X'
                     """;
             while (jdbc.queryForObject(query, Integer.class, SCHEMA) == 0) {
                 assertThat(loser.isDone()).as("contender completed before the deck lock was observed").isFalse();
@@ -234,12 +329,13 @@ class FlashcardMySqlIntegrationTest {
             }
             assertThat(cards.renameDeck(id(), peer, 1, "Peer committed").deckVersion()).isEqualTo(2);
             assertThat(cards.deck(peer).title()).isEqualTo("Peer committed");
-            assertThat(cards.deck(deck).version()).isEqualTo(2);
+            assertThat(cards.deck(deck).version()).isEqualTo(4);
             release.countDown();
-            assertThat(winner.get(10, TimeUnit.SECONDS).deckVersion()).isEqualTo(3);
+            assertThat(winner.get(10, TimeUnit.SECONDS).deckVersion()).isEqualTo(5);
             loser.get(10, TimeUnit.SECONDS);
-            assertThat(cards.deck(deck).version()).isEqualTo(3);
-            assertThat(count("flashcard_command")).isEqualTo(5);
+            assertThat(cards.deck(deck).version()).isEqualTo(5);
+            assertOrder(deck, third, first, second);
+            assertThat(count("flashcard_command")).isEqualTo(7);
         } finally {
             release.countDown();
             workers.shutdownNow();
@@ -255,12 +351,16 @@ class FlashcardMySqlIntegrationTest {
     }
 
     private FlashcardService service(FlashcardStore store) {
+        return service(store, transactions);
+    }
+
+    private FlashcardService service(FlashcardStore store, PlatformTransactionManager manager) {
         var identities = new AuthenticatedUserIdentityQueriesImpl(jdbc);
         var users = new AuthenticatedUserLookup() {
             public Optional<UUID> findActiveUserId(String username) { return identities.findActiveAuthenticatedUserId(username); }
             public Optional<UUID> lockActiveUserId(String username) { return identities.lockActiveAuthenticatedUserId(username); }
         };
-        return new FlashcardServiceImpl(store, users, new ObjectMapper(), metrics, transactions);
+        return new FlashcardServiceImpl(store, users, new ObjectMapper(), metrics, manager);
     }
 
     private static int count(String table) {

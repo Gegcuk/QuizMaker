@@ -37,7 +37,7 @@ final class FlashcardRequests {
     record CardContent(
             @NotBlank @Schema(maxLength = SIDE_MAX, example = "Where does the right ventricle pump blood?") String front,
             @NotBlank @Schema(maxLength = SIDE_MAX, example = "To the lungs through the pulmonary artery.") String back,
-            @Schema(maxLength = HINT_MAX, nullable = true, description = "Optional plain text. Omit or use null to clear it.") String hint) {
+            @Schema(maxLength = HINT_MAX, types = {"string", "null"}, description = "Optional plain text. Omit or use null to clear it.") String hint) {
         Text toText() { return new Text(front, back, hint); }
         @Override public String toString() { return "FlashcardContent"; }
     }

@@ -16,6 +16,7 @@ import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.cors.CorsConfigurationSource;
+import uk.gegc.quizmaker.features.attempt.api.AttemptOpenApiSchema;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionMetricsService;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.auth.infra.security.*;
@@ -134,6 +135,55 @@ class FlashcardOpenApiTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.deckId").value(DECK.toString()));
         mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
                 .andExpect(content().string(containsString("/v3/api-docs/flashcards")));
+    }
+
+    @Test
+    @WithMockUser
+    void publishedSchemasAcceptNullableFieldsInActualHttpPayloads() throws Exception {
+        var latest = new Card(CARD, 2, "Question", "Revised answer", null);
+        var deck = new Deck(DECK, "Anatomy", 1, false);
+        when(cards.createDeck(CMD, "Anatomy")).thenReturn(new Receipt(CMD, DECK, 1L, null, null));
+        when(cards.editCard(CMD, CARD, 1L, new Text("Question", "Revised answer", null)))
+                .thenReturn(new Receipt(CMD, null, null, CARD, 2L));
+        when(cards.decks(false, null, 20)).thenReturn(new DeckPage(List.of(deck), null));
+        when(cards.cards(null, 20)).thenReturn(new CardPage(List.of(latest), null));
+        when(cards.entries(DECK, null, null, 20)).thenReturn(new EntryPage(1L, List.of(new Entry(1, latest)), null));
+        when(cards.card(CARD, null)).thenReturn(latest);
+        String edit = """
+                {"commandId":"11111111-1111-4111-8111-111111111111","expectedVersion":1,
+                 "content":{"front":"Question","back":"Revised answer","hint":null}}
+                """;
+        var deckReceipt = json.readTree(mvc.perform(post(ROOT + "/decks").contentType("application/json").content(CREATE))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        var cardReceipt = json.readTree(mvc.perform(put(ROOT + "/cards/{cardId}", CARD).contentType("application/json").content(edit))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        var decks = doc(ROOT + "/decks");
+        var library = doc(ROOT + "/cards");
+        var entries = doc(ROOT + "/decks/" + DECK + "/cards");
+        var card = doc(ROOT + "/cards/" + CARD);
+        assertThat(deckReceipt.path("cardId").isNull() && deckReceipt.path("cardVersion").isNull()).isTrue();
+        assertThat(cardReceipt.path("deckId").isNull() && cardReceipt.path("deckVersion").isNull()).isTrue();
+        assertThat(decks.path("next").isNull() && library.path("next").isNull() && entries.path("nextPosition").isNull()).isTrue();
+        assertThat(card.path("hint").isNull()).isTrue();
+
+        for (String path : List.of("/v3/api-docs/flashcards", "/v3/api-docs")) {
+            JsonNode spec = doc(path);
+            JsonNode editOperation = spec.path("paths").path(ROOT + "/cards/{cardId}").path("put");
+            JsonNode inputSchema = editOperation.at("/requestBody/content/application~1json/schema");
+            assertThat(AttemptOpenApiSchema.matches(spec, inputSchema, json.readTree(edit))).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, inputSchema, json.readTree(edit.replace("null", "false")))).isFalse();
+            assertResponseSchema(spec, "/decks", "post", deckReceipt);
+            assertResponseSchema(spec, "/cards/{cardId}", "put", cardReceipt);
+            assertResponseSchema(spec, "/decks", "get", decks);
+            assertResponseSchema(spec, "/cards", "get", library);
+            assertResponseSchema(spec, "/decks/{deckId}/cards", "get", entries);
+            assertResponseSchema(spec, "/cards/{cardId}", "get", card);
+        }
+    }
+
+    private static void assertResponseSchema(JsonNode spec, String path, String method, JsonNode actual) {
+        var schema = spec.path("paths").path(ROOT + path).path(method).at("/responses/200/content/application~1json/schema");
+        assertThat(AttemptOpenApiSchema.matches(spec, schema, actual)).as("%s %s 200 response matches OpenAPI", method, path).isTrue();
     }
 
     private JsonNode doc(String path) throws Exception {
