@@ -237,8 +237,11 @@ class QuestionServiceImplTest {
         Quiz testQuiz = createTestQuiz(quizId, testUser);
         
         when(quizRepository.findById(quizId)).thenReturn(Optional.of(testQuiz));
+        var storedQuestion = new Question();
+        storedQuestion.setId(UUID.randomUUID());
+        storedQuestion.setQuizId(List.of(testQuiz));
         when(questionRepository.findAllByQuizId_Id(eq(quizId), eq(page)))
-                .thenReturn(new PageImpl<>(List.of(new Question())));
+                .thenReturn(new PageImpl<>(List.of(storedQuestion)));
 
         Page<QuestionDto> result = questionService.listQuestions(quizId, page, mock(Authentication.class));
 

@@ -29747,6 +29747,7 @@
                   "    pm.variables.set('q91AuthorLogin', JSON.stringify({username: fixture.authorBUsername, password: fixture.authorBPassword}));",
                   "    pm.variables.set('q91SourceOwnerLogin', JSON.stringify({username: fixture.adminUsername, password: fixture.adminPassword}));",
                   "    pm.variables.set('q91Marker', 'Local #91 question ' + pm.variables.replaceIn('{{$guid}}'));",
+                  "    pm.variables.set('q91MissingSource', pm.variables.replaceIn('{{$guid}}'));",
                   "    for (const kind of ['Copy', 'Grant', 'Revoke']) {",
                   "        pm.variables.set('q91' + kind + 'Body', JSON.stringify({quizId: fixture.targetQuizId,",
                   "            commandId: pm.variables.replaceIn('{{$guid}}')}));",
@@ -29812,11 +29813,16 @@
                   "        pm.expect(operation.security.some(entry => Array.isArray(entry.bearerAuth))).to.equal(true);",
                   "        pm.expect(operation.requestBody.content['application/json'].schema.$ref).to.equal('#/components/schemas/QuestionCopyCommand');",
                   "        pm.expect(operation.responses).to.have.property(success);",
+                  "        pm.expect(Object.keys(operation.requestBody.content)).to.deep.equal(['application/json']);",
+                  "        pm.expect(operation.responses['415'].content).to.have.property('application/problem+json');",
                   "        pm.expect(operation.responses['404'].content['application/problem+json'].schema.$ref).to.equal('#/components/schemas/ProblemDetail');",
                   "    }",
                   "    const acknowledgement = spec.paths[\"/api/v1/questions/{questionId}/copies\"].post.responses['201'].content['application/json'].schema;",
                   "    pm.expect(acknowledgement.$ref).to.equal('#/components/schemas/QuestionCopyResponse');",
                   "    pm.expect(spec.components.schemas.QuestionCopyCommand.additionalProperties).to.equal(false);",
+                  "    const copied = spec.components.schemas.QuestionDto.properties.copied;",
+                  "    pm.expect(copied.type).to.equal('boolean');",
+                  "    pm.expect(copied.readOnly).to.equal(true);",
                   "    pm.variables.set('q91AckSchema', JSON.stringify(spec.components.schemas.QuestionCopyResponse));",
                   "});",
                   "if (!pm.variables.get('q91AckSchema')) pm.execution.setNextRequest(\"90 Confirm the created copy before deletion\");",
@@ -30253,6 +30259,7 @@
                   "    const source = pm.response.json();",
                   "    pm.expect(source.id).to.equal(pm.variables.get('q91Source'));",
                   "    pm.expect(source.questionText).to.equal(pm.variables.get('q91Marker'));",
+                  "    pm.expect(source).not.to.have.property('copied');",
                   "    pm.expect(source.quizIds).to.deep.equal([pm.variables.get('q91Quiz')]);",
                   "});",
                   "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Confirm the created copy before deletion\");"
@@ -30303,6 +30310,180 @@
                 "exec": [
                   "pm.test('HTTP 401 matches the live contract', () => pm.response.to.have.status(401));",
                   "if (pm.response.code !== 401) pm.execution.setNextRequest(\"90 Confirm the created copy before deletion\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Reject vendor JSON for copy",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "type": "string",
+                  "value": "{{q91AuthorToken}}"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/vnd.quiz+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q91MissingSource}}/copies",
+            "description": "Local question-copy conformance for issue #91. See /v3/api-docs/questions for the contract.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q91CopyBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The route rejects a vendor JSON body before resource lookup', () => {",
+                  "    pm.response.to.have.status(415);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().status).to.equal(415);",
+                  "});",
+                  "if (pm.response.code !== 415) pm.execution.setNextRequest('90 Confirm the created copy before deletion');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Reject vendor JSON for grant",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PUT",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "type": "string",
+                  "value": "{{q91SourceOwnerToken}}"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/vnd.quiz+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q91MissingSource}}/copy-grants/{{q91AuthorId}}",
+            "description": "Local question-copy conformance for issue #91. See /v3/api-docs/questions for the contract.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q91GrantBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The route rejects a vendor JSON body before resource lookup', () => {",
+                  "    pm.response.to.have.status(415);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().status).to.equal(415);",
+                  "});",
+                  "if (pm.response.code !== 415) pm.execution.setNextRequest('90 Confirm the created copy before deletion');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Reject vendor JSON for revocation",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "type": "string",
+                  "value": "{{q91SourceOwnerToken}}"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/vnd.quiz+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q91MissingSource}}/copy-grants/{{q91AuthorId}}/revoke",
+            "description": "Local question-copy conformance for issue #91. See /v3/api-docs/questions for the contract.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q91RevokeBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The route rejects a vendor JSON body before resource lookup', () => {",
+                  "    pm.response.to.have.status(415);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().status).to.equal(415);",
+                  "});",
+                  "if (pm.response.code !== 415) pm.execution.setNextRequest('90 Confirm the created copy before deletion');"
                 ]
               }
             }
@@ -30542,6 +30723,57 @@
                   "    pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get('q91Receipt')));",
                   "});",
                   "if (pm.response.code !== 201) pm.execution.setNextRequest(\"90 Confirm the created copy before deletion\");"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "The author can distinguish the copy in the question list",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "type": "string",
+                  "value": "{{q91AuthorToken}}"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions?quizId={{q91Quiz}}&pageNumber=0&size=20",
+            "description": "Local question-copy conformance for issue #91. See /v3/api-docs/questions for the contract."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The question list identifies the independent copy', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    const original = page.content.find(item => item.id === pm.variables.get('q91Source'));",
+                  "    const copy = page.content.find(item => item.id === pm.variables.get('q91Copy'));",
+                  "    pm.expect(original, 'Original with the recorded source ID').to.be.an('object');",
+                  "    pm.expect(copy, 'Copy with the recorded result ID').to.be.an('object');",
+                  "    pm.expect(copy.questionText).to.equal(original.questionText);",
+                  "    pm.expect(copy.copied).to.equal(true);",
+                  "    pm.expect(original).not.to.have.property('copied');",
+                  "});",
+                  "if (pm.response.code !== 200) pm.execution.setNextRequest('90 Confirm the created copy before deletion');"
                 ]
               }
             }
@@ -30833,6 +31065,9 @@
                   "        pm.expect(owned).to.equal(true);",
                   "        pm.expect(copy.type).to.equal('TRUE_FALSE');",
                   "        pm.expect(copy.difficulty).to.equal('MEDIUM');",
+                  "        pm.expect(copy.copied).to.equal(true);",
+                  "        pm.expect(copy).not.to.have.property('sourceQuestionRevisionId');",
+                  "        pm.expect(copy).not.to.have.property('sourceQuestionId');",
                   "        pm.expect(copy.hint).to.equal('Check the source statement.');",
                   "        pm.expect(copy.content.answer).to.equal(true);",
                   "    });",

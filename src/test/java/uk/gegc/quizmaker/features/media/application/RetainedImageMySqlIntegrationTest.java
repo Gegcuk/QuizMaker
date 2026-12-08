@@ -328,9 +328,10 @@ class RetainedImageMySqlIntegrationTest {
     }
 
     @Test void multiQuestionProjectionHasBoundedSqlThroughSerialization() throws Exception {
+        grantImportPermission();
         for (int i = 0; i < 5; i++) {
             UUID id = i == 0 ? assetId : tx.execute(s -> insertAsset(username));
-            questionService.createQuestion(username, request(id));
+            createImageQuestionAndCopy(id);
             library.delete(id, username);
         }
         var statistics = emf.unwrap(SessionFactory.class).getStatistics();
@@ -338,16 +339,23 @@ class RetainedImageMySqlIntegrationTest {
         var page = questionService.listQuestions(quizId, org.springframework.data.domain.PageRequest.of(0, 20),
                 SecurityContextHolder.getContext().getAuthentication());
         var response = new ObjectMapper().findAndRegisterModules().valueToTree(page.getContent());
-        assertThat(response.size()).isEqualTo(5);
+        assertThat(response.size()).isEqualTo(10);
+        assertThat(page.getContent().stream().filter(q -> Boolean.TRUE.equals(q.getCopied())).count()).isEqualTo(5);
         response.forEach(q -> assertThat(q.path("attachment").path("cdnUrl").asText()).contains("retained-images/"));
-        long five = statistics.getPrepareStatementCount();
-        for (int i = 0; i < 5; i++) questionService.createQuestion(username, request(tx.execute(s -> insertAsset(username))));
+        long ten = statistics.getPrepareStatementCount();
+        for (int i = 0; i < 5; i++) createImageQuestionAndCopy(tx.execute(s -> insertAsset(username)));
         statistics.clear();
-        var tenPage = questionService.listQuestions(quizId, org.springframework.data.domain.PageRequest.of(0, 20),
+        var twenty = questionService.listQuestions(quizId, org.springframework.data.domain.PageRequest.of(0, 30),
                 SecurityContextHolder.getContext().getAuthentication());
-        assertThat(new ObjectMapper().findAndRegisterModules().valueToTree(tenPage.getContent()).size()).isEqualTo(10);
-        assertThat(statistics.getPrepareStatementCount()).isEqualTo(five);
-        assertThat(five).isLessThanOrEqualTo(12);
+        assertThat(new ObjectMapper().findAndRegisterModules().valueToTree(twenty.getContent()).size()).isEqualTo(20);
+        assertThat(twenty.getContent().stream().filter(q -> Boolean.TRUE.equals(q.getCopied())).count()).isEqualTo(10);
+        assertThat(statistics.getPrepareStatementCount()).isEqualTo(ten);
+        assertThat(ten).isLessThanOrEqualTo(12);
+    }
+
+    private void createImageQuestionAndCopy(UUID asset) {
+        UUID question = questionService.createQuestion(username, request(asset));
+        questionCopies.copy(new Scope(quizId, question), UUID.randomUUID());
     }
 
     @Test void existingArticleStillReadsWhileNewHeroAndInlineSelectionAreDenied() {
@@ -878,6 +886,18 @@ class RetainedImageMySqlIntegrationTest {
         var copy = questionCopies.copy(scope, command);
         assertThat(copy.questionId()).isNotEqualTo(scope.questionId());
         assertThat(questionCopies.copy(scope, command)).isEqualTo(copy);
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        var originalDetail = questionService.getQuestion(scope.questionId(), auth);
+        var copyDetail = questionService.getQuestion(copy.questionId(), auth);
+        assertThat(originalDetail.getCopied()).isNull();
+        assertThat(copyDetail.getCopied()).isTrue();
+        assertThat(copyDetail.getQuestionText()).isEqualTo(originalDetail.getQuestionText());
+        assertThat(copyDetail.getContent()).isEqualTo(originalDetail.getContent());
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        assertThat(mapper.valueToTree(originalDetail).has("copied")).isFalse();
+        assertThat(mapper.valueToTree(copyDetail).path("copied").isBoolean()).isTrue();
+        assertThat(mapper.valueToTree(copyDetail).has("sourceQuestionId")).isFalse();
+        assertThat(mapper.valueToTree(copyDetail).has("sourceQuestionRevisionId")).isFalse();
         var copiedImage = bindings.findAllByQuestionId(copy.questionId());
         assertThat(copiedImage).singleElement().satisfies(binding ->
                 assertThat(binding.getImageVersionId()).isEqualTo(fixture.imageVersion()));
@@ -888,7 +908,7 @@ class RetainedImageMySqlIntegrationTest {
         String editedText = "The independent copy has been edited";
         var update = update(assetId);
         update.setQuestionText(editedText);
-        questionService.updateQuestion(fixture.recipient(), copy.questionId(), update);
+        assertThat(questionService.updateQuestion(fixture.recipient(), copy.questionId(), update).getCopied()).isTrue();
         assertThat(questions.findById(copy.questionId()).orElseThrow().getQuestionText()).isEqualTo(editedText);
         assertThat(questions.findById(scope.questionId()).orElseThrow().getQuestionText()).isEqualTo(request(assetId).getQuestionText());
 
@@ -984,6 +1004,65 @@ class RetainedImageMySqlIntegrationTest {
         authenticate(fixture.recipient());
         var copy = questionCopies.copy(fixture.scope(), command);
         assertThat(questions.findById(copy.questionId()).orElseThrow().getSourceOwnerId()).isEqualTo(fixture.recipientId());
+    }
+
+    @Test void questionCopyRequiresPrivateQuizReadAccessEvenWithQuestionAdminAndAnExistingGrant() {
+        var fixture = copyFixture();
+        var scope = fixture.scope();
+        questionCopies.grant(scope, fixture.recipientId(), UUID.randomUUID());
+        tx.executeWithoutResult(s -> {
+            var owner = users.findByUsername(username).orElseThrow();
+            sql.update("UPDATE quizzes SET creator_id=UUID_TO_BIN(?) WHERE quiz_id=UUID_TO_BIN(?)",
+                    owner.getId().toString(), quizId.toString());
+            addPermissionRole(fixture.recipientId(), "QUESTION_ADMIN");
+        });
+        assertCopyDenied(() -> questionCopies.grant(scope, fixture.recipientId(), UUID.randomUUID()));
+        authenticate(fixture.recipient());
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        var page = org.springframework.data.domain.PageRequest.of(0, 10);
+        assertThatThrownBy(() -> questionService.getQuestion(scope.questionId(), auth))
+                .isInstanceOf(ForbiddenException.class);
+        assertThatThrownBy(() -> questionService.listQuestions(scope.quizId(), page, auth))
+                .isInstanceOf(ForbiddenException.class);
+        UUID command = UUID.randomUUID();
+        assertCopyDenied(() -> questionCopies.copy(scope, command));
+        assertThat(questions.count()).isOne();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_copy_commands WHERE operation='COPY'",
+                Integer.class)).isZero();
+
+        tx.executeWithoutResult(s -> addPermissionRole(fixture.recipientId(), "QUIZ_ADMIN"));
+        var copy = questionCopies.copy(scope, command);
+        assertThat(questionService.getQuestion(copy.questionId(), auth).getCopied()).isTrue();
+        assertThat(questionService.listQuestions(scope.quizId(), page, auth).getContent())
+                .anySatisfy(item -> {
+                    assertThat(item.getId()).isEqualTo(copy.questionId());
+                    assertThat(item.getCopied()).isTrue();
+                });
+    }
+
+    @Test void readOnlyViewersOfAPublishedQuizDoNotReceiveCopyMetadata() {
+        var fixture = copyFixture();
+        var scope = fixture.scope();
+        questionCopies.grant(scope, fixture.recipientId(), UUID.randomUUID());
+        authenticate(fixture.recipient());
+        var copy = questionCopies.copy(scope, UUID.randomUUID());
+        tx.executeWithoutResult(s -> {
+            var quiz = quizzes.findById(scope.quizId()).orElseThrow();
+            quiz.setStatus(QuizStatus.PUBLISHED);
+            quiz.setVisibility(Visibility.PUBLIC);
+        });
+        authenticate(username); // Owns the source question, but can only read this quiz.
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        assertThat(questionService.getQuestion(copy.questionId(), auth).getCopied()).isNull();
+        assertThat(questionService.listQuestions(scope.quizId(), org.springframework.data.domain.PageRequest.of(0, 10), auth)
+                .getContent()).hasSize(2).allSatisfy(item -> assertThat(item.getCopied()).isNull());
+    }
+
+    private void addPermissionRole(UUID recipient, String permissionName) {
+        var role = new uk.gegc.quizmaker.features.user.domain.model.Role();
+        role.setRoleName("copy-review-" + UUID.randomUUID());
+        role.setPermissions(Set.of(importPermissions.findByPermissionName(permissionName).orElseThrow()));
+        users.findById(recipient).orElseThrow().getRoles().add(roles.saveAndFlush(role));
     }
 
     @Test void questionCopyRevokeReplayCannotDisableANewerGrantAndChangedCommandConflicts() {

@@ -66,7 +66,8 @@ public class QuestionCopyServiceImpl implements QuestionCopyService {
         if (recipientId == null || recipientId.equals(actorId)) throw new QuestionCopyException(INVALID);
 
         if (operation == Operation.GRANT
-                && !canCreate(recipientId, current.quizOwnerId(), sources.lockPermissionNames(recipientId))) {
+                && !canCreateReadableCopy(new Actor(recipientId, sources.lockPermissionNames(recipientId)),
+                        current.quizOwnerId())) {
             throw new QuestionCopyException(NOT_FOUND);
         }
         var command = new Command(actorId, commandId, scope, recipientId, operation);
@@ -80,7 +81,7 @@ public class QuestionCopyServiceImpl implements QuestionCopyService {
     public CopyReceipt copy(Scope scope, UUID commandId) {
         var current = lockContext(scope, commandId);
         UUID actorId = current.actor().id();
-        if (!canCreate(actorId, current.quizOwnerId(), current.actor().permissions())
+        if (!canCreateReadableCopy(current.actor(), current.quizOwnerId())
                 || (!actorId.equals(current.sourceOwnerId()) && !copies.activeGrant(scope, current.sourceOwnerId(), actorId))) {
             throw new QuestionCopyException(NOT_FOUND);
         }
@@ -105,11 +106,13 @@ public class QuestionCopyServiceImpl implements QuestionCopyService {
         return copy;
     }
 
-    private static boolean canCreate(UUID actor, UUID quizOwner, Set<String> permissions) {
-        // Use the existing question-authoring scope. Elevated editing still requires a source grant.
-        return permissions.containsAll(COPY_PERMISSIONS)
-                && (actor.equals(quizOwner) || permissions.contains("QUIZ_MODERATE")
-                    || permissions.contains("QUESTION_ADMIN"));
+    private static boolean canCreateReadableCopy(Actor actor, UUID quizOwner) {
+        var permissions = actor.permissions();
+        boolean ownsQuiz = actor.id().equals(quizOwner);
+        boolean canReadQuiz = ownsQuiz || actor.elevated();
+        boolean canAuthorInQuiz = ownsQuiz || permissions.contains("QUIZ_MODERATE")
+                || permissions.contains("QUESTION_ADMIN");
+        return permissions.containsAll(COPY_PERMISSIONS) && canReadQuiz && canAuthorInQuiz;
     }
 
     private Context lockContext(Scope scope, UUID commandId) {

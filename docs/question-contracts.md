@@ -47,9 +47,10 @@ question contract.
 ## Authorized question copies (#91)
 
 An author can copy a question into the same editable draft quiz. The caller
-must have current authoring access to that quiz and `QUESTION_READ`,
-`QUESTION_CREATE` and `QUIZ_UPDATE`. Authoring access uses the existing quiz
-ownership, `QUIZ_MODERATE` or `QUESTION_ADMIN` rules. For a question owned by
+must have both read and authoring access to that quiz, plus `QUESTION_READ`,
+`QUESTION_CREATE` and `QUIZ_UPDATE`. In a private draft, read access uses quiz
+ownership, `QUIZ_MODERATE` or `QUIZ_ADMIN`. Authoring access uses quiz ownership,
+`QUIZ_MODERATE` or `QUESTION_ADMIN`. For a question owned by
 another author, the recorded source owner uses
 `PUT /api/v1/questions/{questionId}/copy-grants/{recipientId}` to grant permission.
 Revocation uses `POST /api/v1/questions/{questionId}/copy-grants/{recipientId}/revoke`.
@@ -61,11 +62,14 @@ recorded source owner and return `204`.
 ownership and can be edited independently. An existing copy keeps its retained
 image version if the owner later removes the original image from the library.
 A new copy requires a current, authorized saved image binding. Legacy sources
-without confirmed ownership are unavailable. An unsupported question or image returns `422`.
+without confirmed ownership are unavailable. An unsupported question or image
+returns `422`. The authoring list, detail and update responses expose the optional read-only
+`copied: true` marker on copies for callers who can edit the question.
 
 All three operations are online only and use one JSON object with `quizId` and
-`commandId`. An exact retry returns the original acknowledgement while the
-caller retains access. An older grant or revocation replay never re-applies the
+`commandId`. The server requires `application/json` and returns `415` for
+other media types. An exact retry returns the original acknowledgement while
+the caller retains access. An older grant or revocation replay never re-applies the
 operation. Reusing an actor's command ID with changed inputs returns `409` when
 the requested scope is authorized. Missing or unauthorized resources and
 revoked grants return the same `404` problem. A revocation prevents future

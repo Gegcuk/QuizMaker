@@ -11,6 +11,7 @@ import jakarta.validation.constraints.NotNull;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -31,16 +32,18 @@ import java.util.UUID;
         content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
 @ApiResponse(responseCode = "409", description = "Command identifier reused with different inputs or a retryable write conflict",
         content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "415", description = "The command requires Content-Type application/json",
+        content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
 @ApiResponse(responseCode = "503", description = "Persistence unavailable. Retry with the original command and inputs.",
         content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
 @RequiredArgsConstructor
 public class QuestionCopyController {
     private final QuestionCopyService service;
 
-    @PutMapping("/copy-grants/{recipientId}")
+    @PutMapping(path = "/copy-grants/{recipientId}", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "grantQuestionCopy", summary = "Grant permission to copy this question in its quiz",
             description = "Online only. The recorded source owner needs QUESTION_READ and QUESTION_UPDATE. The recipient "
-                    + "must have authoring access to the exact quiz and QUESTION_READ, QUESTION_CREATE and QUIZ_UPDATE. "
+                    + "must have both read and authoring access to the exact quiz and QUESTION_READ, QUESTION_CREATE and QUIZ_UPDATE. "
                     + "An exact command retry never reactivates a revoked grant. Changing inputs under the same command ID conflicts.")
     @ApiResponse(responseCode = "204", description = "Grant recorded or an earlier acknowledgement replayed")
     public ResponseEntity<Void> grant(@PathVariable UUID questionId, @PathVariable UUID recipientId,
@@ -49,7 +52,7 @@ public class QuestionCopyController {
         return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
     }
 
-    @PostMapping("/copy-grants/{recipientId}/revoke")
+    @PostMapping(path = "/copy-grants/{recipientId}/revoke", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "revokeQuestionCopy", summary = "Revoke permission to make new copies",
             description = "Online only. Requires the current recorded source owner, QUESTION_READ and QUESTION_UPDATE. "
                     + "Revocation applies to this question, quiz and recipient, and preserves existing copies. "
@@ -61,9 +64,9 @@ public class QuestionCopyController {
         return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
     }
 
-    @PostMapping("/copies")
+    @PostMapping(path = "/copies", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "createQuestionCopy", summary = "Create an independently editable copy of a question",
-            description = "Online only. Requires current authoring access to the quiz and QUESTION_READ, QUESTION_CREATE and QUIZ_UPDATE. "
+            description = "Online only. Requires current read and authoring access to the quiz and QUESTION_READ, QUESTION_CREATE and QUIZ_UPDATE. "
                     + "The question must belong to that exact editable draft quiz. Questions owned by another author require that author's "
                     + "current grant. A new copy attaches only to the specified quiz and does not change any publication. "
                     + "Retry with the same command ID and body to receive the original identifiers while access still holds.")

@@ -12,6 +12,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -28,6 +29,8 @@ import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.OpenApiConfig;
 import uk.gegc.quizmaker.shared.config.OpenApiGroupConfig;
 
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.*;
@@ -114,12 +117,24 @@ class QuestionContractsOpenApiTest {
             assertThat(schemas.path("QuestionCopyCommand").path("required").toString()).contains("quizId", "commandId");
             assertThat(schemas.path("QuestionCopyResponse").path("required").toString())
                     .contains("questionId", "sourceQuestionRevisionId");
-            for (String code : new String[]{"400", "401", "404", "409", "422", "503"}) {
+            for (String code : new String[]{"400", "401", "404", "409", "415", "422", "503"}) {
                 assertThat(copy.path("responses").path(code).at("/content/application~1problem+json/schema/$ref").asText())
                         .endsWith("/ProblemDetail");
             }
-            assertThat(paths.path(base + "/copy-grants/{recipientId}").path("put").path("responses").has("204")).isTrue();
-            assertThat(paths.path(base + "/copy-grants/{recipientId}/revoke").path("post").path("responses").has("204")).isTrue();
+            var grant = paths.path(base + "/copy-grants/{recipientId}").path("put");
+            var revoke = paths.path(base + "/copy-grants/{recipientId}/revoke").path("post");
+            for (var operation : List.of(copy, grant, revoke)) {
+                assertThat(operation.at("/requestBody/content").properties()).extracting(Map.Entry::getKey)
+                        .containsExactly("application/json");
+                assertThat(operation.at("/responses/415/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/ProblemDetail");
+            }
+            assertThat(grant.path("responses").has("204")).isTrue();
+            assertThat(revoke.path("responses").has("204")).isTrue();
+            var question = schemas.path("QuestionDto");
+            assertThat(question.at("/properties/copied/type").asText()).isEqualTo("boolean");
+            assertThat(question.at("/properties/copied/readOnly").asBoolean()).isTrue();
+            assertThat(question.path("required").toString()).doesNotContain("copied");
         }
         var attemptsSpec = json.readTree(mvc.perform(get("/v3/api-docs/attempts")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
@@ -154,6 +169,39 @@ class QuestionContractsOpenApiTest {
         }
         verify(questionCopies, times(2)).copy(scope, command);
         verifyNoMoreInteractions(questionCopies);
+    }
+
+    @Test
+    @WithMockUser
+    void questionCopyCommandsUseTheStrictJsonBoundaryForEveryRoute() throws Exception {
+        UUID source = UUID.randomUUID();
+        UUID recipient = UUID.randomUUID();
+        UUID quiz = UUID.randomUUID();
+        UUID command = UUID.randomUUID();
+        var base = "/api/v1/questions/" + source;
+        var grant = base + "/copy-grants/" + recipient;
+        var body = json.createObjectNode().put("quizId", quiz.toString()).put("commandId", command.toString());
+        var routes = Map.of(base + "/copies", HttpMethod.POST, grant, HttpMethod.PUT,
+                grant + "/revoke", HttpMethod.POST);
+
+        for (var route : routes.entrySet()) {
+            for (String unsupported : List.of("application/vnd.quiz+json", "text/plain")) {
+                mvc.perform(request(route.getValue(), route.getKey()).with(csrf())
+                                .contentType(unsupported).content(body.toString()))
+                        .andExpect(status().isUnsupportedMediaType())
+                        .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+            }
+            mvc.perform(request(route.getValue(), route.getKey()).with(csrf())
+                            .contentType("application/json;charset=UTF-8").content(body + " {}"))
+                    .andExpect(status().isBadRequest());
+            mvc.perform(request(route.getValue(), route.getKey()).with(csrf())
+                            .contentType("application/json").content(body + " ".repeat(512)))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(questionCopies);
+        mvc.perform(put(grant).with(csrf()).contentType("application/json;charset=UTF-8").content(body.toString()))
+                .andExpect(status().isNoContent());
+        verify(questionCopies).grant(new QuestionCopyService.Scope(quiz, source), recipient, command);
     }
 
     @Test

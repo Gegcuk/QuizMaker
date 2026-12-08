@@ -264,12 +264,14 @@ Run **33 Authorized question copy** twice against the verified localhost build
 with the prepared private `accessFixtureData` local value. The scenario reads
 discovery and the live `questions`, `quizzes` and `auth` contracts first.
 It creates a uniquely marked source question in the prepared private draft.
-The quiz author can read the source, then receives permission to copy it.
-An exact retry returns the same copy and provenance IDs. After revocation,
-an older grant replay cannot restore permission and the existing copy remains
-readable. The scenario verifies both question identities before deletion,
-checks the original draft question count after cleanup, and ends both
-sessions. Each run generates fresh command IDs.
+The three command routes reject vendor JSON with `415`. The quiz author can
+read the source, then receives permission to copy it. An exact retry returns
+the same copy and provenance IDs. Reopening the question list and detail
+identifies the copy with `copied: true` while preserving the original text.
+After revocation, an older grant replay cannot restore permission and the
+existing copy remains readable. The scenario verifies both identities before
+deletion, checks the original draft question count after cleanup, and ends
+both sessions. Each run generates fresh command IDs.
 
 ## Repeatable Auth scenario
 

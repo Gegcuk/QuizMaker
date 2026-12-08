@@ -9,6 +9,7 @@ import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @Repository
@@ -40,6 +41,12 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
     List<Object[]> countQuestionsForQuizzes(@Param("quizIds") List<UUID> quizIds);
     
     List<Question> findAllByQuizId_IdOrderById(UUID quizId);
+    @Query("""
+            SELECT receipt.copyId FROM QuestionCopyCommandRecord receipt
+            WHERE receipt.copyId IN :ids AND receipt.completed = true AND receipt.operation = 'COPY'
+            """)
+    Set<UUID> findCopiedQuestionIds(@Param("ids") List<UUID> ids);
+
     @Query("SELECT DISTINCT q FROM Question q LEFT JOIN FETCH q.tags WHERE q.id IN :ids")
     List<Question> fetchTags(@Param("ids") List<UUID> ids);
 
