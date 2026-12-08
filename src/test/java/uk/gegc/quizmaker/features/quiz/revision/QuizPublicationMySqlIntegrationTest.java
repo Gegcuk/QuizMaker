@@ -1839,7 +1839,7 @@ class QuizPublicationMySqlIntegrationTest {
                     """, command.commandId().toString(), ownerId.toString(), LocalDateTime.ofInstant(endedAt, ZoneOffset.UTC),
                     member.toString(), session.toString())).isOne();
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isOne();
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
         }
 
         assertThat(sql.queryForObject("SELECT terminal_round_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
@@ -3749,7 +3749,7 @@ class QuizPublicationMySqlIntegrationTest {
         removeLiveStandingsMigration();
         sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
 
         var restartedMetrics = new SimpleMeterRegistry();
@@ -3840,7 +3840,7 @@ class QuizPublicationMySqlIntegrationTest {
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
         assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
                 .isEqualTo(StandingsPolicy.CONTINUOUS);
         assertThat(count("live_standings_publications")).isZero();
@@ -3857,6 +3857,11 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private void removeTerminalRoundVersionMigration() {
+        // Rewind the whole disposable catalog, including additive migrations outside Live.
+        assertThat(count("question_copy_commands")).isZero();
+        assertThat(count("question_copy_grants")).isZero();
+        sql.execute("DROP TABLE question_copy_commands, question_copy_grants");
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='169'")).isOne();
         sql.execute("""
                 ALTER TABLE live_memberships DROP CHECK ck_live_membership_terminal_round_version,
                 DROP COLUMN terminal_round_version

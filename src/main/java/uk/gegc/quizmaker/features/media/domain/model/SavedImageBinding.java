@@ -25,10 +25,14 @@ public class SavedImageBinding {
     private Instant createdAt;
 
     public SavedImageBinding(UUID questionId, SavedImageVersion version, Instant now) {
+        this(questionId, version.getAssetId(), version.getId(), now);
+    }
+
+    public SavedImageBinding(UUID questionId, UUID assetId, UUID imageVersionId, Instant now) {
         id = UUID.randomUUID();
         this.questionId = questionId;
-        assetId = version.getAssetId();
-        imageVersionId = version.getId();
+        this.assetId = assetId;
+        this.imageVersionId = imageVersionId;
         createdAt = now;
     }
 }

@@ -188,9 +188,12 @@ public class QuestionServiceImpl implements QuestionService {
             questionRepository.fetchTags(ids);
             questionRepository.fetchQuizzes(ids);
         }
-        var media = questionMediaResolver.resolveQuestions(retrievedPage.getContent());
+        var questions = retrievedPage.getContent();
+        var copiedIds = visibleCopyIds(user, questions);
+        var media = questionMediaResolver.resolveQuestions(questions);
         return retrievedPage.map(question -> {
             QuestionDto dto = QuestionMapper.toDto(question);
+            if (copiedIds.contains(question.getId())) dto.setCopied(true);
             dto.setAttachment(question.getAttachmentAssetId() == null ? null : media.get(question.getAttachmentAssetId()));
             if (dto.getAttachment() == null && question.getAttachmentUrl() != null) {
                 dto.setAttachment(new MediaRefDto(null, question.getAttachmentUrl(), null, null, null, null, null));
@@ -247,7 +250,7 @@ public class QuestionServiceImpl implements QuestionService {
             throw new ForbiddenException("Access denied: cannot view this question");
         }
 
-        return enrichQuestionDtoWithMedia(QuestionMapper.toDto(question), question);
+        return authoringDetail(user, question);
     }
 
     @Override
@@ -328,7 +331,7 @@ public class QuestionServiceImpl implements QuestionService {
         bindImages(questionId, imageIds(question.getAttachmentAssetId(), storedContent(question)), previousImages, username);
         Question updatedQuestion = questionRepository.saveAndFlush(question);
 
-        return enrichQuestionDtoWithMedia(QuestionMapper.toDto(updatedQuestion), updatedQuestion);
+        return authoringDetail(user, updatedQuestion);
     }
 
     @Override
@@ -411,6 +414,29 @@ public class QuestionServiceImpl implements QuestionService {
                 throw new ResourceNotFoundException(entityName + " not found: " + missingIds);
             }
         }
+    }
+
+    private QuestionDto authoringDetail(User user, Question question) {
+        var dto = QuestionMapper.toDto(question);
+        if (visibleCopyIds(user, List.of(question)).contains(question.getId())) dto.setCopied(true);
+        return enrichQuestionDtoWithMedia(dto, question);
+    }
+
+    private Set<UUID> visibleCopyIds(User user, List<Question> questions) {
+        if (questions.isEmpty() || user == null || user.getId() == null) {
+            return Set.of();
+        }
+        UUID callerId = user.getId();
+        boolean canUpdate = appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_UPDATE);
+        boolean canEditOtherQuizzes = canUpdate && (appPermissionEvaluator.hasPermission(user, PermissionName.QUIZ_MODERATE)
+                || appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_ADMIN));
+        var visibleIds = questions.stream()
+                .filter(question -> callerId.equals(question.getSourceOwnerId()) || canEditOtherQuizzes
+                        || (canUpdate && !question.getQuizId().isEmpty() && question.getQuizId().stream().allMatch(quiz ->
+                                quiz.getCreator() != null && callerId.equals(quiz.getCreator().getId()))))
+                .map(Question::getId)
+                .toList();
+        return visibleIds.isEmpty() ? Set.of() : questionRepository.findCopiedQuestionIds(visibleIds);
     }
 
     private QuestionDto enrichQuestionDtoWithMedia(QuestionDto dto, Question question) {

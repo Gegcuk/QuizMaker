@@ -16,6 +16,8 @@ public interface RetainedImageService {
     Map<UUID, ImageReference> acquireForPublication(UUID questionId, Set<UUID> assetIds, Runnable authorize);
     /** Batched existing bindings; the callback authorizes the complete locked source aggregate. */
     Map<UUID, Map<UUID, ImageReference>> acquireForPublication(Map<UUID, Set<UUID>> references, Runnable authorize);
+    /** Copies exact bindings after the caller has locked and authorized the source and destination. */
+    void copyBindings(UUID sourceId, UUID copyId, Set<UUID> assets, String sourceOwner, String copyOwner);
     /** Internal read projection; calling feature must already have authorized its resource. */
     Map<UUID, MediaRefDto> resolve(Collection<UUID> assetIds);
     Map<UUID, ImageVersion> describe(Collection<UUID> assetIds);

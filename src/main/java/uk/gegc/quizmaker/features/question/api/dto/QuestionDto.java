@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.question.api.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Getter;
@@ -31,6 +32,11 @@ public class QuestionDto {
 
     @Schema(description = "Question text", example = "Select the correct option:")
     private String questionText;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @Schema(description = "Present and true when the caller created the copy or can edit it",
+            accessMode = Schema.AccessMode.READ_ONLY, example = "true")
+    private Boolean copied;
 
     @Schema(description = "Content JSON for this question", type = "object")
     private JsonNode content;

@@ -81,6 +81,7 @@ computer's localhost.
 | `29 Live membership` | Issue #653: restore an existing membership, leave, remove as host, and check exact replay and denial after termination |
 | `30 Live responses` | Issue #586: accept and replay one answer, reject a foreign grant, an expired round and a changed command |
 | `32 Individual Live standings` | Issue #658: host preview and publication, hidden/released participant pages, grant isolation and exact replay |
+| `33 Authorized question copy` | Issue #91 with an explicit copy grant, exact replay, revocation and guarded cleanup |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -256,6 +257,21 @@ persistence, logs and results upload disabled.
    run and clear `liveResponseFixtureData`. Cleanup verifies run ownership
    before removing the publication, score, response and Live fixtures. Use a
    fresh fixture for a second independent run.
+
+## Authorized question copy (#91)
+
+Run **33 Authorized question copy** twice against the verified localhost build
+with the prepared private `accessFixtureData` local value. The scenario reads
+discovery and the live `questions`, `quizzes` and `auth` contracts first.
+It creates a uniquely marked source question in the prepared private draft.
+The three command routes reject vendor JSON with `415`. The quiz author can
+read the source, then receives permission to copy it. An exact retry returns
+the same copy and provenance IDs. Reopening the question list and detail
+identifies the copy with `copied: true` while preserving the original text.
+After revocation, an older grant replay cannot restore permission and the
+existing copy remains readable. The scenario verifies both identities before
+deletion, checks the original draft question count after cleanup, and ends
+both sessions. Each run generates fresh command IDs.
 
 ## Repeatable Auth scenario
 
