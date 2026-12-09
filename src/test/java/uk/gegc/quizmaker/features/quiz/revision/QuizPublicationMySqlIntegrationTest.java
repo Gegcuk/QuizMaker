@@ -133,6 +133,7 @@ import uk.gegc.quizmaker.features.live.application.LiveCurrentQuestionService;
 import uk.gegc.quizmaker.features.live.application.impl.LiveCurrentQuestionServiceImpl;
 import uk.gegc.quizmaker.features.live.api.LiveCurrentQuestionController;
 import uk.gegc.quizmaker.features.live.api.LiveResumeErrorHandler;
+import uk.gegc.quizmaker.features.live.api.LiveResponseController;
 import uk.gegc.quizmaker.features.live.application.LiveRoundSnapshotSource;
 import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveEventDeliveryImpl;
@@ -168,6 +169,7 @@ import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizLiveSourceServiceImpl;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPracticeSourceRepository;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -3937,11 +3939,57 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(rounds.read(quizId, session.id()).phase()).isEqualTo(Phase.OPEN);
     }
 
-    @Test void liveCurrentQuestionFailsClosedForUnsupportedAndUnreadablePublishedEvidence() throws Exception {
+    @Test void liveCurrentQuestionRejectsAnUncommittedOpeningInTheCallersReadCommittedTransaction() {
+        var revision = service.publish(command(0, question(QuestionType.TRUE_FALSE, null))).publication().revision().id();
+        authenticateLive(username);
+        var lobby = responseEnabledLiveService().create(
+                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
+        var grant = invite(lobby, "pub-committed-question");
+        authenticateLive("pub-committed-question");
+        admission.join(lobby.id(), UUID.randomUUID(), grant.credential());
+        authenticateLive(username);
+        var session = live.start(new LiveSessionService.Start(quizId, lobby.id(), UUID.randomUUID(), 0));
+
+        var provisional = rc().execute(transaction -> {
+            var opened = rounds.openNext(roundCommand(session, 1));
+            assertThat(opened.phase()).isEqualTo(Phase.OPEN);
+            authenticateLive("pub-committed-question");
+            try {
+                var declined = currentQuestion(session, opened, grant.credential());
+                assertThat(declined.getStatus()).isEqualTo(503);
+                assertThat(new String(declined.getContentAsByteArray(), java.nio.charset.StandardCharsets.UTF_8))
+                        .doesNotContain("Synthetic question");
+                return opened;
+            } finally {
+                transaction.setRollbackOnly();
+            }
+        });
+        authenticateLive(username);
+        assertThat(rounds.read(quizId, session.id()).phase()).isEqualTo(Phase.READY);
+        assertThat(count("live_round_transitions")).isZero();
+        authenticateLive("pub-committed-question");
+        assertThat(currentQuestion(session, provisional, grant.credential()).getStatus()).isEqualTo(404);
+
+        authenticateLive(username);
+        var committed = rounds.openNext(roundCommand(session, 1));
+        assertThat(committed.round().itemId()).isEqualTo(provisional.round().itemId());
+        authenticateLive("pub-committed-question");
+        assertThat(currentQuestion(session, committed, grant.credential()).getStatus()).isEqualTo(200);
+    }
+
+    @Test void liveCurrentQuestionFailsClosedForUnsupportedPresentation() {
         var fixture = liveAnswerFixture(1, null, QuestionType.ORDERING);
         authenticateLive("pub-response-first");
         var unsupported = currentQuestion(fixture.session(), fixture.open(), fixture.firstGrant().credential());
         assertThat(unsupported.getStatus()).isEqualTo(503);
+    }
+
+    @Test void liveCurrentQuestionReturnsAProblemWhenARenderableQuestionCannotBeRead() throws Exception {
+        var fixture = liveAnswerFixture(1);
+        authenticateLive("pub-response-first");
+        var baseline = currentQuestion(fixture.session(), fixture.open(), fixture.firstGrant().credential());
+        assertThat(baseline.getStatus()).isEqualTo(200);
+        assertThat(json.readTree(baseline.getContentAsByteArray()).path("questionText").asText()).isEqualTo("Synthetic question");
         int previousFailures = CountingSource.failedQuestionReads.get();
         CountingSource.failQuestionRead = true;
         try {
@@ -3952,6 +4000,53 @@ class QuizPublicationMySqlIntegrationTest {
         } finally {
             CountingSource.failQuestionRead = false;
         }
+        var recovered = currentQuestion(fixture.session(), fixture.open(), fixture.firstGrant().credential());
+        assertThat(recovered.getStatus()).isEqualTo(200);
+        assertThat(recovered.getContentAsByteArray()).isEqualTo(baseline.getContentAsByteArray());
+    }
+
+    @Test void liveCurrentQuestionFillGapPresentationSuppliesTheIdAndTextAcceptedByTheResponseRoute() throws Exception {
+        var request = new CreateQuestionRequest();
+        request.setType(QuestionType.FILL_GAP);
+        request.setDifficulty(Difficulty.EASY);
+        request.setQuestionText("Complete the sentence");
+        request.setQuizIds(List.of(quizId));
+        request.setContent(json.readTree("""
+                {"text":"The capital of France is {1}.","gaps":[{"id":1,"answer":"Paris"}],
+                 "options":["Paris","Rome","Ottawa","Oslo","Lima","Tokyo","Cairo"]}
+                """));
+        UUID gapQuestion = authoring.createQuestion(username, request);
+        var revision = service.publish(command(0, gapQuestion)).publication().revision().id();
+        user("pub-response-first", false);
+        user("pub-response-second", false);
+        var fixture = liveAnswerSession(revision, gapQuestion, null);
+        var session = fixture.session();
+        var round = fixture.open();
+        var grant = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+        var current = currentQuestion(session, round, grant);
+        assertThat(current.getStatus()).isEqualTo(200);
+        var question = json.readTree(current.getContentAsByteArray());
+        int gapId = question.at("/content/gaps/0/id").intValue();
+        String selectedText = question.at("/content/options/0/text").asText();
+        assertThat(selectedText).isEqualTo("Paris").isNotEqualTo(question.at("/content/options/0/id").asText());
+        var command = json.createObjectNode().put("commandId", UUID.randomUUID().toString())
+                .put("roundNumber", question.path("roundNumber").intValue())
+                .put("expectedRoundVersion", question.path("roundVersion").longValue())
+                .put("itemId", question.path("itemId").asText());
+        command.putObject("response").put("type", "FILL_GAP")
+                .putArray("answers").addObject().put("gapId", gapId).put("answer", selectedText);
+        var result = MockMvcBuilders.standaloneSetup(new LiveResponseController(liveResponses)).build()
+                .perform(post("/api/v2/live/sessions/{sessionId}/responses", session.id())
+                        .header("X-Live-Join-Grant", grant).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(command)))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        String responseId = json.readTree(result.getContentAsByteArray()).path("responseId").asText();
+        var accepted = json.readTree(sql.queryForObject("""
+                SELECT normalized_response FROM live_round_responses WHERE id=UUID_TO_BIN(?)
+                """, String.class, responseId));
+        assertThat(accepted.at("/answers/0/gapId").intValue()).isEqualTo(gapId);
+        assertThat(accepted.at("/answers/0/answer").asText()).isEqualTo(selectedText);
     }
 
     @ParameterizedTest
@@ -3962,15 +4057,15 @@ class QuizPublicationMySqlIntegrationTest {
         var round = fixture.open();
         var peer = liveAnswerSession(session.revisionId(), fixture.firstQuestion(), null);
         var gate = new Gate();
-        var readStatus = new AtomicInteger();
         try (var workers = new TestWorkers()) {
             Callable<Integer> read = () -> {
                 authenticateLive("pub-response-first");
-                return atLiveQuestionTime(round.round().openedAt(), () -> {
-                    int status = currentQuestion(session, round, fixture.firstGrant().credential()).getStatus();
-                    readStatus.set(status);
-                    return holdLiveCommit(status, readFirst, gate);
-                });
+                if (readFirst) CountingSource.questionBeforeCommit.set(gate);
+                try {
+                    return currentQuestion(session, round, fixture.firstGrant().credential()).getStatus();
+                } finally {
+                    CountingSource.questionBeforeCommit.remove();
+                }
             };
             Callable<Phase> close = () -> {
                 authenticateLive(username);
@@ -3981,7 +4076,7 @@ class QuizPublicationMySqlIntegrationTest {
                 if (readFirst) {
                     var reader = workers.executor.submit(read);
                     awaitLiveMembershipTestGate(gate.entered, 12);
-                    assertThat(readStatus.get()).isEqualTo(200);
+                    assertThat(reader.isDone()).isFalse();
                     var closer = workers.executor.submit(close);
                     awaitLiveSessionRowWait("X", "S");
                     assertThat(closer.isDone()).isFalse();
@@ -3997,7 +4092,7 @@ class QuizPublicationMySqlIntegrationTest {
                     awaitLiveMembershipTestGate(gate.entered, 12);
                     var reader = workers.executor.submit(read);
                     awaitLiveSessionRowWait("S", "X");
-                    assertThat(readStatus.get()).isZero();
+                    assertThat(reader.isDone()).isFalse();
                     gate.release.countDown();
                     assertThat(closer.get(15, TimeUnit.SECONDS)).isEqualTo(Phase.FINISHED);
                     assertThat(reader.get(15, TimeUnit.SECONDS)).isEqualTo(404);
@@ -4027,17 +4122,12 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private int atLiveQuestionTime(Instant time, java.util.function.IntSupplier request) {
-        return rc().execute(transaction -> {
-            setLiveTime(time);
-            try {
-                int response = request.getAsInt();
-                // MVC translates the exception inside our test-owned transaction.
-                if (response >= 400) transaction.setRollbackOnly();
-                return response;
-            } finally {
-                sql.execute("SET timestamp = DEFAULT");
-            }
-        });
+        CountingSource.questionTime.set(time);
+        try {
+            return request.getAsInt();
+        } finally {
+            CountingSource.questionTime.remove();
+        }
     }
 
     private static void rejectLiveResponse(Runnable action, LiveResponseException.Reason reason) {
@@ -8038,6 +8128,8 @@ class QuizPublicationMySqlIntegrationTest {
 
     static class CountingSource extends DelegatingDataSource {
         static final ThreadLocal<ConnectionUsage> connectionUsage = new ThreadLocal<>();
+        static final ThreadLocal<Instant> questionTime = new ThreadLocal<>();
+        static final ThreadLocal<Gate> questionBeforeCommit = new ThreadLocal<>();
         static final ThreadLocal<LiveCommitFault> liveCommitFault = new ThreadLocal<>();
         static final ThreadLocal<List<String>> scoringReads = new ThreadLocal<>();
         static final ThreadLocal<List<String>> outboxReadyReads = new ThreadLocal<>();
@@ -8051,18 +8143,40 @@ class QuizPublicationMySqlIntegrationTest {
         CountingSource(DataSource target) { super(target); }
         @Override public Connection getConnection() throws SQLException { return connection(super.getConnection()); }
         @Override public Connection getConnection(String u, String p) throws SQLException { return connection(super.getConnection(u, p)); }
-        static Connection connection(Connection target) {
+        static Connection connection(Connection target) throws SQLException {
+            var time = questionTime.get();
+            if (time != null) {
+                try (var setClock = target.prepareStatement("SET timestamp = ?")) {
+                    setClock.setBigDecimal(1, java.math.BigDecimal.valueOf(time.getEpochSecond())
+                            .add(java.math.BigDecimal.valueOf(time.getNano(), 9)));
+                    setClock.executeUpdate();
+                } catch (SQLException failure) {
+                    target.close();
+                    throw failure;
+                }
+            }
             var usage = connectionUsage.get();
             if (usage != null) usage.open();
-            var closed = usage == null ? null : new AtomicBoolean();
+            var closed = usage == null && time == null ? null : new AtomicBoolean();
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class[]{Connection.class}, (proxy, method, args) -> {
+                var reading = questionBeforeCommit.get();
+                if (reading != null && method.getName().equals("commit")) holdLiveCommit(null, true, reading);
                 var fault = liveCommitFault.get();
                 if (fault != null && method.getName().equals("commit") && !fault.reached().get()) {
                     fault.disconnect(target);
                 }
-                if (usage != null && method.getName().equals("close") && closed.compareAndSet(false, true)) {
-                    try { return invoke(target, method, args); }
-                    finally { usage.active--; }
+                if (closed != null && method.getName().equals("close") && closed.compareAndSet(false, true)) {
+                    try {
+                        if (time != null) {
+                            try (var resetClock = target.createStatement()) {
+                                resetClock.execute("SET timestamp = DEFAULT");
+                            }
+                        }
+                    } finally {
+                        try { invoke(target, method, args); }
+                        finally { if (usage != null) usage.active--; }
+                    }
+                    return null;
                 }
                 Object result = invoke(target, method, args);
                 if (result instanceof Statement statement) {

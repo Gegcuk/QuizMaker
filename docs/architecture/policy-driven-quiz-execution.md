@@ -7481,13 +7481,18 @@ reference for the eligible open round.
 
 [#1003](https://github.com/Gegcuk/QuizMaker/issues/1003) serves text presentation
 for `TRUE_FALSE`, `MCQ_SINGLE`, `MCQ_MULTI`, `FILL_GAP`, `OPEN` and `COMPLIANCE`.
-Only the saved question text and the participant's display fields are projected,
-with the same opaque option IDs accepted by the response endpoint. Unsupported
+Only the saved question text and the participant's display fields are projected.
+MCQ and COMPLIANCE submissions use the published choice and statement UUIDs.
+For FILL_GAP, each `response.answers` entry uses the published integer gap ID as
+`gapId` and the selected or entered text as `answer`. Display option UUIDs do
+not belong in that response. Unsupported
 formats, media and unreadable bindings return a generic `503` to an eligible
 caller. The read checks MySQL time against the saved window, including the
 opening instant and excluding the deadline even before the close is recorded.
-The shared session lock orders the read against close, revocation and
-termination. A newer publication cannot replace the question used by this
+The read owns its READ_COMMITTED transaction so callers cannot expose an
+opening they still control. The shared session lock orders it against close,
+revocation and termination. MVC diagnostics omit the session and item IDs on
+this route. A newer publication cannot replace the question used by this
 session. The route uses the existing Live join, resume and response switches.
 
 #### Scenario F inputs and expected results

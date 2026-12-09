@@ -32,14 +32,25 @@ class LiveRequestPrivacy {
     private static final PathPattern HOST_ROSTER = PathPatternParser.defaultInstance.parse(PREFIX + "/{sessionId}/host/{quizId}/roster");
 
     @Bean
-    FilterRegistrationBean<Filter> liveRequestPrivacyFilter() {
+    FilterRegistrationBean<Filter> liveRequestPrivacyFilter(LiveCurrentQuestionLogFilter questionLogs) {
         Filter filter = (request, response, chain) -> {
-            chain.doFilter(request instanceof HttpServletRequest http ? protect(http) : request, response);
+            if (request instanceof HttpServletRequest http) {
+                try (var ignored = questionLogs.protect(http)) {
+                    chain.doFilter(protect(http), response);
+                }
+            } else {
+                chain.doFilter(request, response);
+            }
         };
         var registration = new FilterRegistrationBean<>(filter);
         registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 20);
         registration.setDispatcherTypes(EnumSet.allOf(DispatcherType.class));
         return registration;
+    }
+
+    @Bean(initMethod = "register", destroyMethod = "unregister")
+    LiveCurrentQuestionLogFilter liveCurrentQuestionLogFilter() {
+        return new LiveCurrentQuestionLogFilter();
     }
 
     private static HttpServletRequest protect(HttpServletRequest request) {

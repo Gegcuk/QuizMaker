@@ -48,8 +48,11 @@ public class LiveCurrentQuestionController {
                     Only the matching committed open item is visible, from the opening instant up to the exclusive MySQL deadline.
                     Late members can read questions beginning with their first eligible opening. Publication updates do not change
                     the session's pinned question. Supported text formats are TRUE_FALSE, MCQ_SINGLE, MCQ_MULTI, FILL_GAP, OPEN,
-                    and COMPLIANCE. The content contains presentation data only. Option and statement IDs are the stable IDs used
-                    by response submission. For a stale version or item, read a new snapshot. Online only, private and no-store.
+                    and COMPLIANCE. The content contains presentation data only. MCQ choices and COMPLIANCE statements
+                    use their stable UUIDs in response submission. For FILL_GAP, send each gap's integer id as gapId
+                    and the answer text as answer in response.answers. If selecting a displayed option, send its text.
+                    FILL_GAP option UUIDs are for display and are not answer values.
+                    For a stale version or item, read a new snapshot. Online only, private and no-store.
                     """,
             parameters = @Parameter(in = ParameterIn.HEADER, name = GRANT_HEADER, required = true,
                     description = "Original current grant for this account, session and membership",

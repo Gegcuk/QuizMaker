@@ -265,7 +265,11 @@ denies foreign grants, terminated memberships, stale or future items and
 missed rounds. MySQL fixtures check both lock orders against host close and the
 inclusive opening and exclusive deadline at microsecond precision. The MVC
 contract checks named schemas, bearer authentication, disabled routes, and
-redaction during successful rendering and problem responses.
+redaction during successful rendering and problem responses with DEBUG and
+TRACE enabled. A caller-owned opening is rolled back and remains unreadable.
+A reached JDBC fault changes a readable question from 200 to 503, and a new
+read succeeds after removing the fault. The FILL_GAP HTTP fixture submits the
+integer gap ID and display text from GET, then checks the committed answer.
 
 Finish with the four-worker clean verification and the dedicated local
 Postman scenario.

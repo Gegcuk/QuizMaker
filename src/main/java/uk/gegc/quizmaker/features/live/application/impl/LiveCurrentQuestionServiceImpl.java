@@ -23,9 +23,6 @@ import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
 import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
-import uk.gegc.quizmaker.shared.transaction.EnlistedJdbcConnection;
-
-import java.sql.SQLException;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -60,7 +57,9 @@ public class LiveCurrentQuestionServiceImpl implements LiveCurrentQuestionServic
     public Question read(UUID sessionId, long roundVersion, UUID itemId, String credential) {
         try {
             if (sessionId == null || itemId == null || roundVersion < 0) throw new LiveAdmissionException(INVALID);
-            requireCompatibleTransaction();
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                throw new LiveAdmissionException(UNSUPPORTED_TRANSACTION);
+            }
             var question = transaction.execute(status -> project(sessionId, roundVersion, itemId, credential));
             record("read", question.type().name());
             return question;
@@ -136,24 +135,6 @@ public class LiveCurrentQuestionServiceImpl implements LiveCurrentQuestionServic
                     && compliance.statements().stream().allMatch(statement -> statement.image() == null);
         };
         if (!supported) throw new LiveAdmissionException(UNAVAILABLE);
-    }
-
-    private void requireCompatibleTransaction() {
-        if (!TransactionSynchronizationManager.isActualTransactionActive()) return;
-        if (TransactionSynchronizationManager.isCurrentTransactionReadOnly() || !readCommitted()) {
-            throw new LiveAdmissionException(UNSUPPORTED_TRANSACTION);
-        }
-    }
-
-    private boolean readCommitted() {
-        Integer isolation = TransactionSynchronizationManager.getCurrentTransactionIsolationLevel();
-        if (isolation != null) return isolation == ISOLATION_READ_COMMITTED;
-        try {
-            var enlisted = EnlistedJdbcConnection.find(transaction.getTransactionManager()).orElse(null);
-            return enlisted != null && enlisted.getConnection().getTransactionIsolation() == ISOLATION_READ_COMMITTED;
-        } catch (SQLException | RuntimeException unavailable) {
-            return false;
-        }
     }
 
     private void record(String outcome, String format) {

@@ -60,7 +60,7 @@ public record LiveCurrentQuestion(@Schema(requiredMode = REQUIRED, minimum = "1"
     public record Option(@Schema(requiredMode = REQUIRED) UUID id, @Schema(requiredMode = REQUIRED) String text) { }
 
     @Schema(name = "LiveQuestionGap")
-    public record Gap(@Schema(requiredMode = REQUIRED) int id) { }
+    public record Gap(@Schema(requiredMode = REQUIRED, description = "Use as gapId in a FILL_GAP response.") int id) { }
 
     @Schema(name = "LiveQuestionChoices")
     public record Choices(@Schema(requiredMode = REQUIRED) List<Option> options) implements Content {
@@ -79,7 +79,10 @@ public record LiveCurrentQuestion(@Schema(requiredMode = REQUIRED, minimum = "1"
 
     @Schema(name = "LiveQuestionFillGap")
     public record FillGap(@Schema(requiredMode = REQUIRED) String text, @Schema(requiredMode = REQUIRED) List<Gap> gaps,
-                          @Schema(requiredMode = REQUIRED) List<Option> options) implements Content {
+                          @Schema(requiredMode = REQUIRED, description = """
+                                  Display choices. Submit the selected text as answer for the gap.
+                                  The choice UUID is not an answer value.
+                                  """) List<Option> options) implements Content {
         @Override @Schema(requiredMode = REQUIRED, allowableValues = "FILL_GAP") public String kind() { return "FILL_GAP"; }
     }
 
