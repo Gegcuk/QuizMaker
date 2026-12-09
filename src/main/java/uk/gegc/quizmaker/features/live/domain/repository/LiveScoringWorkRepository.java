@@ -8,7 +8,7 @@ import java.util.UUID;
 public interface LiveScoringWorkRepository {
     void enqueue(UUID responseId);
 
-    Optional<Work> lockReady();
+    Optional<Work> lockReady(List<UUID> excludedResponses);
 
     void complete(UUID responseId);
 

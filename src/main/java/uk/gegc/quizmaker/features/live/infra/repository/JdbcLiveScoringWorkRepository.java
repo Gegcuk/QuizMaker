@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.live.infra.repository;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -30,15 +31,21 @@ public class JdbcLiveScoringWorkRepository implements LiveScoringWorkRepository 
     }
 
     @Override
-    public Optional<Work> lockReady() {
+    public Optional<Work> lockReady(List<UUID> excludedResponses) {
+        String excluded = excludedResponses.isEmpty() ? "" : "AND w.response_id NOT IN ("
+                + String.join(", ", Collections.nCopies(excludedResponses.size(), "UUID_TO_BIN(?)")) + ")";
         // Take both locks without waiting. The scorer joins this transaction and reuses the response lock.
         return safe(() -> jdbc.query("""
                 SELECT BIN_TO_UUID(w.response_id), w.ready_at
                 FROM live_scoring_work w FORCE INDEX (ix_live_scoring_ready)
                 STRAIGHT_JOIN live_round_responses r ON r.id=w.response_id
-                WHERE w.ready_at<=UTC_TIMESTAMP(6)
+                WHERE w.ready_at<=UTC_TIMESTAMP(6) %s
                 ORDER BY w.ready_at, w.response_id LIMIT 1 FOR UPDATE SKIP LOCKED
-                """, (row, index) -> new Work(UUID.fromString(row.getString(1)),
+                """.formatted(excluded), statement -> {
+            for (int index = 0; index < excludedResponses.size(); index++) {
+                statement.setString(index + 1, excludedResponses.get(index).toString());
+            }
+        }, (row, index) -> new Work(UUID.fromString(row.getString(1)),
                         row.getObject(2, LocalDateTime.class)))).stream().findFirst();
     }
 

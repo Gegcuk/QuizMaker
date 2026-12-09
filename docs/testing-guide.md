@@ -247,7 +247,10 @@ the existing 404 for replay. Additional MySQL cases cover answer/queue rollback,
 a locked response with an independent peer in the same round, both outcomes
 of a lost score commit acknowledgement, unsupported scoring versions and
 a bounded upgrade scan that resumes from its saved checkpoint after V174
-migrates existing response facts. Run the entire publication integration
+migrates existing response facts. Inject unexpected scoring, work-removal and
+deferral failures after reached writes. A separate response on the same
+publication must commit in the same poll and the warnings must identify only
+the failed stage. Run the entire publication integration
 class when changing Live migrations so its older-schema fixtures are covered.
 Finish with the four-worker clean verification gate and the local Postman
 scoring scenario.

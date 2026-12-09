@@ -366,7 +366,8 @@ after the run.
 After each run, execute `python3 -B postman/fixtures/live_responses.py cleanup-scoring`
 and remove the local scenario value or private iteration file. Prepare a fresh
 fixture for the second run. The scoring switch for the local stack defaults to
-off for the other scenarios.
+off for the other scenarios. With scoring enabled, the ordinary Live fixture
+cleanup also removes its own queued work, scores, and standings data.
 
 ## Individual Live roster (#654)
 

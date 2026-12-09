@@ -1,7 +1,10 @@
 package uk.gegc.quizmaker.features.live.application.impl;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
@@ -20,6 +23,7 @@ import uk.gegc.quizmaker.features.live.domain.repository.LiveScoringWorkReposito
 @Service
 @ConditionalOnProperty(name = "quizmaker.live.scoring.enabled", havingValue = "true")
 public class LiveScoringWorkImpl implements LiveScoringWork {
+    private static final Logger log = LoggerFactory.getLogger(LiveScoringWorkImpl.class);
     private static final int BATCH_SIZE = 16;
     private static final int RETRY_SECONDS = 30;
 
@@ -40,9 +44,10 @@ public class LiveScoringWorkImpl implements LiveScoringWork {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new LiveRoundScoringException(Reason.UNSUPPORTED_TRANSACTION);
         }
+        var failedThisPoll = new ArrayList<UUID>();
         try {
             for (int processed = 0; processed < BATCH_SIZE; processed++) {
-                if (!scoreNext()) {
+                if (!scoreNext(failedThisPoll)) {
                     break;
                 }
             }
@@ -52,31 +57,48 @@ public class LiveScoringWorkImpl implements LiveScoringWork {
         }
     }
 
-    private boolean scoreNext() {
-        // Retain the selected work outside the transaction for rollback and uncertain commit.
-        var selected = new AtomicReference<Work>();
+    private boolean scoreNext(List<UUID> failedThisPoll) {
+        var attempt = new Attempt();
         try {
             return Boolean.TRUE.equals(transaction.execute(status -> {
-                var candidate = work.lockReady().orElse(null);
+                var candidate = work.lockReady(failedThisPoll).orElse(null);
                 if (candidate == null) {
                     return false;
                 }
-                selected.set(candidate);
+                attempt.item = candidate;
                 if (scoring.score(candidate.responseId()).isEmpty()) {
                     throw new LiveRoundScoringException(Reason.INVALID_EVIDENCE);
                 }
+                attempt.stage = Stage.REMOVE;
                 work.complete(candidate.responseId());
+                attempt.stage = Stage.COMMIT;
                 return true;
             }));
-        } catch (LiveRoundScoringException | DataAccessException | TransactionException failure) {
-            var candidate = selected.get();
+        } catch (RuntimeException failure) {
+            var candidate = attempt.item;
             if (candidate == null) {
                 throw failure;
             }
-            // A committed score has removed the work. A rolled-back score leaves the same work due.
-            transaction.executeWithoutResult(status -> work.retryIfCurrent(candidate, RETRY_SECONDS));
+            failedThisPoll.add(candidate.responseId());
+            if (attempt.stage != Stage.SCORE || !(failure instanceof LiveRoundScoringException)) {
+                log.warn("Live scoring work failed at stage={}", attempt.stage);
+            }
+            try {
+                // A committed score has removed the work. A rolled-back score leaves the same work due.
+                transaction.executeWithoutResult(status -> work.retryIfCurrent(candidate, RETRY_SECONDS));
+            } catch (RuntimeException retryFailure) {
+                // Even if deferral fails, the next selection in this poll must advance past this item.
+                log.warn("Live scoring work failed at stage=RETRY");
+            }
             return true;
         }
+    }
+
+    private enum Stage { SCORE, REMOVE, COMMIT }
+
+    private static final class Attempt {
+        private Work item;
+        private Stage stage = Stage.SCORE;
     }
 
     private void backfill() {

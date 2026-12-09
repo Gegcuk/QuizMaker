@@ -181,3 +181,10 @@ failures and `quizmaker.live.standings.scoring.lag.seconds` for the oldest
 unscored response reported by a standings read. Check queue age and capacity
 under the real activation load. Disable the worker independently to contain a
 scoring incident. Accepted responses and scores remain available for recovery.
+
+Worker warnings identify the failed stage as `SCORE`, `REMOVE`, `COMMIT`, or
+`RETRY`. Unexpected scoring failures, work-removal failures and uncertain score
+commits leave the worker free to process other answers in the same poll. If
+recording the retry delay fails, the answer stays eligible for the next poll.
+That poll can resume the normal 30-second deferral when storage recovers.
+Warnings omit response IDs, scores and exception details.

@@ -282,20 +282,17 @@ def cleanup(owner, token, state_path=STATE):
         local.require(local.sql(f'SELECT COUNT(*) FROM live_sessions WHERE {scope};') == ['1'],
                       'Live response session UUID, owner or marker does not match.')
         child = f'session_id IN (SELECT id FROM live_sessions WHERE {scope})'
-        standings_cleanup = ''
-        if run.get('standings') or run.get('scoring'):
-            child_scores = f'response_id IN (SELECT id FROM live_round_responses WHERE {child})'
-            standings_cleanup = f"""
-                DELETE FROM live_standings_publications WHERE {child};
-                DELETE FROM live_standings_score_revisions WHERE {child_scores};
-                DELETE FROM live_round_scores WHERE {child_scores};"""
-            if run.get('scoring'):
-                standings_cleanup = f"DELETE FROM live_scoring_work WHERE {child_scores};" + standings_cleanup
-        response_count, member_count, event_count, remaining = local.sql(f"""START TRANSACTION;
+        child_scores = f'response_id IN (SELECT id FROM live_round_responses WHERE {child})'
+        response_count, member_count, event_count, remaining = local.sql(f"""
+            SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+            START TRANSACTION;
             SELECT COUNT(*) FROM live_round_responses WHERE {child};
             SELECT COUNT(*) FROM live_memberships WHERE {child};
             SELECT COUNT(*) FROM live_round_outbox_events WHERE {child};
-            {standings_cleanup}
+            DELETE FROM live_scoring_work WHERE {child_scores};
+            DELETE FROM live_standings_publications WHERE {child};
+            DELETE FROM live_standings_score_revisions WHERE {child_scores};
+            DELETE FROM live_round_scores WHERE {child_scores};
             DELETE FROM live_round_responses WHERE {child};
             DELETE FROM live_round_outbox_streams WHERE {child};
             DELETE FROM live_round_outbox_events WHERE {child};

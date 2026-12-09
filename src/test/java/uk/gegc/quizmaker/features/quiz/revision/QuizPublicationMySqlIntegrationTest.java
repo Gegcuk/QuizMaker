@@ -3655,6 +3655,84 @@ class QuizPublicationMySqlIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void liveScoringWorkerIsolatesItemFailuresAndReportsSafeStages(boolean removalFails) {
+        var original = liveAnswerFixture(1);
+        var first = acceptLiveAnswer(original, true, true, original.open().round().openedAt());
+        var peer = liveAnswerSession(original.session().revisionId(), original.firstQuestion(), null);
+        var second = acceptLiveAnswer(peer, true, true, peer.open().round().openedAt());
+        assertThat(sql.update("""
+                UPDATE live_scoring_work SET ready_at=UTC_TIMESTAMP(6)-INTERVAL 10 SECOND
+                WHERE response_id=UUID_TO_BIN(?)
+                """, first.toString())).isOne();
+        makeScoringReady(second);
+
+        String privateDetail = "Private failure detail " + first;
+        var firstAttempts = new AtomicInteger();
+        LiveRoundScoringService scorer = responseId -> {
+            var score = liveScoring.score(responseId);
+            if (responseId.equals(first)) {
+                firstAttempts.incrementAndGet();
+                assertThat(score).isPresent();
+                assertThat(scoringRowCount("live_round_scores", "response_id", first)).isOne();
+                if (!removalFails) {
+                    throw new IllegalStateException(privateDetail);
+                }
+            }
+            return score;
+        };
+        var work = org.mockito.Mockito.spy(new JdbcLiveScoringWorkRepository(sql));
+        var retryReached = new AtomicBoolean();
+        if (removalFails) {
+            org.mockito.Mockito.doAnswer(call -> {
+                call.callRealMethod();
+                assertThat(scoringRowCount("live_scoring_work", "response_id", first)).isZero();
+                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail);
+            }).when(work).complete(first);
+            org.mockito.Mockito.doAnswer(call -> {
+                call.callRealMethod();
+                assertThat(scoringRetrySeconds(first)).isBetween(27L, 30L);
+                retryReached.set(true);
+                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail);
+            }).when(work).retryIfCurrent(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(30));
+        }
+        var logger = (Logger) LoggerFactory.getLogger(LiveScoringWorkImpl.class);
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        logger.addAppender(captured);
+        try {
+            new LiveScoringWorkImpl(work, scorer, transactions).poll();
+        } finally {
+            logger.detachAppender(captured);
+            captured.stop();
+        }
+        assertThat(firstAttempts.get()).isOne();
+        assertThat(scoringRowCount("live_round_responses", "id", first)).isOne();
+        assertThat(scoringRowCount("live_round_scores", "response_id", first)).isZero();
+        assertThat(scoringRowCount("live_round_scores", "response_id", second)).isOne();
+        assertThat(scoringRowCount("live_scoring_work", "response_id", second)).isZero();
+        if (removalFails) {
+            assertThat(retryReached.get()).isTrue();
+            assertThat(scoringRetrySeconds(first)).isNegative();
+            assertThat(captured.list).extracting(ILoggingEvent::getFormattedMessage)
+                    .containsExactly("Live scoring work failed at stage=REMOVE", "Live scoring work failed at stage=RETRY");
+        } else {
+            assertThat(scoringRetrySeconds(first)).isBetween(27L, 30L);
+            assertThat(captured.list).extracting(ILoggingEvent::getFormattedMessage)
+                    .containsExactly("Live scoring work failed at stage=SCORE");
+            makeScoringReady(first);
+        }
+        assertThat(captured.list).allSatisfy(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.WARN);
+            assertThat(event.getThrowableProxy()).isNull();
+            assertThat(event.getFormattedMessage()).doesNotContain(privateDetail, first.toString());
+        });
+        new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+        assertThat(count("live_round_scores")).isEqualTo(2);
+        assertThat(count("live_scoring_work")).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void liveScoringWorkerRestartsTheBoundedBackfillFromItsStoredPosition(boolean firstBusy) throws Exception {
         var fixture = standingsFixture(StandingsPolicy.END_OF_SESSION, 9);
         var round = fixture.open();
@@ -3738,7 +3816,7 @@ class QuizPublicationMySqlIntegrationTest {
         var reads = new ArrayList<String>();
         CountingSource.scoringWorkReads.set(reads);
         try {
-            boolean available = Boolean.TRUE.equals(rc().execute(status -> scoringQueue.lockReady().isPresent()));
+            boolean available = Boolean.TRUE.equals(rc().execute(status -> scoringQueue.lockReady(List.of()).isPresent()));
             assertThat(available).isTrue();
         } finally {
             CountingSource.scoringWorkReads.remove();
