@@ -58,10 +58,12 @@ import uk.gegc.quizmaker.features.media.infra.mapping.MediaAssetMapper;
 import uk.gegc.quizmaker.features.question.api.dto.*;
 import uk.gegc.quizmaker.features.question.application.*;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionServiceImpl;
+import uk.gegc.quizmaker.features.question.application.impl.QuestionBulkUpdateServiceImpl;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionSourceConfirmationServiceImpl;
 import uk.gegc.quizmaker.features.question.domain.model.*;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
+import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionBulkUpdateRepository;
 import uk.gegc.quizmaker.features.question.infra.handler.*;
 import uk.gegc.quizmaker.features.question.infra.mapping.QuestionMediaResolver;
 import uk.gegc.quizmaker.features.quiz.application.QuizRevisionPublicationService;
@@ -91,6 +93,8 @@ import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import uk.gegc.quizmaker.shared.security.AccessPolicy;
 import uk.gegc.quizmaker.shared.security.NoOpMembershipResolver;
+import uk.gegc.quizmaker.shared.exception.ForbiddenException;
+import uk.gegc.quizmaker.shared.exception.ValidationException;
 import uk.gegc.quizmaker.shared.transaction.SafeJpaTransactionManager;
 
 import javax.sql.DataSource;
@@ -209,6 +213,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         uk.gegc.quizmaker.features.quiz.application.generation.impl.QuizAssemblyServiceImpl.class,
         PublicationContent.class, RetainedImageServiceImpl.class, MediaAssetServiceImpl.class, MediaAssetMapper.class,
         QuestionServiceImpl.class, QuestionSourceConfirmationServiceImpl.class, QuestionMediaResolver.class, QuestionHandlerFactory.class, AppPermissionEvaluator.class,
+        QuestionBulkUpdateServiceImpl.class, JdbcQuestionBulkUpdateRepository.class,
         McqSingleHandler.class, McqMultiHandler.class, TrueFalseHandler.class, FillGapHandler.class, OrderingHandler.class,
         HotspotHandler.class, OpenQuestionHandler.class, MatchingHandler.class, ComplianceHandler.class,
         LearningSessionServiceImpl.class, AuthenticatedUserLookupImpl.class, JdbcLearningSessionRepository.class,
@@ -293,6 +298,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired QuizRelationService relations;
     @Autowired QuestionSourceScopeRepository questionSources;
     @Autowired QuestionService authoring;
+    @Autowired QuestionBulkUpdateService bulkQuestions;
     @Autowired QuestionSourceConfirmationService confirmations;
     @Autowired RetainedImageService images;
     @Autowired MediaAssetService library;
@@ -370,7 +376,264 @@ class QuizPublicationMySqlIntegrationTest {
                 sql.update("DELETE FROM " + table);
             sql.update("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'pub-%'");
             sql.update("DELETE FROM roles WHERE role_name LIKE 'pub-%'");
+            sql.update("DELETE FROM tags WHERE tag_name LIKE 'bulk90-%'");
         });
+    }
+
+    @Test void bulkQuestionUpdatesCommitIndependentlyAndPreservePublishedContentAndExistingTags() {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID first = question(QuestionType.TRUE_FALSE, null);
+        UUID failed = question(QuestionType.TRUE_FALSE, null);
+        UUID last = question(QuestionType.TRUE_FALSE, null);
+        String other = "bulk-other-" + UUID.randomUUID().toString().substring(0, 8);
+        UUID otherOwner = user(other, true);
+        UUID foreign = questionFor(other, anotherQuiz(otherOwner), QuestionType.TRUE_FALSE, null);
+        UUID deleted = question(QuestionType.TRUE_FALSE, null);
+        authoring.deleteQuestion(username, deleted);
+        UUID missing = UUID.randomUUID();
+        UUID originalTag = bulkTag();
+        UUID addedTag = bulkTag();
+        sql.update("INSERT INTO question_tags (question_id, tag_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?))",
+                first.toString(), originalTag.toString());
+        var publication = service.publish(command(0, first, failed, last)).publication();
+        var original = service.read(quizId, publication.revision().id());
+
+        faults.bulkWrites.set(id -> {
+            if (!failed.equals(id)) return;
+            assertThat(bulkDifficulty(failed)).isEqualTo("HARD");
+            assertThat(bulkTags(failed)).containsExactly(addedTag);
+            faults.reached.set(true);
+            throw new org.springframework.dao.DataAccessResourceFailureException("Reached bulk update writes");
+        });
+        var targets = List.of(first, foreign, failed, missing, deleted, last);
+        try {
+            assertThat(bulkOutcomes(targets, Difficulty.HARD, List.of(addedTag)))
+                    .containsExactly("UPDATED", "NOT_FOUND", "UNAVAILABLE", "NOT_FOUND", "NOT_FOUND", "UPDATED");
+        } finally {
+            faults.bulkWrites.remove();
+        }
+        assertThat(faults.reached).isTrue();
+        assertThat(bulkDifficulty(first)).isEqualTo("HARD");
+        assertThat(bulkDifficulty(last)).isEqualTo("HARD");
+        assertThat(bulkDifficulty(failed)).isEqualTo("EASY");
+        assertThat(bulkDifficulty(foreign)).isEqualTo("EASY");
+        assertThat(bulkTags(failed)).isEmpty();
+        assertThat(bulkTags(first)).containsExactlyInAnyOrder(originalTag, addedTag);
+        assertThat(bulkTags(last)).containsExactly(addedTag);
+        assertThat(bulkOutcomes(targets, Difficulty.HARD, List.of(addedTag)))
+                .containsExactly("UNCHANGED", "NOT_FOUND", "UPDATED", "NOT_FOUND", "NOT_FOUND", "UNCHANGED");
+        assertThat(service.read(quizId, publication.revision().id())).isEqualTo(original);
+    }
+
+    @Test void bulkQuestionUpdatesRecheckAuthorityAndRejectInvalidRequestsBeforeWrites() {
+        UUID owned = question(QuestionType.TRUE_FALSE, null);
+        assertThatThrownBy(() -> bulkQuestions.update(List.of(owned), Difficulty.HARD, null))
+                .isInstanceOf(ForbiddenException.class);
+        grant(ownerId, "QUESTION_UPDATE");
+        assertThatThrownBy(() -> bulkQuestions.update(List.of(owned, owned), Difficulty.HARD, null))
+                .isInstanceOf(ValidationException.class);
+        assertThatThrownBy(() -> bulkQuestions.update(List.of(owned), Difficulty.HARD, List.of(UUID.randomUUID())))
+                .isInstanceOf(ValidationException.class);
+        var detached = new CreateQuestionRequest();
+        detached.setType(QuestionType.TRUE_FALSE);
+        detached.setDifficulty(Difficulty.EASY);
+        detached.setQuestionText("Detached question");
+        detached.setContent(QuestionContracts.example(QuestionType.TRUE_FALSE, QuestionContracts.View.AUTHOR));
+        UUID confirmedSource = authoring.createQuestion(username, detached);
+        UUID unconfirmedSource = legacyQuestion(null);
+        sql.update("DELETE FROM quiz_questions WHERE question_id=UUID_TO_BIN(?)", unconfirmedSource.toString());
+        String other = "bulk-owner-" + UUID.randomUUID().toString().substring(0, 8);
+        UUID otherOwner = user(other, true);
+        UUID otherQuiz = anotherQuiz(otherOwner);
+        sql.update("INSERT INTO quiz_questions (quiz_id, question_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?))",
+                otherQuiz.toString(), owned.toString());
+
+        assertThat(bulkOutcomes(List.of(owned, confirmedSource, unconfirmedSource), Difficulty.HARD, null))
+                .containsExactly("NOT_FOUND", "UPDATED", "NOT_FOUND");
+        assertThat(bulkDifficulty(owned)).isEqualTo("EASY");
+        assertThat(bulkDifficulty(unconfirmedSource)).isEqualTo("EASY");
+        grant(ownerId, "QUESTION_ADMIN");
+        assertThat(bulkOutcomes(List.of(owned, unconfirmedSource), Difficulty.HARD, null))
+                .containsExactly("UPDATED", "UPDATED");
+    }
+
+    @Test void bulkQuestionUpdatesUseTheExactAuthenticatedUsernameWhenItMatchesAnotherAccountId() {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID foreign = question(QuestionType.TRUE_FALSE, null);
+        String authenticatedUsername = ownerId.toString();
+        UUID authorId = user(authenticatedUsername, true);
+        grant(authorId, "QUESTION_UPDATE");
+        UUID owned = questionFor(authenticatedUsername, anotherQuiz(authorId), QuestionType.TRUE_FALSE, null);
+
+        authenticate(authenticatedUsername);
+        assertThat(bulkOutcomes(List.of(owned, foreign), Difficulty.HARD, null))
+                .containsExactly("UPDATED", "NOT_FOUND");
+        assertThat(bulkDifficulty(owned)).isEqualTo("HARD");
+        assertThat(bulkDifficulty(foreign)).isEqualTo("EASY");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void bulkQuestionUpdatesKeepTheOriginalAccountAndRecheckItsPermissionForEveryItem(boolean revokeOriginal) {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID first = question(QuestionType.TRUE_FALSE, null);
+        UUID later = question(QuestionType.TRUE_FALSE, null);
+        String replacementName = "bulk-replacement-" + UUID.randomUUID().toString().substring(0, 8);
+        UUID replacement = user(replacementName, true);
+        grant(replacement, "QUESTION_UPDATE");
+        UUID foreign = questionFor(replacementName, anotherQuiz(replacement), QuestionType.TRUE_FALSE, null);
+
+        var changed = new AtomicBoolean();
+        faults.bulkWrites.set(id -> {
+            if (!id.equals(first)) return;
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    var betweenItems = new TransactionTemplate(transactions);
+                    betweenItems.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                    betweenItems.executeWithoutResult(status -> {
+                        assertThat(bulkDifficulty(first)).isEqualTo("HARD");
+                        sql.update("UPDATE users SET username=? WHERE user_id=UUID_TO_BIN(?)",
+                                username + "-renamed", ownerId.toString());
+                        sql.update("UPDATE users SET username=? WHERE user_id=UUID_TO_BIN(?)",
+                                username, replacement.toString());
+                        if (revokeOriginal) {
+                            assertThat(sql.update("""
+                                    DELETE ur FROM user_roles ur
+                                    JOIN role_permissions rp ON rp.role_id=ur.role_id
+                                    JOIN permissions p ON p.permission_id=rp.permission_id
+                                    WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='QUESTION_UPDATE'
+                                    """, ownerId.toString())).isOne();
+                        }
+                        changed.set(true);
+                    });
+                }
+            });
+        });
+        try {
+            assertThat(bulkOutcomes(List.of(first, foreign, later), Difficulty.HARD, null))
+                    .containsExactly("UPDATED", "NOT_FOUND", revokeOriginal ? "NOT_FOUND" : "UPDATED");
+        } finally {
+            faults.bulkWrites.remove();
+        }
+        assertThat(changed).isTrue();
+        assertThat(bulkDifficulty(foreign)).isEqualTo("EASY");
+        assertThat(bulkDifficulty(later)).isEqualTo(revokeOriginal ? "EASY" : "HARD");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void bulkQuestionUpdatesRecoverBothUnknownCommitOutcomes(boolean committed) {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID uncertain = question(QuestionType.TRUE_FALSE, null);
+        UUID peer = question(QuestionType.TRUE_FALSE, null);
+        UUID tag = bulkTag();
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM questions q JOIN question_tags t ON q.id=t.question_id
+                WHERE q.id=UUID_TO_BIN(?) AND q.difficulty='HARD'
+                """, uncertain, committed, new AtomicBoolean());
+        faults.bulkWrites.set(id -> {
+            if (id.equals(uncertain)) CountingSource.liveCommitFault.set(fault);
+        });
+        var targets = List.of(uncertain, peer);
+        try {
+            assertThat(bulkOutcomes(targets, Difficulty.HARD, List.of(tag)))
+                    .containsExactly("UNAVAILABLE", "UPDATED");
+        } finally {
+            CountingSource.liveCommitFault.remove();
+            faults.bulkWrites.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        assertThat(bulkDifficulty(uncertain)).isEqualTo(committed ? "HARD" : "EASY");
+        assertThat(bulkTags(uncertain)).containsExactlyElementsOf(committed ? List.of(tag) : List.of());
+        assertThat(bulkTags(peer)).containsExactly(tag);
+        assertThat(bulkOutcomes(targets, Difficulty.HARD, List.of(tag)))
+                .containsExactly(committed ? "UNCHANGED" : "UPDATED", "UNCHANGED");
+        assertThat(bulkTags(uncertain)).containsExactly(tag);
+    }
+
+    @Test void bulkQuestionUpdatesSerializeMatchingQuestionsWhileASameQuizPeerCommits() throws Exception {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID subject = question(QuestionType.TRUE_FALSE, null);
+        UUID peer = question(QuestionType.TRUE_FALSE, null);
+        UUID firstTag = bulkTag();
+        UUID secondTag = bulkTag();
+        var holding = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var first = pool.submit(() -> asOwner(() -> {
+                faults.bulkWrites.set(id -> {
+                    assertThat(id).isEqualTo(subject);
+                    holding.countDown();
+                    awaitLiveMembershipTestGate(release, 20);
+                });
+                try {
+                    return bulkOutcomes(List.of(subject), Difficulty.HARD, List.of(firstTag));
+                } finally {
+                    faults.bulkWrites.remove();
+                }
+            }));
+            awaitLiveMembershipTestGate(holding, 10);
+            var competing = pool.submit(() -> asOwner(() ->
+                    bulkOutcomes(List.of(subject), Difficulty.MEDIUM, List.of(secondTag))));
+            awaitLiveSessionRowWait("X", "X", "questions");
+            var independent = pool.submit(() -> asOwner(() ->
+                    bulkOutcomes(List.of(peer), Difficulty.HARD, List.of(firstTag))));
+            assertThat(independent.get(10, TimeUnit.SECONDS)).containsExactly("UPDATED");
+            assertThat(bulkTags(peer)).containsExactly(firstTag);
+            assertThat(bulkTags(subject)).isEmpty();
+            release.countDown();
+            assertThat(first.get(10, TimeUnit.SECONDS)).containsExactly("UPDATED");
+            assertThat(competing.get(10, TimeUnit.SECONDS)).containsExactly("UPDATED");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(bulkDifficulty(subject)).isEqualTo("MEDIUM");
+        assertThat(bulkTags(subject)).containsExactlyInAnyOrder(firstTag, secondTag);
+    }
+
+    @Test void bulkQuestionUpdatesBoundSqlPerItemAcrossQuizAndTagFanOut() {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID small = question(QuestionType.TRUE_FALSE, null);
+        var larger = java.util.stream.IntStream.range(0, 3).mapToObj(i -> question(QuestionType.TRUE_FALSE, null)).toList();
+        for (int i = 0; i < 5; i++) {
+            UUID relatedQuiz = anotherQuiz(ownerId);
+            larger.forEach(id -> relations.addQuestionToQuiz(username, relatedQuiz, id));
+        }
+        var manyTags = java.util.stream.IntStream.range(0, 9).mapToObj(i -> bulkTag()).toList();
+        int single = measure(() -> assertThat(bulkOutcomes(List.of(small), Difficulty.HARD, List.of(manyTags.get(0))))
+                .containsExactly("UPDATED"));
+        int wide = measure(() -> assertThat(bulkOutcomes(List.of(larger.get(0)), Difficulty.HARD, manyTags))
+                .containsExactly("UPDATED"));
+        int batch = measure(() -> assertThat(bulkOutcomes(larger, Difficulty.MEDIUM, manyTags))
+                .containsExactly("UPDATED", "UPDATED", "UPDATED"));
+        assertThat(wide).isEqualTo(single).isBetween(1, 16);
+        assertThat(batch).isLessThanOrEqualTo(3 * single);
+        larger.forEach(id -> assertThat(bulkTags(id)).containsExactlyInAnyOrderElementsOf(manyTags));
+        System.out.printf("Bulk question SQL: narrow %d, wide %d, three wide items %d%n", single, wide, batch);
+    }
+
+    private List<String> bulkOutcomes(List<UUID> ids, Difficulty difficulty, List<UUID> tagIds) {
+        var results = bulkQuestions.update(ids, difficulty, tagIds);
+        assertThat(results).extracting(QuestionBulkUpdateService.Item::questionId).containsExactlyElementsOf(ids);
+        return results.stream().map(item -> item.outcome().name()).toList();
+    }
+
+    private UUID bulkTag() {
+        UUID id = UUID.randomUUID();
+        sql.update("INSERT INTO tags(tag_id, tag_name) VALUES (UUID_TO_BIN(?), ?)", id.toString(), "bulk90-" + id);
+        return id;
+    }
+
+    private String bulkDifficulty(UUID id) {
+        return sql.queryForObject("SELECT difficulty FROM questions WHERE id=UUID_TO_BIN(?)", String.class, id.toString());
+    }
+
+    private List<UUID> bulkTags(UUID id) {
+        return sql.query("SELECT BIN_TO_UUID(tag_id) FROM question_tags WHERE question_id=UUID_TO_BIN(?)",
+                (row, index) -> UUID.fromString(row.getString(1)), id.toString());
     }
 
     @Test void liveSessionKeepsTheExactPublicationAndAcknowledgementsAcrossRestart() {
@@ -6870,6 +7133,7 @@ class QuizPublicationMySqlIntegrationTest {
         volatile boolean failOutboxAppend;
         volatile boolean failPublicationImageRead;
         final ThreadLocal<Runnable> afterResponseMemberLock = new ThreadLocal<>();
+        final ThreadLocal<java.util.function.Consumer<UUID>> bulkWrites = new ThreadLocal<>();
         volatile CyclicBarrier roundLockContenders;
         final AtomicInteger roundLockAttempts = new AtomicInteger();
         final Set<Long> gated = ConcurrentHashMap.newKeySet();
@@ -6882,6 +7146,15 @@ class QuizPublicationMySqlIntegrationTest {
             failMembershipEnd = false; membershipLockAttempt = null;
             failPublicationImageRead = false;
             roundLockContenders = null; roundLockAttempts.set(0);
+            bulkWrites.remove();
+        }
+
+        @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionBulkUpdateRepository.updateMetadata(..))")
+        Object bulkWrite(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
+            Object result = call.proceed();
+            var hook = bulkWrites.get();
+            if (hook != null) hook.accept((UUID) call.getArgs()[0]);
+            return result;
         }
 
         @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository.append(..))")

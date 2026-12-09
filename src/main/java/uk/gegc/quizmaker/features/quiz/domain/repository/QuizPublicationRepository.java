@@ -8,6 +8,8 @@ import java.util.*;
 /** Transaction-scoped scalar source reads and publication persistence; no mutable entity cache. */
 public interface QuizPublicationRepository {
     Optional<Actor> actor(String principal);
+    /** Locks the active account and its current permissions using only the resolved account ID. */
+    Optional<Actor> actorById(UUID userId);
     Optional<Draft> draft(UUID quizId, boolean exclusive);
     List<Question> lockQuestions(UUID quizId);
     Optional<Current> current(UUID quizId);

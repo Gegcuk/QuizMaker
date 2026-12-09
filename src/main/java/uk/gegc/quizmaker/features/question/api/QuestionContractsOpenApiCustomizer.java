@@ -24,6 +24,7 @@ public final class QuestionContractsOpenApiCustomizer implements GlobalOpenApiCu
     public void customise(OpenAPI api) {
         if (api.getComponents() == null || api.getComponents().getSchemas() == null) return;
         Map<String, Schema> schemas = api.getComponents().getSchemas();
+        describeBulkUpdate(schemas.get("BulkQuestionUpdateRequest"));
         if (List.of("QuestionDto", "CreateQuestionRequest", "QuestionForAttemptDto", "AnswerSubmissionRequest", "AnswerReviewDto")
                 .stream().noneMatch(schemas::containsKey)) return;
 
@@ -68,8 +69,9 @@ public final class QuestionContractsOpenApiCustomizer implements GlobalOpenApiCu
             if (!(path.startsWith("/api/v1/questions") || path.startsWith("/api/v1/attempts")
                     || path.contains("/shared/"))) return;
             item.readOperationsMap().forEach((method, operation) -> {
-                // Translation requests have their own RFC 7807 contract, independent of v1 family envelopes.
-                if (operation.getResponses() == null || "saveQuestionTranslationVersion".equals(operation.getOperationId())) return;
+                // These requests already describe their validation independently of v1 family envelopes.
+                if (operation.getResponses() == null || "saveQuestionTranslationVersion".equals(operation.getOperationId())
+                        || "bulkUpdateQuestions".equals(operation.getOperationId())) return;
                 if (method != io.swagger.v3.oas.models.PathItem.HttpMethod.GET) {
                     operation.getResponses().addApiResponse("400", problem("Invalid question data or unsupported contract version"));
                     if (path.endsWith("/answers") || path.endsWith("/answers/batch") || path.endsWith("/complete")) {
@@ -78,6 +80,22 @@ public final class QuestionContractsOpenApiCustomizer implements GlobalOpenApiCu
                 }
             });
         });
+    }
+
+    private static void describeBulkUpdate(Schema<?> request) {
+        if (request == null) return;
+        Schema<?> difficulty = request.getProperties().get("difficulty");
+        Schema<?> tags = request.getProperties().get("addTagIds");
+        request.addProperty("difficulty", orNull(difficulty));
+        request.addProperty("addTagIds", orNull(tags));
+        request.setAnyOf(List.of(
+                new Schema<>().required(List.of("difficulty")).addProperty("difficulty", difficulty),
+                new Schema<>().required(List.of("addTagIds")).addProperty("addTagIds", tags)));
+    }
+
+    private static Schema<?> orNull(Schema<?> schema) {
+        return new ComposedSchema().anyOf(List.of(schema, new Schema<>().types(Set.of("null"))))
+                .description(schema.getDescription());
     }
 
     private static void bind(Map<String, Schema> schemas, String dto, String property, View view, boolean nullable) {
