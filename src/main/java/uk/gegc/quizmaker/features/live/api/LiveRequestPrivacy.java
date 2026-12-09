@@ -4,11 +4,15 @@ import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.convert.ConversionService;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.server.PathContainer;
 import org.springframework.web.util.ServletRequestPathUtils;
 import org.springframework.web.util.WebUtils;
 import org.springframework.web.util.pattern.PathPattern;
@@ -35,8 +39,9 @@ class LiveRequestPrivacy {
     FilterRegistrationBean<Filter> liveRequestPrivacyFilter(LiveCurrentQuestionLogFilter questionLogs) {
         Filter filter = (request, response, chain) -> {
             if (request instanceof HttpServletRequest http) {
-                try (var ignored = questionLogs.protect(http)) {
-                    chain.doFilter(protect(http), response);
+                var path = applicationPath(http);
+                try (var ignored = questionLogs.protect(http.getRequestURI(), path)) {
+                    chain.doFilter(protect(http, path), response);
                 }
             } else {
                 chain.doFilter(request, response);
@@ -49,30 +54,29 @@ class LiveRequestPrivacy {
     }
 
     @Bean(initMethod = "register", destroyMethod = "unregister")
-    LiveCurrentQuestionLogFilter liveCurrentQuestionLogFilter() {
-        return new LiveCurrentQuestionLogFilter();
+    LiveCurrentQuestionLogFilter liveCurrentQuestionLogFilter(
+            @Qualifier("mvcConversionService") ObjectProvider<ConversionService> mvcConversionService) {
+        return new LiveCurrentQuestionLogFilter(mvcConversionService);
     }
 
-    private static HttpServletRequest protect(HttpServletRequest request) {
+    private static HttpServletRequest protect(HttpServletRequest request, PathContainer path) {
         boolean grant = request.getHeader(GRANT_HEADER) != null;
         boolean bearer = request.getHeader(HttpHeaders.AUTHORIZATION) != null;
         boolean query = request.getQueryString() != null;
         if (!grant && !bearer && !query) return request;
-        var scope = scope(request);
-        boolean redactAuthorization = bearer && scope.live();
-        boolean redactVersion = query && scope.roster();
+        boolean redactAuthorization = bearer && (path == null || LIVE_SESSIONS.matches(path));
+        boolean redactVersion = query && (path == null || PARTICIPANT_ROSTER.matches(path) || HOST_ROSTER.matches(path));
         return grant || redactAuthorization || redactVersion
                 ? new ProtectedRequest(request, redactAuthorization, redactVersion) : request;
     }
 
-    private static RequestScope scope(HttpServletRequest request) {
+    private static PathContainer applicationPath(HttpServletRequest request) {
         Object previousPath = request.getAttribute(ServletRequestPathUtils.PATH_ATTRIBUTE);
         try {
-            var path = ServletRequestPathUtils.parseAndCache(request).pathWithinApplication();
-            return new RequestScope(LIVE_SESSIONS.matches(path), PARTICIPANT_ROSTER.matches(path) || HOST_ROSTER.matches(path));
+            return ServletRequestPathUtils.parseAndCache(request).pathWithinApplication();
         } catch (IllegalArgumentException invalidPath) {
             // Mask diagnostics for malformed paths and let the normal firewall and routing handle them.
-            return new RequestScope(true, true);
+            return null;
         } finally {
             request.setAttribute(ServletRequestPathUtils.PATH_ATTRIBUTE, previousPath);
         }
@@ -89,8 +93,6 @@ class LiveRequestPrivacy {
         String grant = headers.nextElement();
         return headers.hasMoreElements() ? null : grant;
     }
-
-    private record RequestScope(boolean live, boolean roster) { }
 
     private static final class ProtectedRequest extends HttpServletRequestWrapper {
         private final String grant;

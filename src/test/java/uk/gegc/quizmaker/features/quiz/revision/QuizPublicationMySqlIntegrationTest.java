@@ -4047,6 +4047,12 @@ class QuizPublicationMySqlIntegrationTest {
                 """, String.class, responseId));
         assertThat(accepted.at("/answers/0/gapId").intValue()).isEqualTo(gapId);
         assertThat(accepted.at("/answers/0/answer").asText()).isEqualTo(selectedText);
+        var score = liveScoring.score(UUID.fromString(responseId)).orElseThrow();
+        assertThat(score.earnedPoints()).isOne();
+        assertThat(score.possiblePoints()).isOne();
+        assertThat(sql.queryForObject("""
+                SELECT earned_points FROM live_round_scores WHERE response_id=UUID_TO_BIN(?)
+                """, Integer.class, responseId)).isOne();
     }
 
     @ParameterizedTest

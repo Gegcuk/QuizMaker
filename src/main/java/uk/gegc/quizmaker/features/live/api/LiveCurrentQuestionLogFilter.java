@@ -5,18 +5,20 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.turbo.TurboFilter;
 import ch.qos.logback.core.spi.FilterReply;
-import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.LoggerFactory;
 import org.slf4j.Marker;
 import org.slf4j.helpers.MessageFormatter;
-import org.springframework.http.server.RequestPath;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.convert.ConversionException;
+import org.springframework.core.convert.ConversionService;
+import org.springframework.http.server.PathContainer;
 import org.springframework.web.util.pattern.PathPattern;
 import org.springframework.web.util.pattern.PathPatternParser;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
-import java.util.stream.Stream;
 
 /** Drops messages containing the current question's private route identifiers before they reach appenders. */
 final class LiveCurrentQuestionLogFilter extends TurboFilter {
@@ -24,6 +26,11 @@ final class LiveCurrentQuestionLogFilter extends TurboFilter {
             PathPatternParser.defaultInstance.parse(LiveCurrentQuestionController.PATH);
     private static final Scope UNPROTECTED = () -> {};
     private final ThreadLocal<List<String>> identifiers = new ThreadLocal<>();
+    private final ObjectProvider<ConversionService> mvcConversionService;
+
+    LiveCurrentQuestionLogFilter(ObjectProvider<ConversionService> mvcConversionService) {
+        this.mvcConversionService = mvcConversionService;
+    }
 
     void register() {
         var context = (LoggerContext) LoggerFactory.getILoggerFactory();
@@ -37,26 +44,30 @@ final class LiveCurrentQuestionLogFilter extends TurboFilter {
         stop();
     }
 
-    Scope protect(HttpServletRequest request) {
-        String uri = request.getRequestURI();
-        String contextPath = request.getContextPath();
-        if (!uri.startsWith(contextPath + LiveAdmissionController.PREFIX + "/")) return UNPROTECTED;
-
-        PathPattern.PathMatchInfo match;
-        try {
-            match = QUESTION.matchAndExtract(RequestPath.parse(uri, contextPath).pathWithinApplication());
-        } catch (IllegalArgumentException invalidPath) {
-            return UNPROTECTED;
-        }
+    Scope protect(String requestUri, PathContainer path) {
+        if (path == null) return UNPROTECTED;
+        var match = QUESTION.matchAndExtract(path);
         if (match == null) return UNPROTECTED;
+
+        var variables = match.getUriVariables();
+        var decodedIds = List.of(variables.get("sessionId"), variables.get("itemId"));
+        var protectedValues = new ArrayList<String>();
+        protectedValues.add(requestUri);
+        for (var element : path.elements()) {
+            if (element instanceof PathContainer.PathSegment segment && decodedIds.contains(segment.valueToMatch())) {
+                var uuid = bindUuid(segment.valueToMatch());
+                if (uuid != null) {
+                    protectedValues.add(segment.value().split(";", 2)[0]);
+                    protectedValues.add(segment.valueToMatch().trim());
+                    protectedValues.add(uuid.toString());
+                }
+            }
+        }
         var previous = identifiers.get();
-        var protectedValues = Stream.concat(
-                Stream.of(uri.toLowerCase(Locale.ROOT)),
-                Stream.of(match.getUriVariables().get("sessionId"), match.getUriVariables().get("itemId"))
-                        .filter(LiveCurrentQuestionLogFilter::isUuid)
-                        .map(value -> value.toLowerCase(Locale.ROOT)))
-                .toList();
-        identifiers.set(protectedValues);
+        identifiers.set(protectedValues.stream()
+                .map(value -> value.toLowerCase(Locale.ROOT))
+                .distinct()
+                .toList());
         return () -> {
             if (previous == null) identifiers.remove();
             else identifiers.set(previous);
@@ -80,12 +91,11 @@ final class LiveCurrentQuestionLogFilter extends TurboFilter {
         return values.stream().anyMatch(lower::contains);
     }
 
-    private static boolean isUuid(String value) {
-        if (value.length() != 36) return false;
+    private UUID bindUuid(String value) {
         try {
-            return UUID.fromString(value).toString().equalsIgnoreCase(value);
-        } catch (IllegalArgumentException invalid) {
-            return false;
+            return mvcConversionService.getObject().convert(value, UUID.class);
+        } catch (ConversionException invalid) {
+            return null;
         }
     }
 
