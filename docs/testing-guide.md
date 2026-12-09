@@ -287,7 +287,7 @@ environment and a disposable MySQL database:
 The real MySQL suite creates sessions and issues grants through the Live application
 services. It covers last-seat contention between distinct accounts, a duplicate command
 from concurrent workers, stable replay through a newly created service, loss of grant
-authority, rejection after start, rollback after a reached insert, and rollback when a
+authority, rejection after session completion, rollback after a reached insert, and rollback when a
 caller catches either a missing or a revoked grant denial. The bounded count and latest
 admission aggregate both use the session/account index. Admission reads scalar JDBC rows and does not traverse
 JPA relationships. Two concurrent standalone calls exercise the real durable limiter
@@ -300,6 +300,22 @@ MVC argument logs at TRACE, rejection of trailing content before service invocat
 unchanged parsing with Attempt response acceptance enabled or disabled, typed conflicts,
 throttling, schema discovery, and the disabled route. Use the
 canonical four-worker full verification gate before handoff.
+
+### Active-session admission (#1002)
+
+`QuizPublicationMySqlIntegrationTest` runs the actual join and round writers in
+independent `READ_COMMITTED` transactions with the same MySQL microsecond. It
+observes a real session-row lock wait and an independent admission on another
+session of the same quiz. The test reads the stored version and checks snapshot,
+resume, response acceptance and standings in both commit orders. It also covers
+capacity, a reached insert followed by rollback, and lost commit acknowledgement
+with and without a committed membership. V172 is applied over a retained
+pre-start membership and its original join receipt is replayed.
+
+`LiveAdmissionOpenApiContractTest` checks that `joinLiveSession` documents the
+versioned eligibility rule, retains named request and response schemas, and uses
+the existing problem response model. The grouped and full schemas describe the
+relative `instance` in the HTTP problem response as a URI reference.
 
 ## Internal individual Live session (#582)
 

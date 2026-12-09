@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -33,7 +34,9 @@ import uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundEligibility;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundException;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
@@ -164,7 +167,7 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
     public ActiveMember lockForResponse(UUID sessionId, String credential) {
         var membership = lockParticipantMembership(sessionId, credential, LobbyLock.SHARED, Mode.INDIVIDUAL, true).receipt();
         if (membership.termination() != null) throw new LiveAdmissionException(NOT_FOUND);
-        return new ActiveMember(membership.id(), membership.admittedAt());
+        return new ActiveMember(membership.id(), membership.eligibility());
     }
 
     @Override
@@ -174,7 +177,7 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
             var membership = lockParticipantMembership(sessionId, credential, LobbyLock.SHARED, Mode.INDIVIDUAL, false);
             if (membership.receipt().termination() != null) throw new LiveAdmissionException(NOT_FOUND);
             return new SnapshotMember(membership.receipt().id(), membership.lobby().state(),
-                    membership.receipt().admittedAt());
+                    membership.receipt().eligibility());
         });
     }
 
@@ -281,11 +284,15 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
     }
 
     private long requireOngoingSession(UUID sessionId) {
+        var progress = latestRoundProgress(sessionId).orElse(null);
+        if (progress == null) return LiveSession.CREATED_VERSION;
+        if (progress.phase() == Phase.FINISHED) throw new LiveAdmissionException(NOT_FOUND);
+        return progress.version();
+    }
+
+    private Optional<LiveRoundProgress> latestRoundProgress(UUID sessionId) {
         try {
-            var transition = rounds.latest(sessionId).orElse(null);
-            if (transition == null) return LiveSession.CREATED_VERSION;
-            if (transition.progress().phase() == Phase.FINISHED) throw new LiveAdmissionException(NOT_FOUND);
-            return transition.progress().version();
+            return rounds.latest(sessionId).map(LiveRoundRepository.Transition::progress);
         } catch (LiveRoundException failure) {
             throw new LiveAdmissionException(UNAVAILABLE);
         }
@@ -341,18 +348,31 @@ public class LiveAdmissionServiceImpl implements LiveAdmissionService, LiveMembe
         Instant admittedAt = grant.checkedAt().isBefore(lobby.createdAt()) ? lobby.createdAt() : grant.checkedAt();
         // Older lobbies may have creation timestamps from a JVM clock ahead of MySQL.
         if (!grant.expiresAt().isAfter(admittedAt)) throw new LiveAdmissionException(NOT_FOUND);
-        if (lobby.state() != State.CREATED || (mode == Mode.TEAM && teams.locked(sessionId))) {
-            throw new LiveAdmissionException(CLOSED);
-        }
+        Long admittedRoundVersion = admissionRoundVersion(sessionId, lobby, mode);
         int occupied = admissions.occupiedSeats(sessionId);
         if (occupied >= lobby.capacity()) throw new LiveAdmissionException(FULL);
-        var receipt = new Receipt(UUID.randomUUID(), grant.id(), commandId, admittedAt, Receipt.ADMITTED_VERSION, null);
+        var eligibility = new LiveRoundEligibility(admittedAt, admittedRoundVersion);
+        var receipt = new Receipt(UUID.randomUUID(), grant.id(), commandId, eligibility, Receipt.ADMITTED_VERSION, null);
         admissions.insertMembership(sessionId, participant, receipt);
         afterCommit(() -> {
             record("join", "admitted");
             recordOccupancy((occupied + 1.0) / lobby.capacity());
         });
         return new Membership(receipt.id(), receipt.admittedAt());
+    }
+
+    private Long admissionRoundVersion(UUID sessionId, Lobby lobby, Mode mode) {
+        if (mode == Mode.TEAM) {
+            if (lobby.state() != State.CREATED || teams.locked(sessionId)) throw new LiveAdmissionException(CLOSED);
+            return null;
+        }
+        if (lobby.state() == State.CREATED) return LiveSession.CREATED_VERSION;
+
+        // The exclusive session lock serializes this observation with round opening and close.
+        var progress = latestRoundProgress(sessionId).orElse(null);
+        if (progress == null) return LiveSession.STARTED_VERSION;
+        if (progress.phase() == Phase.FINISHED) throw new LiveAdmissionException(CLOSED);
+        return progress.version();
     }
 
     private LiveAdmissionRepository.Grant currentGrant(UUID sessionId, UUID participant, byte[] credentialDigest) {

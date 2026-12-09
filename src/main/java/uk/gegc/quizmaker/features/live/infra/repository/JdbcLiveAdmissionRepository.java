@@ -14,6 +14,7 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundEligibility;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveAdmissionRepository;
@@ -25,7 +26,7 @@ import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionExceptio
 public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     static final String MEMBERSHIP_COLUMNS = """
             BIN_TO_UUID(id) id, BIN_TO_UUID(grant_id) grant_id, BIN_TO_UUID(command_id) command_id,
-                   admitted_at, membership_version, terminal_kind, BIN_TO_UUID(participant_id) participant_id,
+                   admitted_at, admitted_round_version, membership_version, terminal_kind, BIN_TO_UUID(participant_id) participant_id,
                    BIN_TO_UUID(terminal_command_id) terminal_command_id,
                    BIN_TO_UUID(terminal_actor_id) terminal_actor_id, terminal_at
             """;
@@ -143,7 +144,8 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
         if (row.wasNull()) throw new LiveAdmissionException(UNAVAILABLE);
         var admittedAt = instant(row, "admitted_at");
         var termination = readTermination(row, version, admittedAt);
-        return new Receipt(id(row, "id"), id(row, "grant_id"), id(row, "command_id"), admittedAt, version, termination);
+        var eligibility = new LiveRoundEligibility(admittedAt, row.getObject("admitted_round_version", Long.class));
+        return new Receipt(id(row, "id"), id(row, "grant_id"), id(row, "command_id"), eligibility, version, termination);
     }
 
     private static Termination readTermination(ResultSet row, int version, Instant admittedAt) throws SQLException {
@@ -178,8 +180,8 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
     @Override
     public void insertMembership(UUID sessionId, UUID participantId, Receipt receipt) {
         update("""
-                INSERT INTO live_memberships(id, session_id, participant_id, grant_id, command_id, admitted_at)
-                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?)
+                INSERT INTO live_memberships(id, session_id, participant_id, grant_id, command_id, admitted_at, admitted_round_version)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?)
                 """, statement -> {
             statement.setString(1, receipt.id().toString());
             statement.setString(2, sessionId.toString());
@@ -187,6 +189,7 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
             statement.setString(4, receipt.grantId().toString());
             statement.setString(5, receipt.commandId().toString());
             statement.setObject(6, utc(receipt.admittedAt()));
+            statement.setObject(7, receipt.eligibility().admittedRoundVersion(), java.sql.Types.BIGINT);
         });
     }
 

@@ -41,7 +41,8 @@ final class LiveStandingsProjection {
         }
         for (var member : members) {
             var total = new Total(LiveProjectionIdentity.pseudonym(session, member.id()));
-            int first = boundary(rounds, through, round -> round.window().openedAt().isBefore(member.admittedAt()));
+            int first = boundary(rounds, through,
+                    round -> !member.eligibility().includesOpening(round.version(), round.window().openedAt()));
             int end = member.endedAt() == null ? through
                     : boundary(rounds, through, round -> closedDuringMembership(member, round));
             total.time = closedWindows[Math.max(first, end)] - closedWindows[first];
@@ -72,7 +73,7 @@ final class LiveStandingsProjection {
         var window = round.window();
         // The Live writer serialized acceptance against close and removal. Later clock samples
         // can regress while the captured opening and deadline still validate the accepted response.
-        if (response.roundVersion() != round.version() || member.admittedAt().isAfter(window.openedAt())
+        if (response.roundVersion() != round.version() || !member.eligibility().includesOpening(round.version(), window.openedAt())
                 || accepted.isBefore(window.openedAt()) || !accepted.isBefore(window.deadline())) throw unavailable();
         long full = window.fullDurationMicros();
         long elapsed = Duration.between(window.openedAt(), accepted).toNanos() / 1_000;

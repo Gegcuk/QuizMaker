@@ -1,8 +1,9 @@
 package uk.gegc.quizmaker.features.live.domain.repository;
 
-import uk.gegc.quizmaker.features.live.domain.model.LiveStanding;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundEligibility;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundScore.OpeningWindow;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.StandingsPolicy;
+import uk.gegc.quizmaker.features.live.domain.model.LiveStanding;
 
 import java.time.Instant;
 import java.util.List;
@@ -21,7 +22,7 @@ public interface LiveStandingsRepository {
     Optional<Publication> latestPublication(UUID session);
     void publish(UUID session, UUID command, Publication publication);
 
-    record Member(UUID id, Instant admittedAt, Instant endedAt, Long terminalRoundVersion) { }
+    record Member(UUID id, LiveRoundEligibility eligibility, Instant endedAt, Long terminalRoundVersion) { }
     record Round(int number, long version, OpeningWindow window, Instant closedAt, boolean finished) { }
     record Response(UUID member, int round, long roundVersion, Instant acceptedAt, Fact score, Revision revision,
                     long pendingAgeMicros) { }

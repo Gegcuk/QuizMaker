@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundEligibility;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.Mode;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.State;
 
@@ -34,9 +35,13 @@ public interface LiveAdmissionRepository {
 
     record Grant(UUID id, Instant expiresAt, Instant revokedAt, Instant checkedAt) { }
 
-    record Receipt(UUID id, UUID grantId, UUID commandId, Instant admittedAt, int version, Termination termination) {
+    record Receipt(UUID id, UUID grantId, UUID commandId, LiveRoundEligibility eligibility, int version, Termination termination) {
         public static final int ADMITTED_VERSION = 0;
         public static final int ENDED_VERSION = 1;
+
+        public Instant admittedAt() {
+            return eligibility.admittedAt();
+        }
     }
 
     record Termination(UUID commandId, UUID actorId, LiveMembershipEnd reason, Instant endedAt) { }

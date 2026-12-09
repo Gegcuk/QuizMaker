@@ -59,7 +59,7 @@ public class LiveSnapshotProjection {
         if (progress.phase() == Phase.FINISHED && member != null) throw new LiveAdmissionException(NOT_FOUND);
 
         var round = progress.round();
-        if (round == null || member != null && !round.openedAtOrAfter(member.admittedAt())) {
+        if (round == null || member != null && !progress.includes(member.eligibility())) {
             return new Snapshot(FORMAT, progress.version(), progress.phase(), null);
         }
         Boolean answered = member == null ? null : responses.hasResponse(sessionId, member.id(), round.number());
