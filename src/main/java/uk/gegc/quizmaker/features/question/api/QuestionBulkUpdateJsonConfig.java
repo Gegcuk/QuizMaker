@@ -19,6 +19,7 @@ import org.springframework.http.converter.HttpMessageConverter;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import uk.gegc.quizmaker.features.question.api.QuestionBulkUpdateController.BulkQuestionUpdateRequest;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.shared.exception.ValidationException;
 
 import java.io.IOException;
@@ -31,12 +32,13 @@ public class QuestionBulkUpdateJsonConfig implements WebMvcConfigurer {
     private final ObjectReader reader;
 
     public QuestionBulkUpdateJsonConfig(ObjectMapper mapper) {
-        reader = mapper.copy().registerModule(new SimpleModule().addDeserializer(UUID.class, new QuestionIdJson()))
+        reader = mapper.copy().registerModule(new SimpleModule()
+                        .addDeserializer(UUID.class, new QuestionIdJson())
+                        .addDeserializer(Difficulty.class, new DifficultyJson()))
                 .readerFor(BulkQuestionUpdateRequest.class)
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .with(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     @Override
@@ -81,6 +83,20 @@ public class QuestionBulkUpdateJsonConfig implements WebMvcConfigurer {
 
     private static ValidationException invalid() {
         return new ValidationException("Invalid bulk question update request");
+    }
+
+    private static final class DifficultyJson extends JsonDeserializer<Difficulty> {
+        @Override
+        public Difficulty deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            if (parser.hasToken(JsonToken.VALUE_STRING)) {
+                try {
+                    return Difficulty.valueOf(parser.getText());
+                } catch (IllegalArgumentException ignored) {
+                    // Preserve the exact enum spellings published in OpenAPI.
+                }
+            }
+            throw JsonMappingException.from(parser, "Expected a difficulty enum value");
+        }
     }
 
     private static final class QuestionIdJson extends JsonDeserializer<UUID> {

@@ -133,6 +133,7 @@ class QuestionContractsOpenApiTest {
                 """.formatted(id).trim();
         for (String body : List.of(
                 wellFormed.replace("\"HARD\"", "1"),
+                wellFormed.replace("\"HARD\"", "\" HARD \""),
                 wellFormed.replace("\"HARD\"", "\"invalid\""),
                 wellFormed.replace("\"HARD\"", "\"HARD\",\"questionText\":\"private marker\""),
                 wellFormed.replace("\"HARD\"", "\"HARD\",\"difficulty\":\"EASY\""),

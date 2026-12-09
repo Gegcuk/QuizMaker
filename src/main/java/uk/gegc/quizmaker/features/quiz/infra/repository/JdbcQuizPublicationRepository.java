@@ -43,16 +43,27 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
                     WHERE (username=:principal OR email=:principal OR user_id=UUID_TO_BIN(:id))
                       AND is_active=TRUE AND is_deleted=FALSE FOR SHARE
                     """, parameters, (rs, row) -> uuid(rs, "id"));
-            if (users.size() != 1) return Optional.empty();
-            // Lock membership and permission rows through commit; use current SQL, never cached User.roles.
-            var names = sql.query("""
-                    SELECT p.permission_name FROM user_roles ur
-                    JOIN role_permissions rp ON rp.role_id=ur.role_id
-                    JOIN permissions p ON p.permission_id=rp.permission_id
-                    WHERE ur.user_id=UUID_TO_BIN(:id) FOR SHARE
-                    """, Map.of("id", PrivateSqlText.of(users.get(0).toString())), (rs, row) -> rs.getString(1));
-            return Optional.of(new Actor(users.get(0), new HashSet<>(names)));
+            return users.size() == 1 ? Optional.of(actorWithLockedPermissions(users.get(0))) : Optional.empty();
         });
+    }
+
+    @Override public Optional<Actor> actorById(UUID userId) {
+        return safe(() -> sql.query("""
+                SELECT BIN_TO_UUID(user_id) id FROM users
+                WHERE user_id=UUID_TO_BIN(:id) AND is_active=TRUE AND is_deleted=FALSE FOR SHARE
+                """, Map.of("id", PrivateSqlText.of(userId.toString())), (rs, row) -> uuid(rs, "id"))
+                .stream().findFirst().map(this::actorWithLockedPermissions));
+    }
+
+    private Actor actorWithLockedPermissions(UUID userId) {
+        // Lock membership and permission rows through commit; use current SQL, never cached User.roles.
+        var names = sql.query("""
+                SELECT p.permission_name FROM user_roles ur
+                JOIN role_permissions rp ON rp.role_id=ur.role_id
+                JOIN permissions p ON p.permission_id=rp.permission_id
+                WHERE ur.user_id=UUID_TO_BIN(:id) FOR SHARE
+                """, Map.of("id", PrivateSqlText.of(userId.toString())), (rs, row) -> rs.getString(1));
+        return new Actor(userId, new HashSet<>(names));
     }
 
     @Override public Optional<Draft> draft(UUID quizId, boolean exclusive) {

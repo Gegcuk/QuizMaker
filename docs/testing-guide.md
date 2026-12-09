@@ -10,15 +10,19 @@ Use JDK 17, the offline test environment, and disposable MySQL 8.4:
 
 The MySQL cases exercise mixed ownership, detached-source authority, failures
 after both metadata writes, and lost commit acknowledgement followed by the
-same request. An observed InnoDB row wait demonstrates serialization while
-another question in the same quiz commits. Compare statement counts with one
-versus several linked quizzes and tags. The update uses scalar JDBC reads and
+same request. They also cover a username that matches another account ID and
+reassignment of a username between committed items. Later items retain the
+original account ID and recheck its current permission. An observed InnoDB row
+wait demonstrates serialization while another question in the same quiz
+commits. Compare statement counts with one versus several linked quizzes and
+tags. The update uses scalar JDBC reads and
 does not traverse JPA relationships. The tests also reread the exact published
 revision after the draft metadata changes.
 
-The MVC tests check strict input, error statuses, live schema generation for the
-full and `questions` documents, and discovery. Finish with the four-worker
-clean verification and the dedicated local Postman scenario.
+The MVC tests check exact difficulty values, strict input, error statuses,
+live schema generation for the full and `questions` documents, and discovery.
+Finish with the four-worker clean verification and the dedicated local Postman
+scenario.
 
 ## Private flashcard authoring (#497)
 

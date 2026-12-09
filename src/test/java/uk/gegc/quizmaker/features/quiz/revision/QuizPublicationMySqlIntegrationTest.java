@@ -457,6 +457,69 @@ class QuizPublicationMySqlIntegrationTest {
                 .containsExactly("UPDATED", "UPDATED");
     }
 
+    @Test void bulkQuestionUpdatesUseTheExactAuthenticatedUsernameWhenItMatchesAnotherAccountId() {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID foreign = question(QuestionType.TRUE_FALSE, null);
+        String authenticatedUsername = ownerId.toString();
+        UUID authorId = user(authenticatedUsername, true);
+        grant(authorId, "QUESTION_UPDATE");
+        UUID owned = questionFor(authenticatedUsername, anotherQuiz(authorId), QuestionType.TRUE_FALSE, null);
+
+        authenticate(authenticatedUsername);
+        assertThat(bulkOutcomes(List.of(owned, foreign), Difficulty.HARD, null))
+                .containsExactly("UPDATED", "NOT_FOUND");
+        assertThat(bulkDifficulty(owned)).isEqualTo("HARD");
+        assertThat(bulkDifficulty(foreign)).isEqualTo("EASY");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void bulkQuestionUpdatesKeepTheOriginalAccountAndRecheckItsPermissionForEveryItem(boolean revokeOriginal) {
+        grant(ownerId, "QUESTION_UPDATE");
+        UUID first = question(QuestionType.TRUE_FALSE, null);
+        UUID later = question(QuestionType.TRUE_FALSE, null);
+        String replacementName = "bulk-replacement-" + UUID.randomUUID().toString().substring(0, 8);
+        UUID replacement = user(replacementName, true);
+        grant(replacement, "QUESTION_UPDATE");
+        UUID foreign = questionFor(replacementName, anotherQuiz(replacement), QuestionType.TRUE_FALSE, null);
+
+        var changed = new AtomicBoolean();
+        faults.bulkWrites.set(id -> {
+            if (!id.equals(first)) return;
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    var betweenItems = new TransactionTemplate(transactions);
+                    betweenItems.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                    betweenItems.executeWithoutResult(status -> {
+                        assertThat(bulkDifficulty(first)).isEqualTo("HARD");
+                        sql.update("UPDATE users SET username=? WHERE user_id=UUID_TO_BIN(?)",
+                                username + "-renamed", ownerId.toString());
+                        sql.update("UPDATE users SET username=? WHERE user_id=UUID_TO_BIN(?)",
+                                username, replacement.toString());
+                        if (revokeOriginal) {
+                            assertThat(sql.update("""
+                                    DELETE ur FROM user_roles ur
+                                    JOIN role_permissions rp ON rp.role_id=ur.role_id
+                                    JOIN permissions p ON p.permission_id=rp.permission_id
+                                    WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='QUESTION_UPDATE'
+                                    """, ownerId.toString())).isOne();
+                        }
+                        changed.set(true);
+                    });
+                }
+            });
+        });
+        try {
+            assertThat(bulkOutcomes(List.of(first, foreign, later), Difficulty.HARD, null))
+                    .containsExactly("UPDATED", "NOT_FOUND", revokeOriginal ? "NOT_FOUND" : "UPDATED");
+        } finally {
+            faults.bulkWrites.remove();
+        }
+        assertThat(changed).isTrue();
+        assertThat(bulkDifficulty(foreign)).isEqualTo("EASY");
+        assertThat(bulkDifficulty(later)).isEqualTo(revokeOriginal ? "EASY" : "HARD");
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void bulkQuestionUpdatesRecoverBothUnknownCommitOutcomes(boolean committed) {

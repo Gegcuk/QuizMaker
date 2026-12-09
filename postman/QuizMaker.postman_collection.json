@@ -35796,6 +35796,68 @@
           "response": []
         },
         {
+          "name": "Reject a padded difficulty without changing the question",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "PATCH",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q90_tokenA}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/bulk-update",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q90_body}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get(\"q90_tokenA\") || !pm.variables.get(\"q90_questionOne\")) pm.execution.skipRequest();",
+                  "const id = pm.variables.get('q90_questionOne');",
+                  "pm.variables.set('q90_body', JSON.stringify({questionIds:[id],difficulty:' MEDIUM '}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 400 matches the documented response\", () => pm.response.to.have.status(400));",
+                  "if (pm.response.code === 400) {",
+                  "    pm.test('A padded difficulty receives a 400 problem', () => pm.expect(pm.response.json().status).to.equal(400));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
           "name": "90 Verify the first question before cleanup",
           "protocolProfileBehavior": {
             "followRedirects": false,

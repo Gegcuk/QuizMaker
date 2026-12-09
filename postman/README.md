@@ -339,8 +339,10 @@ first. It creates two run-marked tags and three temporary questions. A mixed
 request updates the author's two questions, gives the same `NOT_FOUND`
 outcome for an inaccessible or missing question, and retains the existing
 tag. Repeating the same request returns `UNCHANGED` for both authorized
-questions. The folder also checks the nullable options, duplicate IDs,
-anonymous requests, and a signed-in reader without `QUESTION_UPDATE`.
+questions. The folder also checks nullable options, duplicate IDs, padded
+difficulty values, anonymous requests, and a signed-in reader without
+`QUESTION_UPDATE`. The read after a padded value was rejected confirms the
+question retains its previous difficulty.
 
 Run the folder twice, one iteration each. Each run verifies the marker and
 resource identity before deletion, checks the original question counts of

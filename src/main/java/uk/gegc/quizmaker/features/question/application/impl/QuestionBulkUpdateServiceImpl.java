@@ -17,6 +17,7 @@ import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionBulkUpdateRepository;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Actor;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
+import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 import uk.gegc.quizmaker.shared.exception.ForbiddenException;
@@ -38,12 +39,14 @@ public class QuestionBulkUpdateServiceImpl implements QuestionBulkUpdateService 
     private static final AuthenticationTrustResolverImpl TRUST = new AuthenticationTrustResolverImpl();
     private final QuestionBulkUpdateRepository questions;
     private final QuizPublicationRepository authors;
+    private final AuthenticatedUserLookup users;
     private final TransactionTemplate transaction;
 
     public QuestionBulkUpdateServiceImpl(QuestionBulkUpdateRepository questions, QuizPublicationRepository authors,
-                                         PlatformTransactionManager transactionManager) {
+                                         AuthenticatedUserLookup users, PlatformTransactionManager transactionManager) {
         this.questions = questions;
         this.authors = authors;
+        this.users = users;
         transaction = new TransactionTemplate(transactionManager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
@@ -61,17 +64,19 @@ public class QuestionBulkUpdateServiceImpl implements QuestionBulkUpdateService 
             throw new ValidationException("Supply unique question IDs and a difficulty or unique tag IDs to add");
         }
 
-        String principal = authentication.getName();
         List<UUID> tagIds = addTagIds == null ? List.of() : List.copyOf(addTagIds);
+        UUID userId;
         try {
-            execute(() -> {
-                if (authorizedActor(principal) == null) {
+            userId = execute(() -> {
+                UUID authenticatedId = users.lockActiveUserId(authentication.getName())
+                        .orElseThrow(() -> new ForbiddenException("QUESTION_UPDATE is required"));
+                if (authorizedActor(authenticatedId) == null) {
                     throw new ForbiddenException("QUESTION_UPDATE is required");
                 }
                 if (!questions.tagsExist(tagIds, false)) {
                     throw new ValidationException("One or more requested tags are unavailable");
                 }
-                return null;
+                return authenticatedId;
             });
         } catch (DataAccessException | TransactionException failure) {
             throw new ResponseStatusException(SERVICE_UNAVAILABLE, "Question updates are temporarily unavailable");
@@ -81,7 +86,7 @@ public class QuestionBulkUpdateServiceImpl implements QuestionBulkUpdateService 
         for (UUID questionId : questionIds) {
             Outcome outcome;
             try {
-                outcome = execute(() -> updateOne(principal, questionId, difficulty, tagIds));
+                outcome = execute(() -> updateOne(userId, questionId, difficulty, tagIds));
             } catch (DataAccessException | TransactionException failure) {
                 outcome = failure instanceof ConcurrencyFailureException || DatabaseConflictException.from(failure).isPresent()
                         ? Outcome.CONFLICT : Outcome.UNAVAILABLE;
@@ -91,8 +96,8 @@ public class QuestionBulkUpdateServiceImpl implements QuestionBulkUpdateService 
         return List.copyOf(results);
     }
 
-    private Outcome updateOne(String principal, UUID questionId, Difficulty difficulty, List<UUID> tagIds) {
-        Actor actor = authorizedActor(principal);
+    private Outcome updateOne(UUID userId, UUID questionId, Difficulty difficulty, List<UUID> tagIds) {
+        Actor actor = authorizedActor(userId);
         if (actor == null) return Outcome.NOT_FOUND;
 
         var memberships = questions.memberships(questionId, false);
@@ -119,8 +124,8 @@ public class QuestionBulkUpdateServiceImpl implements QuestionBulkUpdateService 
         return Outcome.UPDATED;
     }
 
-    private Actor authorizedActor(String principal) {
-        return authors.actor(principal)
+    private Actor authorizedActor(UUID userId) {
+        return authors.actorById(userId)
                 .filter(actor -> actor.permissions().contains(PermissionName.QUESTION_UPDATE.name())).orElse(null);
     }
 
