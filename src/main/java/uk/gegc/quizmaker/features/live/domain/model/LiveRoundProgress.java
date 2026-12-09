@@ -7,9 +7,10 @@ import java.util.UUID;
 public record LiveRoundProgress(UUID sessionId, long version, Phase phase, Round round) {
     public enum Phase { LOBBY, READY, OPEN, CLOSED, FINISHED }
 
-    public record Round(int number, UUID itemId, Instant openedAt, Instant deadline, Instant closedAt) {
-        public boolean openedAtOrAfter(Instant admittedAt) {
-            return !openedAt.isBefore(admittedAt);
-        }
+    public boolean includes(LiveRoundEligibility eligibility) {
+        // In the v1 journal, a close immediately follows its opening.
+        return round != null && eligibility.includesOpening(phase == Phase.OPEN ? version : version - 1, round.openedAt());
     }
+
+    public record Round(int number, UUID itemId, Instant openedAt, Instant deadline, Instant closedAt) { }
 }

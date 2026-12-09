@@ -86,6 +86,7 @@ computer's localhost.
 | `35 Private Flashcards` | Issue #497 with ordered private decks, shared owned attachments, immutable card history, and archive |
 | `36 Bulk question updates` | Issue #90 checks partial success, retained tags, repeated input, and guarded cleanup |
 | `37 Bulk question deletion` | Issue #89 checks atomic deletion, mixed-owner denial, exact retry, and guarded cleanup |
+| `38 Live late admission` | Issue #1002 checks active-session join, missed-round visibility, reconnect, exact replay, and finished-session denial |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -182,6 +183,29 @@ After the admission review fixes, two independent localhost runs on 6 December
 2026 each completed 16 requests and 16 assertions with zero errors or skips.
 Each cleanup removed exactly two
 memberships, and all three logout assertions passed per run.
+
+## Active-session Live admission (#1002)
+
+Use the dedicated local build with Live admission, membership and resume
+enabled. The local profile enables these operations. Run **38 Live late
+admission** with one iteration, no iteration data, and cookies, redirects,
+stored runner values, response persistence and results upload disabled.
+
+1. Run `python3 -B postman/fixtures/live_responses.py prepare-late-admission`.
+   It creates an open session and a finished session with grants for the same
+   participant. Both sessions start without a membership. MySQL integration
+   tests cover the actual host start and round writers.
+2. Load `postman/data/LiveLateAdmission.private.json` into the unshared local
+   `liveLateAdmissionFixture` value. Use the existing unshared
+   `accessFixtureData` value for login.
+3. Run the full folder. It checks API discovery and Live schemas, joins the
+   open session, verifies that its first round stays hidden, reconnects, and
+   replays the original join. It also verifies the scoped-grant and finished
+   session denials.
+4. Run `python3 -B postman/fixtures/live_responses.py cleanup-late-admission`
+   and clear `liveLateAdmissionFixture` after each run. A successful run has
+   one membership and zero responses before cleanup. Prepare fresh rooms and
+   commands for the second run.
 
 ## Individual Live membership (#653)
 

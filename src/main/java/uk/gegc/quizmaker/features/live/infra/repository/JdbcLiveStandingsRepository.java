@@ -71,7 +71,7 @@ public class JdbcLiveStandingsRepository implements LiveStandingsRepository {
         if (roundVersion != null && (end == null || roundVersion < 0)) {
             throw new LiveStandingsException(UNAVAILABLE);
         }
-        return new Member(receipt.id(), receipt.admittedAt(), end == null ? null : end.endedAt(), roundVersion);
+        return new Member(receipt.id(), receipt.eligibility(), end == null ? null : end.endedAt(), roundVersion);
     }
 
     @Override

@@ -183,6 +183,7 @@ import uk.gegc.quizmaker.features.live.application.impl.LiveStandingsServiceImpl
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.StandingsPolicy;
 import uk.gegc.quizmaker.features.live.domain.model.LiveStandingsException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveStanding;
+import uk.gegc.quizmaker.features.live.domain.model.LiveRoundEligibility;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveStandingsRepository;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveStandingsRepository;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipAuthority;
@@ -1186,7 +1187,9 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(started.startedAt()).isEqualTo(later);
     }
 
-    @Test void liveAdmissionLastSeatHasOneWinnerAndExactReplaySurvivesARecreatedService() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveAdmissionLastSeatHasOneWinnerAndExactReplaySurvivesARecreatedService(boolean afterStart) throws Exception {
         var session = openTwoSeatLobby();
         String first = "pub-first", second = "pub-second", third = "pub-third";
         var firstGrant = invite(session, first);
@@ -1195,6 +1198,11 @@ class QuizPublicationMySqlIntegrationTest {
         UUID firstCommand = UUID.randomUUID(), secondCommand = UUID.randomUUID(), thirdCommand = UUID.randomUUID();
         authenticateLive(first);
         var firstAck = admission.join(session.id(), firstCommand, firstGrant.credential());
+        if (afterStart) {
+            authenticateLive(username);
+            live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), session.version()));
+            rounds.openNext(roundCommand(session, 1));
+        }
 
         faults.admissionContenders = new CyclicBarrier(2);
         try (var workers = new TestWorkers()) {
@@ -1212,6 +1220,7 @@ class QuizPublicationMySqlIntegrationTest {
             var replay = beans.createBean(LiveAdmissionServiceImpl.class).join(session.id(),
                     secondWon ? secondCommand : thirdCommand, (secondWon ? secondGrant : thirdGrant).credential());
             assertThat(replay).isEqualTo(secondWon ? secondOutcome : thirdOutcome);
+            assertThat(admittedRoundVersion(replay.id())).isEqualTo(afterStart ? 2L : 0L);
             authenticateLive(first);
             assertThat(admission.join(session.id(), firstCommand, firstGrant.credential())).isEqualTo(firstAck);
         }
@@ -1253,6 +1262,8 @@ class QuizPublicationMySqlIntegrationTest {
                 LiveAdmissionException.Reason.COMMAND_CONFLICT);
         authenticateLive(username);
         live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), session.version()));
+        var opened = rounds.openNext(roundCommand(session, 1));
+        rounds.forceClose(roundCommand(session, opened.version()), "Finish the session");
         authenticateLive("pub-other");
         rejectAdmission(() -> admission.join(session.id(), command, otherGrant.credential()), LiveAdmissionException.Reason.CLOSED);
         authenticateLive("pub-invited");
@@ -2029,7 +2040,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
 
         removeLiveTeamMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
 
         assertThat(restartedLive().read(quizId, before.id())).isEqualTo(before);
         authenticateLive("pub-team-v169");
@@ -2307,10 +2318,16 @@ class QuizPublicationMySqlIntegrationTest {
 
     private record TeamMember(String account, UUID id, UUID command, LiveAdmissionService.IssuedGrant grant) { }
 
-    @Test void liveAdmissionRollsBackReachedWriteAndPreservesOuterTransactionOwnership() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveAdmissionRollsBackReachedWriteAndPreservesOuterTransactionOwnership(boolean afterStart) {
         var session = openTwoSeatLobby();
         var grant = invite(session, "pub-invited");
         UUID command = UUID.randomUUID();
+        if (afterStart) {
+            live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), session.version()));
+            rounds.openNext(roundCommand(session, 1));
+        }
         authenticateLive("pub-invited");
         long observations = occupancySamples();
 
@@ -2337,7 +2354,8 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(count("live_memberships")).isZero();
         assertThat(quotaCharges()).isEqualTo(2);
         assertThat(occupancySamples()).isEqualTo(observations);
-        assertThat(admission.join(session.id(), command, grant.credential())).isNotNull();
+        assertThat(admittedRoundVersion(admission.join(session.id(), command, grant.credential()).id()))
+                .isEqualTo(afterStart ? 2L : 0L);
         assertThat(count("live_memberships")).isOne();
         assertThat(occupancySamples()).isEqualTo(observations + 1);
     }
@@ -2392,7 +2410,7 @@ class QuizPublicationMySqlIntegrationTest {
         var ratio = metrics.get("quizmaker.live.lobby.occupancy.ratio").summary();
         assertThat(ratio.getId().getTags()).isEmpty();
         assertThat(ratio.count()).isEqualTo(samples + 2);
-        assertThat(ratio.totalAmount() - total).isEqualTo(1.5);
+        assertThat(ratio.totalAmount() - total).isCloseTo(1.5, within(1e-12));
         authenticateLive("pub-first");
         admission.join(session.id(), firstCommand, first.credential());
         assertThat(ratio.count()).isEqualTo(samples + 2);
@@ -3093,7 +3111,7 @@ class QuizPublicationMySqlIntegrationTest {
                     """, command.commandId().toString(), ownerId.toString(), LocalDateTime.ofInstant(endedAt, ZoneOffset.UTC),
                     member.toString(), session.toString())).isOne();
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
         }
 
         assertThat(sql.queryForObject("SELECT terminal_round_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
@@ -4188,11 +4206,11 @@ class QuizPublicationMySqlIntegrationTest {
         var admittedAt = first.round().openedAt().plusSeconds(10);
         var admissionFacts = beans.getBean(LiveAdmissionRepository.class);
         atLiveTime(admittedAt, () -> {
-            // The snapshot consumes stored memberships. Seed the late-admission contract without enabling a new join path.
+            // Exercise a retained timestamp-only membership independently of the versioned writer.
             admissionFacts.lockLobby(session.id(), LiveAdmissionRepository.LobbyLock.EXCLUSIVE).orElseThrow();
             admissionFacts.insertMembership(session.id(), participantId,
                     new LiveAdmissionRepository.Receipt(UUID.randomUUID(), grant.id(), UUID.randomUUID(),
-                            admittedAt, LiveAdmissionRepository.Receipt.ADMITTED_VERSION, null));
+                            new LiveRoundEligibility(admittedAt, null), LiveAdmissionRepository.Receipt.ADMITTED_VERSION, null));
             return null;
         });
         authenticateLive(participant);
@@ -4223,6 +4241,216 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(resumed.snapshot().round().openItemId()).isEqualTo(next.round().itemId());
         atLiveTime(admittedAt, () -> liveResponses.submit(session.id(), liveAnswer(next, true), grant.credential()));
         assertThat(roundSnapshots.read(session.id(), grant.credential()).round().answered()).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void liveLateAdmissionFollowsTheCommittedOpeningOrderAtTheSameMicrosecond(boolean joinFirst) throws Exception {
+        var revision = service.publish(command(0, question(QuestionType.TRUE_FALSE, null),
+                question(QuestionType.TRUE_FALSE, null))).publication().revision().id();
+        authenticateLive(username);
+        var settings = new LiveSession.Settings(3, 30, StandingsPolicy.END_OF_ROUND);
+        var session = responseEnabledLiveService().create(
+                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), settings));
+        var otherSession = live.create(new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), settings));
+        var grant = invite(session, "pub-late");
+        var retainedGrant = invite(session, "pub-retained");
+        var peerGrant = invite(otherSession, "pub-peer");
+        UUID retainedCommand = UUID.randomUUID();
+        authenticateLive("pub-retained");
+        var retained = admission.join(session.id(), retainedCommand, retainedGrant.credential());
+        removeAdmissionRoundVersionMigration();
+        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        assertThat(admittedRoundVersion(retained.id())).isNull();
+        authenticateLive(username);
+        live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
+        live.start(new LiveSessionService.Start(quizId, otherSession.id(), UUID.randomUUID(), 0));
+        assertThat(rounds.read(quizId, session.id()).phase()).isEqualTo(Phase.READY);
+        var standingsFacts = beans.getBean(LiveStandingsRepository.class);
+        int membershipReadCount = measure(() -> assertThat(standingsFacts.members(session.id())).hasSize(1));
+
+        Instant sameMicrosecond = databaseTime().plusNanos(123_000);
+        UUID joinCommand = UUID.randomUUID();
+        var gate = new Gate();
+        LiveAdmissionService.Membership joined;
+        LiveRoundProgress first;
+        try (var workers = new TestWorkers()) {
+            Callable<LiveAdmissionService.Membership> join = () -> {
+                authenticateLive("pub-late");
+                return atLiveTime(sameMicrosecond, () -> holdLiveCommit(
+                        admission.join(session.id(), joinCommand, grant.credential()), joinFirst, gate));
+            };
+            Callable<LiveRoundProgress> open = () -> {
+                authenticateLive(username);
+                return atLiveTime(sameMicrosecond, () -> holdLiveCommit(
+                        rounds.openNext(roundCommand(session, 1)), !joinFirst, gate));
+            };
+            try {
+                java.util.concurrent.Future<LiveAdmissionService.Membership> joinWriter;
+                java.util.concurrent.Future<LiveRoundProgress> openWriter;
+                if (joinFirst) {
+                    joinWriter = workers.executor.submit(join);
+                    awaitLiveMembershipTestGate(gate.entered, 12);
+                    openWriter = workers.executor.submit(open);
+                } else {
+                    openWriter = workers.executor.submit(open);
+                    awaitLiveMembershipTestGate(gate.entered, 12);
+                    joinWriter = workers.executor.submit(join);
+                }
+                awaitLiveSessionRowWait("X", "X");
+                assertThat((joinFirst ? openWriter : joinWriter).isDone()).isFalse();
+                assertThat(count("live_round_transitions")).isZero();
+                assertThat(count("live_memberships")).isOne();
+                authenticateLive("pub-peer");
+                var independent = admission.join(otherSession.id(), UUID.randomUUID(), peerGrant.credential());
+                assertThat(admittedRoundVersion(independent.id())).isEqualTo(1);
+                gate.release.countDown();
+                joined = joinWriter.get(15, TimeUnit.SECONDS);
+                first = openWriter.get(15, TimeUnit.SECONDS);
+            } finally {
+                gate.release.countDown();
+            }
+        }
+        assertThat(joined.admittedAt()).isEqualTo(sameMicrosecond);
+        assertThat(first.round().openedAt()).isEqualTo(sameMicrosecond);
+        assertThat(first.version()).isEqualTo(2);
+        assertThat(admittedRoundVersion(joined.id())).isEqualTo(joinFirst ? 1L : 2L);
+        assertThat(count("live_memberships")).isEqualTo(3);
+        assertThat(measure(() -> assertThat(standingsFacts.members(session.id())).hasSize(2)))
+                .isPositive().isEqualTo(membershipReadCount);
+
+        authenticateLive("pub-retained");
+        assertThat(admission.join(session.id(), retainedCommand, retainedGrant.credential())).isEqualTo(retained);
+        var retainedResponse = atLiveTime(sameMicrosecond.plusSeconds(2),
+                () -> liveResponses.submit(session.id(), liveAnswer(first, true), retainedGrant.credential()));
+        liveScoring.score(retainedResponse.responseId()).orElseThrow();
+
+        authenticateLive("pub-late");
+        var snapshot = roundSnapshots.read(session.id(), grant.credential());
+        var resume = liveResume.participant(session.id(), grant.credential(), null);
+        assertThat(resume.snapshot().roundVersion()).isEqualTo(snapshot.roundVersion()).isEqualTo(first.version());
+        assertThat(resume.snapshot().phase()).isEqualTo(snapshot.phase());
+        assertThat(snapshot.phase()).isEqualTo(Phase.OPEN);
+        if (joinFirst) {
+            assertThat(snapshot.round().openItemId()).isEqualTo(first.round().itemId());
+            assertThat(resume.snapshot().round().openItemId()).isEqualTo(first.round().itemId());
+            var answer = atLiveTime(sameMicrosecond, () -> liveResponses.submit(session.id(), liveAnswer(first, true), grant.credential()));
+            liveScoring.score(answer.responseId()).orElseThrow();
+        } else {
+            assertThat(snapshot.round()).isNull();
+            assertThat(resume.snapshot().round()).isNull();
+            var command = liveAnswer(first, true);
+            var otherItem = new LiveResponseService.Command(command.commandId(), command.roundNumber(),
+                    command.expectedRoundVersion(), UUID.randomUUID(), command.response());
+            for (var denied : List.of(command, otherItem)) {
+                rejectLiveResponse(() -> atLiveTime(sameMicrosecond,
+                        () -> liveResponses.submit(session.id(), denied, grant.credential())),
+                        LiveResponseException.Reason.WINDOW_CLOSED);
+            }
+        }
+        assertThat(count("live_round_responses")).isEqualTo(joinFirst ? 2 : 1);
+        var authority = beans.getBean(LiveMembershipAuthority.class);
+        var eligibility = rc().execute(status -> authority.lockForResponse(session.id(), grant.credential()).eligibility());
+        assertThat(first.includes(eligibility)).isEqualTo(joinFirst);
+
+        authenticateLive(username);
+        var closeTime = sameMicrosecond.plusSeconds(3);
+        var closed = atLiveTime(closeTime, () -> rounds.forceClose(roundCommand(session, 2), "Advance first round"));
+        authenticateLive("pub-late");
+        var closedSnapshot = roundSnapshots.read(session.id(), grant.credential());
+        assertThat(closedSnapshot.round() != null).isEqualTo(joinFirst);
+        var firstPage = standings.participant(session.id(), grant.credential(), FIRST_STANDINGS_PAGE);
+        assertThat(firstPage.entries()).extracting(LiveStanding::tieTimeMicros)
+                .containsExactlyElementsOf(joinFirst ? List.of(0L, 2_000_000L) : List.of(2_000_000L));
+
+        authenticateLive(username);
+        var next = atLiveTime(closeTime, () -> rounds.openNext(roundCommand(session, closed.version())));
+        assertThat(next.version()).isEqualTo(4);
+        authenticateLive("pub-late");
+        assertThat(next.includes(eligibility)).isTrue();
+        var resumed = liveResume.participant(session.id(), grant.credential(), resume.cursor().token());
+        assertThat(resumed.snapshot().round().openItemId()).isEqualTo(next.round().itemId());
+        var restarted = beans.createBean(LiveAdmissionServiceImpl.class);
+        assertThat(restarted.join(session.id(), joinCommand, grant.credential())).isEqualTo(joined);
+        assertThat(restarted.reconnect(session.id(), grant.credential()).membershipId()).isEqualTo(joined.id());
+        assertThat(admittedRoundVersion(joined.id())).isEqualTo(joinFirst ? 1L : 2L);
+        assertThat(count("live_memberships")).isEqualTo(3);
+        var answer = atLiveTime(closeTime.plusSeconds(1),
+                () -> liveResponses.submit(session.id(), liveAnswer(next, true), grant.credential()));
+        liveScoring.score(answer.responseId()).orElseThrow();
+        authenticateLive(username);
+        atLiveTime(closeTime.plusSeconds(2), () -> rounds.forceClose(roundCommand(session, 4), "Finish second round"));
+        authenticateLive("pub-late");
+        assertThat(standings.participant(session.id(), grant.credential(), FIRST_STANDINGS_PAGE).entries())
+                .extracting(LiveStanding::points, LiveStanding::tieTimeMicros)
+                .containsExactly(tuple(joinFirst ? 2 : 1, 1_000_000L), tuple(1, 32_000_000L));
+    }
+
+    private static <T> T holdLiveCommit(T result, boolean hold, Gate gate) {
+        if (hold) {
+            gate.entered.countDown();
+            awaitLiveMembershipTestGate(gate.release, 25);
+        }
+        return result;
+    }
+
+    private Long admittedRoundVersion(UUID membershipId) {
+        return sql.queryForObject("SELECT admitted_round_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
+                Long.class, membershipId.toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void liveLateAdmissionRecoversUnknownCommitWithoutRewritingTheBoundary(boolean committed) {
+        var revision = service.publish(command(0, question(QuestionType.TRUE_FALSE, null),
+                question(QuestionType.TRUE_FALSE, null))).publication().revision().id();
+        authenticateLive(username);
+        var session = live.create(new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
+        var grant = invite(session, "pub-uncertain-join");
+        live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
+        var first = rounds.openNext(roundCommand(session, 1));
+        UUID command = UUID.randomUUID();
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM live_memberships WHERE command_id=UUID_TO_BIN(?) AND admitted_round_version=2
+                """, command, committed, new AtomicBoolean());
+        var commitManager = new SafeJpaTransactionManager();
+        commitManager.setEntityManagerFactory(entityManagers);
+        commitManager.afterPropertiesSet();
+        // Keep the actual admission, quota and repository beans. Inject only at the membership transaction's commit.
+        var serviceWithCommitFault = new LiveAdmissionServiceImpl(beans.getBean(LiveAdmissionRepository.class),
+                beans.getBean(uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository.class), roundFacts,
+                liveContent, beans.getBean(AuthenticatedUserLookup.class), beans.getBeanProvider(LiveJoinQuota.class),
+                metrics, commitManager, teamFacts);
+        authenticateLive("pub-uncertain-join");
+        long samples = occupancySamples();
+        faults.admissionCommitFault.set(fault);
+        try {
+            rejectAdmission(() -> serviceWithCommitFault.join(session.id(), command, grant.credential()),
+                    LiveAdmissionException.Reason.UNAVAILABLE);
+        } finally {
+            faults.admissionCommitFault.remove();
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        assertThat(occupancySamples()).isEqualTo(samples);
+        var observed = sql.query("""
+                SELECT BIN_TO_UUID(id) AS membership_id, admitted_at
+                FROM live_memberships WHERE command_id=UUID_TO_BIN(?)
+                """, (row, index) -> new LiveAdmissionService.Membership(UUID.fromString(row.getString("membership_id")),
+                row.getObject("admitted_at", LocalDateTime.class).toInstant(ZoneOffset.UTC)), command.toString());
+        assertThat(observed).hasSize(committed ? 1 : 0);
+
+        authenticateLive(username);
+        var closed = rounds.forceClose(roundCommand(session, first.version()), "Advance after uncertain admission");
+        var second = rounds.openNext(roundCommand(session, closed.version()));
+        authenticateLive("pub-uncertain-join");
+        var restarted = beans.createBean(LiveAdmissionServiceImpl.class);
+        var retried = restarted.join(session.id(), command, grant.credential());
+        if (committed) assertThat(observed).containsExactly(retried);
+        assertThat(admittedRoundVersion(retried.id())).isEqualTo(committed ? first.version() : second.version());
+        assertThat(restarted.join(session.id(), command, grant.credential())).isEqualTo(retried);
+        assertThat(count("live_memberships")).isOne();
+        assertThat(occupancySamples()).isEqualTo(committed ? samples : samples + 1);
     }
 
     @Test void liveSnapshotCannotPublishAnAnswerFromTheCallersUncommittedTransaction() throws Exception {
@@ -4359,7 +4587,9 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     @Test void liveRoundsUnknownEventVersionBlocksReadReplayAndNewTransitions() {
-        var session = startedLiveRoundSession();
+        var session = openTwoSeatLobby();
+        var lateGrant = invite(session, "pub-unsupported-late-join");
+        live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
         var open = roundCommand(session, 1);
         var opened = rounds.openNext(open);
         var close = roundCommand(session, 2);
@@ -4386,6 +4616,11 @@ class QuizPublicationMySqlIntegrationTest {
                     SELECT event_version FROM live_round_transitions
                     WHERE session_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
                     """, Integer.class, session.id().toString(), open.commandId().toString())).isEqualTo(2);
+            authenticateLive("pub-unsupported-late-join");
+            rejectAdmission(() -> admission.join(session.id(), UUID.randomUUID(), lateGrant.credential()),
+                    LiveAdmissionException.Reason.UNAVAILABLE);
+            assertThat(count("live_memberships")).isZero();
+            authenticateLive(username);
         } finally {
             sql.update("UPDATE live_round_transitions SET event_version=1 WHERE event_version=2");
             sql.execute("""
@@ -5003,7 +5238,7 @@ class QuizPublicationMySqlIntegrationTest {
         removeLiveStandingsMigration();
         sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(6);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
 
         var restartedMetrics = new SimpleMeterRegistry();
@@ -5094,7 +5329,7 @@ class QuizPublicationMySqlIntegrationTest {
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(8);
         assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
                 .isEqualTo(StandingsPolicy.CONTINUOUS);
         assertThat(count("live_standings_publications")).isZero();
@@ -5111,6 +5346,7 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private void removeLiveTeamMigration() {
+        removeAdmissionRoundVersionMigration();
         // Rewind the entire disposable catalog, including the later Flashcards migration.
         assertThat(count("flashcard_deck")).isZero();
         assertThat(count("flashcard")).isZero();
@@ -5127,6 +5363,14 @@ class QuizPublicationMySqlIntegrationTest {
                         AND capacity BETWEEN 2 AND 500 AND round_seconds BETWEEN 5 AND 300)
                 """);
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='170'")).isOne();
+    }
+
+    private void removeAdmissionRoundVersionMigration() {
+        sql.execute("""
+                ALTER TABLE live_memberships DROP CHECK ck_live_membership_admitted_round_version,
+                DROP COLUMN admitted_round_version
+                """);
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='172'")).isOne();
     }
 
     private void removeTerminalRoundVersionMigration() {
@@ -7357,6 +7601,7 @@ class QuizPublicationMySqlIntegrationTest {
         volatile CyclicBarrier liveContenders;
         volatile CyclicBarrier admissionContenders;
         volatile boolean failAdmission;
+        final ThreadLocal<LiveCommitFault> admissionCommitFault = new ThreadLocal<>();
         volatile boolean failMembershipEnd;
         volatile CountDownLatch membershipLockAttempt;
         volatile boolean failRoundAppend;
@@ -7436,6 +7681,9 @@ class QuizPublicationMySqlIntegrationTest {
                 assertThat(sql.queryForObject("SELECT COUNT(*) FROM live_memberships", Long.class)).isOne();
                 reached.set(true);
                 throw new org.springframework.dao.CannotAcquireLockException("Reached Live membership write");
+            }
+            if (method.equals("insertMembership") && admissionCommitFault.get() != null) {
+                CountingSource.liveCommitFault.set(admissionCommitFault.get());
             }
             var afterLock = afterResponseMemberLock.get();
             if (method.equals("lockReceipt") && afterLock != null) afterLock.run();

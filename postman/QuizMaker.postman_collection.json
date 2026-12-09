@@ -38580,6 +38580,655 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "38 Live late admission",
+      "description": "Issue #1002. Verify Live joinLiveSession and participant recovery from an already open round. Use fresh local fixtures and the published Live Swagger contract.",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const cases = {",
+              "    \"04 Deny a valid grant from the other session\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/join\",",
+              "        \"post\",",
+              "        404",
+              "    ],",
+              "    \"05 Join after the first opening\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/join\",",
+              "        \"post\",",
+              "        200",
+              "    ],",
+              "    \"06 Read the phase without missed-round content\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/snapshot\",",
+              "        \"get\",",
+              "        200",
+              "    ],",
+              "    \"07 Reconnect to the same membership\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/reconnect\",",
+              "        \"post\",",
+              "        200",
+              "    ],",
+              "    \"08 Replay the original join\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/join\",",
+              "        \"post\",",
+              "        200",
+              "    ],",
+              "    \"09 Decline a fresh join after completion\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/join\",",
+              "        \"post\",",
+              "        409",
+              "    ]",
+              "};",
+              "const expected = cases[pm.info.requestName];",
+              "if (expected) {",
+              "    const [path, method, status] = expected;",
+              "    const representation = status === 200 ? 'application/json' : 'application/problem+json';",
+              "    pm.test('Live HTTP status and body match the published contract', () => {",
+              "        pm.response.to.have.status(status);",
+              "        pm.expect(pm.response.headers.get('Content-Type')).to.include(representation);",
+              "        const spec = JSON.parse(pm.variables.get('laSpec'));",
+              "        const schema = spec.paths[path][method].responses[String(status)].content[representation].schema;",
+              "        pm.response.to.have.jsonSchema({...schema, components: spec.components}, {",
+              "            formats: {",
+              "                int32: {type: 'number', validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647},",
+              "                int64: {type: 'number', validate: value => Number.isSafeInteger(value)}",
+              "            }",
+              "        });",
+              "    });",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "01 Discover Live late admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "try {",
+                  "    const fixture = JSON.parse(pm.environment.get('liveLateAdmissionFixture'));",
+                  "    const [accounts] = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "    const validGrant = /^[A-Za-z0-9_-]{43}$/;",
+                  "    for (const [key, room] of [['Current', fixture.sessions.current], ['Finished', fixture.sessions.finished]]) {",
+                  "        if (!uuid.test(room.id) || !validGrant.test(room.grant)) throw new Error('Invalid room fixture.');",
+                  "        pm.variables.set('la' + key, room.id);",
+                  "        pm.variables.set('la' + key + 'Grant', room.grant);",
+                  "    }",
+                  "    if (!accounts.readerUsername || !accounts.readerPassword) throw new Error('Invalid local account fixture.');",
+                  "    pm.variables.set('laLogin', JSON.stringify({username: accounts.readerUsername, password: accounts.readerPassword}));",
+                  "    for (const name of ['laJoin', 'laOtherCommand']) {",
+                  "        pm.variables.set(name, JSON.stringify({commandId: pm.variables.replaceIn('{{$guid}}')}));",
+                  "    }",
+                  "} catch (_) {",
+                  "    pm.test('Fresh local fixtures and unshared account values are available', () => {",
+                  "        throw new Error('Prepare the local Live late admission fixture and select the local environment.');",
+                  "    });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live appears in API discovery', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "02 Read the late admission contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live Swagger describes online late admission and retained wire schemas', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const join = spec.paths['/api/v2/live/sessions/{sessionId}/join'].post;",
+                  "    pm.expect(join.operationId).to.equal('joinLiveSession');",
+                  "    pm.expect(join.description).to.include('only rounds opened after the admission commits');",
+                  "    pm.expect(join.responses['409'].description).to.include('CLOSED for a finished session');",
+                  "    pm.expect(join.security.some(value => Object.hasOwn(value, 'bearerAuth'))).to.equal(true);",
+                  "    pm.expect(join.parameters.some(value => value.name === 'X-Live-Join-Grant' && value.in === 'header' && value.required)).to.equal(true);",
+                  "    pm.expect(join.requestBody.content['application/json'].schema.$ref).to.equal('#/components/schemas/LiveJoinRequest');",
+                  "    pm.expect(spec.components.schemas.LiveJoinAcknowledgement.required).to.have.members(['admittedAt', 'membershipId']);",
+                  "    pm.expect(spec.components.schemas.LiveSnapshot.required).not.to.include('round');",
+                  "    pm.variables.set('laSpec', JSON.stringify(spec));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "03 Sign in as the invited participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laLogin') || !pm.variables.get('laSpec')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared participant can sign in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (!token || typeof token !== 'string') throw new Error('Missing session credential.');",
+                  "    pm.variables.set('laToken', token);",
+                  "});",
+                  "pm.variables.unset('laLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{laLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04 Deny a valid grant from the other session",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A foreign grant returns no membership', () => {",
+                  "    pm.expect(pm.response.json()).not.to.have.property('membershipId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{laToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{laFinishedGrant}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{laCurrent}}/join",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{laOtherCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "05 Join after the first opening",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The invited participant receives a minimal committed receipt', () => {",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt).to.have.keys('admittedAt', 'membershipId');",
+                  "    pm.variables.set('laReceipt', JSON.stringify(receipt));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{laToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{laCurrentGrant}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{laCurrent}}/join",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{laJoin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "06 Read the phase without missed-round content",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The missed opening exposes the session phase only', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('SNAPSHOT');",
+                  "    pm.expect(result.snapshot).to.include({phase: 'OPEN', roundVersion: 2});",
+                  "    pm.expect(result.snapshot).not.to.have.property('round');",
+                  "    pm.expect(result.events).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{laToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{laCurrentGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{laCurrent}}/snapshot",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "07 Reconnect to the same membership",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Reconnect preserves the original membership and admission time', () => {",
+                  "    const original = JSON.parse(pm.variables.get('laReceipt'));",
+                  "    pm.expect(pm.response.json()).to.deep.equal({...original, version: 0});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{laToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{laCurrentGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{laCurrent}}/reconnect",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "08 Replay the original join",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The exact command and grant recover the original receipt', () => {",
+                  "    pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get('laReceipt')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{laToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{laCurrentGrant}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{laCurrent}}/join",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{laJoin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "09 Decline a fresh join after completion",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The completed session returns CLOSED without a membership', () => {",
+                  "    const conflict = pm.response.json();",
+                  "    pm.expect(conflict.code).to.equal('CLOSED');",
+                  "    pm.expect(conflict).not.to.have.property('membershipId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{laToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{laFinishedGrant}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{laFinished}}/join",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{laOtherCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "10 Sign out and clear transient values",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('laToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The participant session is closed', () => pm.response.to.have.status(204));",
+                  "for (const key of Object.keys(pm.variables.toObject())) {",
+                  "    if (/^la(?:Token|Spec|Receipt|Current|Finished|Login|Join|OtherCommand)/.test(key)) pm.variables.unset(key);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{laToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

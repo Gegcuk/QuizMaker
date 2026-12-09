@@ -675,7 +675,8 @@ class LiveAdmissionOpenApiContractTest {
         when(admissions.join(SESSION, COMMAND, null)).thenThrow(
                 new LiveAdmissionException(LiveAdmissionException.Reason.NOT_FOUND));
         mvc.perform(post(PATH, SESSION).contentType(MediaType.APPLICATION_JSON).content(BODY))
-                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").doesNotExist());
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").doesNotExist())
+                .andExpect(jsonPath("$.instance").value(PATH.replace("{sessionId}", SESSION.toString())));
         mvc.perform(post(PATH, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
     }
@@ -770,6 +771,7 @@ class LiveAdmissionOpenApiContractTest {
         when(admissions.join(SESSION, COMMAND, GRANT)).thenThrow(new LiveAdmissionException(reason));
         mvc.perform(post(PATH, SESSION).header(GRANT_HEADER, GRANT).contentType(MediaType.APPLICATION_JSON).content(BODY))
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value(reason.name()))
+                .andExpect(jsonPath("$.instance").value(PATH.replace("{sessionId}", SESSION.toString())))
                 .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
     }
 
@@ -797,6 +799,10 @@ class LiveAdmissionOpenApiContractTest {
                 LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings/publish");
         var operation = paths.path(PATH).path("post");
         assertThat(operation.path("operationId").asText()).isEqualTo("joinLiveSession");
+        assertThat(operation.path("description").asText())
+                .contains("only rounds opened after the admission commits", "no score or tie time");
+        assertThat(operation.path("responses").path("409").path("description").asText())
+                .contains("CLOSED for a finished session");
         assertThat(all.path("paths").path(PATH).path("post").path("operationId").asText()).isEqualTo("joinLiveSession");
         assertThat(operation.path("security").get(0).has("bearerAuth")).isTrue();
         assertThat(operation.path("parameters")).anyMatch(parameter -> parameter.path("name").asText().equals(GRANT_HEADER)
@@ -833,6 +839,14 @@ class LiveAdmissionOpenApiContractTest {
         }
         for (var specification : List.of(grouped, all)) {
             var models = specification.path("components").path("schemas");
+            var joinResponses = specification.path("paths").path(PATH).path("post").path("responses");
+            for (String status : List.of("400", "401", "404", "409", "429", "503")) {
+                String model = status.equals("409") ? "LiveJoinConflict" : "LiveJoinProblem";
+                assertThat(joinResponses.path(status).path("content").path("application/problem+json")
+                        .path("schema").path("$ref").asText()).isEqualTo("#/components/schemas/" + model);
+                assertThat(models.path(model).path("properties").path("instance").path("format").asText())
+                        .isEqualTo("uri-reference");
+            }
             var union = models.path("LiveResponseRequest").path("properties").path("response");
             assertThat(union.path("oneOf").size()).isEqualTo(9);
             assertThat(union.path("discriminator").path("propertyName").asText()).isEqualTo("type");

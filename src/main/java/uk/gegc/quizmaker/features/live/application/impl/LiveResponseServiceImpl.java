@@ -110,6 +110,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
 
         var transition = rounds.latest(sessionId).orElseThrow(() -> new LiveResponseException(WINDOW_CLOSED));
         var progress = transition.progress();
+        if (!progress.includes(member.eligibility())) throw new LiveResponseException(WINDOW_CLOSED);
         var round = progress.round();
         if (round.number() != command.roundNumber() || !round.itemId().equals(command.itemId())) {
             throw new LiveResponseException(ROUND_CONFLICT);
@@ -118,7 +119,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
             throw new LiveResponseException(COMMAND_CONFLICT);
         }
         if (progress.phase() != Phase.OPEN || receivedAt.isBefore(round.openedAt())
-                || !receivedAt.isBefore(round.deadline()) || !round.openedAtOrAfter(member.admittedAt())) {
+                || !receivedAt.isBefore(round.deadline())) {
             throw new LiveResponseException(WINDOW_CLOSED);
         }
         if (progress.version() != command.expectedRoundVersion()) throw new LiveResponseException(ROUND_CONFLICT);

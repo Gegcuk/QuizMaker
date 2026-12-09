@@ -7507,7 +7507,7 @@ For the positive response, bind the first `TRUE_FALSE` item to the synthetic
 | Case | Input and expected result | Existing evidence and proof owned by #671 |
 | --- | --- | --- |
 | Last seat and reconnect | With two seats occupied in the lobby, two other eligible accounts race for the last seat. One membership commits and the other gets `409 FULL`. Retrying the winning join recovers the same acknowledgement. Boris reconnects with his original current grant and reuses his membership without changing seat count. | `liveAdmissionLastSeatHasOneWinnerAndExactReplaySurvivesARecreatedService` and `liveMembershipRequiresTheOriginalCurrentGrantAndStopsAtSessionEnd` prove the component rules. `LIVE-INDIVIDUAL-RACES` proves the composed flow. |
-| Late join and future content | An authorized newcomer joins at the same stored microsecond that Anna opens round 1. If admission commits first, round 1 is eligible. If opening commits first, the newcomer can see the session phase but round 1 contributes no item access, answer, waiting-set entry, points or tie time. The newcomer first participates in round 2. | `liveSnapshotHidesTheMissedRoundAndShowsTheRoundThatOpensAtAdmission` covers a seeded membership. `LIVE-02` requires the real late-admission writer and both committed orders in the boundary fixture below. |
+| Late join and future content | An authorized newcomer joins at the same stored microsecond that Anna opens round 1. If admission commits first, round 1 is eligible. If opening commits first, the newcomer can see the session phase but round 1 contributes no item access, answer, waiting-set entry, points or tie time. The newcomer first participates in round 2. | `liveLateAdmissionFollowsTheCommittedOpeningOrderAtTheSameMicrosecond` uses the real join and round writers in both orders. `LIVE-02` composes this boundary with current-question delivery. |
 | Deadline and recovery | Submit for version 2 using its bound item. The opening instant is inclusive and the deadline is exclusive. At exactly 10:00:30, a member who has yet to answer gets `409 WINDOW_CLOSED`. A fresh command targeting round 1 after round 2 opens gets `409 ROUND_CONFLICT`. If host and recovery race after the deadline, only one close for version 2 commits, with effective close 10:00:30 even after a restart. | `liveResponseUsesSavedWindowAndReplaysOnlyWithCurrentAuthorityAfterFinish` and `liveRoundsHostAndSystemRaceOnTheSameDueRoundAndPreserveItsDeadline` prove the component rules. |
 | Exact response replay | Boris answers successfully before the deadline and loses the acknowledgement. Reusing the same command ID, round/version, item and full response body returns the original receipt while his grant and membership remain current. Changing the response with the same ID gives `409 COMMAND_CONFLICT`. After removal or revocation, the same request gets `404`. A fresh observer sees one accepted response. | `liveResponseUsesSavedWindowAndReplaysOnlyWithCurrentAuthorityAfterFinish` proves durable acceptance and authorization on replay. #671 also checks that replay creates one score fact in the composed flow. |
 | Disconnect and removal | Boris loses his connection while his answer is outstanding. He stays in the waiting set. If Anna explicitly removes him, only one termination commits and the already accepted answers remain. When removal wins, reconnect fails. When reconnect wins first, it returns the active membership and a later committed removal still ends it. Once the remaining active members have answered, ordinary early close is eligible. | `liveMembershipReconnectAndRemoveSerializeInBothOrders` covers membership ordering. Current round commands provide due close and audited force-close. `LIVE-03` requires the ordinary waiting-set close through real commands. |
@@ -7535,14 +7535,20 @@ and missed cases through the participant entry points. After an application
 restart, the original join replay and reconnect must preserve the admitted round
 boundary. Cover retained pre-start memberships with their existing behavior.
 
-On the current base, a fresh join after start returns `CLOSED`. The component
-fixture inserts its synthetic membership after round 1 at a later timestamp,
-then opens round 2 at the exact admission timestamp. Snapshot, response and
-standings currently treat equal `admittedAt` and `openedAt` as eligible. That
-fixture establishes the current timestamp behavior and leaves the opposite
-committed order unproven. Before enabling late admission, prove both orders
-with the durable round boundary through the real writer and readers in
-[#1002](https://github.com/Gegcuk/QuizMaker/issues/1002).
+[#1002](https://github.com/Gegcuk/QuizMaker/issues/1002) captures this boundary
+as `live_memberships.admitted_round_version`. New individual memberships record
+version 0 before start, version 1 in `READY`, or the latest committed transition
+in `OPEN` and between rounds. A fresh join after `FINISHED` returns `409 CLOSED`.
+Exact replay checks the current account and original grant and returns the saved
+identity and timestamp. Reconnect uses that membership and its captured boundary.
+Capacity, quota, and the authenticated grant model follow the existing contract.
+
+V172 adds a nullable field without backfill. Memberships written by the previous
+pre-start writer retain their timestamp interpretation. Keep the existing Live
+HTTP gates off during mixed-version rollout. Before enabling them, every reader
+and writer must support V172. If a versioned late membership has already been
+written, disable Live before reverting application binaries and keep its row
+and assigned version for the forward fix.
 
 For #671, run the positive flow and the failure variants across the actual
 entry points with a fresh observer after restart. Component fixtures can establish
@@ -7650,14 +7656,19 @@ at or after creation and strictly before grant expiry. For an older lobby with a
 future creation timestamp, a grant that expires at or before that timestamp cannot
 produce a new membership.
 
-Admission and host start lock the same Live session row. A fresh join may write
-only in the individual lobby before start. An indexed count of committed memberships
-under that lock applies the fixed session capacity. The membership row also stores
-the original command and acknowledgement time. The unique session/account key
-permits only one seat per account. A retry with the same command and current grant
-returns that acknowledgement even when the lobby is full or has started. A different
-command or grant cannot replace the stored acknowledgement. Revocation prevents use
-of the grant and retains past membership. Removal and reconnect are owned by #653.
+Admission, host start, and round opening lock the same Live session row. A fresh
+join can create an individual membership before start or during an active session.
+An indexed count of committed memberships under that lock enforces the fixed
+capacity. A fresh join after `FINISHED` returns `409 CLOSED`. The membership row
+stores the original command, acknowledgement time, and the admission round
+version. For a late participant, the
+[first eligible round](#late-admission-equal-timestamps) is the first round opened
+after admission. The unique session/account key permits only one seat per
+account. An exact retry with the original current grant returns the saved
+acknowledgement for an unterminated membership, including after the session
+reaches capacity or finishes. A different command or grant cannot replace the saved
+acknowledgement. Revocation prevents use of the grant and retains past membership.
+Removal and reconnect are owned by #653.
 
 `POST /api/v2/live/sessions/{sessionId}/join` is opt-in and documented in the
 `live` OpenAPI group when enabled. The request sends the grant in `X-Live-Join-Grant`
@@ -7671,9 +7682,8 @@ under its lock. In a compatible caller-owned transaction, both early and late gr
 denials mark the transaction rollback-only. The quota charge still commits separately.
 After a new membership commits, `quizmaker.live.lobby.occupancy.ratio`
 records the share of occupied seats with no identifying labels. Replays and rollbacks
-produce no occupancy sample. Individual late admission and its durable round
-boundary belong to [#1002](https://github.com/Gegcuk/QuizMaker/issues/1002).
-Short-code exchange, roster and guest admission are separate integrations.
+produce no occupancy sample. Short-code exchange, roster and guest admission are
+separate integrations.
 Public availability is gated by #671.
 
 ### Internal individual round progression (#585)
@@ -7804,9 +7814,9 @@ pass, which starts again from the oldest eligible round. A restart can discard
 the scan positions. The transition journal owns the phase and answer window.
 
 The internal participant snapshot has a format version, a round-state version
-and phase. The current reader compares the stored admission and opening times.
-For late admission, #1002 will bind the first eligible round using the
-[committed round boundary](#late-admission-equal-timestamps). A participant
+and phase. Versioned memberships use the
+[committed round boundary](#late-admission-equal-timestamps) and retained
+timestamp-only memberships use their original timestamp rule. A participant
 can see the session phase before their first eligible opening. The visible round
 details include the round number and saved times, the open round's item reference
 and the caller's own accepted-response flag.
