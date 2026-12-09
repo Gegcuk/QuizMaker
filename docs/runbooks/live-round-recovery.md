@@ -150,3 +150,34 @@ format in the latest authoritative round transition returns HTTP 503 and records
 `quizmaker.live.resume.oldest.event.lag.seconds` measures the age of the first
 event in each nonempty replay using MySQL's UTC clock at the start of the replay
 query. The short cursor window does not delete events.
+## Individual response scoring (#1005)
+
+Each newly accepted individual response and its scoring work commit together.
+The acknowledgement stays available to an authorized exact retry while scoring
+proceeds independently. The worker uses the accepted response ID and its
+pinned revision. It can score an accepted answer after its member has left.
+Standings continue to apply the saved release rule.
+
+Keep `quizmaker.live.scoring.enabled` off until the applicable #671 activation
+checks pass. Roll out V174 and all response writers before enabling the worker.
+The dedicated scheduler processes up to 16 due answers with a one-second delay
+between polls. It uses the database clock and reschedules a failed item after
+30 seconds. Unsupported versions remain pending and retain the scorer's
+separate `unsupported_version` outcome. Fix the unavailable scoring contract
+or invalid evidence through its owning path. A busy response leaves other due
+work eligible. No attempt limit or synchronous release deadline applies.
+
+The worker commits the score and removes its work in the same READ_COMMITTED
+transaction. A separate bounded primary-key scan recovers previously accepted
+unscored responses, retaining the scan position across a restart. Enable only
+after writers predating V174 have finished their transactions. If a rollback
+reinstalls an older writer, disable the worker during rollback. Once all writers
+are upgraded again, reset the scan checkpoint (`after_response_id=NULL`,
+`rescan_required=FALSE`, `complete=FALSE` on the singleton row in `live_scoring_backfill`) before
+re-enabling. Existing scores and pending work remain authoritative.
+
+Use `quizmaker.live.round.scoring` outcome and algorithm dimensions for scorer
+failures and `quizmaker.live.standings.scoring.lag.seconds` for the oldest
+unscored response reported by a standings read. Check queue age and capacity
+under the real activation load. Disable the worker independently to contain a
+scoring incident. Accepted responses and scores remain available for recovery.

@@ -7928,6 +7928,26 @@ describes uncertain outcomes, observability and the activation gates. Delivery
 is off by default. #657 owns the public snapshot and cursor, #658 owns standings,
 and #671 owns end-to-end activation.
 
+### Individual Live scoring recovery (#1005)
+
+V174 adds an indexed work queue keyed by the accepted response ID. The response
+writer creates the work in the acceptance transaction, and an authorized exact
+replay returns the saved acknowledgement. The dedicated worker uses the existing
+scoring adapter and the saved opening, response and revision evidence. It commits
+the score and removes the pending work in one independent READ_COMMITTED
+transaction. A failed or interrupted attempt leaves the accepted response
+intact, including when the participant quits the application or leaves the
+session. Leaving still prevents HTTP replay.
+
+One persisted cursor scans bounded primary-key pages for accepted responses
+written before V174. The worker skips locks held by other operations and delays
+an unsuccessful item using the storage clock. Standings remain a read of the
+saved release policy and committed score facts. In END_OF_SESSION, the final
+closed round and the last outstanding score make the table eligible for release.
+The [Live runbook](../runbooks/live-round-recovery.md#individual-response-scoring-1005)
+describes the worker flag, retry settings and rollout order. #671 owns public
+activation.
+
 ### Individual Live HTTP recovery (#657)
 
 The participant snapshot and resume operations require the current authenticated

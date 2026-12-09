@@ -74,6 +74,8 @@ public class LiveStandingsController {
             description = """
                     Requires a current account, original current Live grant and active membership, including after finish.
                     HIDDEN and PENDING omit entries and version. Only the currently released round range is visible.
+                    END_OF_SESSION remains PENDING until the final round is closed and all accepted responses have
+                    committed scores. Score processing can continue after the answer acknowledgement.
                     """ + PAGING, parameters = {
                 @Parameter(in = ParameterIn.HEADER, name = GRANT_HEADER, required = true,
                         schema = @Schema(pattern = "^[A-Za-z0-9_-]{43}$")),
