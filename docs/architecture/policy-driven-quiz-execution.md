@@ -7656,14 +7656,19 @@ at or after creation and strictly before grant expiry. For an older lobby with a
 future creation timestamp, a grant that expires at or before that timestamp cannot
 produce a new membership.
 
-Admission and host start lock the same Live session row. A fresh join may write
-only in the individual lobby before start. An indexed count of committed memberships
-under that lock applies the fixed session capacity. The membership row also stores
-the original command and acknowledgement time. The unique session/account key
-permits only one seat per account. A retry with the same command and current grant
-returns that acknowledgement even when the lobby is full or has started. A different
-command or grant cannot replace the stored acknowledgement. Revocation prevents use
-of the grant and retains past membership. Removal and reconnect are owned by #653.
+Admission, host start, and round opening lock the same Live session row. A fresh
+join can create an individual membership before start or during an active session.
+An indexed count of committed memberships under that lock enforces the fixed
+capacity. A fresh join after `FINISHED` returns `409 CLOSED`. The membership row
+stores the original command, acknowledgement time, and the admission round
+version. For a late participant, the
+[first eligible round](#late-admission-equal-timestamps) is the first round opened
+after admission. The unique session/account key permits only one seat per
+account. An exact retry with the original current grant returns the saved
+acknowledgement for an unterminated membership, including after the session
+reaches capacity or finishes. A different command or grant cannot replace the saved
+acknowledgement. Revocation prevents use of the grant and retains past membership.
+Removal and reconnect are owned by #653.
 
 `POST /api/v2/live/sessions/{sessionId}/join` is opt-in and documented in the
 `live` OpenAPI group when enabled. The request sends the grant in `X-Live-Join-Grant`
@@ -7677,9 +7682,8 @@ under its lock. In a compatible caller-owned transaction, both early and late gr
 denials mark the transaction rollback-only. The quota charge still commits separately.
 After a new membership commits, `quizmaker.live.lobby.occupancy.ratio`
 records the share of occupied seats with no identifying labels. Replays and rollbacks
-produce no occupancy sample. Individual late admission uses the
-[committed opening boundary](#late-admission-equal-timestamps).
-Short-code exchange, roster and guest admission are separate integrations.
+produce no occupancy sample. Short-code exchange, roster and guest admission are
+separate integrations.
 Public availability is gated by #671.
 
 ### Internal individual round progression (#585)
