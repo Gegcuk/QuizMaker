@@ -7428,6 +7428,128 @@ revisions, attachments and receipts.
 
 Live execution is a separate bounded context.
 
+<a id="individual-live-v1-conformance-contract"></a>
+### Individual Live v1 conformance contract (#678)
+
+[A37–A43 and R11](decision-register.md#r11) record the approved transport,
+admission, timing, visibility and standings rules. Apply the subsequent
+[Q19–Q22 decisions](decision-register.md#quiz-certificate-batch-approved),
+including the 7 December 2026 refinement to Q22. The first Scenario F fixture
+is an online, authenticated individual session bound to one published flat quiz
+revision. It runs with team capability disabled and empty team tables. Live
+owns the session, membership, round transitions, accepted responses, provisional
+score evidence and standings. Scope the conformance writes to Live tables and
+assert zero new ordinary Attempt or Learning records. Team conformance has its
+own #584/#654 conditions.
+
+#### Runtime entry points and access
+
+Anna, the recorded host, creates and starts the session through `LiveSessionService`
+and opens rounds through `LiveRoundService`. The host must currently own the quiz
+and have `QUIZ_UPDATE`. Grant issuance and revocation use `LiveAdmissionService`.
+These operations are internal service calls. Round recovery uses `LiveRoundRecovery`
+and the same saved transition/version as host closure. Scoring takes an accepted
+response ID through `LiveRoundScoringService`.
+
+The table shows the existing opt-in HTTP operations. Paths are relative to
+`/api/v2/live/sessions/{sessionId}`. Discover the `live` group in
+`/api/v1/api-summary` and its schemas in `/v3/api-docs/live` when the routes are
+enabled. Each participant operation uses bearer authentication and the original
+`X-Live-Join-Grant` for that account and session. Host operations resolve the
+recorded host, current quiz ownership and `QUIZ_UPDATE` on the server. Web and
+iOS send grants and resume cursors in headers. Recovery requires an online request.
+
+| Operation | Named contract | Observable outcome |
+| --- | --- | --- |
+| `POST /join` | `LiveJoinRequest` → `LiveJoinAcknowledgement` | `200` with saved `membershipId` and `admittedAt`. An authorized `409` distinguishes `FULL`, `CLOSED` and `COMMAND_CONFLICT`. Join quota returns `429` with `Retry-After`. |
+| `POST /reconnect`, `POST /leave`, `POST /memberships/{membershipId}/remove` | `LiveReconnectAcknowledgement`, `LiveLeaveRequest`, `LiveRemoveRequest`, `LiveMembershipEndAcknowledgement` | Reconnect returns the same active membership and version. Leave and removal end the membership once. Retry a terminal command with the same ID and original expected version. A conflicting authorized terminal command returns `409 COMMAND_CONFLICT`. |
+| `POST /responses` | `LiveResponseRequest` → `LiveRoundResponseAcknowledgement` | `200` returns `responseId`, `roundNumber`, `roundVersion`, `itemId` and `receivedAt`. Authorized conflicts return `409` with `COMMAND_CONFLICT`, `ROUND_CONFLICT` or `WINDOW_CLOSED`. |
+| `GET /snapshot`, `POST /resume` and the corresponding `/host/{quizId}` operations | `LiveResumeResult` | Snapshot has the committed phase and visible round metadata. Only a participant sees their own `answered` flag. Resume sends `X-Live-Resume-Cursor` and returns `REPLAY` with at most 64 contiguous notifications or `SNAPSHOT` with an empty `events` list. Both return a fresh cursor. |
+| `GET /roster`, `GET /host/{quizId}/roster` | `ParticipantLiveRoster`, `HostLiveRoster` | The individual roster exposes session-local pseudonyms and the participant's `self` marker. Account IDs, contact information and grant material stay private. |
+| `GET /standings`, `GET /host/{quizId}/standings`, `POST /host/{quizId}/standings/publish` | `ParticipantStandings`, `HostStandings`, `PublishStandings` → `PublishedStandings` | A released page holds rank, pseudonym, points and `tieTimeMicros`. Participant entries and version are omitted when hidden or pending. Manual publication binds the host's preview version. A stale page version returns `409` and the client restarts at the first page. |
+
+HTTP failures use problem details. Authentication is required (`401`), and
+unavailable resources and out-of-scope authority share `404`. Invalid input uses
+`400` where the operation accepts input. Unsupported authoritative round state or
+a storage failure can return `503`. An unreadable notification or expired cursor
+still permits a safe `SNAPSHOT` when the authoritative state is readable. HTTP
+responses omit answer keys, grants and private participant content. The returned
+cursor is for its authorized recipient. Keep raw grants, cursor tokens, answers
+and identifying labels out of logs and metrics. The snapshot carries an item
+reference for the eligible open round.
+
+#### Scenario F inputs and expected results
+
+Use a capacity of three and two questions with 30-second rounds. Anna is the
+host. Boris and Vera join before start, with the original account-bound grants
+valid through the fixture. Use a fixed server timeline. The start leaves round
+progress at `READY` version 1. Round 1 opens at 10:00:00 UTC (version 2), becomes
+due at 10:00:30, and closes at the saved deadline (version 3). Opening round 2
+advances to version 4. Use independent fixtures for conflicting variants of the
+timeline. `QuizPublicationMySqlIntegrationTest` exercises the named component
+boundaries below, and `LiveAdmissionOpenApiContractTest` covers HTTP schemas,
+route gating, current authentication and safe representations.
+
+For the positive response, bind the first `TRUE_FALSE` item to the synthetic
+`itemId` below. With Boris's current grant, submit the following body at
+10:00:10 UTC. Keep both the command ID and this body when retrying.
+
+```json
+{
+  "commandId": "00000000-0000-4000-8000-000000000001",
+  "roundNumber": 1,
+  "expectedRoundVersion": 2,
+  "itemId": "00000000-0000-4000-8000-000000000002",
+  "response": { "type": "TRUE_FALSE", "answer": true }
+}
+```
+
+| Case | Input and expected result | Existing evidence and proof owned by #671 |
+| --- | --- | --- |
+| Last seat and reconnect | With two seats occupied in the lobby, two other eligible accounts race for the last seat. One membership commits and the other gets `409 FULL`. Retrying the winning join recovers the same acknowledgement. Boris reconnects with his original current grant and reuses his membership without changing seat count. | `liveAdmissionLastSeatHasOneWinnerAndExactReplaySurvivesARecreatedService` and `liveMembershipRequiresTheOriginalCurrentGrantAndStopsAtSessionEnd` prove the component rules. `LIVE-INDIVIDUAL-RACES` proves the composed flow. |
+| Late join and future content | An authorized newcomer joins at the same stored microsecond that Anna opens round 1. If admission commits first, round 1 is eligible. If opening commits first, the newcomer can see the session phase but round 1 contributes no item access, answer, waiting-set entry, points or tie time. The newcomer first participates in round 2. | `liveSnapshotHidesTheMissedRoundAndShowsTheRoundThatOpensAtAdmission` covers a seeded membership. `LIVE-02` requires the real late-admission writer and both committed orders in the boundary fixture below. |
+| Deadline and recovery | Submit for version 2 using its bound item. The opening instant is inclusive and the deadline is exclusive. At exactly 10:00:30, a member who has yet to answer gets `409 WINDOW_CLOSED`. A fresh command targeting round 1 after round 2 opens gets `409 ROUND_CONFLICT`. If host and recovery race after the deadline, only one close for version 2 commits, with effective close 10:00:30 even after a restart. | `liveResponseUsesSavedWindowAndReplaysOnlyWithCurrentAuthorityAfterFinish` and `liveRoundsHostAndSystemRaceOnTheSameDueRoundAndPreserveItsDeadline` prove the component rules. |
+| Exact response replay | Boris answers successfully before the deadline and loses the acknowledgement. Reusing the same command ID, round/version, item and full response body returns the original receipt while his grant and membership remain current. Changing the response with the same ID gives `409 COMMAND_CONFLICT`. After removal or revocation, the same request gets `404`. A fresh observer sees one accepted response. | `liveResponseUsesSavedWindowAndReplaysOnlyWithCurrentAuthorityAfterFinish` proves durable acceptance and authorization on replay. #671 also checks that replay creates one score fact in the composed flow. |
+| Disconnect and removal | Boris loses his connection while his answer is outstanding. He stays in the waiting set. If Anna explicitly removes him, only one termination commits and the already accepted answers remain. When removal wins, reconnect fails. When reconnect wins first, it returns the active membership and a later committed removal still ends it. Once the remaining active members have answered, ordinary early close is eligible. | `liveMembershipReconnectAndRemoveSerializeInBothOrders` covers membership ordering. Current round commands provide due close and audited force-close. `LIVE-03` requires the ordinary waiting-set close through real commands. |
+| Cursor recovery and role isolation | Boris reconnects before the session ends. A valid version 2 cursor with committed events 3 and 4 returns `REPLAY` with those events in order. A missing event returns `SNAPSHOT` at version 4 with `events: []`. For the expiry variant, issue the cursor at 10:00:00 and leave round 2 unopened until 10:15:00. Then submit the cursor at its expiry while round 2 is open and expect the same snapshot outcome. The snapshot exposes only the current eligible item reference and Boris's own answer status. A former member or a host of a different quiz gets `404` on the relevant scoped read. | `liveResumeUsesOnlyCommittedEventsAndRechecksCurrentAuthorityOnEveryRead` and `liveResumeReturnsOnlyTheSnapshotForMissingOrUnreadableHistory` cover recovery facts at the service boundary. #671 proves the same result after an adapter outage and restart. |
+| Scoring and release | Boris answers round 1 correctly after 10 seconds and round 2 incorrectly after 1 second. Vera answers round 1 incorrectly after 1 second and round 2 correctly after 20 seconds. Both have one point. Boris ranks above Vera with `40,000,000` versus `50,000,000` tie microseconds. An eligible unanswered round also contributes all 30 seconds, including after an early host close. With `END_OF_SESSION`, before the final close and scoring completion the participant receives no entries or version. | `LiveRoundScoreTest`, `liveScoringUsesTheOriginalWindowAfterEarlyCloseAndReplaysWithoutRescoring` and `liveStandingsRespectSavedVisibilityPolicy` cover scoring and visibility independently. `LIVE-04` and `LIVE-INDIVIDUAL` prove server-owned scoring and release from the committed responses. |
+
+<a id="late-admission-equal-timestamps"></a>
+##### Late-admission boundary at equal timestamps
+
+Q20 makes the first round opened after admission eligible. Admission and round
+opening must serialize on the Live session lock. Capture the committed round
+version observed by the admission command and preserve that boundary on exact
+replay and reconnect. A round is eligible when its opening transition follows
+that boundary. Use the same boundary for current question delivery, snapshot and
+resume, response acceptance, the waiting set and standings. The stored server
+times remain the authority for answer deadlines and elapsed time.
+
+Pin the MySQL clock to the same microsecond for both writes. Use two independent
+transactions and a reached barrier to exercise each order. If the join commits
+while the session is `READY` at version 1, the next opening (version 2) is
+eligible. If version 2 commits first, admission observes an already open round
+and version 4 is the first eligible opening in this scenario. From a fresh
+connection verify admission identity and capacity, then assert both the eligible
+and missed cases through the participant entry points. After an application
+restart, the original join replay and reconnect must preserve the admitted round
+boundary. Cover retained pre-start memberships with their existing behavior.
+
+On the current base, a fresh join after start returns `CLOSED`. The component
+fixture inserts its synthetic membership after round 1 at a later timestamp,
+then opens round 2 at the exact admission timestamp. Snapshot, response and
+standings currently treat equal `admittedAt` and `openedAt` as eligible. That
+fixture establishes the current timestamp behavior and leaves the opposite
+committed order unproven. Before enabling late admission, prove both orders
+with the durable round boundary through the real writer and readers in
+[#1002](https://github.com/Gegcuk/QuizMaker/issues/1002).
+
+For #671, run the positive flow and the failure variants across the actual
+entry points with a fresh observer after restart. Component fixtures can establish
+what each reader or writer does. The release check requires the actual late
+admission, waiting-set closure, scoring and transport composition listed in
+[the Live readiness gates](open-questions.md#individual-live-release-readiness).
+
 ### Internal individual session lifecycle (#582)
 
 `LiveSessionService` creates, starts and reads a host's session. Each operation checks
@@ -7457,8 +7579,9 @@ establish transaction settings before work begins. A service-owned transaction c
 before return, and an outer transaction retains ownership of commit and rollback.
 
 The additive Live table owns session state and references the published revision.
-Ordinary attempts and Learning keep independent storage and execution. Later slices
-own admission (#583), rounds (#585), transport and individual activation (#671).
+Ordinary attempts and Learning keep independent storage and execution. Admission
+and rounds started in #583 and #585. #1006 owns the real-time adapter, and #671
+owns individual conformance and activation.
 Team activation also requires #584/#654. The internal service has no HTTP entry point.
 
 ### Internal Live team rosters (#584)
@@ -7548,9 +7671,10 @@ under its lock. In a compatible caller-owned transaction, both early and late gr
 denials mark the transaction rollback-only. The quota charge still commits separately.
 After a new membership commits, `quizmaker.live.lobby.occupancy.ratio`
 records the share of occupied seats with no identifying labels. Replays and rollbacks
-produce no occupancy sample. Individual late admission
-requires the actual round boundary from #585. Short-code exchange, roster and
-guest admission are separate integrations. Public availability is gated by #671.
+produce no occupancy sample. Individual late admission and its durable round
+boundary belong to [#1002](https://github.com/Gegcuk/QuizMaker/issues/1002).
+Short-code exchange, roster and guest admission are separate integrations.
+Public availability is gated by #671.
 
 ### Internal individual round progression (#585)
 
@@ -7592,10 +7716,10 @@ Replays of older receipts and rolled-back transactions do not report age.
 The internal result contains the current round's identity and timing, without
 question text, options, answer keys, audit reason or future item IDs. The
 trusted expiry entry point exposes only the due transition and uses the saved
-deadline. Normal early closure based on every active member answering requires
-the response and membership facts from #586/#653. Due recovery and safe
-projection, event delivery, and public activation remain with #655, #587 and
-#671 respectively.
+deadline. Ordinary early closure [#1004](https://github.com/Gegcuk/QuizMaker/issues/1004)
+uses committed response and membership facts from #586/#653 and the durable
+eligibility boundary from #1002. #655 owns due recovery and safe projection.
+#587 owns event production, #1006 owns the adapter, and #671 owns activation.
 
 ### Individual Live membership lifecycle (#653)
 
@@ -7680,11 +7804,12 @@ pass, which starts again from the oldest eligible round. A restart can discard
 the scan positions. The transition journal owns the phase and answer window.
 
 The internal participant snapshot has a format version, a round-state version
-and phase. It shows round details only to a participant admitted at or before
-that round's opening. A later admission can see the session phase and starts
-seeing round details when the next eligible round opens. The details include the
-round number and saved times, the open round's item reference and the caller's
-own accepted-response flag.
+and phase. The current reader compares the stored admission and opening times.
+For late admission, #1002 will bind the first eligible round using the
+[committed round boundary](#late-admission-equal-timestamps). A participant
+can see the session phase before their first eligible opening. The visible round
+details include the round number and saved times, the open round's item reference
+and the caller's own accepted-response flag.
 It uses current account, grant and membership checks. The source opens its own
 READ COMMITTED transaction and rejects a caller with an already active
 transaction before checking membership. That keeps the caller's pending answer

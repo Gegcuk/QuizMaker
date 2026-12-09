@@ -691,6 +691,37 @@ Remaining: map actual delivered commands/receipts and quarantine reasons, derive
 
 Initial capacity/timer ranges, individual default, server receipt timing, no speed bonus and snapshot recovery are decided. [Q19–Q22](decision-register.md#quiz-certificate-batch-approved) approve host-managed teams with a random-allocation action, two default teams with bounded nonempty locked rosters, next-round individual late joins, disconnect versus explicit-removal waiting semantics, and correct-answer time plus full effective duration for other rounds. Persist host-selected allocation without reshuffling on reconnect; no implicit participant self-selection. Prepare random-allocation/locking/idempotency contracts and fixtures, bounded event/cursor retention/recovery evidence and the minimum conformance scenario. Q32 approves random allocation with team counts differing by at most one, without ability/profile input. [P3 calculations](#prepared-p3) separate response counts from fan-out and retain storage/recovery values pending real workload evidence. Choose the bounded transport-event window from measured recovery needs while preserving authoritative snapshots and retained domain facts. It is not an owner vote between equivalent user outcomes; a changed retention or user-visible recovery contract would require a concrete decision. Preserve A41 visibility and A43/R11 score/time/completion ordering and continuous-leaderboard default.
 
+<a id="individual-live-release-readiness"></a>
+#### Individual Live release readiness
+
+The [#678 fixture](policy-driven-quiz-execution.md#individual-live-v1-conformance-contract)
+maps the approved rules to current service and HTTP boundaries. The published
+decision baseline is [#852](https://github.com/Gegcuk/QuizMaker/pull/852), with
+the later Q22 scoring refinement in the [decision register](decision-register.md#quiz-certificate-batch-approved).
+[#671](https://github.com/Gegcuk/QuizMaker/issues/671) owns the integrated
+acceptance evidence. The six implementation issues below are children of the
+[Live programme #490](https://github.com/Gegcuk/QuizMaker/issues/490) and
+block #671. Start each affected conformance case after its required
+implementation is available on the integration branch.
+
+| Implementation work | Foundations and dependencies | Owned proof before #671 |
+| --- | --- | --- |
+| [#1002: Admit individual participants during an active session](https://github.com/Gegcuk/QuizMaker/issues/1002) | #583 pre-start admission, #585 committed round versions, #653 membership lifecycle, #586 response acceptance, #655/#657 snapshots and #658 standings. | Deliver real atomic admission against capacity and round opening. Store the admitted round boundary and consume it consistently across existing readers and writers. Prove both commit orders at the same microsecond, exact replay and restart for `LIVE-02` and `LIVE-INDIVIDUAL-RACES`. |
+| [#1003: Deliver the current individual Live question](https://github.com/Gegcuk/QuizMaker/issues/1003) | #1002 admission boundary, #582 immutable quiz binding, #585 round transitions and #655/#657 participant visibility. | Serve safe presentation for the current eligible open item from the pinned publication. Run an authorized positive control and use the same route to deny missed, future and wrong-session items. Verify answer-key redaction for `LIVE-02` and `LIVE-INDIVIDUAL`. |
+| [#1004: Close individual Live rounds when eligible members have answered](https://github.com/Gegcuk/QuizMaker/issues/1004) | #1002 admission boundary, #585/#655 due/force-close, #586 accepted answers and #653 membership termination. | Drive ordinary early close from committed membership and response facts. Prove that disconnect preserves waiting and that removal racing the last answer permits one consistent close for `LIVE-03` and `LIVE-INDIVIDUAL-RACES`. |
+| [#1005: Score committed individual Live responses](https://github.com/Gegcuk/QuizMaker/issues/1005) | #586 committed responses, #656 internal scorer and #658 standings and release. | Connect the real response writer to the scorer. Prove restart and exact replay converge to one score per accepted response and the participant table follows the captured release rule for `LIVE-04` and `LIVE-INDIVIDUAL`. |
+| [#1006: Deliver committed Live events through an authorized transport](https://github.com/Gegcuk/QuizMaker/issues/1006) | #587 round outbox, #653 current membership and #657 authorized HTTP resume. `LiveEventTransport` is available as a port. | Supply a WebSocket or SSE adapter and test current audience authorization, reauthorization on reconnect, stable `eventId` deduplication and safe HTTP recovery during adapter outage. Verify that disabling delivery preserves committed round and response evidence. See the [recovery runbook](../runbooks/live-round-recovery.md#committed-round-notifications). |
+| [#1007: Enforce the raw Live event lifecycle](https://github.com/Gegcuk/QuizMaker/issues/1007) | #664 approved 90-day policy, #587 retained outbox events and #657 bounded HTTP resume. | Prove policy-based event expiry independently of the 15-minute cursor and 64-event replay cap. Recover from the authoritative snapshot when events have aged out, and verify retained domain facts and any approved hold behavior. |
+
+For activation, #671 combines the real implementations, checks the installed
+outbox-aware writers, records recovery lag, delivery backlog/quarantine and
+standings scoring lag, and rehearses rollback with committed Live evidence intact.
+
+The minimum fixture uses a current authenticated account with an issued grant
+and no team assignments. Team activation additionally needs #584/#654 scenario
+evidence. Short-code exchange, roster-matched admission and guest admission
+remain separate integrations under the approved admission contract.
+
 <a id="oq-r12"></a>
 ### R12 — Reports — PRODUCT REFINEMENTS DECIDED; BOUNDS/MAPPING PREPARATION
 
