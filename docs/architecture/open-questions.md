@@ -691,6 +691,31 @@ Remaining: map actual delivered commands/receipts and quarantine reasons, derive
 
 Initial capacity/timer ranges, individual default, server receipt timing, no speed bonus and snapshot recovery are decided. [Q19–Q22](decision-register.md#quiz-certificate-batch-approved) approve host-managed teams with a random-allocation action, two default teams with bounded nonempty locked rosters, next-round individual late joins, disconnect versus explicit-removal waiting semantics, and correct-answer time plus full effective duration for other rounds. Persist host-selected allocation without reshuffling on reconnect; no implicit participant self-selection. Prepare random-allocation/locking/idempotency contracts and fixtures, bounded event/cursor retention/recovery evidence and the minimum conformance scenario. Q32 approves random allocation with team counts differing by at most one, without ability/profile input. [P3 calculations](#prepared-p3) separate response counts from fan-out and retain storage/recovery values pending real workload evidence. Choose the bounded transport-event window from measured recovery needs while preserving authoritative snapshots and retained domain facts. It is not an owner vote between equivalent user outcomes; a changed retention or user-visible recovery contract would require a concrete decision. Preserve A41 visibility and A43/R11 score/time/completion ordering and continuous-leaderboard default.
 
+<a id="individual-live-release-readiness"></a>
+#### Individual Live release readiness
+
+The [#678 fixture](policy-driven-quiz-execution.md#individual-live-v1-conformance-contract)
+maps the approved rules to current service and HTTP boundaries. The published
+decision baseline is [#852](https://github.com/Gegcuk/QuizMaker/pull/852), with
+the later Q22 scoring refinement in the [decision register](decision-register.md#quiz-certificate-batch-approved).
+[#671](https://github.com/Gegcuk/QuizMaker/issues/671) owns the integrated
+acceptance evidence. Missing runtime behavior needs an explicit implementation
+owner before the affected conformance case can pass.
+
+| Gate | Evidence available | Required for individual release |
+| --- | --- | --- |
+| Admission during an active session | #583 admits new participants before start. #653 restores existing membership. #655/#657 prove next-round visibility with a seeded late membership. | Exercise a real atomic late-admission writer against the capacity and round boundary for `LIVE-02`. Verify the committed membership starts in the next eligible round, with no access or score history for the missed round. |
+| Current question delivery | #655/#657 expose the eligible open item reference. #586 binds submitted responses to the published question contract on the server. | Show how an authorized participant obtains the current question's safe presentation from the published revision. Exercise the same entry point for missed, future and wrong-session items and confirm that question keys stay protected. |
+| Ordinary early close | #585/#655 close a due round or support audited host force-close. #586 stores answers and #653 stores removal. | Feed the authoritative waiting set into ordinary close for `LIVE-03`. Prove that disconnect keeps the outstanding participant and removal racing the last answer permits one consistent closure. |
+| Scoring and standings | #586 commits accepted responses. #656 supplies an internal scorer. #658 reads committed score facts and observes the saved release policy. | Connect accepted responses to scoring in the running application. Prove restart/replay recovery creates one score per accepted response and the participant table follows the captured release rule. Calling the scorer directly in a fixture proves the scorer only. |
+| Transport and enabled writers | #587 appends round notifications atomically. #657 exposes authorized HTTP snapshots and bounded cursor recovery. `LiveEventTransport` is a port with no runtime adapter in the current tree. | Use a real authorized WebSocket or SSE adapter and the outbox-aware round writers. Verify authorization, stable `eventId` deduplication, recovery after transport loss, and safe snapshots for historical gaps. Prove the ability to turn delivery off and preserve committed rounds, responses and receipts. See the [recovery runbook](../runbooks/live-round-recovery.md#committed-round-notifications). |
+| Event lifecycle and rollout | #664 sets 90 days for raw Live events. The existing 15-minute cursor and 64-event response cap limit online replay. Public Live HTTP, recovery and dispatch are opt-in. | Verify the 90-day raw-event lifecycle separately from cursor expiry, including snapshot recovery after history ages out. Record bounded recovery lag, delivery backlog/quarantine and standings scoring lag for the selected installation. #671 owns the activation evidence and rollback rehearsal. |
+
+The minimum fixture uses a current authenticated account with an issued grant
+and no team assignments. Team activation additionally needs #584/#654 scenario
+evidence. Short-code exchange, roster-matched admission and guest admission
+remain separate integrations under the approved admission contract.
+
 <a id="oq-r12"></a>
 ### R12 — Reports — PRODUCT REFINEMENTS DECIDED; BOUNDS/MAPPING PREPARATION
 
