@@ -13,6 +13,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.attempt.api.dto.*;
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
@@ -96,6 +97,7 @@ public class AttemptServiceImpl implements AttemptService {
     private final MeterRegistry metrics;
 
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public StartAttemptResponse startAttempt(String username, UUID quizId, AttemptMode mode) {
         User user = userRepository.findByUsername(username)
                 .or(() -> userRepository.findByEmail(username))
@@ -122,6 +124,8 @@ public class AttemptServiceImpl implements AttemptService {
 
         Attempt saved = attemptRepository.saveAndFlush(attempt);
 
+        // The attempt insert may have waited for a draft edit. One consistent read gives
+        // the count at the start's isolation level without locking the membership index.
         int totalQuestions = (int) questionRepository.countByQuizId_Id(quiz.getId());
         Integer timeLimitMinutes = Boolean.TRUE.equals(quiz.getIsTimerEnabled())
                 ? quiz.getTimerDuration()
@@ -138,6 +142,7 @@ public class AttemptServiceImpl implements AttemptService {
     }
 
     @Override
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public StartAttemptResponse startAnonymousAttempt(UUID quizId, UUID shareLinkId, AttemptMode mode) {
         Quiz quiz = quizRepository.findById(quizId)
                 .orElseThrow(() -> new ResourceNotFoundException("Quiz " + quizId + " not found"));

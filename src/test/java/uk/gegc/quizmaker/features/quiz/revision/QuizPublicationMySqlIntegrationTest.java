@@ -59,11 +59,14 @@ import uk.gegc.quizmaker.features.question.api.dto.*;
 import uk.gegc.quizmaker.features.question.application.*;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionServiceImpl;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionBulkUpdateServiceImpl;
+import uk.gegc.quizmaker.features.question.application.QuestionBulkDeleteService;
+import uk.gegc.quizmaker.features.question.application.impl.QuestionBulkDeleteServiceImpl;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionSourceConfirmationServiceImpl;
 import uk.gegc.quizmaker.features.question.domain.model.*;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
 import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionBulkUpdateRepository;
+import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionBulkDeleteRepository;
 import uk.gegc.quizmaker.features.question.infra.handler.*;
 import uk.gegc.quizmaker.features.question.infra.mapping.QuestionMediaResolver;
 import uk.gegc.quizmaker.features.quiz.application.QuizRevisionPublicationService;
@@ -94,6 +97,7 @@ import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import uk.gegc.quizmaker.shared.security.AccessPolicy;
 import uk.gegc.quizmaker.shared.security.NoOpMembershipResolver;
 import uk.gegc.quizmaker.shared.exception.ForbiddenException;
+import uk.gegc.quizmaker.shared.exception.ResourceNotFoundException;
 import uk.gegc.quizmaker.shared.exception.ValidationException;
 import uk.gegc.quizmaker.shared.transaction.SafeJpaTransactionManager;
 
@@ -214,6 +218,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         PublicationContent.class, RetainedImageServiceImpl.class, MediaAssetServiceImpl.class, MediaAssetMapper.class,
         QuestionServiceImpl.class, QuestionSourceConfirmationServiceImpl.class, QuestionMediaResolver.class, QuestionHandlerFactory.class, AppPermissionEvaluator.class,
         QuestionBulkUpdateServiceImpl.class, JdbcQuestionBulkUpdateRepository.class,
+        QuestionBulkDeleteServiceImpl.class, JdbcQuestionBulkDeleteRepository.class,
         McqSingleHandler.class, McqMultiHandler.class, TrueFalseHandler.class, FillGapHandler.class, OrderingHandler.class,
         HotspotHandler.class, OpenQuestionHandler.class, MatchingHandler.class, ComplianceHandler.class,
         LearningSessionServiceImpl.class, AuthenticatedUserLookupImpl.class, JdbcLearningSessionRepository.class,
@@ -299,6 +304,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired QuestionSourceScopeRepository questionSources;
     @Autowired QuestionService authoring;
     @Autowired QuestionBulkUpdateService bulkQuestions;
+    @Autowired QuestionBulkDeleteService bulkDeletes;
     @Autowired QuestionSourceConfirmationService confirmations;
     @Autowired RetainedImageService images;
     @Autowired MediaAssetService library;
@@ -378,6 +384,230 @@ class QuizPublicationMySqlIntegrationTest {
             sql.update("DELETE FROM roles WHERE role_name LIKE 'pub-%'");
             sql.update("DELETE FROM tags WHERE tag_name LIKE 'bulk90-%'");
         });
+    }
+
+    @Test void bulkQuestionDeletesOwnedDraftsAndDetachedQuestionsWithBoundedStatements() {
+        grant(ownerId, "QUESTION_DELETE");
+        UUID single = question(QuestionType.TRUE_FALSE, null);
+        var many = java.util.stream.IntStream.range(0, 12)
+                .mapToObj(index -> question(QuestionType.TRUE_FALSE, null)).collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+        UUID secondDraft = anotherQuiz(ownerId);
+        relations.addQuestionToQuiz(username, secondDraft, many.get(0));
+        UUID detached = many.get(11);
+        relations.removeQuestionFromQuiz(username, quizId, detached);
+        var originalMemberships = count("quiz_questions");
+        int narrow = measure(() -> assertThat(bulkDeletes.delete(List.of(single))).isOne());
+        int wide = measure(() -> assertThat(bulkDeletes.delete(many)).isEqualTo(12));
+        assertThat(wide).isEqualTo(narrow).isBetween(1, 16);
+        assertThat(count("quiz_questions")).isEqualTo(originalMemberships);
+        assertThat(isMarkedDeleted(single)).isTrue();
+        assertThat(many).allMatch(this::isMarkedDeleted);
+        assertThat(questions.findById(detached)).isEmpty();
+        assertThatThrownBy(() -> bulkDeletes.delete(many)).isInstanceOf(ResourceNotFoundException.class);
+        System.out.printf("Bulk question deletion SQL: one target %d, twelve targets %d%n", narrow, wide);
+    }
+
+    @Test void bulkQuestionDeletesDenyMissingAuthorityWithoutTouchingAnyQuestion() {
+        UUID owned = question(QuestionType.TRUE_FALSE, null);
+        assertThatThrownBy(() -> bulkDeletes.delete(List.of(owned))).isInstanceOf(ForbiddenException.class);
+        grant(ownerId, "QUESTION_DELETE");
+        assertThatThrownBy(() -> bulkDeletes.delete(List.of(owned, owned))).isInstanceOf(ValidationException.class);
+        String other = "pub-foreign-delete";
+        UUID foreignOwner = user(other, true);
+        UUID foreignQuiz = anotherQuiz(foreignOwner);
+        UUID foreign = questionFor(other, foreignQuiz, QuestionType.TRUE_FALSE, null);
+        UUID unknown = legacyQuestion(null);
+        for (UUID denied : List.of(foreign, UUID.randomUUID(), unknown)) {
+            assertThatThrownBy(() -> bulkDeletes.delete(List.of(owned, denied)))
+                    .isInstanceOf(ResourceNotFoundException.class).hasMessage("One or more questions are unavailable");
+        }
+        UUID shared = question(QuestionType.TRUE_FALSE, null);
+        sql.update("INSERT INTO quiz_questions (quiz_id, question_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?))",
+                foreignQuiz.toString(), shared.toString());
+        assertThatThrownBy(() -> bulkDeletes.delete(List.of(owned, shared))).isInstanceOf(ResourceNotFoundException.class);
+        assertThat(List.of(owned, foreign, unknown, shared)).noneMatch(this::isMarkedDeleted);
+    }
+
+    @Test void bulkQuestionDeletesProtectDraftLockedForReviewAndPreserveOtherOwnedQuestions() {
+        grant(ownerId, "QUESTION_DELETE");
+        UUID lockedQuestion = question(QuestionType.TRUE_FALSE, null);
+        UUID otherQuestion = questionFor(username, anotherQuiz(ownerId), QuestionType.TRUE_FALSE, null);
+        var ids = List.of(otherQuestion, lockedQuestion);
+        assertThat(sql.update("""
+                UPDATE quizzes SET locked_for_review=TRUE WHERE quiz_id=UUID_TO_BIN(?) AND status='DRAFT'
+                """, quizId.toString())).isOne();
+
+        assertBulkDeleteStatus(() -> bulkDeletes.delete(ids), 409);
+        assertThat(ids).noneMatch(this::isMarkedDeleted);
+        assertThat(sql.queryForObject("""
+                SELECT locked_for_review FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
+                """, Boolean.class, quizId.toString())).isTrue();
+
+        sql.update("UPDATE quizzes SET locked_for_review=NULL WHERE quiz_id=UUID_TO_BIN(?)", quizId.toString());
+        assertThat(bulkDeletes.delete(ids)).isEqualTo(2);
+        assertThat(ids).allMatch(this::isMarkedDeleted);
+    }
+
+    @Test void bulkQuestionDeletesRollbackReachedWritesAndRetryTheSameBatch() {
+        grant(ownerId, "QUESTION_DELETE");
+        var ids = List.of(question(QuestionType.TRUE_FALSE, null), question(QuestionType.TRUE_FALSE, null));
+        faults.afterBulkDelete = () -> {
+            assertThat(ids).allMatch(this::isMarkedDeleted);
+            faults.reached.set(true);
+            throw new org.springframework.dao.DataAccessResourceFailureException("Reached deletion");
+        };
+        try {
+            assertBulkDeleteStatus(() -> bulkDeletes.delete(ids), 503);
+        } finally {
+            faults.afterBulkDelete = null;
+        }
+        assertThat(faults.reached).isTrue();
+        assertThat(ids).noneMatch(this::isMarkedDeleted);
+        assertThat(bulkDeletes.delete(ids)).isEqualTo(2);
+        assertThat(ids).allMatch(this::isMarkedDeleted);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void bulkQuestionDeletesResolveBothUncertainCommitOutcomes(boolean committed) {
+        grant(ownerId, "QUESTION_DELETE");
+        var ids = List.of(question(QuestionType.TRUE_FALSE, null), question(QuestionType.TRUE_FALSE, null));
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM questions WHERE id=UUID_TO_BIN(?) AND is_deleted=TRUE
+                """, ids.get(0), committed, new AtomicBoolean());
+        faults.afterBulkDelete = () -> {
+            assertThat(ids).allMatch(this::isMarkedDeleted);
+            CountingSource.liveCommitFault.set(fault);
+        };
+        try {
+            assertBulkDeleteStatus(() -> bulkDeletes.delete(ids), 503);
+        } finally {
+            faults.afterBulkDelete = null;
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        assertThat(ids).allSatisfy(id -> assertThat(isMarkedDeleted(id)).isEqualTo(committed));
+        if (committed) {
+            assertThatThrownBy(() -> bulkDeletes.delete(ids)).isInstanceOf(ResourceNotFoundException.class);
+        } else {
+            assertThat(bulkDeletes.delete(ids)).isEqualTo(2);
+        }
+        assertThat(ids).allMatch(this::isMarkedDeleted);
+    }
+
+    @Test void bulkQuestionDeletesHoldThePermissionUntilCommitAndRecheckItForTheNextBatch() throws Exception {
+        grant(ownerId, "QUESTION_DELETE");
+        var ids = List.of(question(QuestionType.TRUE_FALSE, null), question(QuestionType.TRUE_FALSE, null));
+        UUID later = question(QuestionType.TRUE_FALSE, null);
+        var gate = new Gate();
+        faults.afterBulkDelete = () -> {
+            assertThat(ids).allMatch(this::isMarkedDeleted);
+            gate.entered.countDown();
+            await(gate.release);
+        };
+        var drop = Executors.newFixedThreadPool(2);
+        try {
+            var delete = drop.submit(() -> asOwner(() -> bulkDeletes.delete(ids)));
+            await(gate.entered);
+            var revoke = drop.submit(() -> sql.update("""
+                    DELETE ur FROM user_roles ur
+                    JOIN role_permissions rp ON rp.role_id=ur.role_id
+                    JOIN permissions p ON p.permission_id=rp.permission_id
+                    WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='QUESTION_DELETE'
+                    """, ownerId.toString()));
+            awaitLiveSessionRowWait("X", "S", "user_roles");
+            assertThat(ids).noneMatch(this::isMarkedDeleted);
+            gate.release.countDown();
+            assertThat(delete.get(10, TimeUnit.SECONDS)).isEqualTo(2);
+            assertThat(revoke.get(10, TimeUnit.SECONDS)).isOne();
+            assertThatThrownBy(() -> bulkDeletes.delete(List.of(later))).isInstanceOf(ForbiddenException.class);
+            assertThat(ids).allMatch(this::isMarkedDeleted);
+            assertThat(isMarkedDeleted(later)).isFalse();
+        } finally {
+            gate.release.countDown();
+            drop.shutdownNow();
+            assertThat(drop.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void bulkQuestionDeletesWaitForPublicationAndProtectItsCommittedRevision() throws Exception {
+        grant(ownerId, "QUESTION_DELETE");
+        UUID selected = question(QuestionType.TRUE_FALSE, null);
+        UUID other = questionFor(username, anotherQuiz(ownerId), QuestionType.TRUE_FALSE, null);
+        UUID independent = questionFor(username, anotherQuiz(ownerId), QuestionType.TRUE_FALSE, null);
+        var gate = new Gate();
+        faults.holdPublication = gate;
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var publication = pool.submit(() -> asOwner(() -> service.publish(command(0, selected))));
+            await(gate.entered);
+            var delete = pool.submit(() -> asOwner(() -> {
+                assertBulkDeleteStatus(() -> bulkDeletes.delete(List.of(other, selected)), 409);
+                return true;
+            }));
+            awaitLiveSessionRowWait("X", "X", "quizzes");
+            var unrelatedDelete = pool.submit(() -> asOwner(() -> bulkDeletes.delete(List.of(independent))));
+            assertThat(unrelatedDelete.get(10, TimeUnit.SECONDS)).isOne();
+            assertThat(isMarkedDeleted(independent)).isTrue();
+            gate.release.countDown();
+            var committed = publication.get(10, TimeUnit.SECONDS).publication();
+            assertThat(delete.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(List.of(selected, other)).noneMatch(this::isMarkedDeleted);
+            relations.removeQuestionFromQuiz(username, quizId, selected);
+            assertBulkDeleteStatus(() -> bulkDeletes.delete(List.of(selected)), 409);
+            assertThat(service.read(quizId, committed.revision().id()).content().items()).hasSize(1);
+        } finally {
+            gate.release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void bulkQuestionDeletesWaitForLegacyAttemptInsertAndPreserveAllDraftQuestions() throws Exception {
+        grant(ownerId, "QUESTION_DELETE");
+        UUID draft = question(QuestionType.TRUE_FALSE, null);
+        UUID peer = questionFor(username, anotherQuiz(ownerId), QuestionType.TRUE_FALSE, null);
+        UUID legacyAttempt = UUID.randomUUID();
+        var inserted = new Gate();
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var start = pool.submit(() -> tx.execute(status -> {
+                int created = sql.update("""
+                        INSERT INTO attempts (id, user_id, quiz_id, status, mode)
+                        VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), 'IN_PROGRESS', 'ALL_AT_ONCE')
+                        """, legacyAttempt.toString(), ownerId.toString(), quizId.toString());
+                inserted.entered.countDown();
+                await(inserted.release);
+                return created;
+            }));
+            await(inserted.entered);
+            var delete = pool.submit(() -> asOwner(() -> {
+                assertBulkDeleteStatus(() -> bulkDeletes.delete(List.of(peer, draft)), 409);
+                return true;
+            }));
+            awaitLiveSessionRowWait("X", "S", "quizzes");
+            inserted.release.countDown();
+            assertThat(start.get(10, TimeUnit.SECONDS)).isOne();
+            assertThat(delete.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(count("attempts")).isOne();
+            assertThat(List.of(peer, draft)).noneMatch(this::isMarkedDeleted);
+        } finally {
+            inserted.release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+            sql.update("DELETE FROM attempts WHERE id=UUID_TO_BIN(?)", legacyAttempt.toString());
+        }
+    }
+
+    private boolean isMarkedDeleted(UUID questionId) {
+        return Boolean.TRUE.equals(sql.queryForObject("""
+                SELECT is_deleted AND deleted_at IS NOT NULL FROM questions WHERE id=UUID_TO_BIN(?)
+                """, Boolean.class, questionId.toString()));
+    }
+
+    private static void assertBulkDeleteStatus(Runnable action, int status) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(org.springframework.web.server.ResponseStatusException.class,
+                failure -> assertThat(failure.getStatusCode().value()).isEqualTo(status));
     }
 
     @Test void bulkQuestionUpdatesCommitIndependentlyAndPreservePublishedContentAndExistingTags() {
@@ -7134,6 +7364,7 @@ class QuizPublicationMySqlIntegrationTest {
         volatile boolean failPublicationImageRead;
         final ThreadLocal<Runnable> afterResponseMemberLock = new ThreadLocal<>();
         final ThreadLocal<java.util.function.Consumer<UUID>> bulkWrites = new ThreadLocal<>();
+        volatile Runnable afterBulkDelete;
         volatile CyclicBarrier roundLockContenders;
         final AtomicInteger roundLockAttempts = new AtomicInteger();
         final Set<Long> gated = ConcurrentHashMap.newKeySet();
@@ -7147,6 +7378,13 @@ class QuizPublicationMySqlIntegrationTest {
             failPublicationImageRead = false;
             roundLockContenders = null; roundLockAttempts.set(0);
             bulkWrites.remove();
+            afterBulkDelete = null;
+        }
+
+        @org.aspectj.lang.annotation.AfterReturning("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionBulkDeleteRepository.markDeleted(..))")
+        void bulkDelete() {
+            var hook = afterBulkDelete;
+            if (hook != null) hook.run();
         }
 
         @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionBulkUpdateRepository.updateMetadata(..))")

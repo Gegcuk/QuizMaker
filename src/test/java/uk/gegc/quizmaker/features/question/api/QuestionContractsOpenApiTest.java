@@ -19,6 +19,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import uk.gegc.quizmaker.features.attempt.api.AttemptController;
 import uk.gegc.quizmaker.features.attempt.api.AttemptOpenApiSchema;
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
+import uk.gegc.quizmaker.features.question.application.QuestionBulkDeleteService;
 import uk.gegc.quizmaker.features.question.application.QuestionBulkUpdateService;
 import uk.gegc.quizmaker.features.question.application.QuestionBulkUpdateService.Item;
 import uk.gegc.quizmaker.features.question.application.QuestionBulkUpdateService.Outcome;
@@ -45,6 +46,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 
 @WebMvcTest(controllers = {QuestionController.class, QuestionCopyController.class, QuestionBulkUpdateController.class,
+        QuestionBulkDeleteController.class,
         AttemptController.class, ApiDiscoveryController.class})
 @Import({OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
@@ -59,10 +61,70 @@ class QuestionContractsOpenApiTest {
     @MockitoBean QuestionService questions;
     @MockitoBean QuestionCopyService questionCopies;
     @MockitoBean QuestionBulkUpdateService bulkUpdates;
+    @MockitoBean QuestionBulkDeleteService bulkDeletes;
     @MockitoBean QuestionSchemaService questionSchemas;
     @MockitoBean AttemptService attempts;
 
     private static final String BULK_PATH = "/api/v1/questions/bulk-update";
+    private static final String DELETE_PATH = "/api/v1/questions/bulk-delete";
+
+    @Test
+    @WithMockUser
+    void bulkQuestionDeletePublishesItsOwnSchemaAndReturnsOnlyTheCount() throws Exception {
+        UUID id = UUID.randomUUID();
+        String body = "{\"questionIds\":[\"" + id + "\"]}";
+        when(bulkDeletes.delete(List.of(id))).thenReturn(1);
+        var result = mvc.perform(post(DELETE_PATH).with(csrf()).contentType("application/json").content(body))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("{\"deletedCount\":1}", org.springframework.test.json.JsonCompareMode.STRICT))
+                .andReturn().getResponse();
+        verify(bulkDeletes).delete(List.of(id));
+        for (String url : List.of("/v3/api-docs/questions", "/v3/api-docs")) {
+            var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            var operation = spec.path("paths").path(DELETE_PATH).path("post");
+            assertThat(operation.path("operationId").asText()).isEqualTo("bulkDeleteQuestions");
+            assertThat(operation.at("/security/0").has("bearerAuth")).isTrue();
+            var request = operation.at("/requestBody/content/application~1json");
+            var response = operation.at("/responses/200/content/application~1json");
+            assertThat(AttemptOpenApiSchema.matches(spec, request.path("schema"), json.readTree(body))).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, request.path("schema"),
+                    request.at("/examples/Delete two draft questions/value"))).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, response.path("schema"),
+                    response.at("/examples/Two deleted questions/value"))).isTrue();
+            assertThat(AttemptOpenApiSchema.matches(spec, response.path("schema"),
+                    json.readTree(result.getContentAsString()))).isTrue();
+            assertThat(spec.at("/components/schemas/BulkQuestionDeleteRequest/properties/questionIds/maxItems").asInt())
+                    .isEqualTo(50);
+            assertThat(spec.at("/components/schemas/BulkQuestionDeleteRequest/properties/questionIds/uniqueItems").asBoolean())
+                    .isTrue();
+            assertThat(operation.at("/responses/400/description").asText())
+                    .isEqualTo("Invalid request or duplicate question IDs");
+            for (String code : List.of("400", "401", "403", "404", "409", "415", "503")) {
+                assertThat(operation.at("/responses/" + code + "/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/ProblemDetail");
+            }
+        }
+        var attemptsSpec = json.readTree(mvc.perform(get("/v3/api-docs/attempts")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        assertThat(attemptsSpec.path("paths").has(DELETE_PATH)).isFalse();
+    }
+
+    @Test
+    @WithMockUser
+    void bulkQuestionDeleteRejectsMalformedBodiesAndMediaTypesBeforeDispatch() throws Exception {
+        String valid = "{\"questionIds\":[\"e52ac464-8eea-45fa-ac07-9c08150d64b1\"]}";
+        for (String body : List.of("{}", "{\"questionIds\":[]}", "{\"questionIds\":[null]}",
+                valid.replace("e52ac464-8eea-45fa-ac07-9c08150d64b1", "11111"),
+                valid.replace("}", ",\"questionIds\":[]}"), valid.replace("}", ",\"note\":\"private marker\"}"),
+                valid + " {}", " ".repeat(8193) + valid)) {
+            var response = mvc.perform(post(DELETE_PATH).with(csrf()).contentType("application/json").content(body))
+                    .andExpect(status().isBadRequest()).andReturn().getResponse();
+            assertThat(response.getContentAsString()).doesNotContain("private marker");
+        }
+        mvc.perform(post(DELETE_PATH).with(csrf()).contentType("application/vnd.question+json").content(valid))
+                .andExpect(status().isUnsupportedMediaType());
+        verifyNoInteractions(bulkDeletes);
+    }
 
     @Test
     @WithMockUser

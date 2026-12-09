@@ -1,5 +1,39 @@
 # QuizMaker Testing Guide
 
+## Bulk question deletion (#89)
+
+With JDK 17 and the disposable offline MySQL environment, run:
+
+```sh
+./mvnw -o test '-Dtest=QuestionContractsOpenApiTest,QuizPublicationMySqlIntegrationTest#bulkQuestionDelete*,LegacyCompatibilityHttpIntegrationTest#legacyStartCountsCurrentQuestionsWhenADraftEditCommitsAfterItsFirstRead'
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#legacyStartAllowsAnotherAuthorsQuestionToCommitBeforeItsTransactionEnds,LegacyCompatibilityHttpIntegrationTest#legacyStartParticipatesInCallerOwnedRepeatableReadTransaction'
+```
+
+`POST /api/v1/questions/bulk-delete` marks up to 50 owned questions deleted in
+one transaction. Detached questions and questions belonging only to the author's
+unpublished drafts without attempts or a moderation lock are eligible. The
+operation preserves existing publication evidence, saved answers, memberships,
+and source authority records. A rejected batch makes no changes. If the commit
+acknowledgement is lost, an exact retry either performs the whole deletion or
+returns `404` when it already committed.
+
+The MySQL cases use committed fixtures and inspect durable rows after a write
+failure, an uncertain commit, a publication race, and a legacy attempt insert.
+Permission revocation waits for the authorized batch and takes effect on the next
+command. Count SQL statements for a single item and a multi-draft selection to
+detect per-question reads. The moderation fixture verifies a locked draft vetoes
+the entire batch, including a peer question on an unlocked draft.
+The authenticated and share-link HTTP fixtures verify the question count when a
+draft edit commits after the start transaction's first read, including replacement
+memberships. A start-owned transaction reads the count at READ COMMITTED after
+inserting the attempt, using one ordinary read of both tables. Caller-owned
+transactions retain their isolation and rollback. On the Flyway schema, a
+separate author commits a real question addition in another quiz while the
+start transaction is held open after its count. MVC and OpenAPI cover strict
+request parsing, the response count, discovery, and the bulk command's validation
+error description.
+Finish with the four-worker clean verification and the local Postman scenario.
+
 ## Bulk question updates (#90)
 
 Use JDK 17, the offline test environment, and disposable MySQL 8.4:
