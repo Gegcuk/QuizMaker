@@ -39229,6 +39229,603 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "39 Live current question",
+      "description": "Issue #1003 checks getLiveCurrentQuestion in the live group using OpenAPI and a disposable local publication. Prepare the current-question fixture, run once, then perform guarded cleanup.",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const cases = {",
+              "    \"03 Require a bearer for the current question\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/rounds/{roundVersion}/items/{itemId}\",",
+              "        401",
+              "    ],",
+              "    \"05 Read the current item from the participant snapshot\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/snapshot\",",
+              "        200",
+              "    ],",
+              "    \"06 Deliver the safe pinned question\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/rounds/{roundVersion}/items/{itemId}\",",
+              "        200",
+              "    ],",
+              "    \"07 Deny a grant from the other session\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/rounds/{roundVersion}/items/{itemId}\",",
+              "        404",
+              "    ],",
+              "    \"08 Deny the question after the saved deadline\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/rounds/{roundVersion}/items/{itemId}\",",
+              "        404",
+              "    ],",
+              "    \"09 Deny a mismatched round version\": [",
+              "        \"/api/v2/live/sessions/{sessionId}/rounds/{roundVersion}/items/{itemId}\",",
+              "        404",
+              "    ]",
+              "};",
+              "const expected = cases[pm.info.requestName];",
+              "if (expected) {",
+              "    const [path, status] = expected;",
+              "    const representation = status === 200 ? 'application/json' : 'application/problem+json';",
+              "    pm.test('Live HTTP status and body match the published contract', () => {",
+              "        pm.response.to.have.status(status);",
+              "        pm.expect(pm.response.headers.get('Content-Type')).to.include(representation);",
+              "        const spec = JSON.parse(pm.variables.get('cqSpec'));",
+              "        const schema = spec.paths[path].get.responses[String(status)].content[representation].schema;",
+              "        pm.response.to.have.jsonSchema({...schema, components: spec.components}, {",
+              "            formats: {",
+              "                int32: {type: 'number', validate: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647},",
+              "                int64: {type: 'number', validate: value => Number.isSafeInteger(value)}",
+              "            }",
+              "        });",
+              "    });",
+              "    if (path.endsWith('/items/{itemId}') && status !== 401) {",
+              "        pm.test('Current-question responses are private and non-cacheable', () => {",
+              "            const cache = pm.response.headers.get('Cache-Control');",
+              "            pm.expect(cache).to.include('private').and.to.include('no-store');",
+              "        });",
+              "        if (status === 404) {",
+              "            pm.test('Unavailable questions share a generic problem response', () => {",
+              "                const body = pm.response.json();",
+              "                pm.expect(body.status).to.equal(404);",
+              "                pm.expect(body).not.to.have.any.keys('questionText', 'content', 'roundVersion', 'itemId');",
+              "            });",
+              "        }",
+              "    }",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "01 Discover the current-question group",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "try {",
+                  "    const fixture = JSON.parse(pm.environment.get('liveCurrentQuestionFixture'));",
+                  "    const [accounts] = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "    const grant = /^[A-Za-z0-9_-]{43}$/;",
+                  "    for (const [key, room] of [['Current', fixture.sessions.current], ['Expired', fixture.sessions.expired]]) {",
+                  "        if (!uuid.test(room.id) || !grant.test(room.grant)) throw new Error('Invalid room fixture.');",
+                  "        pm.variables.set('cq' + key, room.id);",
+                  "        pm.variables.set('cq' + key + 'Grant', room.grant);",
+                  "    }",
+                  "    if (!uuid.test(fixture.itemId) || !uuid.test(fixture.marker)",
+                  "        || !accounts.readerUsername || !accounts.readerPassword) throw new Error('Invalid fixture.');",
+                  "    pm.variables.set('cqItem', fixture.itemId);",
+                  "    pm.variables.set('cqPrompt', 'Local Live response ' + fixture.marker);",
+                  "    pm.variables.set('cqLogin', JSON.stringify({username: accounts.readerUsername, password: accounts.readerPassword}));",
+                  "} catch (_) {",
+                  "    pm.test('Fresh local fixtures and unshared account values are available', () => {",
+                  "        throw new Error('Prepare the current-question fixture and select the local environment.');",
+                  "    });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live appears in API discovery', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "02 Read the published current-question contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live Swagger defines the current question, authority and text presentation', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const route = spec.paths['/api/v2/live/sessions/{sessionId}/rounds/{roundVersion}/items/{itemId}'].get;",
+                  "    pm.expect(route.operationId).to.equal('getLiveCurrentQuestion');",
+                  "    pm.expect(route.description).to.include('exclusive MySQL deadline');",
+                  "    pm.expect(route.security.some(value => Object.hasOwn(value, 'bearerAuth'))).to.equal(true);",
+                  "    pm.expect(route.parameters.some(value => value.name === 'X-Live-Join-Grant' && value.in === 'header' && value.required)).to.equal(true);",
+                  "    pm.expect(route.responses['200'].content['application/json'].schema.$ref).to.equal('#/components/schemas/LiveCurrentQuestion');",
+                  "    pm.expect(spec.components.schemas.LiveCurrentQuestion.properties.type.enum)",
+                  "        .to.have.members(['TRUE_FALSE', 'MCQ_SINGLE', 'MCQ_MULTI', 'FILL_GAP', 'OPEN', 'COMPLIANCE']);",
+                  "    pm.variables.set('cqSpec', JSON.stringify(spec));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "03 Require a bearer for the current question",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqSpec') || !pm.variables.get('cqItem')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A grant alone does not authorize question delivery', () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{cqCurrentGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{cqCurrent}}/rounds/2/items/{{cqItem}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "04 Sign in as the eligible participant",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqSpec') || !pm.variables.get('cqLogin')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared participant can sign in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (!token || typeof token !== 'string') throw new Error('Missing session credential.');",
+                  "    pm.variables.set('cqToken', token);",
+                  "});",
+                  "pm.variables.unset('cqLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{cqLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "05 Read the current item from the participant snapshot",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The active participant can discover the open item and its version', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const snapshot = pm.response.json().snapshot;",
+                  "    pm.expect(snapshot.phase).to.equal('OPEN');",
+                  "    pm.expect(snapshot.roundVersion).to.be.a('number');",
+                  "    pm.expect(snapshot.round.openItemId).to.equal(pm.variables.get('cqItem'));",
+                  "    pm.variables.set('cqItem', snapshot.round.openItemId);",
+                  "    pm.variables.set('cqVersion', String(snapshot.roundVersion));",
+                  "    pm.variables.set('cqStaleVersion', String(snapshot.roundVersion + 1));",
+                  "    pm.variables.set('cqRound', String(snapshot.round.number));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cqToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{cqCurrentGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{cqCurrent}}/snapshot",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "06 Deliver the safe pinned question",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqToken') || !pm.variables.get('cqVersion')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The eligible member receives the pinned question and presentation only', () => {",
+                  "    const question = pm.response.json();",
+                  "    pm.expect(Object.keys(question)).to.have.members(['roundNumber', 'roundVersion', 'itemId', 'type', 'questionText', 'content']);",
+                  "    pm.expect(question.roundNumber).to.equal(Number(pm.variables.get('cqRound')));",
+                  "    pm.expect(question.roundVersion).to.equal(Number(pm.variables.get('cqVersion')));",
+                  "    pm.expect(question.itemId).to.equal(pm.variables.get('cqItem'));",
+                  "    pm.expect(question.type).to.equal('TRUE_FALSE');",
+                  "    pm.expect(question.questionText).to.equal(pm.variables.get('cqPrompt'));",
+                  "    pm.expect(question.content).to.deep.equal({kind: 'TRUE_FALSE'});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cqToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{cqCurrentGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{cqCurrent}}/rounds/{{cqVersion}}/items/{{cqItem}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "07 Deny a grant from the other session",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqToken') || !pm.variables.get('cqVersion')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A valid grant from another session cannot open this question', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cqToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{cqExpiredGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{cqCurrent}}/rounds/{{cqVersion}}/items/{{cqItem}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "08 Deny the question after the saved deadline",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqToken') || !pm.variables.get('cqVersion')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An eligible member cannot read the expired question', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cqToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{cqExpiredGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{cqExpired}}/rounds/{{cqVersion}}/items/{{cqItem}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "09 Deny a mismatched round version",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqToken') || !pm.variables.get('cqVersion')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The current item cannot be read under a different version', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cqToken}}"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{cqCurrentGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{cqCurrent}}/rounds/{{cqStaleVersion}}/items/{{cqItem}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "10 Sign out and clear transient values",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('cqToken')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The participant session is closed', () => pm.response.to.have.status(204));",
+                  "for (const key of Object.keys(pm.variables.toObject())) {",
+                  "    if (/^cq(?:Token|Spec|Current|Expired|Login|Item|Version|StaleVersion|Prompt|Round)/.test(key)) pm.variables.unset(key);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "disableCookies": true,
+            "followRedirects": false
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cqToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

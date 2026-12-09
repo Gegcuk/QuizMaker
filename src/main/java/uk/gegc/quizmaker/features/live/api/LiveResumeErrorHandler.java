@@ -17,9 +17,9 @@ import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 
 import java.net.URI;
 
-@RestControllerAdvice(assignableTypes = LiveResumeController.class)
+@RestControllerAdvice(assignableTypes = {LiveResumeController.class, LiveCurrentQuestionController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
-class LiveResumeErrorHandler {
+public class LiveResumeErrorHandler {
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     ResponseEntity<ProblemDetail> invalid(HttpServletRequest request) {
         return failure(new LiveAdmissionException(LiveAdmissionException.Reason.INVALID), request);

@@ -129,6 +129,11 @@ import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundExpiry;
 import uk.gegc.quizmaker.features.live.application.LiveRoundRecovery;
 import uk.gegc.quizmaker.features.live.application.LiveRoundService;
+import uk.gegc.quizmaker.features.live.application.LiveCurrentQuestionService;
+import uk.gegc.quizmaker.features.live.application.impl.LiveCurrentQuestionServiceImpl;
+import uk.gegc.quizmaker.features.live.api.LiveCurrentQuestionController;
+import uk.gegc.quizmaker.features.live.api.LiveResumeErrorHandler;
+import uk.gegc.quizmaker.features.live.api.LiveResponseController;
 import uk.gegc.quizmaker.features.live.application.LiveRoundSnapshotSource;
 import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveEventDeliveryImpl;
@@ -164,7 +169,11 @@ import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizLiveSourceServiceImpl;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPracticeSourceRepository;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.junit.jupiter.params.provider.CsvSource;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -232,6 +241,8 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         uk.gegc.quizmaker.features.question.application.impl.QuestionRevisionContractServiceImpl.class,
         uk.gegc.quizmaker.features.question.application.impl.QuestionContractRegistryImpl.class,
         uk.gegc.quizmaker.features.question.config.BaselineQuestionContractConfig.class,
+        uk.gegc.quizmaker.features.question.config.OpenQuestionContractConfig.class,
+        uk.gegc.quizmaker.features.question.config.ComplianceQuestionContractConfig.class,
         uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository.class,
         FixedFormServiceImpl.class, JdbcFixedFormRepository.class, LiveSessionServiceImpl.class,
         JdbcLiveSessionRepository.class, LiveAdmissionServiceImpl.class, JdbcLiveAdmissionRepository.class,
@@ -239,7 +250,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         LiveJoinQuota.class, LiveRoundServiceImpl.class, JdbcLiveRoundRepository.class, JdbcLiveRoundOutboxRepository.class,
         LiveRoundRecoveryServiceImpl.class, LiveRoundSnapshotSourceImpl.class,
         LiveSnapshotProjection.class, LiveResumeServiceImpl.class, LiveResumeCursor.class,
-        LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class,
+        LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class, LiveCurrentQuestionServiceImpl.class,
         LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class,
         LiveStandingsServiceImpl.class, JdbcLiveStandingsRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
@@ -324,6 +335,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveRoundRepository roundFacts;
     @Autowired LiveRoundOutboxRepository liveOutbox;
     @Autowired LiveResponseService liveResponses;
+    @Autowired LiveCurrentQuestionService liveQuestions;
     @Autowired LiveRoundScoringService liveScoring;
     @Autowired LiveStandingsService standings;
     @Autowired LiveStandingsEvidence standingEvidence;
@@ -3826,6 +3838,304 @@ class QuizPublicationMySqlIntegrationTest {
                 progress.round().itemId(), json.createObjectNode().put("type", "TRUE_FALSE").put("answer", answer));
     }
 
+    @ParameterizedTest
+    @CsvSource({"TRUE_FALSE,TRUE_FALSE", "MCQ_SINGLE,CHOICES", "MCQ_MULTI,CHOICES",
+            "FILL_GAP,FILL_GAP", "OPEN,OPEN", "COMPLIANCE,COMPLIANCE"})
+    void liveCurrentQuestionExposesOnlyTheSupportedPresentation(QuestionType type, String kind) throws Exception {
+        var fixture = liveAnswerFixture(1, null, type);
+        var grant = fixture.firstGrant().credential();
+        var round = fixture.open();
+        authenticateLive("pub-response-first");
+        var response = currentQuestion(fixture.session(), round, grant);
+        assertThat(response.getStatus()).isEqualTo(200);
+        var question = json.readTree(response.getContentAsByteArray());
+        assertThat(question.properties()).extracting(java.util.Map.Entry::getKey)
+                .containsExactlyInAnyOrder("roundNumber", "roundVersion", "itemId", "type", "questionText", "content");
+        assertThat(question.path("itemId").asText()).isEqualTo(round.round().itemId().toString());
+        assertThat(question.path("roundVersion").asLong()).isEqualTo(round.version());
+        assertThat(question.path("type").asText()).isEqualTo(type.name());
+        assertThat(question.path("questionText").asText()).isEqualTo("Synthetic question");
+        var presentation = question.path("content");
+        assertThat(presentation.path("kind").asText()).isEqualTo(kind);
+        var fields = switch (type) {
+            case MCQ_SINGLE, MCQ_MULTI -> List.of("kind", "options");
+            case FILL_GAP -> List.of("kind", "text", "gaps", "options");
+            case COMPLIANCE -> List.of("kind", "statements");
+            default -> List.of("kind");
+        };
+        assertThat(presentation.properties()).extracting(java.util.Map.Entry::getKey)
+                .containsExactlyInAnyOrderElementsOf(fields);
+        var options = presentation.path(type == QuestionType.COMPLIANCE ? "statements" : "options");
+        if (options.isArray()) {
+            var bound = rc().execute(status -> liveContent.responseQuestion(fixture.session().revisionId(),
+                    round.round().itemId()).orElseThrow());
+            assertThat(options).extracting(option -> option.path("id").asText())
+                    .containsExactlyElementsOf(bound.question().options().stream().map(o -> o.id().toString()).toList());
+            for (var option : options) {
+                assertThat(option.properties()).extracting(java.util.Map.Entry::getKey).containsExactlyInAnyOrder("id", "text");
+                assertThat(option.path("text").asText()).isNotBlank();
+            }
+        }
+        if (type == QuestionType.FILL_GAP) {
+            assertThat(presentation.path("gaps")).isNotEmpty();
+            for (var gap : presentation.path("gaps")) {
+                assertThat(gap.properties()).extracting(java.util.Map.Entry::getKey).containsExactly("id");
+            }
+        }
+        assertThat(count("live_round_responses")).isZero();
+    }
+
+    @Test void liveCurrentQuestionPinsThePublicationAndBoundsReadsAcrossQuizSizes() throws Exception {
+        var small = liveAnswerFixture(1);
+        authenticateLive("pub-response-first");
+        var smallResult = new AtomicReference<MockHttpServletResponse>();
+        int smallQueries = measure(() -> smallResult.set(currentQuestion(small.session(), small.open(), small.firstGrant().credential())));
+        assertThat(smallResult.get().getStatus()).isEqualTo(200);
+        assertThat(CountingSource.selectedQuestions.get()).isOne();
+        authenticate(username);
+        edit(small.firstQuestion(), "New revision text!");
+        var large = liveAnswerFixture(22, small.firstQuestion());
+        authenticateLive("pub-response-first");
+        var largeResult = new AtomicReference<MockHttpServletResponse>();
+        assertThat(measure(() -> largeResult.set(currentQuestion(large.session(), large.open(), large.firstGrant().credential()))))
+                .isPositive().isEqualTo(smallQueries);
+        assertThat(CountingSource.selectedQuestions.get()).isOne();
+        assertThat(largeResult.get().getStatus()).isEqualTo(200);
+        assertThat(largeResult.get().getContentAsByteArray()).hasSameSizeAs(smallResult.get().getContentAsByteArray());
+        assertThat(json.readTree(largeResult.get().getContentAsByteArray()).path("questionText").asText())
+                .isEqualTo("New revision text!");
+
+        var unchanged = currentQuestion(small.session(), small.open(), small.firstGrant().credential());
+        assertThat(unchanged.getContentAsByteArray()).isEqualTo(smallResult.get().getContentAsByteArray());
+        assertThat(currentQuestion(small.session(), small.open(), large.firstGrant().credential()).getStatus()).isEqualTo(404);
+        assertThat(currentQuestion(small.session(), small.open(), small.secondGrant().credential()).getStatus()).isEqualTo(404);
+        authenticateLive(username);
+        admission.revoke(quizId, small.session().id(), small.firstGrant().id());
+        authenticateLive("pub-response-first");
+        assertThat(currentQuestion(small.session(), small.open(), small.firstGrant().credential()).getStatus()).isEqualTo(404);
+        membership.leave(large.session().id(), membershipCommand(), large.firstGrant().credential());
+        assertThat(currentQuestion(large.session(), large.open(), large.firstGrant().credential()).getStatus()).isEqualTo(404);
+    }
+
+    @Test void liveCurrentQuestionStopsAtTheDeadlineEvenWhileTheJournalIsOpen() {
+        var fixture = liveAnswerFixture(1);
+        var session = fixture.session();
+        var round = fixture.open();
+        var grant = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+        var incompatible = new TransactionTemplate(transactions);
+        incompatible.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        int incompatibleStatus = incompatible.execute(status -> currentQuestion(session, round, grant).getStatus());
+        assertThat(incompatibleStatus).isEqualTo(503);
+        assertThat(atLiveQuestionTime(round.round().openedAt().minusNanos(1000),
+                () -> currentQuestion(session, round, grant).getStatus())).isEqualTo(404);
+        assertThat(atLiveQuestionTime(round.round().openedAt(),
+                () -> currentQuestion(session, round, grant).getStatus())).isEqualTo(200);
+        var deadline = round.round().deadline();
+        assertThat(atLiveQuestionTime(deadline.minusNanos(1000), () -> currentQuestion(session, round, grant).getStatus())).isEqualTo(200);
+        assertThat(atLiveQuestionTime(deadline, () -> currentQuestion(session, round, grant).getStatus())).isEqualTo(404);
+        assertThat(atLiveQuestionTime(deadline.plusNanos(1000), () -> currentQuestion(session, round, grant).getStatus())).isEqualTo(404);
+        authenticateLive(username);
+        assertThat(rounds.read(quizId, session.id()).phase()).isEqualTo(Phase.OPEN);
+    }
+
+    @Test void liveCurrentQuestionRejectsAnUncommittedOpeningInTheCallersReadCommittedTransaction() {
+        var revision = service.publish(command(0, question(QuestionType.TRUE_FALSE, null))).publication().revision().id();
+        authenticateLive(username);
+        var lobby = responseEnabledLiveService().create(
+                new LiveSessionService.Create(quizId, revision, UUID.randomUUID(), LiveSession.Settings.DEFAULT));
+        var grant = invite(lobby, "pub-committed-question");
+        authenticateLive("pub-committed-question");
+        admission.join(lobby.id(), UUID.randomUUID(), grant.credential());
+        authenticateLive(username);
+        var session = live.start(new LiveSessionService.Start(quizId, lobby.id(), UUID.randomUUID(), 0));
+
+        var provisional = rc().execute(transaction -> {
+            var opened = rounds.openNext(roundCommand(session, 1));
+            assertThat(opened.phase()).isEqualTo(Phase.OPEN);
+            authenticateLive("pub-committed-question");
+            try {
+                var declined = currentQuestion(session, opened, grant.credential());
+                assertThat(declined.getStatus()).isEqualTo(503);
+                assertThat(new String(declined.getContentAsByteArray(), java.nio.charset.StandardCharsets.UTF_8))
+                        .doesNotContain("Synthetic question");
+                return opened;
+            } finally {
+                transaction.setRollbackOnly();
+            }
+        });
+        authenticateLive(username);
+        assertThat(rounds.read(quizId, session.id()).phase()).isEqualTo(Phase.READY);
+        assertThat(count("live_round_transitions")).isZero();
+        authenticateLive("pub-committed-question");
+        assertThat(currentQuestion(session, provisional, grant.credential()).getStatus()).isEqualTo(404);
+
+        authenticateLive(username);
+        var committed = rounds.openNext(roundCommand(session, 1));
+        assertThat(committed.round().itemId()).isEqualTo(provisional.round().itemId());
+        authenticateLive("pub-committed-question");
+        assertThat(currentQuestion(session, committed, grant.credential()).getStatus()).isEqualTo(200);
+    }
+
+    @Test void liveCurrentQuestionFailsClosedForUnsupportedPresentation() {
+        var fixture = liveAnswerFixture(1, null, QuestionType.ORDERING);
+        authenticateLive("pub-response-first");
+        var unsupported = currentQuestion(fixture.session(), fixture.open(), fixture.firstGrant().credential());
+        assertThat(unsupported.getStatus()).isEqualTo(503);
+    }
+
+    @Test void liveCurrentQuestionReturnsAProblemWhenARenderableQuestionCannotBeRead() throws Exception {
+        var fixture = liveAnswerFixture(1);
+        authenticateLive("pub-response-first");
+        var baseline = currentQuestion(fixture.session(), fixture.open(), fixture.firstGrant().credential());
+        assertThat(baseline.getStatus()).isEqualTo(200);
+        assertThat(json.readTree(baseline.getContentAsByteArray()).path("questionText").asText()).isEqualTo("Synthetic question");
+        int previousFailures = CountingSource.failedQuestionReads.get();
+        CountingSource.failQuestionRead = true;
+        try {
+            var unavailable = currentQuestion(fixture.session(), fixture.open(), fixture.firstGrant().credential());
+            assertThat(unavailable.getStatus()).isEqualTo(503);
+            assertThat(CountingSource.failedQuestionReads.get()).isEqualTo(previousFailures + 1);
+            assertThat(unavailable.getContentAsString()).doesNotContain("Synthetic question");
+        } finally {
+            CountingSource.failQuestionRead = false;
+        }
+        var recovered = currentQuestion(fixture.session(), fixture.open(), fixture.firstGrant().credential());
+        assertThat(recovered.getStatus()).isEqualTo(200);
+        assertThat(recovered.getContentAsByteArray()).isEqualTo(baseline.getContentAsByteArray());
+    }
+
+    @Test void liveCurrentQuestionFillGapPresentationSuppliesTheIdAndTextAcceptedByTheResponseRoute() throws Exception {
+        var request = new CreateQuestionRequest();
+        request.setType(QuestionType.FILL_GAP);
+        request.setDifficulty(Difficulty.EASY);
+        request.setQuestionText("Complete the sentence");
+        request.setQuizIds(List.of(quizId));
+        request.setContent(json.readTree("""
+                {"text":"The capital of France is {1}.","gaps":[{"id":1,"answer":"Paris"}],
+                 "options":["Paris","Rome","Ottawa","Oslo","Lima","Tokyo","Cairo"]}
+                """));
+        UUID gapQuestion = authoring.createQuestion(username, request);
+        var revision = service.publish(command(0, gapQuestion)).publication().revision().id();
+        user("pub-response-first", false);
+        user("pub-response-second", false);
+        var fixture = liveAnswerSession(revision, gapQuestion, null);
+        var session = fixture.session();
+        var round = fixture.open();
+        var grant = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+        var current = currentQuestion(session, round, grant);
+        assertThat(current.getStatus()).isEqualTo(200);
+        var question = json.readTree(current.getContentAsByteArray());
+        int gapId = question.at("/content/gaps/0/id").intValue();
+        String selectedText = question.at("/content/options/0/text").asText();
+        assertThat(selectedText).isEqualTo("Paris").isNotEqualTo(question.at("/content/options/0/id").asText());
+        var command = json.createObjectNode().put("commandId", UUID.randomUUID().toString())
+                .put("roundNumber", question.path("roundNumber").intValue())
+                .put("expectedRoundVersion", question.path("roundVersion").longValue())
+                .put("itemId", question.path("itemId").asText());
+        command.putObject("response").put("type", "FILL_GAP")
+                .putArray("answers").addObject().put("gapId", gapId).put("answer", selectedText);
+        var result = MockMvcBuilders.standaloneSetup(new LiveResponseController(liveResponses)).build()
+                .perform(post("/api/v2/live/sessions/{sessionId}/responses", session.id())
+                        .header("X-Live-Join-Grant", grant).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(command)))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        String responseId = json.readTree(result.getContentAsByteArray()).path("responseId").asText();
+        var accepted = json.readTree(sql.queryForObject("""
+                SELECT normalized_response FROM live_round_responses WHERE id=UUID_TO_BIN(?)
+                """, String.class, responseId));
+        assertThat(accepted.at("/answers/0/gapId").intValue()).isEqualTo(gapId);
+        assertThat(accepted.at("/answers/0/answer").asText()).isEqualTo(selectedText);
+        var score = liveScoring.score(UUID.fromString(responseId)).orElseThrow();
+        assertThat(score.earnedPoints()).isOne();
+        assertThat(score.possiblePoints()).isOne();
+        assertThat(sql.queryForObject("""
+                SELECT earned_points FROM live_round_scores WHERE response_id=UUID_TO_BIN(?)
+                """, Integer.class, responseId)).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void liveCurrentQuestionAndClosureSerializeOnTheSessionInBothOrders(boolean readFirst) throws Exception {
+        var fixture = liveAnswerFixture(1);
+        var session = fixture.session();
+        var round = fixture.open();
+        var peer = liveAnswerSession(session.revisionId(), fixture.firstQuestion(), null);
+        var gate = new Gate();
+        try (var workers = new TestWorkers()) {
+            Callable<Integer> read = () -> {
+                authenticateLive("pub-response-first");
+                if (readFirst) CountingSource.questionBeforeCommit.set(gate);
+                try {
+                    return currentQuestion(session, round, fixture.firstGrant().credential()).getStatus();
+                } finally {
+                    CountingSource.questionBeforeCommit.remove();
+                }
+            };
+            Callable<Phase> close = () -> {
+                authenticateLive(username);
+                return atLiveTime(round.round().openedAt(), () -> holdLiveCommit(
+                        rounds.forceClose(roundCommand(session, round.version()), "Close during question read").phase(), !readFirst, gate));
+            };
+            try {
+                if (readFirst) {
+                    var reader = workers.executor.submit(read);
+                    awaitLiveMembershipTestGate(gate.entered, 12);
+                    assertThat(reader.isDone()).isFalse();
+                    var closer = workers.executor.submit(close);
+                    awaitLiveSessionRowWait("X", "S");
+                    assertThat(closer.isDone()).isFalse();
+                    authenticateLive(username);
+                    assertThat(rounds.forceClose(roundCommand(peer.session(), peer.open().version()),
+                            "Close independent session").phase()).isEqualTo(Phase.FINISHED);
+                    assertThat(rounds.read(quizId, peer.session().id()).phase()).isEqualTo(Phase.FINISHED);
+                    gate.release.countDown();
+                    assertThat(reader.get(15, TimeUnit.SECONDS)).isEqualTo(200);
+                    assertThat(closer.get(15, TimeUnit.SECONDS)).isEqualTo(Phase.FINISHED);
+                } else {
+                    var closer = workers.executor.submit(close);
+                    awaitLiveMembershipTestGate(gate.entered, 12);
+                    var reader = workers.executor.submit(read);
+                    awaitLiveSessionRowWait("S", "X");
+                    assertThat(reader.isDone()).isFalse();
+                    gate.release.countDown();
+                    assertThat(closer.get(15, TimeUnit.SECONDS)).isEqualTo(Phase.FINISHED);
+                    assertThat(reader.get(15, TimeUnit.SECONDS)).isEqualTo(404);
+                }
+            } finally {
+                gate.release.countDown();
+            }
+        }
+        authenticateLive(username);
+        assertThat(rounds.read(quizId, session.id()).phase()).isEqualTo(Phase.FINISHED);
+    }
+
+    private MockHttpServletResponse currentQuestion(LiveSession session, LiveRoundProgress round, String grant) {
+        return currentQuestion(session, round.version(), round.round().itemId(), grant);
+    }
+
+    private MockHttpServletResponse currentQuestion(LiveSession session, long version, UUID item, String grant) {
+        var mvc = MockMvcBuilders.standaloneSetup(new LiveCurrentQuestionController(liveQuestions))
+                .setControllerAdvice(new LiveResumeErrorHandler()).build();
+        try {
+            return mvc.perform(get("/api/v2/live/sessions/{sessionId}/rounds/{roundVersion}/items/{itemId}",
+                            session.id(), version, item).header("X-Live-Join-Grant", grant))
+                    .andReturn().getResponse();
+        } catch (Exception failure) {
+            throw new AssertionError("Current Live question request failed", failure);
+        }
+    }
+
+    private int atLiveQuestionTime(Instant time, java.util.function.IntSupplier request) {
+        CountingSource.questionTime.set(time);
+        try {
+            return request.getAsInt();
+        } finally {
+            CountingSource.questionTime.remove();
+        }
+    }
+
     private static void rejectLiveResponse(Runnable action, LiveResponseException.Reason reason) {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(LiveResponseException.class,
                 failure -> assertThat(failure.reason()).isEqualTo(reason));
@@ -4246,8 +4556,10 @@ class QuizPublicationMySqlIntegrationTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void liveLateAdmissionFollowsTheCommittedOpeningOrderAtTheSameMicrosecond(boolean joinFirst) throws Exception {
-        var revision = service.publish(command(0, question(QuestionType.TRUE_FALSE, null),
-                question(QuestionType.TRUE_FALSE, null))).publication().revision().id();
+        var publication = service.publish(command(0, question(QuestionType.TRUE_FALSE, null),
+                question(QuestionType.TRUE_FALSE, null))).publication();
+        var revision = publication.revision().id();
+        var futureItem = service.read(quizId, revision).content().items().get(1).id();
         authenticateLive(username);
         var settings = new LiveSession.Settings(3, 30, StandingsPolicy.END_OF_ROUND);
         var session = responseEnabledLiveService().create(
@@ -4331,6 +4643,14 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(resume.snapshot().roundVersion()).isEqualTo(snapshot.roundVersion()).isEqualTo(first.version());
         assertThat(resume.snapshot().phase()).isEqualTo(snapshot.phase());
         assertThat(snapshot.phase()).isEqualTo(Phase.OPEN);
+        assertThat(atLiveQuestionTime(sameMicrosecond, () -> currentQuestion(session, first, grant.credential()).getStatus()))
+                .isEqualTo(joinFirst ? 200 : 404);
+        authenticateLive("pub-retained");
+        assertThat(atLiveQuestionTime(sameMicrosecond, () ->
+                currentQuestion(session, first.version(), futureItem, retainedGrant.credential()).getStatus())).isEqualTo(404);
+        assertThat(atLiveQuestionTime(sameMicrosecond, () ->
+                currentQuestion(session, first.version() + 2, first.round().itemId(), retainedGrant.credential()).getStatus())).isEqualTo(404);
+        authenticateLive("pub-late");
         if (joinFirst) {
             assertThat(snapshot.round().openItemId()).isEqualTo(first.round().itemId());
             assertThat(resume.snapshot().round().openItemId()).isEqualTo(first.round().itemId());
@@ -4357,6 +4677,7 @@ class QuizPublicationMySqlIntegrationTest {
         var closeTime = sameMicrosecond.plusSeconds(3);
         var closed = atLiveTime(closeTime, () -> rounds.forceClose(roundCommand(session, 2), "Advance first round"));
         authenticateLive("pub-late");
+        assertThat(atLiveQuestionTime(closeTime, () -> currentQuestion(session, first, grant.credential()).getStatus())).isEqualTo(404);
         var closedSnapshot = roundSnapshots.read(session.id(), grant.credential());
         assertThat(closedSnapshot.round() != null).isEqualTo(joinFirst);
         var firstPage = standings.participant(session.id(), grant.credential(), FIRST_STANDINGS_PAGE);
@@ -4368,6 +4689,8 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(next.version()).isEqualTo(4);
         authenticateLive("pub-late");
         assertThat(next.includes(eligibility)).isTrue();
+        assertThat(atLiveQuestionTime(closeTime, () -> currentQuestion(session, next, grant.credential()).getStatus())).isEqualTo(200);
+        assertThat(atLiveQuestionTime(closeTime, () -> currentQuestion(session, first, grant.credential()).getStatus())).isEqualTo(404);
         var resumed = liveResume.participant(session.id(), grant.credential(), resume.cursor().token());
         assertThat(resumed.snapshot().round().openItemId()).isEqualTo(next.round().itemId());
         var restarted = beans.createBean(LiveAdmissionServiceImpl.class);
@@ -7811,6 +8134,8 @@ class QuizPublicationMySqlIntegrationTest {
 
     static class CountingSource extends DelegatingDataSource {
         static final ThreadLocal<ConnectionUsage> connectionUsage = new ThreadLocal<>();
+        static final ThreadLocal<Instant> questionTime = new ThreadLocal<>();
+        static final ThreadLocal<Gate> questionBeforeCommit = new ThreadLocal<>();
         static final ThreadLocal<LiveCommitFault> liveCommitFault = new ThreadLocal<>();
         static final ThreadLocal<List<String>> scoringReads = new ThreadLocal<>();
         static final ThreadLocal<List<String>> outboxReadyReads = new ThreadLocal<>();
@@ -7824,18 +8149,40 @@ class QuizPublicationMySqlIntegrationTest {
         CountingSource(DataSource target) { super(target); }
         @Override public Connection getConnection() throws SQLException { return connection(super.getConnection()); }
         @Override public Connection getConnection(String u, String p) throws SQLException { return connection(super.getConnection(u, p)); }
-        static Connection connection(Connection target) {
+        static Connection connection(Connection target) throws SQLException {
+            var time = questionTime.get();
+            if (time != null) {
+                try (var setClock = target.prepareStatement("SET timestamp = ?")) {
+                    setClock.setBigDecimal(1, java.math.BigDecimal.valueOf(time.getEpochSecond())
+                            .add(java.math.BigDecimal.valueOf(time.getNano(), 9)));
+                    setClock.executeUpdate();
+                } catch (SQLException failure) {
+                    target.close();
+                    throw failure;
+                }
+            }
             var usage = connectionUsage.get();
             if (usage != null) usage.open();
-            var closed = usage == null ? null : new AtomicBoolean();
+            var closed = usage == null && time == null ? null : new AtomicBoolean();
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class[]{Connection.class}, (proxy, method, args) -> {
+                var reading = questionBeforeCommit.get();
+                if (reading != null && method.getName().equals("commit")) holdLiveCommit(null, true, reading);
                 var fault = liveCommitFault.get();
                 if (fault != null && method.getName().equals("commit") && !fault.reached().get()) {
                     fault.disconnect(target);
                 }
-                if (usage != null && method.getName().equals("close") && closed.compareAndSet(false, true)) {
-                    try { return invoke(target, method, args); }
-                    finally { usage.active--; }
+                if (closed != null && method.getName().equals("close") && closed.compareAndSet(false, true)) {
+                    try {
+                        if (time != null) {
+                            try (var resetClock = target.createStatement()) {
+                                resetClock.execute("SET timestamp = DEFAULT");
+                            }
+                        }
+                    } finally {
+                        try { invoke(target, method, args); }
+                        finally { if (usage != null) usage.active--; }
+                    }
+                    return null;
                 }
                 Object result = invoke(target, method, args);
                 if (result instanceof Statement statement) {

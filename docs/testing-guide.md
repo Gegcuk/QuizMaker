@@ -250,6 +250,33 @@ success and error responses, including for absent or JSON null request bodies.
 Finish with the standard four-worker clean verification and the dedicated local
 Postman scenario.
 
+## Individual Live current question (#1003)
+
+Use JDK 17, the offline environment and a disposable MySQL server:
+
+```bash
+./mvnw -o test '-Dtest=LiveAdmissionOpenApiContractTest,QuizPublicationMySqlIntegrationTest#liveCurrentQuestion*+liveLateAdmissionFollows*'
+```
+
+The real participant route reads one pinned question in each supported text
+format, compares the small and large publication reads, and checks that a
+replacement publication leaves the active question unchanged. The same route
+denies foreign grants, terminated memberships, stale or future items and
+missed rounds. MySQL fixtures check both lock orders against host close and the
+inclusive opening and exclusive deadline at microsecond precision. The MVC
+contract checks named schemas, bearer authentication, disabled routes, and
+redaction during successful rendering and problem responses with DEBUG and
+TRACE enabled, including percent-encoded route literals and identifiers and
+the UUID spellings accepted by MVC conversion.
+A caller-owned opening is rolled back and remains unreadable.
+A reached JDBC fault changes a readable question from 200 to 503, and a new
+read succeeds after removing the fault. The FILL_GAP HTTP fixture submits the
+integer gap ID and display text from GET, then verifies the committed answer
+and one persisted point from the Live scorer.
+
+Finish with the four-worker clean verification and the dedicated local
+Postman scenario.
+
 ## Internal individual Live rounds (#585)
 
 Run the existing publication integration fixture with JDK 17, the offline test

@@ -87,6 +87,7 @@ computer's localhost.
 | `36 Bulk question updates` | Issue #90 checks partial success, retained tags, repeated input, and guarded cleanup |
 | `37 Bulk question deletion` | Issue #89 checks atomic deletion, mixed-owner denial, exact retry, and guarded cleanup |
 | `38 Live late admission` | Issue #1002 checks active-session join, missed-round visibility, reconnect, exact replay, and finished-session denial |
+| `39 Live current question` | Issue #1003 reads a pinned question discovered from the participant snapshot and checks foreign grants, stale versions, and the saved deadline |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -206,6 +207,26 @@ stored runner values, response persistence and results upload disabled.
    and clear `liveLateAdmissionFixture` after each run. A successful run has
    one membership and zero responses before cleanup. Prepare fresh rooms and
    commands for the second run.
+
+## Individual Live current question (#1003)
+
+Use the dedicated local build with Live admission, resume and responses enabled.
+In **39 Live current question**, run one iteration without iteration data.
+
+1. Run `python3 -B postman/fixtures/live_responses.py prepare-current-question`.
+   The helper publishes a disposable true/false quiz and prepares two sessions
+   for the same reader, with one open window and one expired window.
+2. Set the unshared local Value for `liveCurrentQuestionFixture` from
+   `postman/data/LiveCurrentQuestion.private.json` and use the prepared local
+   `accessFixtureData`. Keep redirects, cookies, response persistence and
+   retained Runner values disabled.
+3. Run the whole folder. It reads the live OpenAPI contract, obtains the
+   round version and item from the participant snapshot, checks the safe
+   presentation, and verifies denial with a foreign grant, stale version,
+   expired window or missing bearer. It signs the reader out.
+4. Run `python3 -B postman/fixtures/live_responses.py cleanup-current-question`
+   and clear `liveCurrentQuestionFixture`. Repeat the whole run with fresh
+   setup and guarded cleanup.
 
 ## Individual Live membership (#653)
 

@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.DispatcherType;
 import java.net.URI;
@@ -54,6 +55,8 @@ import uk.gegc.quizmaker.features.auth.infra.security.OAuth2LoginAuthorizationRe
 import uk.gegc.quizmaker.features.live.application.LiveAdmissionService;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
+import uk.gegc.quizmaker.features.live.application.LiveCurrentQuestionService;
+import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
 import uk.gegc.quizmaker.features.live.application.LiveResumeService;
 import uk.gegc.quizmaker.features.live.application.LiveRosterService;
 import uk.gegc.quizmaker.features.live.application.LiveStandingsService;
@@ -89,7 +92,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 
 @WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, LiveResponseController.class,
-        LiveResumeController.class, LiveRosterController.class, LiveStandingsController.class, ApiDiscoveryController.class})
+        LiveResumeController.class, LiveRosterController.class, LiveStandingsController.class,
+        LiveCurrentQuestionController.class, ApiDiscoveryController.class})
 @TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true",
         LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true",
         LiveStandingsService.HTTP_ENABLED + "=true", LiveRosterService.HTTP_ENABLED + "=true"})
@@ -126,6 +130,7 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean LiveMembershipService memberships;
     @MockitoBean LiveResponseService responses;
     @MockitoBean LiveResumeService resumes;
+    @MockitoBean LiveCurrentQuestionService currentQuestions;
     @MockitoBean LiveRosterService rosters;
     @MockitoBean LiveStandingsService standings;
     @MockitoBean AuthSessionService authSessions;
@@ -493,6 +498,137 @@ class LiveAdmissionOpenApiContractTest {
         verifyNoInteractions(resumes);
     }
 
+    @Test void currentQuestionUsesTheExistingLiveGatesAndRequiresAuthentication() throws Exception {
+        var gates = List.of(LiveJoinProperties.ENABLED, LiveResumeService.HTTP_ENABLED, LiveResponseService.HTTP_ENABLED);
+        for (var disabled : gates) {
+            var enabled = gates.stream().filter(gate -> !gate.equals(disabled)).map(gate -> gate + "=true")
+                    .toArray(String[]::new);
+            new ApplicationContextRunner().withUserConfiguration(LiveCurrentQuestionController.class)
+                    .withPropertyValues(enabled)
+                    .withBean(LiveCurrentQuestionService.class, () -> currentQuestions)
+                    .run(context -> assertThat(context).doesNotHaveBean(LiveCurrentQuestionController.class));
+        }
+        mvc.perform(get(LiveCurrentQuestionController.PATH, SESSION, 2, UUID.randomUUID()).header(GRANT_HEADER, GRANT))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+        verifyNoInteractions(currentQuestions);
+    }
+
+    @Test @WithMockUser void currentQuestionOpenApiDescribesEveryTextPresentationAndError() throws Exception {
+        mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
+                .andExpect(content().string(containsString("/v3/api-docs/live")));
+        for (String path : List.of("/v3/api-docs/live", "/v3/api-docs")) {
+            var doc = json.readTree(mvc.perform(get(path)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            var route = doc.path("paths").path(LiveCurrentQuestionController.PATH).path("get");
+            assertThat(route.path("operationId").asText()).isEqualTo("getLiveCurrentQuestion");
+            assertThat(route.path("description").asText()).contains(
+                    "integer id as gapId", "answer text as answer in response.answers", "send its text",
+                    "FILL_GAP option UUIDs are for display");
+            assertThat(doc.at("/components/schemas/LiveQuestionGap/properties/id/description").asText())
+                    .contains("as gapId");
+            assertThat(doc.at("/components/schemas/LiveQuestionFillGap/properties/options/description").asText())
+                    .contains("selected text as answer");
+            assertThat(route.path("security")).anyMatch(requirement -> requirement.has("bearerAuth"));
+            assertThat(route.path("parameters")).anySatisfy(parameter -> {
+                assertThat(parameter.path("name").asText()).isEqualTo(GRANT_HEADER);
+                assertThat(parameter.path("in").asText()).isEqualTo("header");
+                assertThat(parameter.path("required").asBoolean()).isTrue();
+            });
+            assertThat(route.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .endsWith("/LiveCurrentQuestion");
+            var example = route.at("/responses/200/content/application~1json/example");
+            assertThat(example.at("/content/kind").asText()).isEqualTo("TRUE_FALSE");
+            for (var code : List.of("400", "401", "404", "503")) {
+                assertThat(route.at("/responses/" + code + "/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/LiveResumeProblem");
+            }
+            var question = doc.at("/components/schemas/LiveCurrentQuestion");
+            assertThat(question.path("properties").path("type").path("enum"))
+                    .extracting(JsonNode::asText)
+                    .containsExactlyInAnyOrder("TRUE_FALSE", "MCQ_SINGLE", "MCQ_MULTI", "FILL_GAP", "OPEN", "COMPLIANCE");
+            assertThat(question.path("properties").path("content").path("$ref").asText()).endsWith("/LiveCurrentQuestionContent");
+            var union = doc.at("/components/schemas/LiveCurrentQuestionContent");
+            assertThat(union.at("/discriminator/propertyName").asText()).isEqualTo("kind");
+            assertThat(union.path("oneOf")).hasSize(5);
+            for (var variant : union.path("oneOf")) {
+                var model = doc.at(variant.path("$ref").asText().substring(1));
+                assertThat(model.path("required")).anyMatch(field -> field.asText().equals("kind"));
+                assertThat(model.at("/properties/kind/enum")).hasSize(1);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DEBUG,false,plain", "DEBUG,true,plain", "TRACE,false,plain", "TRACE,true,plain",
+            "DEBUG,false,encoded", "DEBUG,true,encoded", "TRACE,false,encoded", "TRACE,true,encoded",
+            "DEBUG,true,normalized", "TRACE,true,normalized"})
+    @WithMockUser void currentQuestionKeepsPrivateIdsOutOfMvcDiagnostics(String level, boolean detailed,
+                                                                         String spelling) throws Exception {
+        boolean encoded = !spelling.equals("plain");
+        boolean normalized = spelling.equals("normalized");
+        UUID item = normalized ? UUID.fromString("1-2-3-4-5") : UUID.randomUUID();
+        String sessionSegment = normalized ? "%20" + questionPathId(SESSION, true) + "%20" : questionPathId(SESSION, encoded);
+        String itemSegment = normalized ? "1-2-3-4-5" : questionPathId(item, encoded);
+        String prompt = "Synthetic prompt visible only to the authorized caller";
+        when(currentQuestions.read(SESSION, 2, item, GRANT)).thenReturn(
+                new LiveCurrentQuestionService.Question(1, 2, item, LiveCurrentQuestionService.Format.TRUE_FALSE,
+                        prompt, new ParticipantContent.TrueFalse()));
+        when(currentQuestions.read(SESSION, 3, item, GRANT)).thenThrow(
+                new LiveAdmissionException(LiveAdmissionException.Reason.NOT_FOUND));
+        when(currentQuestions.read(SESSION, 4, item, GRANT)).thenThrow(
+                new LiveAdmissionException(LiveAdmissionException.Reason.UNAVAILABLE));
+        var loggers = List.of((Logger) LoggerFactory.getLogger(mvc.getDispatcherServlet().getClass()),
+                (Logger) LoggerFactory.getLogger(HandlerMethod.class),
+                (Logger) LoggerFactory.getLogger("org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor"),
+                (Logger) LoggerFactory.getLogger("org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping"));
+        var levels = loggers.stream().map(Logger::getLevel).toList();
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        boolean details = mvc.getDispatcherServlet().isEnableLoggingRequestDetails();
+        mvc.getDispatcherServlet().setEnableLoggingRequestDetails(detailed);
+        loggers.forEach(logger -> { logger.addAppender(captured); logger.setLevel(Level.toLevel(level)); });
+        try {
+            String route = (encoded ? "/api/v2/l%69ve" : "/api/v2/live")
+                    + "/sessions/" + sessionSegment + "/rounds/{roundVersion}/items/" + itemSegment;
+            mvc.perform(get(URI.create(route.replace("{roundVersion}", "2"))).header(GRANT_HEADER, GRANT))
+                    .andExpect(status().isOk()).andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("private")))
+                    .andExpect(jsonPath("$.itemId").value(item.toString()))
+                    .andExpect(jsonPath("$.questionText").value(prompt)).andExpect(jsonPath("$.content.kind").value("TRUE_FALSE"));
+            for (int version : List.of(3, 4)) {
+                var uri = URI.create(route.replace("{roundVersion}", Integer.toString(version)));
+                mvc.perform(get(uri).header(GRANT_HEADER, GRANT))
+                        .andExpect(status().is(version == 3 ? 404 : 503))
+                        .andExpect(header().string(HttpHeaders.CACHE_CONTROL, containsString("no-store")))
+                        .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                        .andExpect(jsonPath("$.instance").value(uri.getRawPath()))
+                        .andExpect(jsonPath("$.questionText").doesNotExist());
+            }
+            mvc.perform(get(URI.create(route.replace("{roundVersion}", "not-a-version"))).header(GRANT_HEADER, GRANT))
+                    .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+            var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(messages).anyMatch(message -> message.contains("Completed 200"));
+            assertThat(messages).anyMatch(message -> message.contains("Completed 404"));
+            assertThat(messages).anyMatch(message -> message.contains("Writing [LiveCurrentQuestion[redacted]]"));
+            assertThat(messages).noneMatch(message -> message.contains(prompt) || message.contains(GRANT)
+                    || message.contains(SESSION.toString()) || message.contains(item.toString())
+                    || message.contains(sessionSegment) || message.contains(itemSegment));
+            verify(currentQuestions).read(SESSION, 2, item, GRANT);
+        } finally {
+            for (int i = 0; i < loggers.size(); i++) {
+                loggers.get(i).detachAppender(captured);
+                loggers.get(i).setLevel(levels.get(i));
+            }
+            mvc.getDispatcherServlet().setEnableLoggingRequestDetails(details);
+            captured.stop();
+        }
+    }
+
+    private static String questionPathId(UUID id, boolean encoded) {
+        String value = id.toString();
+        return encoded ? "%%%02X%s".formatted((int) value.charAt(0), value.substring(1)) : value;
+    }
+
     @Test @WithMockUser void resumeOpenApiUsesNamedModelsAndAnOptionalHeader() throws Exception {
         mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
                 .andExpect(content().string(containsString("/v3/api-docs/live")));
@@ -793,7 +929,8 @@ class LiveAdmissionOpenApiContractTest {
         var actualPaths = new java.util.ArrayList<String>();
         paths.fieldNames().forEachRemaining(actualPaths::add);
         assertThat(actualPaths).containsExactlyInAnyOrder(PATH, RECONNECT, LEAVE, REMOVE, RESPONSE, SNAPSHOT, RESUME,
-                HOST_RESUME, ROSTER, HOST_ROSTER, LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot",
+                HOST_RESUME, ROSTER, HOST_ROSTER, LiveCurrentQuestionController.PATH,
+                LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot",
                 LiveAdmissionController.PREFIX + "/{sessionId}/standings",
                 LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings",
                 LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings/publish");
