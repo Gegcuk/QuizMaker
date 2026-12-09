@@ -1,5 +1,30 @@
 # QuizMaker Testing Guide
 
+## Bulk question deletion (#89)
+
+With JDK 17 and the disposable offline MySQL environment, run:
+
+```sh
+./mvnw -o test '-Dtest=QuestionContractsOpenApiTest,QuizPublicationMySqlIntegrationTest#bulkQuestionDelete*,LegacyCompatibilityHttpIntegrationTest#legacyStartCountsCurrentQuestionsWhenADraftEditCommitsAfterItsFirstRead'
+```
+
+`POST /api/v1/questions/bulk-delete` marks up to 50 owned questions deleted in
+one transaction. Detached questions and questions belonging only to the author's
+unpublished drafts without attempts are eligible. The operation preserves existing
+publication evidence, saved answers, memberships, and source authority records. A rejected
+batch makes no changes. If the commit acknowledgement is lost, an exact retry
+either performs the whole deletion or returns `404` when it already committed.
+
+The MySQL cases use committed fixtures and inspect durable rows after a write
+failure, an uncertain commit, a publication race, and a legacy attempt insert.
+Permission revocation waits for the authorized batch and takes effect on the next
+command. Count SQL statements
+for a single item and a multi-draft selection to detect per-question reads.
+The legacy HTTP case verifies the reported question count when a draft edit
+commits after the start transaction's first read. MVC and OpenAPI cover strict
+request parsing, the response count, discovery, and the documented errors.
+Finish with the four-worker clean verification and the local Postman scenario.
+
 ## Bulk question updates (#90)
 
 Use JDK 17, the offline test environment, and disposable MySQL 8.4:

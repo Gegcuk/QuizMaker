@@ -122,7 +122,7 @@ public class AttemptServiceImpl implements AttemptService {
 
         Attempt saved = attemptRepository.saveAndFlush(attempt);
 
-        int totalQuestions = (int) questionRepository.countByQuizId_Id(quiz.getId());
+        int totalQuestions = (int) questionRepository.countCurrentForLegacyStart(quiz.getId().toString());
         Integer timeLimitMinutes = Boolean.TRUE.equals(quiz.getIsTimerEnabled())
                 ? quiz.getTimerDuration()
                 : null;
@@ -190,7 +190,7 @@ public class AttemptServiceImpl implements AttemptService {
 
         Attempt saved = attemptRepository.saveAndFlush(attempt);
 
-        int totalQuestions = (int) questionRepository.countByQuizId_Id(quiz.getId());
+        int totalQuestions = (int) questionRepository.countCurrentForLegacyStart(quiz.getId().toString());
         Integer timeLimitMinutes = Boolean.TRUE.equals(quiz.getIsTimerEnabled())
                 ? quiz.getTimerDuration()
                 : null;

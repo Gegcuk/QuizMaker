@@ -85,6 +85,7 @@ computer's localhost.
 | `34 Live roster` | Issue #654 with individual host and participant views, paging, and current membership checks |
 | `35 Private Flashcards` | Issue #497 with ordered private decks, shared owned attachments, immutable card history, and archive |
 | `36 Bulk question updates` | Issue #90 checks partial success, retained tags, repeated input, and guarded cleanup |
+| `37 Bulk question deletion` | Issue #89 checks atomic deletion, mixed-owner denial, exact retry, and guarded cleanup |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -325,6 +326,20 @@ After revocation, an older grant replay cannot restore permission and the
 existing copy remains readable. The scenario verifies both identities before
 deletion, checks the original draft question count after cleanup, and ends
 both sessions. Each run generates fresh command IDs.
+
+## Bulk question deletion (#89)
+
+Run **37 Bulk question deletion** twice against the verified local build. Use the
+local `accessFixtureData` value from `postman/data/Access.private.json` and the
+`javaQuizId` from the `author_a` entry in `postman/data/Personas.private.json` as
+`bulkQuestionAuthorQuizId`. Both prepared quizzes must be unpublished private
+drafts without attempts.
+
+The folder reads the live `questions` OpenAPI operation `bulkDeleteQuestions`,
+creates three run-marked questions, and checks that a mixed-owner batch leaves
+them visible. A valid batch deletes the two owned questions, and an exact retry
+returns `404`. The folder checks the restored draft counts, removes any remaining
+run question only after checking its marker and draft, and logs out both authors.
 
 ## Bulk question updates (#90)
 

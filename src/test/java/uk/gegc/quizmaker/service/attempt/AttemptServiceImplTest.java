@@ -219,10 +219,9 @@ class AttemptServiceImplTest {
         quiz.setCreator(user); // Make user the owner so they can start attempts
         quiz.setVisibility(Visibility.PUBLIC);
         quiz.setStatus(QuizStatus.PUBLISHED);
-        // no questions collection setup here; totalQuestions derived from size (defaults 0)
-
         when(userRepository.findByUsername(username)).thenReturn(Optional.of(user));
         when(quizRepository.findById(quizId)).thenReturn(Optional.of(quiz));
+        when(questionRepository.countCurrentForLegacyStart(quizId.toString())).thenReturn(2L);
         when(attemptRepository.saveAndFlush(any(Attempt.class))).thenAnswer(invocation -> {
             Attempt attempt = invocation.getArgument(0);
             attempt.setId(UUID.randomUUID());
@@ -237,7 +236,7 @@ class AttemptServiceImplTest {
         assertThat(response.attemptId()).isNotNull();
         assertThat(response.quizId()).isEqualTo(quizId);
         assertThat(response.mode()).isEqualTo(mode);
-        assertThat(response.totalQuestions()).isEqualTo(0);
+        assertThat(response.totalQuestions()).isEqualTo(2);
         assertThat(response.timeLimitMinutes()).isEqualTo(30);
         assertThat(response.startedAt()).isNotNull();
     }

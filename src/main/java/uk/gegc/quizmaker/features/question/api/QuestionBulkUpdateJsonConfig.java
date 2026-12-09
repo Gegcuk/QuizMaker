@@ -18,6 +18,7 @@ import org.springframework.http.converter.AbstractHttpMessageConverter;
 import org.springframework.http.converter.HttpMessageConverter;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import uk.gegc.quizmaker.features.question.api.QuestionBulkDeleteController.BulkQuestionDeleteRequest;
 import uk.gegc.quizmaker.features.question.api.QuestionBulkUpdateController.BulkQuestionUpdateRequest;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.shared.exception.ValidationException;
@@ -29,13 +30,19 @@ import java.util.UUID;
 @Configuration(proxyBeanMethods = false)
 public class QuestionBulkUpdateJsonConfig implements WebMvcConfigurer {
     private static final int MAX_REQUEST_BYTES = 8192;
-    private final ObjectReader reader;
+    private final ObjectReader updateReader;
+    private final ObjectReader deleteReader;
 
     public QuestionBulkUpdateJsonConfig(ObjectMapper mapper) {
-        reader = mapper.copy().registerModule(new SimpleModule()
+        ObjectMapper strictMapper = mapper.copy().registerModule(new SimpleModule()
                         .addDeserializer(UUID.class, new QuestionIdJson())
-                        .addDeserializer(Difficulty.class, new DifficultyJson()))
-                .readerFor(BulkQuestionUpdateRequest.class)
+                        .addDeserializer(Difficulty.class, new DifficultyJson()));
+        updateReader = readerFor(strictMapper, BulkQuestionUpdateRequest.class);
+        deleteReader = readerFor(strictMapper, BulkQuestionDeleteRequest.class);
+    }
+
+    private static ObjectReader readerFor(ObjectMapper mapper, Class<?> type) {
+        return mapper.readerFor(type)
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -44,11 +51,16 @@ public class QuestionBulkUpdateJsonConfig implements WebMvcConfigurer {
     @Override
     public void extendMessageConverters(List<HttpMessageConverter<?>> converters) {
         // Match the literal route for every content type so unsupported media does not fall
-        // through to the legacy /{id} patch. Only this DTO uses the converter.
-        converters.add(0, new AbstractHttpMessageConverter<BulkQuestionUpdateRequest>(MediaType.ALL) {
+        // through to a less specific mapping. Each converter only accepts its own DTO.
+        converters.add(0, converter(BulkQuestionUpdateRequest.class, updateReader, "Invalid bulk question update request"));
+        converters.add(0, converter(BulkQuestionDeleteRequest.class, deleteReader, "Invalid bulk question delete request"));
+    }
+
+    private static <T> HttpMessageConverter<T> converter(Class<T> requestType, ObjectReader reader, String invalidRequest) {
+        return new AbstractHttpMessageConverter<T>(MediaType.ALL) {
             @Override
             protected boolean supports(Class<?> type) {
-                return type == BulkQuestionUpdateRequest.class;
+                return type == requestType;
             }
 
             @Override
@@ -57,32 +69,27 @@ public class QuestionBulkUpdateJsonConfig implements WebMvcConfigurer {
             }
 
             @Override
-            protected BulkQuestionUpdateRequest readInternal(Class<? extends BulkQuestionUpdateRequest> type,
-                                                             HttpInputMessage input) {
+            protected T readInternal(Class<? extends T> type, HttpInputMessage input) {
                 MediaType contentType = input.getHeaders().getContentType();
                 if (contentType == null || !MediaType.APPLICATION_JSON.includes(contentType)) {
                     throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json");
                 }
                 try {
                     byte[] bytes = input.getBody().readNBytes(MAX_REQUEST_BYTES + 1);
-                    if (bytes.length > MAX_REQUEST_BYTES) throw invalid();
-                    BulkQuestionUpdateRequest request = reader.readValue(bytes);
-                    if (request == null) throw invalid();
+                    if (bytes.length > MAX_REQUEST_BYTES) throw new ValidationException(invalidRequest);
+                    T request = reader.readValue(bytes);
+                    if (request == null) throw new ValidationException(invalidRequest);
                     return request;
                 } catch (IOException failure) {
-                    throw invalid();
+                    throw new ValidationException(invalidRequest);
                 }
             }
 
             @Override
-            protected void writeInternal(BulkQuestionUpdateRequest request, HttpOutputMessage output) {
+            protected void writeInternal(T request, HttpOutputMessage output) {
                 throw new UnsupportedOperationException();
             }
-        });
-    }
-
-    private static ValidationException invalid() {
-        return new ValidationException("Invalid bulk question update request");
+        };
     }
 
     private static final class DifficultyJson extends JsonDeserializer<Difficulty> {

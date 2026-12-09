@@ -47,6 +47,58 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
     @Autowired AttemptService attempts;
     @Autowired LockGate lockGate;
 
+    @Test void legacyStartCountsCurrentQuestionsWhenADraftEditCommitsAfterItsFirstRead() throws Exception {
+        Fixture f = fixture(QuestionType.TRUE_FALSE);
+        new TransactionTemplate(transactions).executeWithoutResult(status -> jdbcTemplate.update(
+                "UPDATE quizzes SET status='DRAFT',visibility='PRIVATE' WHERE quiz_id=UUID_TO_BIN(?)", f.quiz().toString()));
+        var insert = new CountDownLatch(1);
+        var edited = new CountDownLatch(1);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var start = pool.submit(() -> {
+                lockGate.beforeStartInsert.set(() -> {
+                    insert.countDown();
+                    awaitDraftEdit(edited);
+                });
+                try {
+                    return mockMvc.perform(post("/api/v1/attempts/quizzes/{quiz}", f.quiz()).with(user(f.username())))
+                            .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+                } finally {
+                    lockGate.beforeStartInsert.remove();
+                }
+            });
+            awaitDraftEdit(insert);
+            // Same quiz-row and soft-delete write as the bulk command. This retained compatibility
+            // schema predates that command's immutable publication tables.
+            new TransactionTemplate(transactions).executeWithoutResult(status -> {
+                jdbcTemplate.queryForObject("SELECT 1 FROM quizzes WHERE quiz_id=UUID_TO_BIN(?) FOR UPDATE",
+                        Integer.class, f.quiz().toString());
+                assertThat(jdbcTemplate.update("""
+                        UPDATE questions SET is_deleted=TRUE, deleted_at=CURRENT_TIMESTAMP
+                        WHERE id=UUID_TO_BIN(?)
+                        """, f.question().toString())).isOne();
+            });
+            edited.countDown();
+            JsonNode response = json.readTree(start.get(10, TimeUnit.SECONDS));
+            assertThat(response.path("totalQuestions").asInt(-1)).isZero();
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM attempts WHERE quiz_id=UUID_TO_BIN(?)",
+                    Integer.class, f.quiz().toString())).isOne();
+        } finally {
+            edited.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void awaitDraftEdit(CountDownLatch gate) {
+        try {
+            assertThat(gate.await(10, TimeUnit.SECONDS)).as("The draft edit and legacy start reached the required order").isTrue();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Legacy start was interrupted", failure);
+        }
+    }
+
     @ParameterizedTest @EnumSource(QuestionType.class)
     void allNineFamiliesKeepAcceptedFeedbackCompletedReviewAndExplicitMutableHistory(QuestionType type) throws Exception {
         Fixture fixture = fixture(type);
@@ -247,7 +299,10 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
 
     static class LockGate implements org.hibernate.resource.jdbc.spi.StatementInspector {
         volatile CyclicBarrier barrier;
+        final ThreadLocal<Runnable> beforeStartInsert = new ThreadLocal<>();
         @Override public String inspect(String sql) {
+            var start = beforeStartInsert.get();
+            if (start != null && sql.startsWith("insert into attempts ")) start.run();
             var gate = barrier;
             if (gate != null && sql.contains("from attempts") && sql.contains("for update")) {
                 try { gate.await(10, TimeUnit.SECONDS); }
