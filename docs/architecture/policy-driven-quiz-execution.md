@@ -7527,7 +7527,7 @@ For the positive response, bind the first `TRUE_FALSE` item to the synthetic
 | Late join and future content | An authorized newcomer joins at the same stored microsecond that Anna opens round 1. If admission commits first, round 1 is eligible. If opening commits first, the newcomer can see the session phase but round 1 contributes no item access, answer, waiting-set entry, points or tie time. The newcomer first participates in round 2. | `liveLateAdmissionFollowsTheCommittedOpeningOrderAtTheSameMicrosecond` uses the real join and round writers in both orders and calls the participant question route before and after advancement. `LIVE-02` combines this with the other release components. |
 | Deadline and recovery | Submit for version 2 using its bound item. The opening instant is inclusive and the deadline is exclusive. At exactly 10:00:30, a member who has yet to answer gets `409 WINDOW_CLOSED`. A fresh command targeting round 1 after round 2 opens gets `409 ROUND_CONFLICT`. If host and recovery race after the deadline, only one close for version 2 commits, with effective close 10:00:30 even after a restart. | `liveResponseUsesSavedWindowAndReplaysOnlyWithCurrentAuthorityAfterFinish` and `liveRoundsHostAndSystemRaceOnTheSameDueRoundAndPreserveItsDeadline` prove the component rules. |
 | Exact response replay | Boris answers successfully before the deadline and loses the acknowledgement. Reusing the same command ID, round/version, item and full response body returns the original receipt while his grant and membership remain current. Changing the response with the same ID gives `409 COMMAND_CONFLICT`. After removal or revocation, the same request gets `404`. A fresh observer sees one accepted response. | `liveResponseUsesSavedWindowAndReplaysOnlyWithCurrentAuthorityAfterFinish` proves durable acceptance and authorization on replay. #671 also checks that replay creates one score fact in the composed flow. |
-| Disconnect and removal | Boris loses his connection while his answer is outstanding. He stays in the waiting set. If Anna explicitly removes him, only one termination commits and the already accepted answers remain. When removal wins, reconnect fails. When reconnect wins first, it returns the active membership and a later committed removal still ends it. Once the remaining active members have answered, ordinary early close is eligible. | `liveMembershipReconnectAndRemoveSerializeInBothOrders` covers membership ordering. Current round commands provide due close and audited force-close. `LIVE-03` requires the ordinary waiting-set close through real commands. |
+| Disconnect, departure and removal | Vera has answered and Boris loses his connection while his answer is outstanding. Anna's ordinary close is denied. If Boris leaves or Anna removes him, the round stays open until Anna explicitly closes it. The close preserves Vera's accepted answer and receipt. If Boris's response commits before removal, it is preserved too. | `liveRoundEarlyCloseUsesCommittedMembershipAndKeepsTheOriginalResponse` covers the paired cases and `liveRoundEarlyClosePreservesAnswersWhenResponseAndRemovalRace` covers both write orders. `LIVE-03` verifies the composed flow before activation. |
 | Cursor recovery and role isolation | Boris reconnects before the session ends. A valid version 2 cursor with committed events 3 and 4 returns `REPLAY` with those events in order. A missing event returns `SNAPSHOT` at version 4 with `events: []`. For the expiry variant, issue the cursor at 10:00:00 and leave round 2 unopened until 10:15:00. Then submit the cursor at its expiry while round 2 is open and expect the same snapshot outcome. The snapshot exposes only the current eligible item reference and Boris's own answer status. A former member or a host of a different quiz gets `404` on the relevant scoped read. | `liveResumeUsesOnlyCommittedEventsAndRechecksCurrentAuthorityOnEveryRead` and `liveResumeReturnsOnlyTheSnapshotForMissingOrUnreadableHistory` cover recovery facts at the service boundary. #671 proves the same result after an adapter outage and restart. |
 | Scoring and release | Boris answers round 1 correctly after 10 seconds and round 2 incorrectly after 1 second. Vera answers round 1 incorrectly after 1 second and round 2 correctly after 20 seconds. Both have one point. Boris ranks above Vera with `40,000,000` versus `50,000,000` tie microseconds. An eligible unanswered round also contributes all 30 seconds, including after an early host close. With `END_OF_SESSION`, before the final close and scoring completion the participant receives no entries or version. | `LiveRoundScoreTest`, `liveScoringUsesTheOriginalWindowAfterEarlyCloseAndReplaysWithoutRescoring` and `liveStandingsRespectSavedVisibilityPolicy` cover scoring and visibility independently. `LIVE-04` and `LIVE-INDIVIDUAL` prove server-owned scoring and release from the committed responses. |
 
@@ -7743,10 +7743,29 @@ Replays of older receipts and rolled-back transactions do not report age.
 The internal result contains the current round's identity and timing, without
 question text, options, answer keys, audit reason or future item IDs. The
 trusted expiry entry point exposes only the due transition and uses the saved
-deadline. Ordinary early closure [#1004](https://github.com/Gegcuk/QuizMaker/issues/1004)
-uses committed response and membership facts from #586/#653 and the durable
-eligibility boundary from #1002. #655 owns due recovery and safe projection.
-#587 owns event production, #1006 owns the adapter, and #671 owns activation.
+deadline. #655 owns due recovery and safe projection. #587 owns event production,
+#1006 owns the adapter, and #671 owns activation.
+
+#### Ordinary early closure (#1004)
+
+`LiveRoundService.closeEarly` is an explicit command for the recorded host with
+current quiz ownership and `QUIZ_UPDATE`. It applies to the expected opening
+version of an individual round. Under the exclusive session lock, it checks
+the saved eligibility boundary and the accepted response for the exact round
+and item. A committed `LEFT` or `REMOVED` termination excludes that membership.
+When no eligible answer is outstanding, an empty waiting set also permits the
+host to close. Admission and termination take the same exclusive lock. A response
+holds a shared session lock through commit. Those locks order the waiting-set
+check with the writes it depends on.
+
+A new command before the deadline returns `ANSWERS_PENDING` while a member still
+owes an answer. At or after the deadline it returns `ROUND_DUE` and the existing
+due-close path records the saved deadline. A successful early command records
+`HOST_CLOSE_EARLY` with the MySQL time sampled under the lock, bounded below by
+the opening time. It advances the phase to `CLOSED` or `FINISHED` and commits the
+journal, receipt, recovery index and outbox together. A competing operation on the
+old opening version sees `CONFLICT`. An exact retry first rechecks current host
+authority and then returns the saved receipt, including after the deadline.
 
 ### Individual Live membership lifecycle (#653)
 

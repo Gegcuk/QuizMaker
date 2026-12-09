@@ -13,6 +13,9 @@ public interface LiveRoundRepository {
 
     Optional<Transition> receipt(UUID sessionId, UUID commandId);
 
+    /** Check accepted answers and active eligibility for the current opening under the exclusive session lock. */
+    boolean hasOutstandingAnswers(LiveRoundProgress opening);
+
     void append(Transition transition);
 
     Optional<UUID> lastSession();
@@ -32,7 +35,7 @@ public interface LiveRoundRepository {
 
     record Due(DuePosition position, long version, UUID commandId) { }
 
-    enum Operation { OPEN_NEXT, HOST_CLOSE_DUE, EXPIRE, FORCE_CLOSE }
+    enum Operation { OPEN_NEXT, HOST_CLOSE_DUE, EXPIRE, FORCE_CLOSE, HOST_CLOSE_EARLY }
 
     // One immutable fact serves as an acknowledgement, ordered event source and audit evidence.
     record Transition(UUID revisionId, int itemPosition, UUID commandId, Operation operation,

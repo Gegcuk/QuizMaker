@@ -150,6 +150,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
+import uk.gegc.quizmaker.features.live.api.LiveMembershipController;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
@@ -2052,7 +2053,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
 
         removeLiveTeamMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
 
         assertThat(restartedLive().read(quizId, before.id())).isEqualTo(before);
         authenticateLive("pub-team-v169");
@@ -3123,7 +3124,7 @@ class QuizPublicationMySqlIntegrationTest {
                     """, command.commandId().toString(), ownerId.toString(), LocalDateTime.ofInstant(endedAt, ZoneOffset.UTC),
                     member.toString(), session.toString())).isOne();
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(6);
         }
 
         assertThat(sql.queryForObject("SELECT terminal_round_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
@@ -4145,6 +4146,390 @@ class QuizPublicationMySqlIntegrationTest {
                                      LiveAdmissionService.IssuedGrant firstGrant, LiveAdmissionService.IssuedGrant secondGrant,
                                      UUID firstQuestion) { }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"ACTIVE", "LEFT", "REMOVED"})
+    void liveRoundEarlyCloseUsesCommittedMembershipAndKeepsTheOriginalResponse(String borisState) throws Exception {
+        var fixture = liveEarlyCloseFixture();
+        var open = fixture.open();
+        UUID sessionId = open.sessionId();
+        Instant at = open.round().openedAt().plusSeconds(5);
+        var answer = liveAnswer(open, true);
+        authenticateLive("pub-response-first");
+        var receipt = atLiveTime(at, () -> liveResponses.submit(sessionId, answer, fixture.firstGrant().credential()));
+        authenticateLive("pub-response-second");
+        var boris = membership.reconnect(sessionId, fixture.secondGrant().credential());
+        var firstEvent = outboxEventIds(sessionId);
+        var early = roundCommand(fixture.session(), open.version());
+
+        if (borisState.equals("LEFT")) {
+            var request = new LiveMembershipController.LiveLeaveRequest(UUID.randomUUID(), boris.version());
+            MockMvcBuilders.standaloneSetup(new LiveMembershipController(membership)).build()
+                    .perform(post("/api/v2/live/sessions/{sessionId}/leave", sessionId)
+                            .header("X-Live-Join-Grant", fixture.secondGrant().credential())
+                            .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(request)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("LEFT"))
+                    .andExpect(jsonPath("$.membershipId").value(boris.membershipId().toString()));
+        } else if (borisState.equals("REMOVED")) {
+            authenticateLive(username);
+            assertThat(membership.remove(quizId, sessionId, boris.membershipId(), membershipCommand()).state())
+                    .isEqualTo(LiveMembershipEnd.REMOVED);
+        }
+
+        assertThat(sql.queryForObject("SELECT terminal_kind FROM live_memberships WHERE id=UUID_TO_BIN(?)",
+                String.class, boris.membershipId().toString())).isEqualTo(borisState.equals("ACTIVE") ? null : borisState);
+        authenticateLive(username);
+        assertThat(restartedRounds().read(quizId, sessionId)).isEqualTo(open);
+        assertThat(outboxEventIds(sessionId)).isEqualTo(firstEvent);
+        if (borisState.equals("ACTIVE")) {
+            // Connection loss writes nothing. A later committed answer makes the same close command eligible.
+            rejectRound(() -> atLiveTime(at, () -> rounds.closeEarly(early)), LiveRoundException.Reason.ANSWERS_PENDING);
+            assertThat(restartedRounds().read(quizId, sessionId)).isEqualTo(open);
+            assertThat(roundFacts.receipt(sessionId, early.commandId())).isEmpty();
+            assertThat(outboxEventIds(sessionId)).isEqualTo(firstEvent);
+            acceptLiveAnswer(fixture, false, true, at.plusSeconds(1));
+            authenticateLive(username);
+        }
+
+        Instant closeAt = at.plusSeconds(2);
+        var closed = atLiveTime(closeAt, () -> rounds.closeEarly(early));
+        assertThat(closed.phase()).isEqualTo(Phase.CLOSED);
+        assertThat(closed.round().closedAt()).isEqualTo(closeAt);
+        assertThat(restartedRounds().read(quizId, sessionId)).isEqualTo(closed);
+        var events = outboxEventIds(sessionId);
+        assertThat(events).hasSize(2).startsWith(firstEvent.get(0));
+        assertThat(roundFacts.receipt(sessionId, early.commandId()).orElseThrow().operation())
+                .isEqualTo(LiveRoundRepository.Operation.HOST_CLOSE_EARLY);
+        assertThat(restartedRounds().closeEarly(early)).isEqualTo(closed);
+        rejectRound(() -> rounds.forceClose(early, "Different command"), LiveRoundException.Reason.CONFLICT);
+        assertThat(outboxEventIds(sessionId)).isEqualTo(events);
+        authenticateLive("pub-response-first");
+        assertThat(liveResponses.submit(sessionId, answer, fixture.firstGrant().credential())).isEqualTo(receipt);
+        assertThat(count("live_round_responses")).isEqualTo(borisState.equals("ACTIVE") ? 2 : 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1, 0, 1})
+    void liveRoundEarlyCloseAllowsAnEmptyWaitingSetBeforeButNotAtOrAfterDeadline(long microseconds) {
+        var fixture = liveAnswerFixture(1, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var open = fixture.open();
+        var early = roundCommand(fixture.session(), open.version());
+        var at = open.round().deadline().plusNanos(microseconds * 1_000);
+        authenticateLive("pub-response-first");
+        membership.leave(open.sessionId(), membershipCommand(), fixture.firstGrant().credential());
+        authenticateLive("pub-response-second");
+        membership.leave(open.sessionId(), membershipCommand(), fixture.secondGrant().credential());
+        authenticateLive(username);
+        assertThat(endedMemberships()).isEqualTo(2);
+        assertThat(count("live_round_responses")).isZero();
+        assertThat(restartedRounds().read(quizId, open.sessionId())).isEqualTo(open);
+        if (microseconds < 0) {
+            var closed = atLiveTime(at, () -> rounds.closeEarly(early));
+            assertThat(closed.phase()).isEqualTo(Phase.FINISHED);
+            assertThat(closed.round().closedAt()).isEqualTo(at);
+        } else {
+            rejectRound(() -> atLiveTime(at, () -> rounds.closeEarly(early)), LiveRoundException.Reason.ROUND_DUE);
+            assertThat(roundFacts.receipt(open.sessionId(), early.commandId())).isEmpty();
+            var due = atLiveTime(at, () -> rounds.closeDue(roundCommand(fixture.session(), open.version())));
+            assertThat(due.round().closedAt()).isEqualTo(open.round().deadline());
+        }
+        assertThat(outboxEventIds(open.sessionId())).hasSize(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveRoundEarlyClosePreservesAnswersWhenResponseAndRemovalRace(boolean removalFirst) throws Exception {
+        var fixture = liveEarlyCloseFixture();
+        var open = fixture.open();
+        Instant at = open.round().openedAt().plusSeconds(5);
+        UUID vera = acceptLiveAnswer(fixture, true, true, at);
+        authenticateLive("pub-response-second");
+        UUID boris = membership.reconnect(open.sessionId(), fixture.secondGrant().credential()).membershipId();
+        var command = membershipCommand();
+        var answer = liveAnswer(open, false);
+        Supplier<?> respond = () -> {
+            authenticateLive("pub-response-second");
+            return liveResponses.submit(open.sessionId(), answer, fixture.secondGrant().credential());
+        };
+        Supplier<?> remove = () -> {
+            authenticateLive(username);
+            return membership.remove(quizId, open.sessionId(), boris, command);
+        };
+        var outcomes = raceLiveRoundWrites(at, removalFirst ? remove : respond, at, removalFirst ? respond : remove,
+                removalFirst ? "S" : "X", removalFirst ? "X" : "S");
+        authenticateLive(username);
+        var removal = membership.remove(quizId, open.sessionId(), boris, command);
+        assertThat(removal.state()).isEqualTo(LiveMembershipEnd.REMOVED);
+        if (removalFirst) {
+            assertThat(outcomes).containsExactly(removal, LiveResponseException.Reason.NOT_FOUND);
+        } else {
+            assertThat(outcomes.get(1)).isEqualTo(removal);
+            var accepted = (LiveResponseService.Acknowledgement) outcomes.get(0);
+            assertThat(liveResponseIds(open.sessionId())).contains(accepted.responseId());
+        }
+        assertThat(restartedRounds().read(quizId, open.sessionId())).isEqualTo(open);
+        var closed = atLiveTime(at.plusSeconds(1), () -> rounds.closeEarly(roundCommand(fixture.session(), open.version())));
+        assertThat(restartedRounds().read(quizId, open.sessionId())).isEqualTo(closed);
+        assertThat(liveResponseIds(open.sessionId())).hasSize(removalFirst ? 1 : 2).contains(vera);
+        assertThat(outboxEventIds(open.sessionId())).hasSize(2);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void liveRoundEarlyCloseAndOtherCloseCommandsSerialize(boolean earlyFirst, boolean due) throws Exception {
+        var fixture = liveEarlyCloseFixture();
+        var open = fixture.open();
+        Instant earlyAt = open.round().deadline().minusNanos(1_000);
+        UUID vera = acceptLiveAnswer(fixture, true, true, open.round().openedAt());
+        UUID boris = acceptLiveAnswer(fixture, false, false, open.round().openedAt());
+        var early = roundCommand(fixture.session(), open.version());
+        var other = roundCommand(fixture.session(), open.version());
+        Supplier<LiveRoundProgress> earlyClose = () -> {
+            authenticateLive(username);
+            return rounds.closeEarly(early);
+        };
+        Supplier<LiveRoundProgress> competingClose = () -> {
+            authenticateLive(username);
+            return due ? expiry.closeDue(open.sessionId(), other.commandId(), other.expectedVersion())
+                    : rounds.forceClose(other, "End the round");
+        };
+        Instant competingAt = due ? open.round().deadline() : earlyAt;
+        var outcomes = raceLiveRoundWrites(earlyFirst ? earlyAt : competingAt, earlyFirst ? earlyClose : competingClose,
+                earlyFirst ? competingAt : earlyAt, earlyFirst ? competingClose : earlyClose, "X", "X");
+        authenticateLive(username);
+        var committed = restartedRounds().read(quizId, open.sessionId());
+        assertThat(outcomes).containsExactly(committed, LiveRoundException.Reason.CONFLICT);
+        assertThat(committed.phase()).isEqualTo(Phase.CLOSED);
+        assertThat(committed.round().closedAt()).isEqualTo(earlyFirst ? earlyAt : competingAt);
+        assertThat((earlyFirst ? earlyClose : competingClose).get()).isEqualTo(committed);
+        assertThat(outboxEventIds(open.sessionId())).hasSize(2);
+        assertThat(liveResponseIds(open.sessionId())).containsExactlyInAnyOrder(vera, boris);
+    }
+
+    @Test void liveRoundEarlyCloseWaitsForTheLastResponseToCommit() throws Exception {
+        var fixture = liveEarlyCloseFixture();
+        var open = fixture.open();
+        var command = roundCommand(fixture.session(), open.version());
+        Instant at = open.round().openedAt().plusSeconds(5);
+        UUID vera = acceptLiveAnswer(fixture, true, true, at);
+        var answer = liveAnswer(open, true);
+        var outcomes = raceLiveRoundWrites(at, () -> {
+            authenticateLive("pub-response-second");
+            return liveResponses.submit(open.sessionId(), answer, fixture.secondGrant().credential());
+        }, at, () -> {
+            authenticateLive(username);
+            return rounds.closeEarly(command);
+        }, "X", "S");
+        var borisReceipt = (LiveResponseService.Acknowledgement) outcomes.get(0);
+        authenticateLive(username);
+        var closed = restartedRounds().read(quizId, open.sessionId());
+        assertThat(closed).isEqualTo(outcomes.get(1));
+        assertThat(closed.phase()).isEqualTo(Phase.CLOSED);
+        assertThat(liveResponseIds(open.sessionId())).containsExactlyInAnyOrder(vera, borisReceipt.responseId());
+        assertThat(outboxEventIds(open.sessionId())).hasSize(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveRoundEarlyCloseReconcilesCommittedAndRolledBackAcknowledgementLoss(boolean committed) {
+        var fixture = liveEarlyCloseFixture();
+        var open = fixture.open();
+        var sessionId = open.sessionId();
+        var at = open.round().openedAt().plusSeconds(5);
+        var vera = acceptLiveAnswer(fixture, true, true, at);
+        var boris = acceptLiveAnswer(fixture, false, true, at);
+        var command = roundCommand(fixture.session(), open.version());
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        var fresh = restartedRounds(manager, clock, new SimpleMeterRegistry());
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM live_round_transitions t
+                JOIN live_round_outbox_events e ON e.session_id=t.session_id AND e.round_version=t.state_version
+                WHERE t.command_id=UUID_TO_BIN(?) AND t.operation='HOST_CLOSE_EARLY'
+                """, command.commandId(), committed, new AtomicBoolean());
+        authenticateLive(username);
+        CountingSource.liveCommitFault.set(fault);
+        CountingSource.questionTime.set(at);
+        try {
+            rejectRound(() -> fresh.closeEarly(command), LiveRoundException.Reason.UNAVAILABLE);
+        } finally {
+            CountingSource.questionTime.remove();
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        var events = outboxEventIds(sessionId);
+        assertThat(events).hasSize(committed ? 2 : 1);
+        var saved = restartedRounds().read(quizId, sessionId);
+        assertThat(saved.phase()).isEqualTo(committed ? Phase.CLOSED : Phase.OPEN);
+        assertThat(roundFacts.receipt(sessionId, command.commandId()).isPresent()).isEqualTo(committed);
+        var retried = atLiveTime(at.plusSeconds(1), () -> rounds.closeEarly(command));
+        assertThat(retried.round().closedAt()).isEqualTo(committed ? at : at.plusSeconds(1));
+        assertThat(restartedRounds().closeEarly(command)).isEqualTo(retried);
+        if (committed) assertThat(outboxEventIds(sessionId)).isEqualTo(events);
+        assertThat(outboxEventIds(sessionId)).hasSize(2);
+        assertThat(liveResponseIds(sessionId)).containsExactlyInAnyOrder(vera, boris);
+    }
+
+    @Test void liveRoundEarlyCloseJoinsCallerRollbackAndLetsASameRevisionPeerCommit() throws Exception {
+        var fixture = liveEarlyCloseFixture();
+        var open = fixture.open();
+        var at = open.round().openedAt().plusSeconds(5);
+        var vera = acceptLiveAnswer(fixture, true, true, at);
+        var boris = acceptLiveAnswer(fixture, false, true, at);
+        var peer = atLiveTime(open.round().openedAt(), () -> liveAnswerSession(fixture.session().revisionId(),
+                fixture.firstQuestion(), databaseTime().plusSeconds(300)));
+        var command = roundCommand(fixture.session(), open.version());
+        authenticateLive(username);
+        var openingEvents = outboxEventIds(open.sessionId());
+        try (var workers = new TestWorkers()) {
+            rc().executeWithoutResult(status -> {
+                setLiveTime(at);
+                try {
+                    var closed = rounds.closeEarly(command);
+                    assertThat(roundFacts.receipt(open.sessionId(), command.commandId()).orElseThrow().progress()).isEqualTo(closed);
+                    assertThat(outboxEventIds(open.sessionId())).hasSize(2);
+                    var committed = workers.executor.submit(() -> acceptLiveAnswer(peer, true, false, at));
+                    assertThatCode(() -> {
+                        UUID peerResponse = committed.get(10, TimeUnit.SECONDS);
+                        assertThat(liveResponseIds(peer.open().sessionId())).containsExactly(peerResponse);
+                        assertThat(workers.executor.submit(() -> outboxEventIds(open.sessionId())).get(10, TimeUnit.SECONDS))
+                                .isEqualTo(openingEvents);
+                    }).doesNotThrowAnyException();
+                    status.setRollbackOnly();
+                } finally {
+                    sql.execute("SET timestamp = DEFAULT");
+                }
+            });
+        }
+        assertThat(restartedRounds().read(quizId, open.sessionId())).isEqualTo(open);
+        assertThat(roundFacts.receipt(open.sessionId(), command.commandId())).isEmpty();
+        assertThat(outboxEventIds(open.sessionId())).isEqualTo(openingEvents);
+        assertThat(liveResponseIds(open.sessionId())).containsExactlyInAnyOrder(vera, boris);
+        assertThat(atLiveTime(at, () -> rounds.closeEarly(command)).phase()).isEqualTo(Phase.CLOSED);
+        String other = "pub-early-close-foreign";
+        user(other, true);
+        authenticateLive(other);
+        rejectRound(() -> rounds.closeEarly(command), LiveRoundException.Reason.NOT_FOUND);
+        sql.update("DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)", ownerId.toString());
+        authenticateLive(username);
+        rejectRound(() -> rounds.closeEarly(command), LiveRoundException.Reason.NOT_FOUND);
+        assertThat(outboxEventIds(open.sessionId())).hasSize(2);
+        assertThat(liveResponseIds(open.sessionId())).containsExactlyInAnyOrder(vera, boris);
+    }
+
+    @Test void liveRoundEarlyCloseReadsOnlyItsOwnMembershipsAndCurrentRoundResponses() {
+        var fixture = liveAnswerFixture(14, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var current = fixture.open();
+        long small = 0;
+        long large = 0;
+        for (int number = 1; number <= 14; number++) {
+            var opening = current;
+            Instant at = opening.round().openedAt();
+            if (number == 14) {
+                authenticateLive(username);
+                rejectRound(() -> atLiveTime(at, () -> rounds.closeEarly(roundCommand(fixture.session(), opening.version()))),
+                        LiveRoundException.Reason.ANSWERS_PENDING);
+            }
+            var roundFixture = new LiveAnswerFixture(fixture.session(), opening, fixture.firstGrant(), fixture.secondGrant(),
+                    fixture.firstQuestion());
+            acceptLiveAnswer(roundFixture, true, true, at);
+            acceptLiveAnswer(roundFixture, false, false, at);
+            authenticateLive(username);
+            var command = roundCommand(fixture.session(), opening.version());
+            if (number == 1 || number == 14) {
+                long rows = atLiveTime(at, () -> measureEarlyCloseReads(opening, command));
+                if (number == 1) small = rows;
+                else large = rows;
+            } else {
+                atLiveTime(at, () -> rounds.closeEarly(command));
+            }
+            if (number < 14) current = atLiveTime(at, () -> rounds.openNext(roundCommand(fixture.session(), opening.version() + 1)));
+        }
+        assertThat(liveResponseIds(fixture.session().id())).hasSize(28);
+        assertThat(restartedRounds().read(quizId, fixture.session().id()).phase()).isEqualTo(Phase.FINISHED);
+        System.out.printf("Live early close handler reads: 2 response rows %d, 28 response rows %d%n", small, large);
+        assertThat(small).isPositive();
+        assertThat(large).isLessThanOrEqualTo(small + 2);
+    }
+
+    private long measureEarlyCloseReads(LiveRoundProgress opening, LiveRoundService.Command command) {
+        var queries = new ArrayList<String>();
+        long before = liveHandlerReads();
+        CountingSource.scoringReads.set(queries);
+        try {
+            assertThat(rounds.closeEarly(command).version()).isEqualTo(opening.version() + 1);
+        } finally {
+            CountingSource.scoringReads.remove();
+        }
+        long reads = liveHandlerReads() - before;
+        assertThat(queries).hasSize(1);
+        String plan = sql.queryForObject("EXPLAIN FORMAT=JSON " + queries.get(0), String.class,
+                opening.sessionId().toString(), opening.version(), LocalDateTime.ofInstant(opening.round().openedAt(), ZoneOffset.UTC),
+                opening.round().number(), opening.version(), opening.round().itemId().toString());
+        assertThat(plan).containsAnyOf("\"key\": \"uq_live_membership_participant\"", "\"key\": \"uq_live_membership_session_id\"");
+        assertThat(plan).containsAnyOf("\"key\": \"uq_live_response_round\"", "\"key\": \"fk_live_response_round\"");
+        return reads;
+    }
+
+    private long liveHandlerReads() {
+        return sql.queryForObject("""
+                SELECT SUM(CAST(VARIABLE_VALUE AS UNSIGNED)) FROM performance_schema.session_status
+                WHERE VARIABLE_NAME IN ('Handler_read_first','Handler_read_key','Handler_read_next',
+                    'Handler_read_last','Handler_read_prev','Handler_read_rnd','Handler_read_rnd_next')
+                """, Long.class);
+    }
+
+    @Test void liveRoundEarlyCloseMigrationPreservesEarlierWriterAndReceiptShapes() {
+        var fixture = liveEarlyCloseFixture();
+        var open = fixture.open();
+        var due = roundCommand(fixture.session(), open.version());
+        removeEarlyRoundClosureMigration();
+        LiveRoundProgress closed;
+        try {
+            closed = atLiveTime(open.round().deadline(), () -> rounds.closeDue(due));
+        } finally {
+            assertThat(flyway.migrate().migrationsExecuted).isOne();
+        }
+        assertThat(restartedRounds().closeDue(due)).isEqualTo(closed);
+        var next = atLiveTime(closed.round().closedAt(), () -> rounds.openNext(roundCommand(fixture.session(), closed.version())));
+        assertThat(atLiveTime(next.round().openedAt(),
+                () -> rounds.forceClose(roundCommand(fixture.session(), next.version()), "Legacy close shape")).phase())
+                .isEqualTo(Phase.FINISHED);
+        assertThat(outboxEventIds(open.sessionId())).hasSize(4);
+    }
+
+    private List<Object> raceLiveRoundWrites(Instant firstAt, Supplier<?> first, Instant secondAt, Supplier<?> second,
+                                             String requestedMode, String heldMode) throws Exception {
+        var gate = new Gate();
+        try (var workers = new TestWorkers()) {
+            var winner = workers.executor.submit(() -> atLiveTime(firstAt, () -> holdLiveCommit(first.get(), true, gate)));
+            try {
+                awaitLiveMembershipTestGate(gate.entered, 12);
+                var contender = workers.executor.submit(() -> {
+                    try { return atLiveTime(secondAt, second::get); }
+                    catch (LiveRoundException failure) { return failure.reason(); }
+                    catch (LiveResponseException failure) { return failure.reason(); }
+                });
+                awaitLiveSessionRowWait(requestedMode, heldMode);
+                assertThat(count("live_round_transitions")).isOne();
+                assertThat(count("live_round_outbox_events")).isOne();
+                gate.release.countDown();
+                return List.of(winner.get(15, TimeUnit.SECONDS), contender.get(15, TimeUnit.SECONDS));
+            } finally {
+                gate.release.countDown();
+            }
+        }
+    }
+
+    private LiveAnswerFixture liveEarlyCloseFixture() {
+        return liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+    }
+
+    private List<UUID> liveResponseIds(UUID sessionId) {
+        return sql.queryForList("SELECT BIN_TO_UUID(id) FROM live_round_responses WHERE session_id=UUID_TO_BIN(?)",
+                String.class, sessionId.toString()).stream().map(UUID::fromString).toList();
+    }
+
     @Test void liveRoundsHostAndSystemRaceOnTheSameDueRoundAndPreserveItsDeadline() throws Exception {
         var session = startedLiveRoundSession();
         var opened = rounds.openNext(roundCommand(session, 1));
@@ -4572,7 +4957,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive("pub-retained");
         var retained = admission.join(session.id(), retainedCommand, retainedGrant.credential());
         removeAdmissionRoundVersionMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
         assertThat(admittedRoundVersion(retained.id())).isNull();
         authenticateLive(username);
         live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
@@ -4636,6 +5021,11 @@ class QuizPublicationMySqlIntegrationTest {
         var retainedResponse = atLiveTime(sameMicrosecond.plusSeconds(2),
                 () -> liveResponses.submit(session.id(), liveAnswer(first, true), retainedGrant.credential()));
         liveScoring.score(retainedResponse.responseId()).orElseThrow();
+        if (joinFirst) {
+            authenticateLive(username);
+            rejectRound(() -> atLiveTime(sameMicrosecond.plusSeconds(3),
+                    () -> rounds.closeEarly(roundCommand(session, first.version()))), LiveRoundException.Reason.ANSWERS_PENDING);
+        }
 
         authenticateLive("pub-late");
         var snapshot = roundSnapshots.read(session.id(), grant.credential());
@@ -4675,7 +5065,7 @@ class QuizPublicationMySqlIntegrationTest {
 
         authenticateLive(username);
         var closeTime = sameMicrosecond.plusSeconds(3);
-        var closed = atLiveTime(closeTime, () -> rounds.forceClose(roundCommand(session, 2), "Advance first round"));
+        var closed = atLiveTime(closeTime, () -> rounds.closeEarly(roundCommand(session, first.version())));
         authenticateLive("pub-late");
         assertThat(atLiveQuestionTime(closeTime, () -> currentQuestion(session, first, grant.credential()).getStatus())).isEqualTo(404);
         var closedSnapshot = roundSnapshots.read(session.id(), grant.credential());
@@ -5561,7 +5951,7 @@ class QuizPublicationMySqlIntegrationTest {
         removeLiveStandingsMigration();
         sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(8);
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
 
         var restartedMetrics = new SimpleMeterRegistry();
@@ -5652,7 +6042,7 @@ class QuizPublicationMySqlIntegrationTest {
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(8);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(9);
         assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
                 .isEqualTo(StandingsPolicy.CONTINUOUS);
         assertThat(count("live_standings_publications")).isZero();
@@ -5689,11 +6079,26 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private void removeAdmissionRoundVersionMigration() {
+        removeEarlyRoundClosureMigration();
         sql.execute("""
                 ALTER TABLE live_memberships DROP CHECK ck_live_membership_admitted_round_version,
                 DROP COLUMN admitted_round_version
                 """);
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='172'")).isOne();
+    }
+
+    private void removeEarlyRoundClosureMigration() {
+        sql.execute("""
+                ALTER TABLE live_round_transitions DROP CHECK ck_live_round_window,
+                ADD CONSTRAINT ck_live_round_window CHECK (
+                    deadline > opened_at
+                    AND ((operation='OPEN_NEXT' AND phase='OPEN' AND closed_at IS NULL)
+                      OR (operation IN ('HOST_CLOSE_DUE','EXPIRE','FORCE_CLOSE') AND phase IN ('CLOSED','FINISHED')
+                          AND closed_at IS NOT NULL AND closed_at BETWEEN opened_at AND deadline))
+                    AND (operation NOT IN ('HOST_CLOSE_DUE','EXPIRE') OR closed_at=deadline)
+                )
+                """);
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='173'")).isOne();
     }
 
     private void removeTerminalRoundVersionMigration() {

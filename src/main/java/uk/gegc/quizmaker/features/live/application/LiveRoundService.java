@@ -12,6 +12,8 @@ public interface LiveRoundService {
 
     LiveRoundProgress closeDue(Command command);
 
+    LiveRoundProgress closeEarly(Command command);
+
     LiveRoundProgress forceClose(Command command, String reason);
 
     record Command(UUID quizId, UUID sessionId, UUID commandId, long expectedVersion) { }

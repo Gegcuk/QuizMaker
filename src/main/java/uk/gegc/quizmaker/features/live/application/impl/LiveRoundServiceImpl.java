@@ -86,6 +86,11 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
     }
 
     @Override
+    public LiveRoundProgress closeEarly(Command command) {
+        return hostCommand(command, Operation.HOST_CLOSE_EARLY, null);
+    }
+
+    @Override
     public LiveRoundProgress forceClose(Command command, String reason) {
         if (reason == null || reason.length() > MAX_REASON_LENGTH * 2
                 || reason.isBlank() || reason.codePointCount(0, reason.length()) > MAX_REASON_LENGTH
@@ -165,7 +170,12 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
         var round = current.round();
         Instant now = sessions.currentTime();
         Instant closedAt = round.deadline();
-        if (now.isBefore(round.deadline())) {
+        boolean beforeDeadline = now.isBefore(round.deadline());
+        if (operation == Operation.HOST_CLOSE_EARLY) {
+            if (!beforeDeadline) throw new LiveRoundException(ROUND_DUE);
+            if (rounds.hasOutstandingAnswers(current)) throw new LiveRoundException(ANSWERS_PENDING);
+            closedAt = later(now, round.openedAt());
+        } else if (beforeDeadline) {
             if (operation != Operation.FORCE_CLOSE) throw new LiveRoundException(NOT_DUE);
             closedAt = later(now, round.openedAt());
         }
