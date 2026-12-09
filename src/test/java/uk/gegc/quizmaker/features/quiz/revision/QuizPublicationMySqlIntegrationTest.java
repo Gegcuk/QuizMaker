@@ -428,6 +428,26 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(List.of(owned, foreign, unknown, shared)).noneMatch(this::isMarkedDeleted);
     }
 
+    @Test void bulkQuestionDeletesProtectDraftLockedForReviewAndPreserveOtherOwnedQuestions() {
+        grant(ownerId, "QUESTION_DELETE");
+        UUID lockedQuestion = question(QuestionType.TRUE_FALSE, null);
+        UUID otherQuestion = questionFor(username, anotherQuiz(ownerId), QuestionType.TRUE_FALSE, null);
+        var ids = List.of(otherQuestion, lockedQuestion);
+        assertThat(sql.update("""
+                UPDATE quizzes SET locked_for_review=TRUE WHERE quiz_id=UUID_TO_BIN(?) AND status='DRAFT'
+                """, quizId.toString())).isOne();
+
+        assertBulkDeleteStatus(() -> bulkDeletes.delete(ids), 409);
+        assertThat(ids).noneMatch(this::isMarkedDeleted);
+        assertThat(sql.queryForObject("""
+                SELECT locked_for_review FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
+                """, Boolean.class, quizId.toString())).isTrue();
+
+        sql.update("UPDATE quizzes SET locked_for_review=NULL WHERE quiz_id=UUID_TO_BIN(?)", quizId.toString());
+        assertThat(bulkDeletes.delete(ids)).isEqualTo(2);
+        assertThat(ids).allMatch(this::isMarkedDeleted);
+    }
+
     @Test void bulkQuestionDeletesRollbackReachedWritesAndRetryTheSameBatch() {
         grant(ownerId, "QUESTION_DELETE");
         var ids = List.of(question(QuestionType.TRUE_FALSE, null), question(QuestionType.TRUE_FALSE, null));

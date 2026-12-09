@@ -71,7 +71,8 @@ public final class QuestionContractsOpenApiCustomizer implements GlobalOpenApiCu
             item.readOperationsMap().forEach((method, operation) -> {
                 // These requests already describe their validation independently of v1 family envelopes.
                 if (operation.getResponses() == null || "saveQuestionTranslationVersion".equals(operation.getOperationId())
-                        || "bulkUpdateQuestions".equals(operation.getOperationId())) return;
+                        || "bulkUpdateQuestions".equals(operation.getOperationId())
+                        || "bulkDeleteQuestions".equals(operation.getOperationId())) return;
                 if (method != io.swagger.v3.oas.models.PathItem.HttpMethod.GET) {
                     operation.getResponses().addApiResponse("400", problem("Invalid question data or unsupported contract version"));
                     if (path.endsWith("/answers") || path.endsWith("/answers/batch") || path.endsWith("/complete")) {

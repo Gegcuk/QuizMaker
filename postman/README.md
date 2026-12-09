@@ -333,13 +333,14 @@ Run **37 Bulk question deletion** twice against the verified local build. Use th
 local `accessFixtureData` value from `postman/data/Access.private.json` and the
 `javaQuizId` from the `author_a` entry in `postman/data/Personas.private.json` as
 `bulkQuestionAuthorQuizId`. Both prepared quizzes must be unpublished private
-drafts without attempts.
+drafts without attempts or moderation locks.
 
-The folder reads the live `questions` OpenAPI operation `bulkDeleteQuestions`,
-creates three run-marked questions, and checks that a mixed-owner batch leaves
-them visible. A valid batch deletes the two owned questions, and an exact retry
-returns `404`. The folder checks the restored draft counts, removes any remaining
-run question only after checking its marker and draft, and logs out both authors.
+The folder checks the live `questions` OpenAPI operation `bulkDeleteQuestions`
+and its duplicate-ID error, creates three run-marked questions, and checks that a
+mixed-owner batch leaves them visible. A valid batch deletes the two owned
+questions, and an exact retry returns `404`. The folder checks the restored draft
+counts, removes any remaining run question only after checking its marker and
+draft, and logs out both authors.
 
 ## Bulk question updates (#90)
 

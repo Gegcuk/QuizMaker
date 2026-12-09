@@ -92,7 +92,7 @@ public class QuestionBulkDeleteServiceImpl implements QuestionBulkDeleteService 
         if (quizzes.size() != quizIds.size() || quizzes.stream().anyMatch(quiz -> !owner.equals(quiz.ownerId()))) {
             throw unavailableQuestion();
         }
-        if (quizzes.stream().anyMatch(quiz -> !quiz.draft())
+        if (quizzes.stream().anyMatch(quiz -> !quiz.editableDraft())
                 || questions.hasQuizHistory(quizIds) || questions.hasQuestionHistory(ids)) {
             throw new ResponseStatusException(CONFLICT, "One or more questions are protected from bulk deletion");
         }

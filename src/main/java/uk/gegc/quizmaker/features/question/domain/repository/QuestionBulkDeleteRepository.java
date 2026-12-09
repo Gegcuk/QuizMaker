@@ -18,5 +18,5 @@ public interface QuestionBulkDeleteRepository {
 
     record Membership(UUID quizId, UUID questionId) { }
 
-    record Quiz(UUID ownerId, boolean draft) { }
+    record Quiz(UUID ownerId, boolean editableDraft) { }
 }

@@ -40,7 +40,8 @@ public class QuestionBulkDeleteController {
             description = """
                     Online only. Requires QUESTION_DELETE and confirmed source ownership of every question.
                     A question may be detached or linked only to the caller's unpublished DRAFT quizzes without
-                    attempts. Published question revisions and questions with saved answers are protected.
+                    attempts or a moderation lock. Published question revisions and questions with saved answers
+                    are protected.
                     All requested questions are marked deleted in one transaction. A rejected batch changes none.
                     After an uncertain 503 outcome, read current state before retrying the original request.
                     If it already committed, repeating it returns 404 because the questions are deleted.

@@ -36950,6 +36950,10 @@
                   "        pm.expect(operation.requestBody.content['application/json'].schema.$ref).to.match(/BulkQuestionDeleteRequest$/);",
                   "        pm.expect(operation.responses['200'].content['application/json'].schema.$ref).to.match(/BulkQuestionDeleteResponse$/);",
                   "    });",
+                  "    pm.test('Bulk deletion publishes its own validation error and moderation guard', () => {",
+                  "        pm.expect(operation.responses['400'].description).to.equal('Invalid request or duplicate question IDs');",
+                  "        pm.expect(operation.description).to.include('moderation lock');",
+                  "    });",
                   "    pm.variables.set('q89_content', JSON.stringify(doc.components.schemas.TrueFalseAuthorContentV1.example));",
                   "}",
                   "if (pm.response.code !== 200) pm.execution.setNextRequest(\"90 Verify first owned question for cleanup\");"

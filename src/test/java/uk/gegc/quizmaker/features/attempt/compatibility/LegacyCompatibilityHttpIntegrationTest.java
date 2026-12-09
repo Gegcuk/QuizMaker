@@ -47,7 +47,8 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
     @Autowired AttemptService attempts;
     @Autowired LockGate lockGate;
 
-    @Test void legacyStartCountsCurrentQuestionsWhenADraftEditCommitsAfterItsFirstRead() throws Exception {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void legacyStartCountsCurrentQuestionsWhenADraftEditCommitsAfterItsFirstRead(boolean replaceQuestion) throws Exception {
         Fixture f = fixture(QuestionType.TRUE_FALSE);
         new TransactionTemplate(transactions).executeWithoutResult(status -> jdbcTemplate.update(
                 "UPDATE quizzes SET status='DRAFT',visibility='PRIVATE' WHERE quiz_id=UUID_TO_BIN(?)", f.quiz().toString()));
@@ -68,6 +69,19 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
                 }
             });
             awaitDraftEdit(insert);
+            UUID replacement = UUID.randomUUID();
+            if (replaceQuestion) {
+                new TransactionTemplate(transactions).executeWithoutResult(status -> {
+                    assertThat(jdbcTemplate.update("""
+                            INSERT INTO questions (id, type, difficulty, question, content, is_deleted, created_at, updated_at)
+                            SELECT UUID_TO_BIN(?), type, difficulty, question, content, FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                            FROM questions WHERE id=UUID_TO_BIN(?)
+                            """, replacement.toString(), f.question().toString())).isOne();
+                    assertThat(jdbcTemplate.update("""
+                            INSERT INTO quiz_questions (quiz_id, question_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?))
+                            """, f.quiz().toString(), replacement.toString())).isOne();
+                });
+            }
             // Same quiz-row and soft-delete write as the bulk command. This retained compatibility
             // schema predates that command's immutable publication tables.
             new TransactionTemplate(transactions).executeWithoutResult(status -> {
@@ -78,9 +92,14 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
                         WHERE id=UUID_TO_BIN(?)
                         """, f.question().toString())).isOne();
             });
+            var current = jdbcTemplate.queryForList("""
+                    SELECT BIN_TO_UUID(q.id) FROM quiz_questions m JOIN questions q ON q.id=m.question_id
+                    WHERE m.quiz_id=UUID_TO_BIN(?) AND q.is_deleted=FALSE
+                    """, String.class, f.quiz().toString());
+            assertThat(current).containsExactlyElementsOf(replaceQuestion ? List.of(replacement.toString()) : List.of());
             edited.countDown();
             JsonNode response = json.readTree(start.get(10, TimeUnit.SECONDS));
-            assertThat(response.path("totalQuestions").asInt(-1)).isZero();
+            assertThat(response.path("totalQuestions").asInt(-1)).isEqualTo(current.size());
             assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM attempts WHERE quiz_id=UUID_TO_BIN(?)",
                     Integer.class, f.quiz().toString())).isOne();
         } finally {

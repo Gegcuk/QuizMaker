@@ -26,11 +26,11 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
     
     long countByQuizId_Id(UUID quizId);
 
-    /** Legacy start can wait for a draft edit at its attempt insert. Count the committed rows after that wait. */
+    /** Read current membership and question rows after any draft edit the legacy start waited for. */
     @Query(value = """
             SELECT COUNT(*) FROM quiz_questions members
             STRAIGHT_JOIN questions q ON q.id=members.question_id
-            WHERE members.quiz_id=UUID_TO_BIN(:quizId) AND q.is_deleted=FALSE FOR SHARE OF q
+            WHERE members.quiz_id=UUID_TO_BIN(:quizId) AND q.is_deleted=FALSE FOR SHARE OF members, q
             """, nativeQuery = true)
     long countCurrentForLegacyStart(@Param("quizId") String quizId);
 

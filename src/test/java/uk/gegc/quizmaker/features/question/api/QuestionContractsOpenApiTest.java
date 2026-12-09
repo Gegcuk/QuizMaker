@@ -97,6 +97,8 @@ class QuestionContractsOpenApiTest {
                     .isEqualTo(50);
             assertThat(spec.at("/components/schemas/BulkQuestionDeleteRequest/properties/questionIds/uniqueItems").asBoolean())
                     .isTrue();
+            assertThat(operation.at("/responses/400/description").asText())
+                    .isEqualTo("Invalid request or duplicate question IDs");
             for (String code : List.of("400", "401", "403", "404", "409", "415", "503")) {
                 assertThat(operation.at("/responses/" + code + "/content/application~1problem+json/schema/$ref").asText())
                         .endsWith("/ProblemDetail");

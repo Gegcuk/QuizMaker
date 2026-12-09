@@ -42,7 +42,8 @@ public class JdbcQuestionBulkDeleteRepository implements QuestionBulkDeleteRepos
     public List<Quiz> lockQuizzes(List<UUID> quizIds) {
         if (quizIds.isEmpty()) return List.of();
         return safely(() -> sql.query("""
-                SELECT BIN_TO_UUID(creator_id), status='DRAFT' FROM quizzes
+                SELECT BIN_TO_UUID(creator_id), status='DRAFT' AND COALESCE(locked_for_review,FALSE)=FALSE
+                FROM quizzes
                 WHERE quiz_id IN (:ids) AND is_deleted=FALSE ORDER BY quiz_id FOR UPDATE
                 """, ids(quizIds), (rs, row) -> {
             String owner = rs.getString(1);
