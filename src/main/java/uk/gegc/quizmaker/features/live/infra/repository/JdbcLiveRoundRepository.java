@@ -53,6 +53,39 @@ public class JdbcLiveRoundRepository implements LiveRoundRepository {
     }
 
     @Override
+    public boolean hasOutstandingAnswers(LiveRoundProgress opening) {
+        var round = opening.round();
+        try {
+            // Match LiveRoundEligibility, including the timestamp fallback for retained pre-V172 memberships.
+            return sql.query("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM live_memberships m
+                        WHERE m.session_id=UUID_TO_BIN(?) AND m.terminal_kind IS NULL
+                          AND (m.admitted_round_version<?
+                               OR (m.admitted_round_version IS NULL AND m.admitted_at<=?))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM live_round_responses r
+                              WHERE r.session_id=m.session_id AND r.membership_id=m.id
+                                AND r.round_number=? AND r.round_version=? AND r.item_id=UUID_TO_BIN(?)
+                          )
+                    )
+                    """, statement -> {
+                statement.setString(1, opening.sessionId().toString());
+                statement.setLong(2, opening.version());
+                statement.setObject(3, utc(round.openedAt()));
+                statement.setInt(4, round.number());
+                statement.setLong(5, opening.version());
+                statement.setString(6, round.itemId().toString());
+            }, rows -> {
+                if (!rows.next()) throw new LiveRoundException(LiveRoundException.Reason.UNAVAILABLE);
+                return rows.getBoolean(1);
+            });
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    @Override
     public void append(Transition transition) {
         var progress = transition.progress();
         var round = progress.round();

@@ -58,6 +58,25 @@ standalone read transaction. Callers can read before starting their own
 transaction or after it completes. The opt-in HTTP recovery operations use the
 same participant projection and also offer a host view.
 
+## Ordinary early close
+
+The internal host command `LiveRoundService.closeEarly` uses the current opening
+version. `ANSWERS_PENDING` means an eligible active member still owes an answer.
+For example, if Vera answered and Boris lost his connection, Anna must wait for
+Boris's answer, his committed departure, or an authorized removal before closing
+early. An empty waiting set permits the explicit command. `ROUND_DUE` means the
+saved deadline was reached. Use the existing due-close path. After an unknown
+commit outcome, repeat the same command ID and expected version with current host
+authority. `quizmaker.live.round` reports `host_close_early` with bounded outcome
+and format tags.
+
+V173 widens the round journal constraint for `HOST_CLOSE_EARLY`. Existing
+transition rows and the previous write shapes remain valid. Upgrade every round
+reader and writer before invoking the new command. Earlier application versions
+cannot interpret that operation once written. After the first early-close row,
+use a forward fix that understands `HOST_CLOSE_EARLY` and preserves the journal,
+recovery index and outbox. The integrated activation gate is #671.
+
 ## Committed round notifications
 
 V165 adds the internal #587 outbox. A current writer queues one notification
