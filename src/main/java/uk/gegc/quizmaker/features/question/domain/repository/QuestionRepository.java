@@ -26,14 +26,6 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
     
     long countByQuizId_Id(UUID quizId);
 
-    /** Read current membership and question rows after any draft edit the legacy start waited for. */
-    @Query(value = """
-            SELECT COUNT(*) FROM quiz_questions members
-            STRAIGHT_JOIN questions q ON q.id=members.question_id
-            WHERE members.quiz_id=UUID_TO_BIN(:quizId) AND q.is_deleted=FALSE FOR SHARE OF members, q
-            """, nativeQuery = true)
-    long countCurrentForLegacyStart(@Param("quizId") String quizId);
-
     /**
      * Batch fetch question counts for multiple quizzes to avoid N+1 queries.
      * Returns a list of Object arrays where [0] = quizId (UUID), [1] = count (Long).

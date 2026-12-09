@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,6 +13,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -25,6 +27,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.compatibility.LegacyCompa
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.question.domain.model.*;
+import uk.gegc.quizmaker.features.quiz.api.dto.CreateShareLinkRequest;
+import uk.gegc.quizmaker.features.quiz.application.ShareLinkService;
 import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 
@@ -45,13 +49,20 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
     @Autowired PlatformTransactionManager transactions;
     @Autowired LegacyCompatibilityService inventory;
     @Autowired AttemptService attempts;
+    @Autowired ShareLinkService shareLinks;
     @Autowired LockGate lockGate;
 
-    @ParameterizedTest @ValueSource(booleans = {false, true})
-    void legacyStartCountsCurrentQuestionsWhenADraftEditCommitsAfterItsFirstRead(boolean replaceQuestion) throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void legacyStartCountsCurrentQuestionsWhenADraftEditCommitsAfterItsFirstRead(boolean replaceQuestion, boolean shared)
+            throws Exception {
         Fixture f = fixture(QuestionType.TRUE_FALSE);
         new TransactionTemplate(transactions).executeWithoutResult(status -> jdbcTemplate.update(
                 "UPDATE quizzes SET status='DRAFT',visibility='PRIVATE' WHERE quiz_id=UUID_TO_BIN(?)", f.quiz().toString()));
+        var request = shared
+                ? post("/api/v1/quizzes/shared/{token}/attempts", shareLinks.createShareLink(f.quiz(), f.owner(),
+                        new CreateShareLinkRequest(ShareLinkScope.QUIZ_ATTEMPT_START, null, false)).token())
+                : post("/api/v1/attempts/quizzes/{quiz}", f.quiz()).with(user(f.username()));
         var insert = new CountDownLatch(1);
         var edited = new CountDownLatch(1);
         var pool = Executors.newSingleThreadExecutor();
@@ -62,7 +73,7 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
                     awaitDraftEdit(edited);
                 });
                 try {
-                    return mockMvc.perform(post("/api/v1/attempts/quizzes/{quiz}", f.quiz()).with(user(f.username())))
+                    return mockMvc.perform(request)
                             .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
                 } finally {
                     lockGate.beforeStartInsert.remove();
@@ -107,6 +118,24 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
             pool.shutdownNow();
             assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    @Test void legacyStartParticipatesInCallerOwnedRepeatableReadTransaction() {
+        Fixture f = fixture(QuestionType.TRUE_FALSE);
+        var transaction = new TransactionTemplate(transactions);
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        UUID attemptId = transaction.execute(status -> {
+            var attempt = attempts.startAttempt(f.username(), f.quiz(), AttemptMode.ALL_AT_ONCE);
+            assertThat(attempt.totalQuestions()).isOne();
+            assertThat(jdbcTemplate.queryForObject("SELECT @@transaction_isolation", String.class))
+                    .isEqualTo("REPEATABLE-READ");
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM attempts WHERE id=UUID_TO_BIN(?)",
+                    Integer.class, attempt.attemptId().toString())).isOne();
+            status.setRollbackOnly();
+            return attempt.attemptId();
+        });
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM attempts WHERE id=UUID_TO_BIN(?)",
+                Integer.class, attemptId.toString())).isZero();
     }
 
     private static void awaitDraftEdit(CountDownLatch gate) {
@@ -364,8 +393,8 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
             question.setQuestionText("Original synthetic question"); question.setExplanation("Synthetic explanation");
             question.setContent(QuestionContracts.example(type, QuestionContracts.View.AUTHOR).toString());
             question.getQuizId().add(quiz); entityManager.persist(question); entityManager.flush();
-            return new Fixture(owner.getUsername(), quiz.getId(), question.getId());
+            return new Fixture(owner.getUsername(), owner.getId(), quiz.getId(), question.getId());
         });
     }
-    private record Fixture(String username, UUID quiz, UUID question) { }
+    private record Fixture(String username, UUID owner, UUID quiz, UUID question) { }
 }

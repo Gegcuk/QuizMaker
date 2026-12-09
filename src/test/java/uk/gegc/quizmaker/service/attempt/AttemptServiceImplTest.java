@@ -221,7 +221,7 @@ class AttemptServiceImplTest {
         quiz.setStatus(QuizStatus.PUBLISHED);
         when(userRepository.findByUsername(username)).thenReturn(Optional.of(user));
         when(quizRepository.findById(quizId)).thenReturn(Optional.of(quiz));
-        when(questionRepository.countCurrentForLegacyStart(quizId.toString())).thenReturn(2L);
+        when(questionRepository.countByQuizId_Id(quizId)).thenReturn(2L);
         when(attemptRepository.saveAndFlush(any(Attempt.class))).thenAnswer(invocation -> {
             Attempt attempt = invocation.getArgument(0);
             attempt.setId(UUID.randomUUID());

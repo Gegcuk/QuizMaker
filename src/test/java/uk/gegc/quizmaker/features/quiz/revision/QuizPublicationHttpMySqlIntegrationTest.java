@@ -65,6 +65,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -147,6 +148,81 @@ class QuizPublicationHttpMySqlIntegrationTest {
         faults.sectionLostAcknowledgement = false;
         faults.layoutReads = null;
         faults.gatedThreads.clear();
+    }
+
+    @Test
+    void legacyStartAllowsAnotherAuthorsQuestionToCommitBeforeItsTransactionEnds() throws Exception {
+        var anna = author();
+        var boris = author();
+        var original = draft(anna, 1);
+        var emptyDraft = draft(boris, 0);
+        // Put the empty draft immediately beyond the started quiz in the association index.
+        UUID annaQuiz = UUID.fromString("ffffffff-ffff-4fff-bfff-fffffffffff0");
+        UUID borisQuiz = UUID.fromString("ffffffff-ffff-4fff-bfff-fffffffffff1");
+        tx.executeWithoutResult(status -> {
+            createDraftAt(original.id(), annaQuiz);
+            createDraftAt(emptyDraft.id(), borisQuiz);
+            assertThat(sql.update("""
+                    INSERT INTO quiz_questions (quiz_id, question_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?))
+                    """, annaQuiz.toString(), original.questions().get(0).toString())).isOne();
+        });
+
+        var countReached = new CountDownLatch(1);
+        var releaseStart = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var starting = workers.submit(() -> {
+                faults.afterQuestionCount.set(() -> {
+                    assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+                    assertThat(count("attempts", annaQuiz)).isOne();
+                    countReached.countDown();
+                    assertThat(releaseStart.await(30, TimeUnit.SECONDS)).as("Release the start transaction").isTrue();
+                });
+                try {
+                    return request(anna, post("/api/v1/attempts/quizzes/{quizId}", annaQuiz), null);
+                } finally {
+                    faults.afterQuestionCount.remove();
+                }
+            });
+            assertThat(countReached.await(15, TimeUnit.SECONDS)).as("Start reached the question count after inserting its attempt")
+                    .isTrue();
+            assertThat(fresh(() -> count("attempts", annaQuiz))).isZero();
+
+            var newQuestion = json.createObjectNode().put("type", "TRUE_FALSE").put("difficulty", "EASY")
+                    .put("questionText", "Independent authoring question");
+            newQuestion.set("content", contract(QuestionContracts.View.AUTHOR));
+            newQuestion.putArray("quizIds").add(borisQuiz.toString());
+            var writing = workers.submit(() -> request(boris, post("/api/v1/questions"), newQuestion));
+            MvcResult created;
+            try {
+                created = writing.get(10, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException failure) {
+                throw new AssertionError("Boris's question write must commit while Anna's start transaction is open", failure);
+            }
+            UUID question = uuid(body(created, 201), "questionId");
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM quiz_questions WHERE quiz_id=UUID_TO_BIN(?) AND question_id=UUID_TO_BIN(?)
+                    """, Integer.class, borisQuiz.toString(), question.toString()))).isOne();
+            assertThat(fresh(() -> count("attempts", annaQuiz))).isZero();
+
+            releaseStart.countDown();
+            assertThat(body(starting.get(15, TimeUnit.SECONDS), 201).path("totalQuestions").asInt(-1)).isOne();
+            assertThat(fresh(() -> count("attempts", annaQuiz))).isOne();
+        } finally {
+            releaseStart.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private void createDraftAt(UUID source, UUID target) {
+        assertThat(sql.update("""
+                INSERT INTO quizzes (quiz_id, creator_id, category_id, title, status, visibility, difficulty,
+                                     version, estimated_time_min, is_repetition_enabled, is_timer_enabled)
+                SELECT UUID_TO_BIN(?), creator_id, category_id, CONCAT(title, ' concurrency'), status, visibility,
+                       difficulty, version, estimated_time_min, is_repetition_enabled, is_timer_enabled
+                FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
+                """, target.toString(), source.toString())).isOne();
     }
 
     @Test
@@ -1671,6 +1747,11 @@ class QuizPublicationHttpMySqlIntegrationTest {
         @Bean PublicationFaults publicationFaults(JdbcTemplate sql) { return new PublicationFaults(sql); }
     }
 
+    @FunctionalInterface
+    private interface CountCheckpoint {
+        void reach() throws InterruptedException;
+    }
+
     @Aspect
     static class PublicationFaults {
         private final JdbcTemplate sql;
@@ -1689,8 +1770,17 @@ class QuizPublicationHttpMySqlIntegrationTest {
         boolean sectionLostAcknowledgement;
         List<Wire> layoutReads;
         final Set<Long> gatedThreads = ConcurrentHashMap.newKeySet();
+        final ThreadLocal<CountCheckpoint> afterQuestionCount = new ThreadLocal<>();
 
         PublicationFaults(JdbcTemplate sql) { this.sql = sql; }
+
+        @Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository.count*(..))")
+        Object afterQuestionCount(ProceedingJoinPoint call) throws Throwable {
+            Object result = call.proceed();
+            var checkpoint = afterQuestionCount.get();
+            if (checkpoint != null) checkpoint.reach();
+            return result;
+        }
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRubricRepository.insertPublication(..))")
         Object afterRubricWrite(ProceedingJoinPoint call) throws Throwable {
