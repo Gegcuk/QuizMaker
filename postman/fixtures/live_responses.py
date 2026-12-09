@@ -19,10 +19,13 @@ import local_api_fixtures as local
 
 STATE = local.ROOT / 'postman/data/LiveResponses.private.json'
 LATE_ADMISSION_STATE = local.ROOT / 'postman/data/LiveLateAdmission.private.json'
+CURRENT_QUESTION_STATE = local.ROOT / 'postman/data/LiveCurrentQuestion.private.json'
 
 
-def prepare(groups, state, owner, token, resume=False, standings=False, late_admission=False):
+def prepare(groups, state, owner, token, resume=False, standings=False, late_admission=False, current_question=False):
     state_path = LATE_ADMISSION_STATE if late_admission else STATE
+    if current_question:
+        state_path = CURRENT_QUESTION_STATE
     local.require(not state_path.exists(), 'Clean up the previous Live fixture for this scenario first.')
     swagger = local.api('GET', '/v3/api-docs/live')
     relative_path, method, operation_id = ('snapshot', 'get', 'getLiveParticipantSnapshot') if resume else (
@@ -31,6 +34,8 @@ def prepare(groups, state, owner, token, resume=False, standings=False, late_adm
         relative_path, method, operation_id = 'standings', 'get', 'getLiveParticipantStandings'
     if late_admission:
         relative_path, method, operation_id = 'join', 'post', 'joinLiveSession'
+    if current_question:
+        relative_path, method, operation_id = 'rounds/{roundVersion}/items/{itemId}', 'get', 'getLiveCurrentQuestion'
     operation = swagger['paths'].get(f'/api/v2/live/sessions/{{sessionId}}/{relative_path}', {}).get(method, {})
     local.require(operation.get('operationId') == operation_id, 'The requested Live operation must be enabled.')
     template = next(group for group in groups if group['key'] == 'java-basics')
@@ -271,8 +276,9 @@ def cleanup(owner, token, state_path=STATE):
 
 def main():
     local.require(len(sys.argv) == 2 and sys.argv[1] in (
-        'prepare', 'prepare-resume', 'prepare-standings', 'prepare-late-admission', 'cleanup', 'cleanup-late-admission'),
-        'Choose prepare, prepare-resume, prepare-standings, prepare-late-admission, cleanup or cleanup-late-admission.')
+        'prepare', 'prepare-resume', 'prepare-standings', 'prepare-late-admission', 'prepare-current-question',
+        'cleanup', 'cleanup-late-admission', 'cleanup-current-question'),
+        'Choose a Live fixture prepare or cleanup command.')
     operation = sys.argv[1]
     descriptor = os.open(local.ROOT / 'server/local/fixtures.lock', os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(descriptor, 'w') as lock:
@@ -286,9 +292,12 @@ def main():
         try:
             if operation.startswith('prepare'):
                 prepare(groups, state, owner, token, resume=operation == 'prepare-resume',
-                        standings=operation == 'prepare-standings', late_admission=operation == 'prepare-late-admission')
+                        standings=operation == 'prepare-standings', late_admission=operation == 'prepare-late-admission',
+                        current_question=operation == 'prepare-current-question')
             else:
-                cleanup(owner, token, LATE_ADMISSION_STATE if operation == 'cleanup-late-admission' else STATE)
+                state_path = {'cleanup-late-admission': LATE_ADMISSION_STATE,
+                              'cleanup-current-question': CURRENT_QUESTION_STATE}.get(operation, STATE)
+                cleanup(owner, token, state_path)
         finally:
             local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
 
