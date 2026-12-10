@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -130,6 +131,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveRosterException;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRosterRepository;
 import uk.gegc.quizmaker.features.live.application.impl.LiveTeamServiceImpl;
 import uk.gegc.quizmaker.features.live.application.LiveEventDelivery;
+import uk.gegc.quizmaker.features.live.api.LiveAdmissionController;
 import uk.gegc.quizmaker.features.live.application.LiveResumeService;
 import uk.gegc.quizmaker.features.live.application.LiveEventHoldService;
 import uk.gegc.quizmaker.features.live.api.LiveResumeController;
@@ -3538,6 +3540,395 @@ class QuizPublicationMySqlIntegrationTest {
                 () -> rounds.forceClose(roundCommand(fixture.session(), fixture.open().version()), "Close standings fixture"));
     }
 
+    @Test void liveIndividualConformanceRecoversAnswersAndStandingsAcrossTransportRestart() throws Exception {
+        var session = individualConformanceSession(3, 2, databaseTime().minusSeconds(40));
+        var boris = invite(session, "pub-conformance-boris");
+        var vera = invite(session, "pub-conformance-vera");
+        var late = invite(session, "pub-conformance-late");
+        var originalTransport = newLiveSse();
+        var original = liveConformanceMvc(originalTransport);
+        String path = LiveAdmissionController.PREFIX + "/" + session.id();
+        String borisJoin = json.writeValueAsString(new LiveAdmissionController.LiveJoinRequest(UUID.randomUUID()));
+        Instant firstAt = databaseTime().minusSeconds(14);
+        var joined = atLiveTime(firstAt.minusSeconds(1), () -> liveConformanceRequest(original, "pub-conformance-boris",
+                liveConformancePost(path + "/join", boris, borisJoin), 200));
+        var veraJoin = liveConformanceJoin(path, vera);
+        atLiveTime(firstAt.minusSeconds(1), () -> liveConformanceRequest(original, "pub-conformance-vera", veraJoin, 200));
+        var connection = openSse(original, get(LiveEventStreamController.PARTICIPANT, session.id())
+                .header("Authorization", "Bearer pub-conformance-boris")
+                .header("X-Live-Join-Grant", boris.credential()));
+        var stream = connection.getResponse();
+
+        var first = openFirstConformanceRound(session, firstAt);
+        assertThat(outboxDelivery(originalTransport).deliverBatch(1)).isOne();
+        var firstEvents = outboxEventIds(session.id());
+        assertThat(liveStreamEvents(stream)).singleElement().satisfies(event -> {
+            assertThat(event.path("eventId").asText()).isEqualTo(firstEvents.get(0));
+            assertThat(event.path("sequence").asLong()).isEqualTo(first.version());
+        });
+        String firstQuestion = path + "/rounds/" + first.version() + "/items/" + first.round().itemId();
+        var presentation = atLiveConnectionTime(firstAt.plusSeconds(1), () -> liveConformanceRequest(original,
+                "pub-conformance-boris", get(firstQuestion).header("X-Live-Join-Grant", boris.credential()), 200));
+        assertThat(presentation.path("content")).isEqualTo(json.createObjectNode().put("kind", "TRUE_FALSE"));
+        UUID futureItem = revisionItemIds(session.revisionId()).get(1);
+        liveConformanceRequest(original, "pub-conformance-boris",
+                get(path + "/rounds/4/items/" + futureItem).header("X-Live-Join-Grant", boris.credential()), 404);
+        var before = liveConformanceSnapshot(original, path, boris, "pub-conformance-boris");
+        assertThat(before.at("/snapshot/round/openItemId").asText()).isEqualTo(first.round().itemId().toString());
+        assertThat(before.at("/snapshot/round/answered").asBoolean()).isFalse();
+        String cursor = before.at("/cursor/token").asText();
+        assertThat(cursor).isNotBlank();
+        connection.getRequest().getAsyncContext().complete();
+
+        var lateJoin = liveConformanceJoin(path, late);
+        atLiveTime(firstAt.plusSeconds(1), () -> liveConformanceRequest(original, "pub-conformance-late", lateJoin, 200));
+        var missed = liveConformanceSnapshot(original, path, late, "pub-conformance-late");
+        assertThat(missed.path("snapshot").has("round")).isFalse();
+        liveConformanceRequest(original, "pub-conformance-late",
+                get(firstQuestion).header("X-Live-Join-Grant", late.credential()), 404);
+
+        liveConformanceAnswer(original, path, vera, "pub-conformance-vera", firstAt.plusSeconds(1),
+                json.writeValueAsString(liveAnswer(first, false)), 200);
+        authenticateLive(username);
+        var closeCommand = roundCommand(session, first.version());
+        rejectRound(() -> atLiveTime(firstAt.plusSeconds(2), () -> rounds.closeEarly(closeCommand)),
+                LiveRoundException.Reason.ANSWERS_PENDING);
+        assertThat(roundFacts.receipt(session.id(), closeCommand.commandId())).isEmpty();
+
+        String firstAnswer = json.writeValueAsString(liveAnswer(first, true));
+        JsonNode receipt = liveConformanceAnswer(original, path, boris, "pub-conformance-boris",
+                firstAt.plusSeconds(10), firstAnswer, 200);
+        UUID responseId = UUID.fromString(receipt.path("responseId").asText());
+        assertThat(scoringRowCount("live_scoring_work", "response_id", responseId)).isOne();
+        assertThat(count("live_round_scores")).isZero();
+        // The adapter is gone while the real writers commit the next transitions. No dispatcher runs here.
+        authenticateLive(username);
+        var closed = atLiveTime(firstAt.plusSeconds(12), () -> rounds.closeEarly(closeCommand));
+        var second = atLiveTime(firstAt.plusSeconds(13), () -> rounds.openNext(roundCommand(session, closed.version())));
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(first.version());
+        assertThat(liveOutbox.backlog().pendingStreams()).isOne();
+        assertThat(liveOutbox.backlog().quarantinePresent()).isFalse();
+        assertThat(liveStreamEvents(stream)).hasSize(1);
+
+        var restartedTransport = newLiveSse();
+        var restarted = liveConformanceMvc(restartedTransport);
+        var reconnect = liveConformanceRequest(restarted, "pub-conformance-boris",
+                liveConformancePost(path + "/reconnect", boris, null), 200);
+        assertThat(reconnect.path("membershipId")).isEqualTo(joined.path("membershipId"));
+        assertThat(liveConformanceRequest(restarted, "pub-conformance-boris",
+                liveConformancePost(path + "/join", boris, borisJoin), 200)).isEqualTo(joined);
+        var replay = liveConformanceResume(restarted, path, boris, cursor);
+        assertThat(replay.path("mode").asText()).isEqualTo("REPLAY");
+        assertThat(replay.path("events")).extracting(event -> event.path("eventId").asText())
+                .containsExactlyElementsOf(outboxEventIds(session.id()).subList(1, 3));
+        assertThat(replay.at("/snapshot/round/openItemId").asText()).isEqualTo(second.round().itemId().toString());
+        assertThat(replay.at("/snapshot/round/answered").asBoolean()).isFalse();
+        String secondQuestion = path + "/rounds/" + second.version() + "/items/" + second.round().itemId();
+        atLiveConnectionTime(second.round().openedAt().plusSeconds(1), () -> liveConformanceRequest(restarted,
+                "pub-conformance-late", get(secondQuestion).header("X-Live-Join-Grant", late.credential()), 200));
+        assertThat(outboxDelivery(restartedTransport).deliverBatch(2)).isEqualTo(2);
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(second.version());
+        assertThat(liveOutbox.backlog().pendingStreams()).isZero();
+
+        assertThat(liveConformanceRequest(restarted, "pub-conformance-boris",
+                liveConformancePost(path + "/responses", boris, firstAnswer), 200)).isEqualTo(receipt);
+        var conflictingAnswer = json.readTree(firstAnswer);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) conflictingAnswer.path("response")).put("answer", false);
+        assertThat(liveConformanceRequest(restarted, "pub-conformance-boris",
+                liveConformancePost(path + "/responses", boris, json.writeValueAsString(conflictingAnswer)), 409)
+                .path("code").asText()).isEqualTo("COMMAND_CONFLICT");
+
+        Instant secondAt = second.round().openedAt();
+        pollRestartedConformanceScorer(secondAt);
+        assertThat(count("live_round_scores")).isEqualTo(2);
+        var recordedScore = beans.getBean(LiveRoundScoreRepository.class).find(responseId).orElseThrow();
+        Instant now = databaseTime();
+        setRetainedEventTime(outboxEventIds(session.id()).get(1), now.minus(90, ChronoUnit.DAYS));
+        var recorded = new SimpleMeterRegistry();
+        try {
+            assertThat(atLiveConnectionTime(now, () -> retentionWorker(recorded).poll(4))).isOne();
+            assertThat(retentionSamples(recorded, "expired")).isOne();
+        } finally {
+            recorded.close();
+        }
+        var recovered = liveConformanceResume(restarted, path, boris, cursor);
+        assertThat(recovered.path("mode").asText()).isEqualTo("SNAPSHOT");
+        assertThat(recovered.path("events")).isEmpty();
+        assertThat(recovered.path("snapshot")).isEqualTo(replay.path("snapshot"));
+        assertThat(scoringRowCount("live_round_responses", "id", responseId)).isOne();
+        assertThat(beans.getBean(LiveRoundScoreRepository.class).find(responseId)).contains(recordedScore);
+
+        liveConformanceAnswer(restarted, path, boris, "pub-conformance-boris", secondAt.plusSeconds(1),
+                json.writeValueAsString(liveAnswer(second, false)), 200);
+        liveConformanceAnswer(restarted, path, vera, "pub-conformance-vera", secondAt.plusSeconds(20),
+                json.writeValueAsString(liveAnswer(second, true)), 200);
+        var lag = metrics.find("quizmaker.live.standings.scoring.lag.seconds")
+                .tags("operation", "participant", "policy", "end_of_session", "format", "1");
+        var oldSamples = lag.summary() == null ? 0L : lag.summary().count();
+        var pending = liveConformanceStandings(restarted, path, boris);
+        assertThat(pending.path("visibility").asText()).isEqualTo("PENDING");
+        assertThat(pending.has("entries")).isFalse();
+        assertThat(pending.has("version")).isFalse();
+        assertThat(lag.summary()).isNotNull();
+        assertThat(lag.summary().count()).isEqualTo(oldSamples + 1);
+        authenticateLive(username);
+        var finished = atLiveTime(secondAt.plusSeconds(21), () -> restartedRounds().forceClose(
+                roundCommand(session, second.version()), "Finish the conformance game"));
+        assertThat(finished.phase()).isEqualTo(Phase.FINISHED);
+        assertThat(liveConformanceStandings(restarted, path, boris).path("visibility").asText()).isEqualTo("PENDING");
+
+        pollRestartedConformanceScorer(secondAt.plusSeconds(22));
+        assertThat(count("live_round_scores")).isEqualTo(4);
+        assertThat(count("live_scoring_work")).isZero();
+        var released = liveConformanceStandings(restarted, path, boris);
+        assertThat(released.path("visibility").asText()).isEqualTo("RELEASED");
+        assertThat(released.path("entries")).extracting(entry -> entry.path("tieTimeMicros").asLong())
+                .containsExactly(40_000_000L, 50_000_000L, 30_000_000L);
+        assertThat(released.path("entries")).extracting(entry -> entry.path("points").asInt()).containsExactly(1, 1, 0);
+
+        assertThat(atLiveConnectionTime(databaseTime().plusSeconds(60),
+                () -> outboxDelivery(restartedTransport).deliverBatch(1))).isOne();
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(finished.version());
+        assertThat(liveConformanceStandings(restarted, path, boris)).isEqualTo(released);
+        assertThat(scoringRowCount("live_round_responses", "id", responseId)).isOne();
+        assertThat(scoringRowCount("live_round_scores", "response_id", responseId)).isOne();
+        assertThat(count("live_round_transitions")).isEqualTo(4);
+        assertThat(count("live_memberships")).isEqualTo(3);
+        assertNoNonIndividualConformanceWrites();
+    }
+
+    @Test void liveIndividualConformancePreservesCapacityResponsesAndDeadlineUnderRaces() throws Exception {
+        var session = individualConformanceSession(3, 1, databaseTime().minusSeconds(10));
+        var boris = invite(session, "pub-conformance-boris");
+        var vera = invite(session, "pub-conformance-vera");
+        String firstLate = "pub-conformance-first-late";
+        String secondLate = "pub-conformance-second-late";
+        var firstLateGrant = invite(session, firstLate);
+        var secondLateGrant = invite(session, secondLate);
+        var mvc = liveConformanceMvc(newLiveSse());
+        String path = LiveAdmissionController.PREFIX + "/" + session.id();
+        liveConformanceRequest(mvc, "pub-conformance-boris", liveConformanceJoin(path, boris), 200);
+        var veraJoin = liveConformanceRequest(mvc, "pub-conformance-vera", liveConformanceJoin(path, vera), 200);
+        var opened = openFirstConformanceRound(session, databaseTime());
+
+        UUID firstJoin = UUID.randomUUID(), secondJoin = UUID.randomUUID();
+        try (var workers = new TestWorkers()) {
+            faults.admissionContenders = new CyclicBarrier(2);
+            var first = workers.executor.submit(() -> attemptJoin(firstLate, session, firstJoin, firstLateGrant));
+            var second = workers.executor.submit(() -> attemptJoin(secondLate, session, secondJoin, secondLateGrant));
+            Object firstOutcome = first.get(15, TimeUnit.SECONDS);
+            Object secondOutcome = second.get(15, TimeUnit.SECONDS);
+            faults.admissionContenders = null;
+            assertThat(List.of(firstOutcome, secondOutcome)).contains(LiveAdmissionException.Reason.FULL)
+                    .filteredOn(LiveAdmissionService.Membership.class::isInstance).hasSize(1);
+            boolean firstWon = firstOutcome instanceof LiveAdmissionService.Membership;
+            var winner = (LiveAdmissionService.Membership) (firstWon ? firstOutcome : secondOutcome);
+            var winnerGrant = firstWon ? firstLateGrant : secondLateGrant;
+            var reconnect = liveConformanceRequest(mvc, firstWon ? firstLate : secondLate,
+                    liveConformancePost(path + "/reconnect", winnerGrant, null), 200);
+            assertThat(reconnect.path("membershipId").asText()).isEqualTo(winner.id().toString());
+            assertThat(admittedRoundVersion(winner.id())).isEqualTo(opened.version());
+            var loserGrant = firstWon ? secondLateGrant : firstLateGrant;
+            var loserCommand = new LiveAdmissionController.LiveJoinRequest(firstWon ? secondJoin : firstJoin);
+            var denied = liveConformanceRequest(mvc, firstWon ? secondLate : firstLate,
+                    liveConformancePost(path + "/join", loserGrant, json.writeValueAsString(loserCommand)), 409);
+            assertThat(denied.path("code").asText()).isEqualTo("FULL");
+        } finally {
+            faults.admissionContenders = null;
+        }
+        assertThat(count("live_memberships")).isEqualTo(3);
+
+        Instant at = opened.round().openedAt().plusSeconds(10);
+        String body = json.writeValueAsString(liveAnswer(opened, true));
+        JsonNode accepted = concurrentConformanceAnswer(mvc, path, boris, at, body);
+        UUID responseId = UUID.fromString(accepted.path("responseId").asText());
+        assertThat(liveResponseIds(session.id())).containsExactly(responseId);
+        assertThat(scoringRowCount("live_scoring_work", "response_id", responseId)).isOne();
+        Instant due = opened.round().deadline();
+        authenticateLive("pub-conformance-vera");
+        rejectLiveResponse(() -> atLiveTime(due,
+                () -> liveResponses.submit(session.id(), liveAnswer(opened, true), vera.credential())),
+                LiveResponseException.Reason.WINDOW_CLOSED);
+        assertThat(liveResponseIds(session.id())).containsExactly(responseId);
+
+        UUID veraMembership = UUID.fromString(veraJoin.path("membershipId").asText());
+        var removal = new LiveMembershipController.LiveRemoveRequest(quizId, UUID.randomUUID(), 0);
+        String removalPath = path + "/memberships/" + veraMembership + "/remove";
+        String removalBody = json.writeValueAsString(removal);
+        var heldRemoval = new Gate();
+        try (var workers = new TestWorkers()) {
+            var removing = workers.executor.submit(() -> rc().execute(status -> holdLiveCommit(
+                    liveConformanceRequest(mvc, username, post(removalPath).contentType(MediaType.APPLICATION_JSON)
+                            .content(removalBody), 200), true, heldRemoval)));
+            try {
+                awaitLiveMembershipTestGate(heldRemoval.entered, 12);
+                var reconnecting = workers.executor.submit(() -> liveConformanceRequest(mvc, "pub-conformance-vera",
+                        liveConformancePost(path + "/reconnect", vera, null), 404));
+                awaitLiveSessionRowWait("S", "X");
+                assertThat(endedMemberships()).isZero();
+                heldRemoval.release.countDown();
+                assertThat(removing.get(15, TimeUnit.SECONDS).path("state").asText()).isEqualTo("REMOVED");
+                assertThat(reconnecting.get(15, TimeUnit.SECONDS).has("membershipId")).isFalse();
+            } finally {
+                heldRemoval.release.countDown();
+            }
+        }
+        assertThat(endedMemberships()).isOne();
+        liveConformanceRequest(mvc, "pub-conformance-vera", liveConformancePost(path + "/responses", vera, body), 404);
+
+        var hostClose = roundCommand(session, opened.version());
+        UUID recoveryCommand = UUID.randomUUID();
+        try (var workers = new TestWorkers()) {
+            faults.roundLockContenders = new CyclicBarrier(2);
+            var host = workers.executor.submit(() -> {
+                authenticateLive(username);
+                try { return roundOutcome(() -> atLiveTime(due, () -> rounds.closeDue(hostClose))); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            var worker = workers.executor.submit(() -> roundOutcome(() -> atLiveTime(due,
+                    () -> expiry.closeDue(session.id(), recoveryCommand, opened.version()))));
+            var outcomes = List.of(host.get(15, TimeUnit.SECONDS), worker.get(15, TimeUnit.SECONDS));
+            faults.roundLockContenders = null;
+            authenticateLive(username);
+            var closed = restartedRounds().read(quizId, session.id());
+            assertThat(outcomes).containsExactlyInAnyOrder(closed, LiveRoundException.Reason.CONFLICT);
+            assertThat(closed.phase()).isEqualTo(Phase.FINISHED);
+            assertThat(closed.round().closedAt()).isEqualTo(due);
+        } finally {
+            faults.roundLockContenders = null;
+        }
+        assertThat(count("live_round_transitions")).isEqualTo(2);
+        assertThat(outboxEventIds(session.id())).hasSize(2);
+        assertThat(liveConformanceStandings(mvc, path, boris).path("visibility").asText()).isEqualTo("PENDING");
+        pollRestartedConformanceScorer(due.plusSeconds(1));
+        assertThat(scoringRowCount("live_round_scores", "response_id", responseId)).isOne();
+        assertThat(liveConformanceStandings(mvc, path, boris).path("entries").get(0).path("points").asInt()).isOne();
+        assertThat(liveConformanceRequest(mvc, "pub-conformance-boris",
+                liveConformancePost(path + "/responses", boris, body), 200)).isEqualTo(accepted);
+        assertThat(liveResponseIds(session.id())).containsExactly(responseId);
+        assertThat(count("live_round_scores")).isOne();
+        assertThat(count("live_scoring_work")).isZero();
+        assertNoNonIndividualConformanceWrites();
+    }
+
+    private JsonNode concurrentConformanceAnswer(MockMvc mvc, String path, LiveAdmissionService.IssuedGrant grant,
+                                                 Instant at, String body) throws Exception {
+        var heldAnswer = new Gate();
+        try (var workers = new TestWorkers()) {
+            var first = workers.executor.submit(() -> atLiveTime(at, () -> holdLiveCommit(
+                    liveConformanceRequest(mvc, "pub-conformance-boris",
+                            liveConformancePost(path + "/responses", grant, body), 200), true, heldAnswer)));
+            try {
+                awaitLiveMembershipTestGate(heldAnswer.entered, 12);
+                var retry = workers.executor.submit(() -> liveConformanceAnswer(mvc, path, grant,
+                        "pub-conformance-boris", at, body, 200));
+                awaitLiveSessionRowWait("X", "X", "live_memberships");
+                assertThat(count("live_round_responses")).isZero();
+                heldAnswer.release.countDown();
+                var accepted = first.get(15, TimeUnit.SECONDS);
+                assertThat(retry.get(15, TimeUnit.SECONDS)).isEqualTo(accepted);
+                return accepted;
+            } finally {
+                heldAnswer.release.countDown();
+            }
+        }
+    }
+
+    private void pollRestartedConformanceScorer(Instant at) {
+        var scorer = beans.createBean(LiveRoundScoringServiceImpl.class);
+        var scheduler = new LiveScoringScheduler(new LiveScoringWorkImpl(scoringQueue, scorer, transactions));
+        atLiveConnectionTime(at, () -> {
+            scheduler.poll();
+            return null;
+        });
+    }
+
+    private LiveSession individualConformanceSession(int capacity, int items, Instant createdAt) {
+        UUID[] questions = IntStream.range(0, items).mapToObj(index -> question(QuestionType.TRUE_FALSE, null))
+                .toArray(UUID[]::new);
+        UUID revision = service.publish(command(0, questions)).publication().revision().id();
+        authenticateLive(username);
+        return atLiveTime(createdAt, () -> responseEnabledLiveService().create(new LiveSessionService.Create(
+                quizId, revision, UUID.randomUUID(), new LiveSession.Settings(capacity, 30, StandingsPolicy.END_OF_SESSION))));
+    }
+
+    private LiveRoundProgress openFirstConformanceRound(LiveSession session, Instant firstAt) {
+        authenticateLive(username);
+        return atLiveTime(firstAt, () -> {
+            live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), session.version()));
+            return rounds.openNext(roundCommand(session, 1));
+        });
+    }
+
+    private MockMvc liveConformanceMvc(LiveSseTransport transport) throws ClassNotFoundException {
+        String api = LiveAdmissionController.class.getPackageName();
+        return MockMvcBuilders.standaloneSetup(new LiveAdmissionController(beans.createBean(LiveAdmissionServiceImpl.class)),
+                        new LiveMembershipController(membership), new LiveResponseController(liveResponses),
+                        new LiveResumeController(beans.createBean(LiveResumeServiceImpl.class)),
+                        new LiveCurrentQuestionController(liveQuestions), new LiveStandingsController(standings),
+                        new LiveEventStreamController(transport))
+                .setControllerAdvice(new LiveResumeErrorHandler(),
+                        beans.createBean(Class.forName(api + ".LiveAdmissionErrorHandler")),
+                        beans.createBean(Class.forName(api + ".LiveMembershipErrorHandler")),
+                        beans.createBean(Class.forName(api + ".LiveResponseErrorHandler")))
+                .build();
+    }
+
+    private JsonNode liveConformanceRequest(MockMvc mvc, String account, MockHttpServletRequestBuilder request,
+                                            int expectedStatus) {
+        authenticateLive(account);
+        try {
+            return json.readTree(mvc.perform(request).andExpect(status().is(expectedStatus))
+                    .andReturn().getResponse().getContentAsByteArray());
+        } catch (Exception failure) {
+            throw new AssertionError("Live conformance HTTP request failed", failure);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    private MockHttpServletRequestBuilder liveConformanceJoin(String path, LiveAdmissionService.IssuedGrant grant)
+            throws Exception {
+        return liveConformancePost(path + "/join", grant,
+                json.writeValueAsString(new LiveAdmissionController.LiveJoinRequest(UUID.randomUUID())));
+    }
+
+    private MockHttpServletRequestBuilder liveConformancePost(String path, LiveAdmissionService.IssuedGrant grant,
+                                                              String body) {
+        var request = post(path).header("X-Live-Join-Grant", grant.credential());
+        return body == null ? request : request.contentType(MediaType.APPLICATION_JSON).content(body);
+    }
+
+    private JsonNode liveConformanceAnswer(MockMvc mvc, String path, LiveAdmissionService.IssuedGrant grant,
+                                           String account, Instant at, String body, int status) {
+        return atLiveTime(at, () -> liveConformanceRequest(mvc, account,
+                liveConformancePost(path + "/responses", grant, body), status));
+    }
+
+    private JsonNode liveConformanceSnapshot(MockMvc mvc, String path, LiveAdmissionService.IssuedGrant grant,
+                                             String account) {
+        return liveConformanceRequest(mvc, account, get(path + "/snapshot")
+                .header("X-Live-Join-Grant", grant.credential()), 200);
+    }
+
+    private JsonNode liveConformanceResume(MockMvc mvc, String path, LiveAdmissionService.IssuedGrant grant,
+                                           String cursor) {
+        return liveConformanceRequest(mvc, "pub-conformance-boris", liveConformancePost(path + "/resume", grant, null)
+                .header("X-Live-Resume-Cursor", cursor), 200);
+    }
+
+    private JsonNode liveConformanceStandings(MockMvc mvc, String path, LiveAdmissionService.IssuedGrant grant) {
+        return liveConformanceRequest(mvc, "pub-conformance-boris", get(path + "/standings")
+                .header("X-Live-Join-Grant", grant.credential()), 200);
+    }
+
+    private void assertNoNonIndividualConformanceWrites() {
+        for (String table : List.of("live_team_rosters", "live_team_assignments", "live_team_receipts", "attempts",
+                "attempt_automatic_result", "learning_session", "learning_review_event", "learning_schedule_slot")) {
+            assertThat(count(table)).as(table).isZero();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void liveScoringWorkerRecoversBeforeHttpReplayEvenAfterLeave(boolean leaves) throws Exception {
@@ -6030,7 +6421,7 @@ class QuizPublicationMySqlIntegrationTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.mode").value("REPLAY"))
                 .andExpect(jsonPath("$.events.length()").value(3)).andReturn();
         var expectedSnapshot = json.readTree(before.getResponse().getContentAsByteArray()).path("snapshot");
-        assertThat(atRetentionTime(databaseTime().plusSeconds(60), () -> outboxDelivery(newLiveSse()).deliverBatch(4)))
+        assertThat(atLiveConnectionTime(databaseTime().plusSeconds(60), () -> outboxDelivery(newLiveSse()).deliverBatch(4)))
                 .isEqualTo(4);
         assertThat(deliveredOutboxVersion(session.id())).isEqualTo(finished.version());
         var preview = standings.host(quizId, session.id(), FIRST_STANDINGS_PAGE);
@@ -6047,7 +6438,7 @@ class QuizPublicationMySqlIntegrationTest {
         setRetainedEventTime(events.get(2), cutoff.plusNanos(1_000));
         var registry = new SimpleMeterRegistry();
         var worker = retentionWorker(registry);
-        assertThat(atRetentionTime(now, () -> worker.poll(10))).isEqualTo(2);
+        assertThat(atLiveConnectionTime(now, () -> worker.poll(10))).isEqualTo(2);
         assertThat(outboxEventIds(session.id())).containsExactly(events.get(2), events.get(3));
         assertThat(retentionSamples(registry, "examined")).isEqualTo(2);
         assertThat(retentionSamples(registry, "expired")).isEqualTo(2);
@@ -6100,7 +6491,7 @@ class QuizPublicationMySqlIntegrationTest {
         setRetainedEventTime(original.toString(), old);
         setRetainedEventTime(peerEvent, old);
         var registry = new SimpleMeterRegistry();
-        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(3))).isZero();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(3))).isZero();
         assertThat(retentionSamples(registry, "blocked")).isEqualTo(2);
         assertThat(registry.get("quizmaker.live.event.retention.oldest.seconds").gauge().value())
                 .isEqualTo(Duration.ofDays(91).toSeconds());
@@ -6115,7 +6506,7 @@ class QuizPublicationMySqlIntegrationTest {
             return restarted.publish(route, event);
         }).deliverBatch(1)).isOne();
         assertThat(deliveredOutboxVersion(first.id())).isEqualTo(2L);
-        assertThat(atRetentionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(3))).isOne();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(3))).isOne();
         assertThat(outboxEventIds(first.id())).isEmpty();
         assertThat(outboxEventIds(peer.id())).containsExactly(peerEvent);
     }
@@ -6144,7 +6535,7 @@ class QuizPublicationMySqlIntegrationTest {
         UUID operator = user("pub-live-retention-operator", false);
         grant(operator, "LIVE_EVENT_HOLD_MANAGE");
         authenticateLive("pub-live-retention-operator");
-        atRetentionTime(now, () -> {
+        atLiveConnectionTime(now, () -> {
             liveHolds.place(session.id(), hold, LiveEventHoldReason.LEGAL, end);
             liveHolds.place(session.id(), hold, LiveEventHoldReason.LEGAL, end);
             liveHolds.place(session.id(), overlap, LiveEventHoldReason.SECURITY, end);
@@ -6167,10 +6558,10 @@ class QuizPublicationMySqlIntegrationTest {
         rejectRetentionHold(() -> liveHolds.release(session.id(), release, overlap),
                 LiveEventHoldException.Reason.FORBIDDEN);
         var registry = new SimpleMeterRegistry();
-        assertThat(atRetentionTime(extended.minusNanos(1_000), () -> retentionWorker(registry).poll(2))).isZero();
+        assertThat(atLiveConnectionTime(extended.minusNanos(1_000), () -> retentionWorker(registry).poll(2))).isZero();
         assertThat(retentionSamples(registry, "held")).isOne();
         assertThat(outboxEventIds(session.id())).containsExactly(event);
-        assertThat(atRetentionTime(extended, () -> retentionWorker(registry).poll(2))).isOne();
+        assertThat(atLiveConnectionTime(extended, () -> retentionWorker(registry).poll(2))).isOne();
         assertThat(outboxEventIds(session.id())).isEmpty();
         assertThat(count("live_event_retention_hold_audit")).isEqualTo(4);
     }
@@ -6226,13 +6617,13 @@ class QuizPublicationMySqlIntegrationTest {
             }
         });
 
-        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
         assertThat(rejected.get()).isOne();
         assertThat(outboxEventIds(session.id())).isEmpty();
         assertThat(sql.queryForObject("SELECT BIN_TO_UUID(after_event_id) FROM live_event_retention_cursor WHERE id=1",
                 String.class)).isEqualTo(event);
         assertThat(retentionSamples(registry, "expired")).isOne();
-        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isZero();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(1))).isZero();
         assertThat(retentionSamples(registry, "expired")).isOne();
     }
 
@@ -6254,7 +6645,7 @@ class QuizPublicationMySqlIntegrationTest {
         var worker = new LiveEventRetentionImpl(new JdbcLiveEventRetentionRepository(sql), retentionTransactions(), registry);
         CountingSource.liveCommitFault.set(fault);
         try {
-            assertThatThrownBy(() -> atRetentionTime(now, () -> worker.poll(1)))
+            assertThatThrownBy(() -> atLiveConnectionTime(now, () -> worker.poll(1)))
                     .isInstanceOf(org.springframework.dao.TransientDataAccessResourceException.class)
                     .hasMessageNotContaining("Test lost Live commit acknowledgement");
         } finally {
@@ -6265,7 +6656,7 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(sql.queryForObject("SELECT BIN_TO_UUID(after_event_id) FROM live_event_retention_cursor WHERE id=1",
                 String.class)).isEqualTo(committed ? event : null);
         assertThat(registry.find("quizmaker.live.event.retention.events").counter()).isNull();
-        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isEqualTo(committed ? 0 : 1);
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(1))).isEqualTo(committed ? 0 : 1);
         assertThat(outboxEventIds(session.id())).isEmpty();
         assertThat(count("live_round_transitions")).isOne();
     }
@@ -6338,9 +6729,9 @@ class QuizPublicationMySqlIntegrationTest {
             try {
                 await(holdGate.entered);
                 assertThat(count("live_event_retention_hold_audit")).isZero();
-                assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isZero();
+                assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(1))).isZero();
                 assertThat(retentionSamples(registry, "blocked")).isOne();
-                assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
+                assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
                 assertThat(outboxEventIds(peer.id())).hasSize(1);
                 assertThat(outboxEventIds(first.id())).containsExactly(firstEvent);
             } finally {
@@ -6356,7 +6747,7 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(retentionPlan(pages.get(1), old, firstEvent, 1).get("type")).isEqualTo("range");
         assertThat(retentionPlan(pages.get(2), old, 1).get("type")).isEqualTo("range");
         assertThat(count("live_event_retention_hold_audit")).isOne();
-        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
         assertThat(outboxEventIds(peer.id())).isEmpty();
 
         for (int round = 1; round < items.length; round++) {
@@ -6367,7 +6758,7 @@ class QuizPublicationMySqlIntegrationTest {
         for (var event : outboxEventIds(peer.id())) setRetainedEventTime(event, sameTime.plusNanos(1_000));
         // The cursor survives service recreation. Work on a larger backlog is still limited to one row per poll.
         double examinedBefore = retentionSamples(registry, "examined");
-        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
         assertThat(retentionSamples(registry, "examined") - examinedBefore).isOne();
         assertThat(outboxEventIds(peer.id())).hasSize(21);
         assertThat(outboxEventIds(first.id())).containsExactly(firstEvent);
@@ -6395,10 +6786,10 @@ class QuizPublicationMySqlIntegrationTest {
                 """, Integer.class)).isZero();
         var now = databaseTime();
         for (var event : events) setRetainedEventTime(event, now.minus(91, ChronoUnit.DAYS));
-        assertThat(atRetentionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(5))).isOne();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(5))).isOne();
         assertThat(outboxEventIds(session.id())).containsExactly(events.get(1));
         assertThat(outboxDelivery(newLiveSse()).deliverBatch(1)).isOne();
-        assertThat(atRetentionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(5))).isOne();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(5))).isOne();
     }
 
     @Test void liveRetentionRevisitsTheOldestHoldBeforeStartingOnNewlyExpiredEvents() {
@@ -6417,19 +6808,19 @@ class QuizPublicationMySqlIntegrationTest {
         setRetainedEventTime(peerEvents.get(1), cutoff.plusSeconds(1));
         grant(ownerId, "LIVE_EVENT_HOLD_MANAGE");
         authenticateLive(username);
-        atRetentionTime(now, () -> {
+        atLiveConnectionTime(now, () -> {
             liveHolds.place(first.id(), UUID.randomUUID(), LiveEventHoldReason.LEGAL, now.plusSeconds(5));
             return null;
         });
-        assertThat(atRetentionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isZero();
+        assertThat(atLiveConnectionTime(now, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isZero();
         var later = now.plusSeconds(6);
-        assertThat(atRetentionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isOne();
-        assertThat(atRetentionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isZero();
+        assertThat(atLiveConnectionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isOne();
+        assertThat(atLiveConnectionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isZero();
         assertThat(outboxEventIds(peer.id())).containsExactly(peerEvents.get(1));
-        assertThat(atRetentionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isOne();
+        assertThat(atLiveConnectionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isOne();
         assertThat(outboxEventIds(first.id())).isEmpty();
         assertThat(outboxEventIds(peer.id())).containsExactly(peerEvents.get(1));
-        assertThat(atRetentionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isOne();
+        assertThat(atLiveConnectionTime(later, () -> retentionWorker(new SimpleMeterRegistry()).poll(1))).isOne();
     }
 
     private Map<String, Object> retentionPlan(String page, Object... arguments) {
@@ -6455,7 +6846,7 @@ class QuizPublicationMySqlIntegrationTest {
                 LocalDateTime.ofInstant(queuedAt, ZoneOffset.UTC), event)).isOne();
     }
 
-    private static <T> T atRetentionTime(Instant time, Supplier<T> operation) {
+    private static <T> T atLiveConnectionTime(Instant time, Supplier<T> operation) {
         CountingSource.questionTime.set(time);
         try {
             return operation.get();

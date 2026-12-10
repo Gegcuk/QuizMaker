@@ -395,6 +395,40 @@ After every run, execute `python3 -B postman/fixtures/live_responses.py cleanup-
 and clear the local fixture Value. Prepare a new fixture for the next run.
 The SSE and dispatch switches default to off in the local stack.
 
+## Individual Live conformance (#671)
+
+Run **42 Individual Live conformance** twice against the verified local build.
+Use the supported offline Runner settings from the scoring scenario. Keep the
+standard `accessFixtureData` locally. Create `liveConformanceFixtureData` as an
+unshared local value and clear it when finished. For the CLI, supply both values
+through a temporary private environment file.
+
+1. Start the dedicated local application with scoring and dispatch disabled.
+   Run `python3 -B postman/fixtures/live_responses.py prepare-conformance`. The
+   helper records a cursor before the synthetic host opening and submits one
+   real response through HTTP. The saved grant, cursor, original request and
+   receipt are in `postman/data/LiveConformance.private.json`.
+2. Restart only the application with `POSTMAN_LIVE_SCORING_ENABLED=true`,
+   preserving the local MySQL volume and leaving dispatch disabled. Use the
+   same verified image and configuration apart from the scoring switch.
+3. Run the folder with the saved fixture, one iteration and a 500 ms request
+   delay. It checks the original event and personal answer status after
+   restart, and that the open game has no released standings. When **Q671 07
+   Wait for the released table after local host close** starts, run
+   `python3 -B postman/fixtures/live_responses.py finish-conformance` in a
+   second terminal. The final close is seeded because host round control is
+   internal. The application worker owns the score and the API owns the table
+   and exact response replay. The MySQL conformance suite exercises the real
+   host writer and retention worker.
+4. After logout or a failed iteration, run
+   `python3 -B postman/fixtures/live_responses.py cleanup-conformance`.
+   Verify the run-owned response, membership and notices were removed and
+   prepare a fresh room for the next run.
+
+Use **41 Individual Live event streaming** for the separate SSE check through
+the local Nginx proxy. Its fixture uses a finite stream so the Runner can
+assert the delivered frame and then check HTTP recovery.
+
 ## Individual Live roster (#654)
 
 Use the verified localhost build with Live admission, membership and roster

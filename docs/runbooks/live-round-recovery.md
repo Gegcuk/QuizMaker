@@ -298,3 +298,38 @@ That poll can resume the normal 30-second deferral when storage recovers.
 Warnings omit response IDs, scores and exception details.
 The scoring and worker transaction callbacks also replace private exceptions
 before Spring writes rollback diagnostics, including at DEBUG.
+
+## Individual Live conformance (#671)
+
+Run the composed MySQL flow and the Live OpenAPI contract on JDK 17 with the
+offline test environment and a disposable MySQL server:
+
+```bash
+./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest#liveIndividualConformance*,LiveAdmissionOpenApiContractTest'
+```
+
+The composed flow uses the real host services, participant controllers, outbox
+dispatcher, SSE adapter and scoring and retention workers. It verifies the
+ordered replay from the original cursor, then the same authoritative snapshot
+after a notification is removed at the retention boundary. Retrying the
+original answer returns its receipt and the same persisted score. Before the
+final close and scoring completion, the `END_OF_SESSION` standings response is
+`PENDING` and omits entries and version. After scoring, the two equal-point
+participants have tie times of 40 and 50 seconds. The late entrant's missed
+first round contributes zero time. A second test checks the last seat, removal
+against reconnect, response retries and the host/recovery close race with
+committed rows observed from independent connections.
+
+Before enabling individual Live in an installation, verify that all writers
+and readers support the installed Flyway schema through V176. Confirm the
+installed scheduler and outbox-aware writers, one authorized SSE stream through
+the installation's proxy, and recovery through HTTP when delivery is disabled.
+Observe `quizmaker.live.recovery.lag`, `quizmaker.live.outbox.pending.streams`,
+`quizmaker.live.outbox.oldest.seconds`, `quizmaker.live.outbox.quarantine.present`,
+and `quizmaker.live.standings.scoring.lag.seconds` under the planned rollout load.
+Verify the operator can manage a scoped retention hold before enabling cleanup.
+For a rollback rehearsal, disable streaming and dispatch, check that snapshot
+and resume still read the same committed round, and restore delivery from its
+stored head. Keep scoring and retention switchable independently. Follow the
+version-specific rollback and forward-fix steps above when reverting writers.
+Team and guest admission have separate activation gates.

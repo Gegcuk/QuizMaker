@@ -40649,6 +40649,508 @@
           ]
         }
       ]
+    },
+    {
+      "name": "42 Individual Live conformance",
+      "description": "Use one fresh prepare-conformance fixture per run. Restart the application before opening the Runner, finish the synthetic host round at Q671 07, and run guarded cleanup after logout.",
+      "item": [
+        {
+          "name": "Q671 01 Discover the Live recovery operations",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const localFixture = pm.environment.get('liveConformanceFixtureData');",
+                  "const fixture = JSON.parse(localFixture);",
+                  "const [accounts] = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "const room = fixture.sessions.current;",
+                  "if (!/^[A-Za-z0-9_-]{66}$/.test(room.cursor) || !room.eventId) {",
+                  "    throw new Error('Prepare the original Live cursor and event with the conformance fixture.');",
+                  "}",
+                  "const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "const valid = uuid.test(room.id) && /^[A-Za-z0-9_-]{43}$/.test(room.grant)",
+                  "    && uuid.test(fixture.responseCommand.commandId) && uuid.test(fixture.responseReceipt.responseId)",
+                  "    && accounts.readerUsername && accounts.readerPassword;",
+                  "if (!valid) throw new Error('Prepare the Live scoring fixture and select the local environment.');",
+                  "pm.variables.set('liveConformanceSession', room.id);",
+                  "pm.variables.set('liveConformanceGrant', room.grant);",
+                  "pm.variables.set('liveConformanceBody', JSON.stringify(fixture.responseCommand));",
+                  "pm.variables.set('liveConformanceReceipt', JSON.stringify(fixture.responseReceipt));",
+                  "pm.variables.set('liveConformanceLogin', JSON.stringify({",
+                  "    username: accounts.readerUsername, password: accounts.readerPassword",
+                  "}));",
+                  "pm.variables.set('liveConformancePolls', '0');",
+                  "pm.variables.unset('liveConformanceReleased');",
+                  "pm.variables.set('liveConformanceCursor', room.cursor);",
+                  "pm.variables.set('liveConformanceEvent', room.eventId);",
+                  "pm.variables.set('liveConformanceItem', fixture.responseCommand.itemId);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live API discovery includes its named OpenAPI group', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 02 Read the Live recovery contract",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The Live specification describes recovery, exact response replay and standings release', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const paths = pm.response.json().paths;",
+                  "    const session = '/api/v2/live/sessions/{sessionId}/';",
+                  "    const resume = paths[session + 'resume'].post;",
+                  "    const response = paths[session + 'responses'].post;",
+                  "    const standings = paths[session + 'standings'].get;",
+                  "    const operations = [",
+                  "        [resume, 'resumeLiveParticipantState', 'LiveResumeResult'],",
+                  "        [response, 'submitLiveRoundResponse', 'LiveRoundResponseAcknowledgement'],",
+                  "        [standings, 'getLiveParticipantStandings', 'ParticipantStandings']",
+                  "    ];",
+                  "    for (const [operation, id, schema] of operations) {",
+                  "        pm.expect(operation.operationId).to.equal(id);",
+                  "        pm.expect(operation.security.some(value => Object.hasOwn(value, 'bearerAuth'))).to.equal(true);",
+                  "        pm.expect(operation.parameters.some(value => value.name === 'X-Live-Join-Grant'",
+                  "            && value.in === 'header' && value.required)).to.equal(true);",
+                  "        pm.expect(operation.responses['200'].content['application/json'].schema.$ref)",
+                  "            .to.equal('#/components/schemas/' + schema);",
+                  "    }",
+                  "    pm.expect(resume.parameters.some(value => value.name === 'X-Live-Resume-Cursor' && value.in === 'header'))",
+                  "        .to.equal(true);",
+                  "    pm.expect(resume.description).to.include('contiguous committed round notifications');",
+                  "    pm.expect(response.description).to.include('same command ID and full body');",
+                  "    pm.expect(standings.description).to.include('END_OF_SESSION remains PENDING');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 03 Deny anonymous standings",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveConformanceGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveConformanceSession}}/standings",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Public requests cannot read the finished table', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.json()).not.to.have.property('entries');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 04 Sign in as the original participant",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveConformanceLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared reader can sign in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (typeof token !== 'string' || !token) throw new Error('Missing session credential.');",
+                  "    pm.variables.set('liveConformanceToken', token);",
+                  "});",
+                  "pm.variables.unset('liveConformanceLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 05 Recover the open round from the original cursor",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveConformanceGrant}}"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{liveConformanceCursor}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveConformanceSession}}/resume",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveConformanceToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "Reconcile the original saved cursor after the local application restarts."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The original event and own accepted-answer status survive the restart', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('REPLAY');",
+                  "    pm.expect(result.events).to.have.lengthOf(1);",
+                  "    const event = result.events[0];",
+                  "    pm.expect(event.eventId === pm.variables.get('liveConformanceEvent'), 'Original event identity').to.equal(true);",
+                  "    pm.expect(event.sequence).to.equal(2);",
+                  "    pm.expect(event.type).to.equal('ROUND_STATE_CHANGED');",
+                  "    pm.expect(result.snapshot.phase).to.equal('OPEN');",
+                  "    pm.expect(result.snapshot.roundVersion).to.equal(2);",
+                  "    pm.expect(result.snapshot.round.openItemId === pm.variables.get('liveConformanceItem'),",
+                  "        'Pinned open item').to.equal(true);",
+                  "    pm.expect(result.snapshot.round.answered).to.equal(true);",
+                  "    pm.expect(result.snapshot.round).not.to.have.property('answer');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 06 Confirm the table is pending before host close",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveConformanceGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveConformanceSession}}/standings",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveConformanceToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "Check disclosure while the original round remains open."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An unfinished session has no released entries or version', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.visibility).to.equal('PENDING');",
+                  "    pm.expect(page).not.to.have.property('entries');",
+                  "    pm.expect(page).not.to.have.property('version');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 07 Wait for the released table after local host close",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveConformanceGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveConformanceSession}}/standings",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveConformanceToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "Run finish-conformance from the local fixture helper at this request."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const polls = Number(pm.variables.get('liveConformancePolls')) + 1;",
+                  "pm.variables.set('liveConformancePolls', String(polls));",
+                  "const page = pm.response.json();",
+                  "if (pm.response.code === 200 && page.visibility === 'PENDING' && polls < 20) {",
+                  "    pm.test('Pending standings omit entries and version', () => {",
+                  "        pm.expect(page).not.to.have.property('entries');",
+                  "        pm.expect(page).not.to.have.property('version');",
+                  "    });",
+                  "    pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "    pm.test('The accepted answer has one point in the released table before client replay', () => {",
+                  "        pm.response.to.have.status(200);",
+                  "        pm.expect(page.visibility).to.equal('RELEASED');",
+                  "        pm.expect(page.version).to.be.a('string').and.not.empty;",
+                  "        pm.expect(page.entries).to.have.lengthOf(1);",
+                  "        pm.expect(page.entries[0].rank).to.equal(1);",
+                  "        pm.expect(page.entries[0].points).to.equal(1);",
+                  "        pm.variables.set('liveConformanceReleased', 'true');",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 08 Replay the exact response after the final close",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveConformanceGrant}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveConformanceSession}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveConformanceToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveConformanceBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('liveConformanceReleased') !== 'true') pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Exact replay after release returns the original acknowledgement', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const original = JSON.parse(pm.variables.get('liveConformanceReceipt'));",
+                  "    const receipt = pm.response.json();",
+                  "    for (const field of ['responseId', 'roundNumber', 'roundVersion', 'itemId', 'receivedAt']) {",
+                  "        pm.expect(receipt[field] === original[field], 'Original acknowledgement field ' + field).to.equal(true);",
+                  "    }",
+                  "    pm.expect(Object.keys(receipt).sort()).to.deep.equal(Object.keys(original).sort());",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q671 09 Sign out and erase transient conformance values",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveConformanceToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The participant session is closed', () => pm.response.to.have.status(204));",
+                  "for (const key of ['Session', 'Grant', 'Body', 'Receipt', 'Login', 'Token', 'Polls', 'Released',",
+                  "    'Cursor', 'Event', 'Item']) pm.variables.unset('liveConformance' + key);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
     }
   ]
 }
