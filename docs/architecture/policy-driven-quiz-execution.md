@@ -4367,9 +4367,13 @@ text and represents each top-level attachment as `AVAILABLE` with its original p
 `UNAVAILABLE` without a URL, or `RESTRICTED` without a URL. Family contracts explicitly opt in
 to text projection with a separately represented attachment; embedded media is still unsupported.
 Corrupt/missing form evidence fails before either reader can authorize partial content.
-The shipped media adapter rejects media with `422`, rather than pretending missing integration
-is a storage outage. Active-media failure from a typed reader rejects the whole read with `503`;
-it cannot pause a timer, create a grade or perform technical cancellation.
+The default media adapter rejects unsupported media with `422`. With the separate #818
+presentation flag, the HOTSPOT reader loads exact retained publication bindings for visible
+question revisions in one metadata query under that read transaction. Current author media
+and URLs are not consulted. A known binding without a ready image produces `UNAVAILABLE`.
+Missing binding evidence is a corrupt read. Active-media failure from a typed reader rejects
+the whole read with `503` without changing timing, accepted responses or results. The flag
+remains off for public use until #831 display enforcement and #609 compatible activation.
 
 Target responses use `Cache-Control: no-store`; the schema is online-only, with no pagination,
 filters, sorting or idempotency key. The route belongs to `attempts-v2`; legacy stays in

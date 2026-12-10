@@ -153,6 +153,23 @@ It covers exact and changed create retries, editing and reading an older
 revision, ordering and stale continuation, attaching a card to two owned
 decks, detaching one membership, wrong-owner reads and owner-readable archive.
 
+## Immutable HOTSPOT presentation (#818)
+
+On an idle dedicated local stack, run `POSTMAN_HOTSPOT_ENABLED=true ./tools/local-api.sh up`
+with the approved backend tree. Prepare the shared local personas with `./tools/local-api.sh fixtures`
+if needed. Then run `python3 -B postman/fixtures/hotspot_presentation.py prepare`.
+The fixture uses the application's real publication and start services and a synthetic image
+storage adapter. It creates one isolated quiz and two attempts on different revisions.
+
+Run **43 Immutable HOTSPOT presentation** with `postman/data/HotspotPresentationRunner.private.json`
+as local iteration data. The scenario discovers the live contract, reads the older saved form
+and the republished attempt, and checks that a different author cannot read the older attempt.
+The returned image URL identifies the original retained object. The local scenario makes no
+request to media storage.
+
+Run `python3 -B postman/fixtures/hotspot_presentation.py cleanup` after each run, including
+failed runs. Repeat setup for the next run and keep the two private data files unshared.
+
 ## Individual Live admission (#583)
 
 Use the verified local build with the `live` OpenAPI group enabled by the Docker

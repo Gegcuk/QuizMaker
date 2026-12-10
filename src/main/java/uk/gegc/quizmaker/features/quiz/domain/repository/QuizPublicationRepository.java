@@ -23,4 +23,6 @@ public interface QuizPublicationRepository {
     void record(Command command, UUID actorId, String requestHash, Current publication, Instant recordedAt);
     Page<Revision> history(UUID quizId, int page, int size);
     List<Image> images(UUID revisionId);
+    /** Exact publication bindings for question revisions already authorized by the consumer. */
+    List<DisplayImage> displayImages(UUID revisionId, Set<UUID> questionRevisionIds);
 }

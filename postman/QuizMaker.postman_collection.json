@@ -41151,6 +41151,408 @@
           }
         }
       ]
+    },
+    {
+      "name": "43 Immutable HOTSPOT presentation",
+      "description": "Issue #818. Two local attempts are prepared through the canonical start service against different published revisions. Use HotspotPresentationRunner.private.json as iteration data.",
+      "item": [
+        {
+          "name": "Q818 01 Discover the attempts contract",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('API discovery exposes the policy-driven attempts specification', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().groups.find(group => group.group === 'attempts-v2').specUrl).to.equal('/v3/api-docs/attempts-v2');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 02 Read the saved HOTSPOT contract",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/attempts-v2",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The live contract describes both reads and the named HOTSPOT schemas', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json(), route = '/api/v2/attempts/{attemptId}';",
+                  "    pm.expect(spec.paths[route].get.operationId).to.equal('readParticipantAttempt');",
+                  "    pm.expect(spec.paths[route + '/form'].get.operationId).to.equal('readAttemptForm');",
+                  "    pm.expect(spec.paths[route + '/review'].get.operationId).to.equal('readParticipantAttemptReview');",
+                  "    pm.expect(spec.components.schemas.AttemptFormContent.discriminator.mapping.HOTSPOT).to.equal('#/components/schemas/AttemptFormHotspot');",
+                  "    pm.expect(spec.components.schemas.AttemptFormHotspotRegion.properties).to.have.property('description');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 03 Sign in as the fixture owner",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q818LoginBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"q818LoginBody\", JSON.stringify({ username: pm.iterationData.get(\"username\"), password: pm.iterationData.get(\"password\") }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The fixture owner is authenticated', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().accessToken).to.be.a('string').and.not.empty;",
+                  "    pm.variables.set('q818OwnerToken', pm.response.json().accessToken);",
+                  "});",
+                  "pm.variables.unset('q818LoginBody');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 04 Read the original saved form",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q818OwnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{original}}/form",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The old form retains descriptions and stable geometry after republishing', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    const form = pm.response.json(), item = form.items[0];",
+                  "    pm.expect(form.attemptId).to.equal(pm.iterationData.get('original'));",
+                  "    pm.expect(item.type).to.equal('HOTSPOT');",
+                  "    pm.expect(item.content.kind).to.equal('HOTSPOT');",
+                  "    pm.expect(item.content.image.availability).to.equal('AVAILABLE');",
+                  "    pm.expect(item.content.image.url).not.to.include('source.example.invalid');",
+                  "    pm.expect(item.content.imageDescription).to.equal('A diagram with two marked areas.');",
+                  "    pm.expect(item.content.regions[0]).to.include({ x: 2, y: 4, width: 20, height: 25, label: 'Upper area', description: 'The upper mark.' });",
+                  "    pm.expect(item.content.regions[1]).not.to.have.property('description');",
+                  "    pm.expect(JSON.stringify(item.content)).not.to.match(/\"(?:correct|sourceKey|assetId|explanation)\":/);",
+                  "    pm.variables.set('q818FormId', form.formId);",
+                  "    pm.variables.set('q818OriginalContent', JSON.stringify(item.content));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 05 Resume the original attempt",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q818OwnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{original}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Resume returns the same saved form and HOTSPOT content', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const view = pm.response.json();",
+                  "    pm.expect(view.formId).to.equal(pm.variables.get('q818FormId'));",
+                  "    pm.expect(view.items[0].content).to.deep.equal(JSON.parse(pm.variables.get('q818OriginalContent')));",
+                  "    pm.expect(view).not.to.have.property('result');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 06 Read the republished attempt",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q818OwnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{edited}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The new form preserves absent descriptions and has its own region IDs', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const view = pm.response.json(), content = view.items[0].content;",
+                  "    const original = JSON.parse(pm.variables.get('q818OriginalContent'));",
+                  "    pm.expect(view.formId).not.to.equal(pm.variables.get('q818FormId'));",
+                  "    pm.expect(content.image.url).to.equal(original.image.url);",
+                  "    pm.expect(content).not.to.have.property('imageDescription');",
+                  "    content.regions.forEach(region => {",
+                  "        pm.expect(region).not.to.have.property('description');",
+                  "        pm.expect(original.regions.map(old => old.id)).not.to.include(region.id);",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 07 Sign in as another author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q818LoginBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"q818LoginBody\", JSON.stringify({ username: pm.iterationData.get(\"otherUsername\"), password: pm.iterationData.get(\"otherPassword\") }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Another fixture author is authenticated', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().accessToken).to.be.a('string').and.not.empty;",
+                  "    pm.variables.set('q818OtherToken', pm.response.json().accessToken);",
+                  "});",
+                  "pm.variables.unset('q818LoginBody');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 08 Reject foreign attempt access",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q818OtherToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{original}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A different author cannot inspect the saved presentation', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.json()).not.to.have.property('items');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 09 Sign out the other author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q818OtherToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The other author session is closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q818OtherToken');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q818 10 Sign out the owner",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q818OwnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The fixture owner session is closed', () => pm.response.to.have.status(204));",
+                  "['q818OwnerToken', 'q818FormId', 'q818OriginalContent'].forEach(key => pm.variables.unset(key));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

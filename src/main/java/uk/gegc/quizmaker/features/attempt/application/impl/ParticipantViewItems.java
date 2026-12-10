@@ -40,7 +40,7 @@ final class ParticipantViewItems {
             ParticipantForm projected, ParticipantViewMediaReader media, ParticipantForm permitted, Set<UUID> originalItems) {
         var visible = permitted.items().stream().map(ParticipantForm.Item::id).collect(Collectors.toSet());
         var images = ParticipantFormMedia.read(media, attemptId, saved.form(), saved.revision(), projected, visible, saved.access().lifecycle().state().terminal());
-        var attachments = images.entrySet().stream().filter(e -> e.getKey().optionId() == null)
+        var attachments = images.entrySet().stream().filter(e -> e.getKey().optionId() == null && !e.getKey().hotspot())
                 .collect(Collectors.toMap(e -> e.getKey().formItemId(), Map.Entry::getValue));
         return AttemptFormResponse.items(permitted, images, originalItems).stream().map(item -> {
             var image = attachments.get(item.id());

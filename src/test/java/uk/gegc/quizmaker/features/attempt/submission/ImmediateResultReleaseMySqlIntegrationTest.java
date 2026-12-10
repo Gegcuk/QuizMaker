@@ -8,7 +8,9 @@ import ch.qos.logback.core.read.ListAppender;
 import org.slf4j.LoggerFactory;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -420,7 +422,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             case MCQ_SINGLE -> "{\"options\":[{\"id\":\"a\",\"text\":\"Paris\",\"correct\":true},{\"id\":\"b\",\"text\":\"Rome\",\"correct\":false}]}";
             case MCQ_MULTI -> "{\"options\":[{\"id\":\"a\",\"text\":\"A\",\"correct\":true},{\"id\":\"b\",\"text\":\"B\",\"correct\":false},{\"id\":\"c\",\"text\":\"C\",\"correct\":true}]}";
             case COMPLIANCE -> "{\"statements\":[{\"id\":1,\"text\":\"One\",\"compliant\":true},{\"id\":2,\"text\":\"Two\",\"compliant\":false},{\"id\":3,\"text\":\"Three\",\"compliant\":true}]}";
-            case HOTSPOT -> "{\"imageUrl\":\"https://source.example.invalid/diagram\",\"imageDescription\":\"Three shapes\",\"regions\":[{\"id\":1,\"x\":0,\"y\":0,\"width\":20,\"height\":20,\"correct\":true,\"label\":\"Circle\"},{\"id\":2,\"x\":0,\"y\":0,\"width\":0,\"height\":0,\"correct\":false},{\"id\":3,\"x\":50,\"y\":10,\"width\":30,\"height\":40,\"correct\":true}]}";
+            case HOTSPOT -> "{\"imageUrl\":\"https://source.example.invalid/diagram\",\"imageDescription\":\"Three shapes\",\"regions\":[{\"id\":1,\"x\":0,\"y\":0,\"width\":20,\"height\":20,\"correct\":true,\"label\":\"Circle\",\"description\":\"Upper circle\"},{\"id\":2,\"x\":0,\"y\":0,\"width\":0,\"height\":0,\"correct\":false},{\"id\":3,\"x\":50,\"y\":10,\"width\":30,\"height\":40,\"correct\":true}]}";
             case TRUE_FALSE -> "{\"answer\":true}";
             case OPEN -> "{\"answer\":\"Paris\"}";
             case MATCHING -> "{\"left\":[{\"id\":1,\"text\":\"Apple\",\"matchId\":10},{\"id\":2,\"text\":\"Banana\",\"matchId\":11}],\"right\":[{\"id\":10,\"text\":\"Red\"},{\"id\":11,\"text\":\"Yellow\"}]}";
@@ -945,8 +947,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(restarted().release(submitted.submissionId()).replayed()).isTrue();
     }
 
-    // HOTSPOT proves the internal response/scoring foundation. Public image/description delivery
-    // is deliberately not supplied by these fixtures and remains gated by #818/#609.
+    // The same genuine start and publication fixtures exercise scoring and participant presentation.
     record HotspotPublication(UUID revision, UUID asset, List<UUID> questions) { }
     record HotspotAttempt(HotspotPublication publication, AttemptStartService.Result start, ParticipantForm form) { }
 
@@ -1046,7 +1047,109 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(restartedHotspotContracts().resolve(ownerId, attempt.publication().revision()).values())
                 .allSatisfy(pair -> assertThat(pair.binding().response()).isEqualTo(SupportedQuestionContracts.HOTSPOT_RESPONSE));
         assertThat(count("attempt_accepted_response")).isEqualTo(1); assertThat(imageStorage.calls).isEqualTo(storageCalls);
-        assertThatThrownBy(() -> AttemptFormResponse.items(attempt.form())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AttemptFormResponse.items(attempt.form())).isInstanceOfSatisfying(AttemptDeliveryException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(AttemptDeliveryException.Reason.UNSUPPORTED));
+    }
+
+    private void useRetainedHotspotReader() {
+        var reader = new uk.gegc.quizmaker.features.attempt.application.impl.RetainedHotspotMediaReader(
+                context.getBean(QuizPublicationRepository.class), context.getBean(MediaStorageProperties.class));
+        doAnswer(call -> reader.read(call.getArgument(0), call.getArgument(1), call.getArgument(2)))
+                .when(mediaReader).read(any(), any(), any());
+    }
+
+    @Test void hotspotPresentationRetainsTheOriginalRegionsAcrossEditsAndReview() throws Exception {
+        useRetainedHotspotReader();
+        var attempt = hotspotAttempt(1, AnswerOrder.SHUFFLED_PER_ATTEMPT);
+        var attemptId = attempt.start().attemptId();
+        var original = (AttemptFormResponse.Hotspot) view(attemptId).items().get(0).content();
+        var saved = (ParticipantContent.Hotspot) attempt.form().items().get(0).content();
+        assertThat(original.imageDescription()).isEqualTo(saved.imageDescription()).isNotBlank();
+        assertThat(original.regions()).extracting(AttemptFormResponse.HotspotRegion::id)
+                .containsExactlyElementsOf(saved.regions().stream().map(ParticipantContent.HotspotRegion::id).toList());
+        assertThat(original.regions()).extracting(AttemptFormResponse.HotspotRegion::description)
+                .containsExactlyElementsOf(saved.regions().stream().map(ParticipantContent.HotspotRegion::description).toList());
+        assertThat(AttemptFormResponse.from(delivery.read(attemptId)).items().get(0).content()).isEqualTo(original);
+
+        tx.executeWithoutResult(status -> {
+            var question = questions.findById(attempt.publication().questions().get(0)).orElseThrow();
+            var edited = authored(QuestionType.HOTSPOT);
+            edited.remove("imageDescription");
+            edited.path("regions").forEach(region -> ((ObjectNode) region).remove("description"));
+            question.setContent(edited.toString());
+            questions.saveAndFlush(question);
+        });
+        var later = publish(1, attempt.publication().questions());
+        binding.bind(quizId, later);
+        var newStart = command(later, AnswerOrder.AUTHORED, "hotspot-new-revision");
+        var newAttempt = starts.start(new AttemptStartService.Command(1, quizId, content(later), 2,
+                newStart.key(), newStart.preset(), newStart.context(), newStart.legacyMode(), newStart.answerOrder(),
+                newStart.draftsEnabled(), newStart.navigation(), newStart.delivery(), newStart.selection(), newStart.attemptLimit(),
+                new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(10), null)));
+        var timed = view(newAttempt.attemptId());
+        assertThat(timed.timingDetails().effectiveDeadline()).isEqualTo(timed.startedAt().plusSeconds(600));
+        var edited = (AttemptFormResponse.Hotspot) timed.items().get(0).content();
+        assertThat(edited.imageDescription()).isNull();
+        assertThat(edited.regions()).allSatisfy(region -> assertThat(region.description()).isNull());
+        assertThat(edited.regions()).extracting(AttemptFormResponse.HotspotRegion::id)
+                .doesNotContainAnyElementsOf(original.regions().stream().map(AttemptFormResponse.HotspotRegion::id).toList());
+        assertThat(view(attemptId).items().get(0).content()).isEqualTo(original);
+
+        var answer = responses.accept(hotspotCommand(attempt, "hotspot-presentation-answer", hotspotInput(attempt, 0, "3")));
+        var submitted = submissions.submit(new AttemptSubmissionService.Command(attemptId, answer.stateVersion(), true,
+                CommandReceipt.Key.from("hotspot-presentation-submit")));
+        assertThat(view(attemptId).items()).isNull();
+        assertThat(results.finalizeSubmission(submitted.submissionId()).score().earned()).isEqualTo(1);
+        releases.release(submitted.submissionId());
+        var released = views.review(attemptId, true, true, true);
+        assertThat(released.items().get(0).content()).isEqualTo(original);
+        assertThat(released.result().items().get(0).submittedAnswer()).isEqualTo(
+                new uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView.Options(
+                        List.of(UUID.fromString(hotspotInput(attempt, 0, "3").path("selectedRegionId").asText()))));
+
+        assertThat(sql.update("UPDATE saved_image_versions SET ready=FALSE WHERE asset_id=UUID_TO_BIN(?)",
+                attempt.publication().asset().toString())).isEqualTo(1);
+        var review = mvc().perform(get("/api/v2/attempts/{id}/review", attemptId)
+                        .principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.items[0].content.image.availability").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.items[0].content.image.url").doesNotExist())
+                .andExpect(jsonPath("$.items[0].content.imageDescription").value(original.imageDescription()))
+                .andExpect(jsonPath("$.result.totalScore.earned").value(1)).andReturn().getResponse().getContentAsString();
+        assertThat(review).doesNotContain("assetId", "sourceKey", "versionId", original.image().url());
+        mvc().perform(get("/api/v2/attempts/{id}", newAttempt.attemptId())
+                        .principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.items").doesNotExist());
+        assertThat(count("attempt_accepted_response")).isEqualTo(1);
+        assertThat(count("attempt_result_release")).isEqualTo(1);
+
+        doAnswer(call -> {
+            List<ParticipantViewMediaReader.Reference> refs = call.getArgument(2);
+            assertThat(refs).singleElement().satisfies(ref -> assertThat(ref.hotspot()).isTrue());
+            return Map.of(refs.get(0), new ParticipantViewMediaReader.Image(ParticipantViewMediaReader.Availability.RESTRICTED, null));
+        }).when(mediaReader).read(eq(attemptId), any(), any());
+        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].content.image.availability").value("RESTRICTED"))
+                .andExpect(jsonPath("$.items[0].content.regions").doesNotExist())
+                .andExpect(jsonPath("$.items[0].content.imageDescription").doesNotExist())
+                .andExpect(jsonPath("$.result.totalScore.earned").value(1));
+
+        var differentUser = "acceptance-" + UUID.randomUUID();
+        grant(user(differentUser, true), "ATTEMPT_READ");
+        authenticate(differentUser);
+        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.items").doesNotExist());
+        authenticate(username);
+        useRetainedHotspotReader();
+        sql.update("UPDATE saved_image_versions SET ready=TRUE WHERE asset_id=UUID_TO_BIN(?)", attempt.publication().asset().toString());
+        assertThat(views.review(attemptId, true, true, true).items().get(0).content()).isEqualTo(original);
+        assertThat(view(newAttempt.attemptId()).timingDetails()).isEqualTo(timed.timingDetails());
+        assertThat(view(newAttempt.attemptId()).allowedActions()).isEqualTo(timed.allowedActions());
+
+        assertThat(sql.update("DELETE FROM quiz_revision_images WHERE quiz_revision_id=UUID_TO_BIN(?)",
+                attempt.publication().revision().toString())).isEqualTo(1);
+        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.items").doesNotExist());
     }
 
     @Test void hotspotExactSavedV1AndTestV2RemainDistinctAfterAuthorEdits() {
@@ -1166,7 +1269,9 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     @Test void hotspotInternalFormsHaveBoundedSqlAndVersionResolutionDoesNotReadContentOrStorage() throws Exception {
+        useRetainedHotspotReader();
         var totals = new ArrayList<Integer>();
+        var participantTotals = new ArrayList<Integer>();
         for (int size : List.of(1, 20)) {
             var attempts = new ArrayList<HotspotAttempt>();
             for (int parent = 0; parent < 3; parent++) attempts.add(hotspotAttempt(size, AnswerOrder.SHUFFLED_PER_ATTEMPT));
@@ -1178,13 +1283,26 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             }
             totals.add(observer().selects.size()); assertThat(imageStorage.calls).isEqualTo(storageCalls);
             observer().selects.clear();
+            for (var attempt : attempts) {
+                var rendered = json.readTree(json.writeValueAsString(view(attempt.start().attemptId())));
+                assertThat(rendered.path("items")).hasSize(size);
+                assertThat(rendered.at("/items/0/content/image/availability").asText()).isEqualTo("AVAILABLE");
+            }
+            participantTotals.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(statement -> statement.contains("FROM quiz_revision_images")
+                    && statement.contains("question_revision_id IN"))).hasSize(3);
+            assertThat(imageStorage.calls).isEqualTo(storageCalls);
+            observer().selects.clear();
             assertThat(restartedHotspotContracts().resolve(ownerId, attempts.get(0).publication().revision())).hasSize(size);
             assertThat(observer().selects).isNotEmpty().hasSizeLessThan(10)
                     .allSatisfy(statement -> assertThat(statement).doesNotContain("content", "question_text", "normalized_text", "documents"));
             assertThat(imageStorage.calls).isEqualTo(storageCalls);
         }
         assertThat(totals.get(0)).isPositive().isLessThan(150); assertThat(totals.get(1)).isEqualTo(totals.get(0));
+        assertThat(participantTotals.get(0)).isPositive().isLessThan(150);
+        assertThat(participantTotals.get(1)).isEqualTo(participantTotals.get(0));
         System.out.println("HOTSPOT internal form SQL for 3 parents with 1/20 items: " + totals);
+        System.out.println("HOTSPOT participant view SQL for 3 parents with 1/20 items: " + participantTotals);
     }
 
     private MediaFixture complianceMediaFixture(boolean complete) {

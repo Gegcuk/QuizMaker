@@ -130,12 +130,12 @@ public record ParticipantAttemptView(
     @Schema(name = "ParticipantAttemptItem", description = "Original saved form-item identity and zero-based position. No source question/option keys.")
     public record Item(@Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID id,
                        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "0") int position,
-                       @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = {"MCQ_SINGLE", "MCQ_MULTI", "TRUE_FALSE", "FILL_GAP", "ORDERING", "OPEN", "MATCHING", "COMPLIANCE"}) QuestionType type,
+                       @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = {"MCQ_SINGLE", "MCQ_MULTI", "TRUE_FALSE", "FILL_GAP", "ORDERING", "OPEN", "MATCHING", "COMPLIANCE", "HOTSPOT"}) QuestionType type,
                        @Schema(requiredMode = Schema.RequiredMode.REQUIRED) String questionText,
                        @Schema(requiredMode = Schema.RequiredMode.REQUIRED, oneOf = {AttemptFormResponse.Choices.class,
-                               AttemptFormResponse.TrueFalse.class, AttemptFormResponse.FillGap.class, AttemptFormResponse.Ordering.class, AttemptFormResponse.Open.class, AttemptFormResponse.Matching.class, AttemptFormResponse.Compliance.class})
+                               AttemptFormResponse.TrueFalse.class, AttemptFormResponse.FillGap.class, AttemptFormResponse.Ordering.class, AttemptFormResponse.Open.class, AttemptFormResponse.Matching.class, AttemptFormResponse.Compliance.class, AttemptFormResponse.Hotspot.class})
                        AttemptFormResponse.Content content,
-                       @Schema(description = "Absent for a text-only question.") Image image,
+                       @Schema(description = "Top-level attachment when applicable. For HOTSPOT the image is in content.image.") Image image,
                        @Schema(description = "True only for a question shown in its original language in a captured mixed-language attempt.") Boolean originalLanguageFallback) {
         public Item(UUID id, int position, QuestionType type, String questionText, AttemptFormResponse.Content content, Image image) {
             this(id, position, type, questionText, content, image, null);

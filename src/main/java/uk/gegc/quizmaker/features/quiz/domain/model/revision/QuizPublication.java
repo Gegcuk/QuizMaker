@@ -48,6 +48,10 @@ public final class QuizPublication {
     public record PublishedContent(Revision revision, QuizRevision content, List<Image> images) {
         public PublishedContent { images = List.copyOf(images); }
     }
+    /** A retained publication binding can exist while its original object is unavailable for display. */
+    public record DisplayImage(UUID questionRevisionId, UUID assetId, String readyObjectKey) {
+        @Override public String toString() { return "DisplayImage[redacted]"; }
+    }
     public record Actor(UUID id, Set<String> permissions) {
         public Actor { permissions = Set.copyOf(permissions); }
         public boolean elevated() { return permissions.contains("QUIZ_MODERATE") || permissions.contains("QUIZ_ADMIN"); }

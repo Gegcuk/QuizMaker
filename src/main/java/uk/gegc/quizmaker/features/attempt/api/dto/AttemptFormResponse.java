@@ -49,13 +49,16 @@ public record AttemptFormResponse(
                                   Map<ParticipantViewMediaReader.Reference, ParticipantViewMediaReader.Image> images,
                                   Set<UUID> originalItems) {
         Map<UUID, Map<UUID, AuthorizedImage>> inline = new HashMap<>();
+        Map<UUID, AuthorizedImage> hotspots = new HashMap<>();
         images.forEach((ref, image) -> {
+            if (ref.hotspot() && hotspots.put(ref.formItemId(), new AuthorizedImage(ref, image)) != null)
+                throw new AttemptDeliveryException(AttemptDeliveryException.Reason.CORRUPT);
             if (ref.optionId() != null && inline.computeIfAbsent(ref.formItemId(), id -> new HashMap<>())
                     .put(ref.optionId(), new AuthorizedImage(ref, image)) != null)
                 throw new AttemptDeliveryException(AttemptDeliveryException.Reason.CORRUPT);
         });
         return form.items().stream().map(item -> new Item(item.id(), item.position(), item.type(),
-                item.questionText(), content(item.content(), inline.getOrDefault(item.id(), Map.of())),
+                item.questionText(), content(item.content(), inline.getOrDefault(item.id(), Map.of()), hotspots.get(item.id())),
                 originalItems.contains(item.id()) ? true : null)).toList();
     }
 
@@ -63,10 +66,10 @@ public record AttemptFormResponse(
     public record Item(
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID id,
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "0") int position,
-            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = {"MCQ_SINGLE", "MCQ_MULTI", "TRUE_FALSE", "FILL_GAP", "ORDERING", "OPEN", "MATCHING", "COMPLIANCE"}) QuestionType type,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = {"MCQ_SINGLE", "MCQ_MULTI", "TRUE_FALSE", "FILL_GAP", "ORDERING", "OPEN", "MATCHING", "COMPLIANCE", "HOTSPOT"}) QuestionType type,
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED) String questionText,
             @Schema(requiredMode = Schema.RequiredMode.REQUIRED,
-                    oneOf = {Choices.class, TrueFalse.class, FillGap.class, Ordering.class, Open.class, Matching.class, Compliance.class}) Content content,
+                    oneOf = {Choices.class, TrueFalse.class, FillGap.class, Ordering.class, Open.class, Matching.class, Compliance.class, Hotspot.class}) Content content,
             @JsonInclude(JsonInclude.Include.NON_NULL)
             @Schema(description = "True only when this question uses its original language in the captured mixed-language attempt.")
             Boolean originalLanguageFallback) {
@@ -87,7 +90,8 @@ public record AttemptFormResponse(
             @JsonSubTypes.Type(value = Ordering.class, name = "ORDERING"),
             @JsonSubTypes.Type(value = Open.class, name = "OPEN"),
             @JsonSubTypes.Type(value = Matching.class, name = "MATCHING"),
-            @JsonSubTypes.Type(value = Compliance.class, name = "COMPLIANCE")})
+            @JsonSubTypes.Type(value = Compliance.class, name = "COMPLIANCE"),
+            @JsonSubTypes.Type(value = Hotspot.class, name = "HOTSPOT")})
     @Schema(name = "AttemptFormContent", discriminatorProperty = "kind", discriminatorMapping = {
             @DiscriminatorMapping(value = "CHOICES", schema = Choices.class),
             @DiscriminatorMapping(value = "TRUE_FALSE", schema = TrueFalse.class),
@@ -95,8 +99,9 @@ public record AttemptFormResponse(
             @DiscriminatorMapping(value = "ORDERING", schema = Ordering.class),
             @DiscriminatorMapping(value = "OPEN", schema = Open.class),
             @DiscriminatorMapping(value = "MATCHING", schema = Matching.class),
-            @DiscriminatorMapping(value = "COMPLIANCE", schema = Compliance.class)})
-    public sealed interface Content permits Choices, TrueFalse, FillGap, Ordering, Open, Matching, Compliance {
+            @DiscriminatorMapping(value = "COMPLIANCE", schema = Compliance.class),
+            @DiscriminatorMapping(value = "HOTSPOT", schema = Hotspot.class)})
+    public sealed interface Content permits Choices, TrueFalse, FillGap, Ordering, Open, Matching, Compliance, Hotspot {
         @JsonProperty("kind") String kind();
     }
 
@@ -143,19 +148,57 @@ public record AttemptFormResponse(
 
     /** Participant-safe text DTOs for consumers that have verified that no displayable image is required. */
     public static Content textContent(ParticipantContent value) {
-        return content(value, Map.of());
+        return content(value, Map.of(), null);
     }
 
-    private static Content content(ParticipantContent value, Map<UUID, AuthorizedImage> images) {
+    private static Content content(ParticipantContent value, Map<UUID, AuthorizedImage> images, AuthorizedImage hotspotImage) {
         if (value instanceof ParticipantContent.Choices choices) return new Choices(options(choices.options()));
         if (value instanceof ParticipantContent.TrueFalse) return new TrueFalse();
         if (value instanceof ParticipantContent.Open) return new Open();
         if (value instanceof ParticipantContent.Matching matching) return new Matching(matchingOptions(matching.left(), images), matchingOptions(matching.right(), images));
         if (value instanceof ParticipantContent.Compliance compliance) return new Compliance(complianceStatements(compliance.statements(), images));
+        if (value instanceof ParticipantContent.Hotspot hotspot) return hotspot(hotspot, hotspotImage);
         if (value instanceof ParticipantContent.FillGap gap) return new FillGap(gap.text(),
                 gap.gaps().stream().map(g -> new Gap(g.id())).toList(), options(gap.options()));
         if (value instanceof ParticipantContent.Ordering order) return new Ordering(options(order.items()));
         throw new IllegalArgumentException("Unsupported participant content");
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @Schema(name = "AttemptFormHotspot", description = "The image and regions from this attempt's saved form. Optional descriptions remain absent if they were not authored. A restricted stimulus omits its description and regions.")
+    public record Hotspot(
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) ParticipantAttemptView.Image image,
+            @Schema(maxLength = 2000) String imageDescription,
+            @jakarta.validation.constraints.Size(min = 2, max = 6) List<HotspotRegion> regions) implements Content {
+        public Hotspot { regions = regions == null ? null : List.copyOf(regions); }
+        @JsonProperty("kind") @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = "HOTSPOT")
+        public String kind() { return "HOTSPOT"; }
+        @Override public String toString() { return "AttemptFormHotspot[redacted]"; }
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @Schema(name = "AttemptFormHotspotRegion", description = "Stable region UUID and geometry in the saved image's pixel coordinate system. Descriptions and labels are participant-visible author text.")
+    public record HotspotRegion(
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED) UUID id,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "0") int x,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "0") int y,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "0") int width,
+            @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "0") int height,
+            @Schema(maxLength = 120) String label,
+            @Schema(maxLength = 1000) String description) {
+        @Override public String toString() { return "AttemptFormHotspotRegion[redacted]"; }
+    }
+
+    private static Hotspot hotspot(ParticipantContent.Hotspot source, AuthorizedImage authorized) {
+        if (authorized == null) throw new AttemptDeliveryException(AttemptDeliveryException.Reason.UNSUPPORTED);
+        if (!source.imageAssetId().equals(authorized.reference().assetId()))
+            throw new AttemptDeliveryException(AttemptDeliveryException.Reason.CORRUPT);
+        var image = new ParticipantAttemptView.Image(authorized.image().availability(), authorized.image().url());
+        if (image.availability() == ParticipantViewMediaReader.Availability.RESTRICTED)
+            return new Hotspot(image, null, null);
+        return new Hotspot(image, source.imageDescription(), source.regions().stream().map(region ->
+                new HotspotRegion(region.id(), region.x(), region.y(), region.width(), region.height(), region.label(),
+                        region.description())).toList());
     }
     private static List<Option> options(List<ParticipantContent.Option> options) {
         return options.stream().map(option -> new Option(option.id(), option.text())).toList();

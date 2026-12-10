@@ -13,12 +13,15 @@ public interface ParticipantViewMediaReader {
     Map<Reference, Image> read(UUID attemptId, UUID quizRevisionId, List<Reference> references);
 
     /** Null optionId identifies the top-level attachment; inline occurrences retain their own scope. */
-    record Reference(UUID formItemId, UUID questionRevisionId, UUID assetId, UUID optionId) {
+    record Reference(UUID formItemId, UUID questionRevisionId, UUID assetId, UUID optionId, boolean hotspot) {
+        public Reference(UUID formItemId, UUID questionRevisionId, UUID assetId, UUID optionId) {
+            this(formItemId, questionRevisionId, assetId, optionId, false);
+        }
         public Reference(UUID formItemId, UUID questionRevisionId, UUID assetId) {
-            this(formItemId, questionRevisionId, assetId, null);
+            this(formItemId, questionRevisionId, assetId, null, false);
         }
         public Reference {
-            if (formItemId == null || questionRevisionId == null || assetId == null)
+            if (formItemId == null || questionRevisionId == null || assetId == null || hotspot && optionId != null)
                 throw new IllegalArgumentException("Invalid image reference");
         }
     }

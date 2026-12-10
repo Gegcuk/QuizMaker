@@ -2096,7 +2096,12 @@ Run `ImmediateResultReleaseMySqlIntegrationTest#hotspot*` through the existing d
 MySQL/offline launcher, then the full affected result/publication/form suites. The HOTSPOT
 fixture uses actual retained-image preparation and binding, publication, start, acceptance,
 batch, submission and automatic grading. External storage is fake; no remote URL is fetched.
-Public v2 HOTSPOT schemas/delivery are not implemented by this fixture and remain #818/#609.
+The #818 HTTP tests in the same suite verify exact HOTSPOT presentation on real starts and
+on authorized released review before and after an author edit. They check unavailable,
+restricted and corrupt outcomes separately, preserve active timing and assert distinct
+region UUIDs across revisions. Restriction is a typed reader input in this fixture, while
+#831 owns the real restriction source and delivery/cache proof. The Postman folder exercises
+the two saved attempts through actual HTTP. Public activation remains #831/#609 gated.
 
 Assert distinguishable saved v1 and test-only v2 resolution after edits/reconstruction.
 Unknown-version and reached-INSERT binding failures must preserve the previously committed
