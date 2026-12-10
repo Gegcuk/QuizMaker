@@ -59,8 +59,8 @@ import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.PREFIX
         content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE,
                 schema = @Schema(implementation = LiveResumeController.LiveResumeProblem.class)))
 public class LiveEventStreamController {
-    static final String PARTICIPANT = PREFIX + "/{sessionId}/events";
-    static final String HOST = PREFIX + "/{sessionId}/host/{quizId}/events";
+    public static final String PARTICIPANT = PREFIX + "/{sessionId}/events";
+    public static final String HOST = PREFIX + "/{sessionId}/host/{quizId}/events";
     private static final String OPEN_STREAM = LiveEventStreamController.class.getName() + ".openStream";
     private static final String RECOVERY = " Online only. After connecting and after a gap or disconnect, use the corresponding HTTP snapshot or resume operation for authoritative state. The stream does not replay history. An expired login, loss of access or an unavailable stream may end the connection.";
     private final LiveEventSubscription subscriptions;
@@ -94,7 +94,8 @@ public class LiveEventStreamController {
 
     public static boolean isCompletionDispatch(HttpServletRequest request) {
         // MVC redispatches the completed response without rerunning the controller.
-        return request.getDispatcherType() == DispatcherType.ASYNC && "GET".equals(request.getMethod())
+        return request.getDispatcherType() == DispatcherType.ASYNC
+                && ("GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod()))
                 && request.getRequestURI().equals(request.getAttribute(OPEN_STREAM))
                 && WebAsyncUtils.getAsyncManager(request).hasConcurrentResult();
     }

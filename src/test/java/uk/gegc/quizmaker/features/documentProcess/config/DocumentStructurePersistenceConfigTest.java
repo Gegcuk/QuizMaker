@@ -18,10 +18,17 @@ class DocumentStructurePersistenceConfigTest {
     private final EntityManagerFactory factory = mock(EntityManagerFactory.class);
     private final DocumentStructurePersistenceConfig config = new DocumentStructurePersistenceConfig();
 
-    @Test
-    void structurePostNeverOpensARequestPersistenceContext() {
+    @ParameterizedTest
+    @CsvSource({
+            "POST,/api/v1/documentProcess/documents/{id}/structure",
+            "GET,/api/v2/live/sessions/{sessionId}/events",
+            "GET,/api/v2/live/sessions/{sessionId}/host/{quizId}/events",
+            "HEAD,/api/v2/live/sessions/{sessionId}/events",
+            "HEAD,/api/v2/live/sessions/{sessionId}/host/{quizId}/events"
+    })
+    void shortScopeRequestsDoNotOpenARequestPersistenceContext(String method, String pattern) {
         var interceptor = config.openEntityManagerInViewInterceptor(factory);
-        var request = request("POST", "/api/v1/documentProcess/documents/{id}/structure");
+        var request = request(method, pattern);
 
         interceptor.preHandle(request);
         assertThat(TransactionSynchronizationManager.hasResource(factory)).isFalse();
@@ -34,7 +41,9 @@ class DocumentStructurePersistenceConfigTest {
     @CsvSource({
             "GET,/api/v1/documentProcess/documents/{id}/structure",
             "POST,/api/v1/documentProcess/documents",
-            "POST,/api/v1/another-feature/{id}/structure"
+            "POST,/api/v1/another-feature/{id}/structure",
+            "GET,/api/v2/live/sessions/{sessionId}/snapshot",
+            "POST,/api/v2/live/sessions/{sessionId}/events"
     })
     void otherRoutesRetainTheRequestContextAndCloseIt(String method, String path) {
         EntityManager manager = mock(EntityManager.class);

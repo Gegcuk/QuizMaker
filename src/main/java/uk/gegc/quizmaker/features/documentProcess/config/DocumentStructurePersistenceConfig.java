@@ -13,8 +13,9 @@ import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import uk.gegc.quizmaker.features.live.api.LiveEventStreamController;
 
-/** Structure builds own short persistence contexts instead of retaining one across provider calls. */
+/** Requests with their own persistence scopes can opt out of the request-wide context. */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @ConditionalOnProperty(name = "spring.jpa.open-in-view", havingValue = "true", matchIfMissing = true)
@@ -27,10 +28,7 @@ public class DocumentStructurePersistenceConfig {
         var interceptor = new OpenEntityManagerInViewInterceptor() {
             @Override
             public void preHandle(WebRequest request) {
-                if (request instanceof ServletWebRequest servlet
-                        && HttpMethod.POST.equals(servlet.getHttpMethod())
-                        && BUILD_PATH.equals(request.getAttribute(
-                                HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST))) {
+                if (request instanceof ServletWebRequest servlet && usesShortPersistenceScopes(servlet)) {
                     request.setAttribute(SKIPPED, true, RequestAttributes.SCOPE_REQUEST);
                     return;
                 }
@@ -53,6 +51,15 @@ public class DocumentStructurePersistenceConfig {
         };
         interceptor.setEntityManagerFactory(factory);
         return interceptor;
+    }
+
+    private static boolean usesShortPersistenceScopes(ServletWebRequest request) {
+        var pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST);
+        var method = request.getHttpMethod();
+        return HttpMethod.POST.equals(method) && BUILD_PATH.equals(pattern)
+                || (HttpMethod.GET.equals(method) || HttpMethod.HEAD.equals(method))
+                && (LiveEventStreamController.PARTICIPANT.equals(pattern)
+                        || LiveEventStreamController.HOST.equals(pattern));
     }
 
     // Defining the interceptor makes Boot's default OSIV configuration back off; register it here.

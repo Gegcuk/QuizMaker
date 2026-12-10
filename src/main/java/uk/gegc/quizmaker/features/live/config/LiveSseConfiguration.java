@@ -23,6 +23,16 @@ class LiveSseConfiguration {
     }
 
     @Bean(defaultCandidate = false)
+    ThreadPoolTaskExecutor liveSseAcceptanceWorkers() {
+        var executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(2);
+        executor.setMaxPoolSize(2);
+        executor.setQueueCapacity(0);
+        executor.setThreadNamePrefix("live-sse-accept-");
+        return executor;
+    }
+
+    @Bean(defaultCandidate = false)
     ThreadPoolTaskScheduler liveSseHeartbeatScheduler() {
         var scheduler = new ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("live-sse-heartbeat-");

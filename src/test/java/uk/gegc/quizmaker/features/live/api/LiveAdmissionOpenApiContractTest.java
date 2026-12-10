@@ -87,6 +87,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -189,46 +190,81 @@ class LiveAdmissionOpenApiContractTest {
                 .toIterable().containsExactlyInAnyOrder("eventId", "sequence", "formatVersion", "type");
     }
 
-    @Test void streamFrameAndAuthorizationArePrivateInDetailedMvcLogs() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void streamFrameAndAuthorizationArePrivateWhenAnOpenStreamCompletesOffThread(boolean host) throws Exception {
         String bearer = "synthetic-stream-bearer";
         String strayQuery = "synthetic-stream-cursor";
         UUID eventId = UUID.randomUUID();
+        UUID quiz = UUID.randomUUID();
+        var subscription = new java.util.concurrent.atomic.AtomicReference<LiveEventSubscription.Sink>();
         var principal = User.withUsername("stream-log-viewer").password("unused").authorities("ROLE_USER").build();
         when(authSessions.authenticateAccessToken(bearer)).thenReturn(
                 UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities()));
-        when(subscriptions.participant(org.mockito.ArgumentMatchers.eq(SESSION), org.mockito.ArgumentMatchers.eq(bearer),
-                org.mockito.ArgumentMatchers.eq(GRANT), org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
-            LiveEventSubscription.Sink sink = call.getArgument(3);
+        org.mockito.stubbing.Answer<Runnable> open = call -> {
+            LiveEventSubscription.Sink sink = call.getArgument(call.getArguments().length - 1);
+            subscription.set(sink);
             sink.ready();
             sink.event(new LiveEventTransport.Event(eventId, 2L, 1, LiveEventTransport.Type.ROUND_STATE_CHANGED));
-            sink.close();
-            return (Runnable) () -> {};
-        });
+            return () -> {};
+        };
+        if (host) {
+            when(subscriptions.host(org.mockito.ArgumentMatchers.eq(quiz), org.mockito.ArgumentMatchers.eq(SESSION),
+                    org.mockito.ArgumentMatchers.eq(bearer), org.mockito.ArgumentMatchers.any())).thenAnswer(open);
+        } else {
+            when(subscriptions.participant(org.mockito.ArgumentMatchers.eq(SESSION), org.mockito.ArgumentMatchers.eq(bearer),
+                    org.mockito.ArgumentMatchers.eq(GRANT), org.mockito.ArgumentMatchers.any())).thenAnswer(open);
+        }
         var dispatcher = mvc.getDispatcherServlet();
         var logger = (Logger) LoggerFactory.getLogger(dispatcher.getClass());
+        var asyncLogger = (Logger) LoggerFactory.getLogger(org.springframework.web.context.request.async.WebAsyncManager.class);
         var level = logger.getLevel();
+        var asyncLevel = asyncLogger.getLevel();
         var details = dispatcher.isEnableLoggingRequestDetails();
         var appender = new ListAppender<ILoggingEvent>();
+        var context = logger.getLoggerContext();
+        var completionLogReached = new java.util.concurrent.atomic.AtomicBoolean();
+        // Observe the debug call before the privacy filter drops it, without saving the message.
+        var probe = new ch.qos.logback.classic.turbo.TurboFilter() {
+            @Override public ch.qos.logback.core.spi.FilterReply decide(org.slf4j.Marker marker, Logger source,
+                    Level severity, String message, Object[] arguments, Throwable failure) {
+                if (source == asyncLogger && severity == Level.DEBUG && message != null
+                        && message.startsWith("Async result set for ") && message.contains(SESSION.toString())) {
+                    completionLogReached.set(true);
+                }
+                return ch.qos.logback.core.spi.FilterReply.NEUTRAL;
+            }
+        };
+        var writer = java.util.concurrent.Executors.newSingleThreadExecutor();
+        context.getTurboFilterList().add(0, probe);
         appender.start();
         logger.addAppender(appender);
+        asyncLogger.addAppender(appender);
         logger.setLevel(Level.TRACE);
+        asyncLogger.setLevel(Level.DEBUG);
         dispatcher.setEnableLoggingRequestDetails(true);
         try {
-            var result = mvc.perform(get(LiveEventStreamController.PARTICIPANT, SESSION)
-                            .header("Authorization", "Bearer " + bearer).header(GRANT_HEADER, GRANT)
+            var route = host ? get("/live" + LiveEventStreamController.HOST, SESSION, quiz).contextPath("/live")
+                    : get(LiveEventStreamController.PARTICIPANT, SESSION).header(GRANT_HEADER, GRANT);
+            var result = mvc.perform(route.header("Authorization", "Bearer " + bearer)
                             .queryParam("cursor", strayQuery).accept(MediaType.TEXT_EVENT_STREAM))
-                    .andExpect(status().isOk()).andReturn();
+                    .andExpect(status().isOk()).andExpect(request().asyncStarted()).andReturn();
             assertThat(result.getResponse().getContentAsString()).contains(eventId.toString());
-            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(result))
-                    .andExpect(status().isOk());
+            writer.submit(subscription.get()::close).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(completionLogReached).isTrue();
+            mvc.perform(asyncDispatch(result)).andExpect(status().isOk());
             assertThat(appender.list).isNotEmpty().allSatisfy(entry ->
                     assertThat(entry.getFormattedMessage()).doesNotContain(bearer, GRANT, strayQuery,
-                            SESSION.toString(), eventId.toString()));
+                            SESSION.toString(), quiz.toString(), eventId.toString()));
         } finally {
+            writer.shutdownNow();
             dispatcher.setEnableLoggingRequestDetails(details);
             logger.setLevel(level);
+            asyncLogger.setLevel(asyncLevel);
             logger.detachAppender(appender);
+            asyncLogger.detachAppender(appender);
             appender.stop();
+            context.getTurboFilterList().remove(probe);
         }
     }
 

@@ -24,8 +24,13 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.NOT_FOUND;
 import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException.Reason.UNAUTHENTICATED;
@@ -35,23 +40,31 @@ import static uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionExceptio
 @ConditionalOnProperty(name = {LiveEventSubscription.ENABLED, LiveJoinProperties.ENABLED,
         LiveResumeService.HTTP_ENABLED, "quizmaker.live.outbox.enabled"}, havingValue = "true")
 public class LiveSseTransport implements LiveEventTransport, LiveEventSubscription {
+    private static final int ACCEPTANCE_TIMEOUT_SECONDS = CLAIM_LEASE_SECONDS - 2;
     private final LiveRoundOutboxRepository outbox;
     private final LiveSnapshotProjection projection;
     private final AuthSessionService auth;
     private final TransactionTemplate transaction;
+    private final TransactionTemplate acceptanceTransaction;
     private final Executor writers;
+    private final Executor acceptanceWorkers;
     private final MeterRegistry metrics;
     private final ConcurrentMap<UUID, Room> rooms = new ConcurrentHashMap<>();
 
     public LiveSseTransport(LiveRoundOutboxRepository outbox, LiveSnapshotProjection projection,
                             AuthSessionService auth, PlatformTransactionManager manager,
-                            @Qualifier("liveSseWriters") Executor writers, MeterRegistry metrics) {
+                            @Qualifier("liveSseWriters") Executor writers,
+                            @Qualifier("liveSseAcceptanceWorkers") Executor acceptanceWorkers, MeterRegistry metrics) {
         this.outbox = outbox;
         this.projection = projection;
         this.auth = auth;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.acceptanceTransaction = new TransactionTemplate(manager);
+        this.acceptanceTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.acceptanceTransaction.setTimeout(ACCEPTANCE_TIMEOUT_SECONDS);
         this.writers = writers;
+        this.acceptanceWorkers = acceptanceWorkers;
         this.metrics = metrics;
     }
 
@@ -109,10 +122,10 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
             throw new IllegalStateException("Live transport requires transaction ownership");
         }
         var room = rooms.get(sessionId);
-        if (room == null) return accept(sessionId, event) == TransportAcceptance.MISSING
-                ? Result.PERMANENT_FAILURE : Result.ACCEPTED;
-        // Serialize handoff for this room without waiting on any HTTP writer.
-        synchronized (room) {
+        if (room == null) return outcome(accept(sessionId, event));
+        // An overlapping publisher can retry the original ID after this handoff.
+        if (!room.handoff.tryLock()) throw new IllegalStateException("Live transport handoff is in progress");
+        try {
             TransportAcceptance accepted;
             try {
                 accepted = accept(sessionId, event);
@@ -124,13 +137,35 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
             if (accepted == TransportAcceptance.FIRST) {
                 room.connections.forEach(connection -> connection.offer(() -> connection.sink.event(event)));
             }
-            return accepted == TransportAcceptance.MISSING ? Result.PERMANENT_FAILURE : Result.ACCEPTED;
+            return outcome(accepted);
+        } finally {
+            room.handoff.unlock();
         }
     }
 
     private TransportAcceptance accept(UUID sessionId, Event event) {
-        return transaction.execute(status ->
-                outbox.acceptForTransport(sessionId, event.sequence(), event.eventId(), event.formatVersion()));
+        // Bound the adapter's wait for a pooled connection, SQL, and commit independently of JDBC.
+        // Only the caller can enqueue frames, even if a timed-out worker eventually commits.
+        var acceptance = new FutureTask<>(() -> acceptanceTransaction.execute(status ->
+                outbox.acceptForTransport(sessionId, event.sequence(), event.eventId(), event.formatVersion())));
+        try {
+            acceptanceWorkers.execute(acceptance);
+            return acceptance.get(ACCEPTANCE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (TimeoutException | ExecutionException | RejectedExecutionException uncertain) {
+            // Resolve an uncertain outcome on retry using the original event ID.
+        }
+        acceptance.cancel(true);
+        throw new IllegalStateException("Live transport acceptance is uncertain");
+    }
+
+    private static Result outcome(TransportAcceptance accepted) {
+        return switch (accepted) {
+            case FIRST, REPEATED -> Result.ACCEPTED;
+            case BUSY -> Result.RETRYABLE_FAILURE;
+            case MISSING -> Result.PERMANENT_FAILURE;
+        };
     }
 
     @Scheduled(fixedDelay = 15_000, scheduler = "liveSseHeartbeatScheduler")
@@ -148,6 +183,7 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
 
     private final class Room {
         private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
+        private final ReentrantLock handoff = new ReentrantLock();
     }
 
     private final class Connection {

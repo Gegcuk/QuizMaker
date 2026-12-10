@@ -178,6 +178,12 @@ import uk.gegc.quizmaker.features.quiz.application.QuizLiveSourceService;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizLiveSourceServiceImpl;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPracticeSourceRepository;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
+import org.springframework.boot.autoconfigure.http.HttpMessageConvertersAutoConfiguration;
+import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -190,8 +196,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
+import uk.gegc.quizmaker.features.documentProcess.config.DocumentStructurePersistenceConfig;
 import uk.gegc.quizmaker.features.live.api.LiveEventStreamController;
 import uk.gegc.quizmaker.features.live.api.LiveResumeErrorHandler;
+import uk.gegc.quizmaker.features.live.application.LiveEventSubscription;
 import uk.gegc.quizmaker.features.live.application.impl.LiveSseTransport;
 import uk.gegc.quizmaker.features.learning.api.LearningSessionApi;
 import uk.gegc.quizmaker.features.learning.api.LearningSessionController;
@@ -6418,6 +6426,120 @@ class QuizPublicationMySqlIntegrationTest {
                 """, Integer.class, eventId.toString());
     }
 
+    @Test void liveSseSkipsALockedAcceptanceAndDeliversAnIndependentRoomBeforeUnlock() throws Exception {
+        var fixture = liveAnswerFixture(2);
+        var session = fixture.session();
+        var peer = startLiveRoundSession(session.revisionId());
+        var peerRound = rounds.openNext(roundCommand(peer, 1));
+        UUID originalId = UUID.fromString(outboxEventIds(session.id()).get(0));
+        UUID peerId = UUID.fromString(outboxEventIds(peer.id()).get(0));
+        assertThat(sql.update("""
+                UPDATE live_round_outbox_streams SET ready_at=ready_at-INTERVAL 10 SECOND
+                WHERE session_id=UUID_TO_BIN(?)
+                """, session.id().toString())).isOne();
+        var gate = new Gate();
+        var acceptances = Executors.newFixedThreadPool(2);
+        try (var workers = new TestWorkers()) {
+            var transport = newLiveSse(transactions, acceptances);
+            var response = openLiveStream(liveSseMvc(transport), session.id(), fixture.firstGrant().credential(),
+                    "pub-response-first");
+            List<LiveEventTransport.Event> attempts = new ArrayList<>();
+            var delivery = outboxDelivery((route, event) -> {
+                attempts.add(event);
+                return transport.publish(route, event);
+            });
+            var holder = workers.executor.submit(() -> rc().executeWithoutResult(status -> {
+                assertThat(sql.queryForObject("""
+                        SELECT BIN_TO_UUID(event_id) FROM live_round_outbox_events
+                        WHERE session_id=UUID_TO_BIN(?) AND round_version=? FOR UPDATE
+                        """, String.class, session.id().toString(), fixture.open().version()))
+                        .isEqualTo(originalId.toString());
+                gate.entered.countDown();
+                await(gate.release);
+            }));
+            try {
+                await(gate.entered);
+                assertThat(workers.executor.submit(() -> delivery.deliverBatch(2)).get(5, TimeUnit.SECONDS)).isEqualTo(2);
+                assertThat(sseAcceptances(originalId)).isZero();
+                assertThat(deliveredOutboxVersion(session.id())).isNull();
+                assertThat(liveStreamEvents(response)).isEmpty();
+                assertThat(sseAcceptances(peerId)).isOne();
+                assertThat(deliveredOutboxVersion(peer.id())).isEqualTo(peerRound.version());
+            } finally {
+                gate.release.countDown();
+            }
+            holder.get(5, TimeUnit.SECONDS);
+            makeOutboxReady(session.id());
+            assertThat(delivery.deliverBatch(2)).isOne();
+            assertThat(attempts).extracting(LiveEventTransport.Event::eventId).containsExactly(originalId, peerId, originalId);
+            assertThat(attempts.get(0)).isEqualTo(attempts.get(2));
+            assertThat(sseAcceptances(originalId)).isOne();
+            assertThat(deliveredOutboxVersion(session.id())).isEqualTo(fixture.open().version());
+            assertThat(transport.publish(session.id(), attempts.get(0))).isEqualTo(LiveEventTransport.Result.ACCEPTED);
+            assertThat(liveStreamEvents(response)).singleElement()
+                    .satisfies(event -> assertThat(event.path("eventId").asText()).isEqualTo(originalId.toString()));
+        } finally {
+            acceptances.shutdownNow();
+        }
+    }
+
+    @Test void liveSseIdleHostAndParticipantReleasePoolConnectionsAndOnlyTheParticipantSurvivesHostRevocation() throws Exception {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var session = fixture.session();
+        var originalGrant = fixture.firstGrant().credential();
+        var pool = dataSource.unwrap(com.zaxxer.hikari.HikariDataSource.class).getHikariPoolMXBean();
+        var transport = newLiveSse();
+        new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class,
+                        HttpMessageConvertersAutoConfiguration.class, WebMvcAutoConfiguration.class))
+                .withUserConfiguration(DocumentStructurePersistenceConfig.class,
+                        LiveEventStreamController.class, LiveResumeErrorHandler.class)
+                .withPropertyValues("spring.jpa.open-in-view=true", "quizmaker.live.sse.enabled=true",
+                        "quizmaker.live.join.enabled=true", "quizmaker.live.resume.enabled=true", "quizmaker.live.outbox.enabled=true")
+                .withBean(jakarta.persistence.EntityManagerFactory.class, () -> entityManagers, definition -> definition.setDestroyMethodName(""))
+                .withBean(LiveEventSubscription.class, () -> transport)
+                .run(context -> {
+                    var api = MockMvcBuilders.webAppContextSetup(context).build();
+                    int baseline = pool.getActiveConnections();
+                    var host = openSse(api, get(LiveEventStreamController.HOST, session.id(), quizId)
+                            .header("Authorization", "Bearer " + username));
+                    var participant = openSse(api, get(LiveEventStreamController.PARTICIPANT, session.id())
+                            .header("Authorization", "Bearer pub-response-first").header("X-Live-Join-Grant", originalGrant));
+                    assertThat(pool.getActiveConnections()).as("Both subscriptions are open and idle").isEqualTo(baseline);
+                    try (var workers = new TestWorkers()) {
+                        assertThat(workers.executor.submit(() -> sql.queryForObject("SELECT 1", Integer.class))
+                                .get(3, TimeUnit.SECONDS)).isOne();
+                    }
+
+                    var delivery = outboxDelivery(transport);
+                    assertThat(delivery.deliverBatch(1)).isOne();
+                    var hostFrames = liveStreamEvents(host.getResponse());
+                    assertThat(hostFrames).hasSize(1).isEqualTo(liveStreamEvents(participant.getResponse()));
+                    assertThat(sql.update("""
+                            DELETE rp FROM role_permissions rp JOIN user_roles ur ON ur.role_id=rp.role_id
+                            JOIN permissions p ON p.permission_id=rp.permission_id
+                            WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='QUIZ_UPDATE'
+                            """, ownerId.toString())).isOne();
+                    var closed = expiry.closeDue(session.id(), UUID.randomUUID(), fixture.open().version());
+                    assertThat(delivery.deliverBatch(1)).isOne();
+                    assertThat(liveStreamEvents(participant.getResponse())).extracting(event -> event.path("sequence").asLong())
+                            .containsExactly(fixture.open().version(), closed.version());
+                    assertThat(liveStreamEvents(host.getResponse())).isEqualTo(hostFrames);
+                    api.perform(asyncDispatch(host)).andExpect(status().isOk());
+                    api.perform(get(LiveEventStreamController.HOST, session.id(), quizId)
+                                    .header("Authorization", "Bearer " + username))
+                            .andExpect(status().isNotFound());
+
+                    authenticateLive("pub-response-first");
+                    var member = membership.reconnect(session.id(), originalGrant);
+                    membership.leave(session.id(), new LiveMembershipService.Command(UUID.randomUUID(), member.version()),
+                            originalGrant);
+                    transport.keepAlive();
+                    api.perform(asyncDispatch(participant)).andExpect(status().isOk());
+                    assertThat(pool.getActiveConnections()).isEqualTo(baseline);
+                });
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void liveSseChecksBothExistingConnectionsAfterRemovalOrGrantRevocation(boolean remove) throws Exception {
@@ -6470,18 +6592,55 @@ class QuizPublicationMySqlIntegrationTest {
                 .containsExactly(closed.version(), opened.version());
     }
 
+    @Test void liveSseAcceptanceStopsWaitingForAConnectionBeforeTheClaimLeaseEnds() throws Exception {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        UUID id = UUID.fromString(outboxEventIds(session.id()).get(0));
+        var event = new LiveEventTransport.Event(id, opened.version(), 1, LiveEventTransport.Type.ROUND_STATE_CHANGED);
+        var hikari = dataSource.unwrap(com.zaxxer.hikari.HikariDataSource.class);
+        var loans = new ArrayList<java.sql.Connection>();
+        var acceptances = Executors.newSingleThreadExecutor();
+        try (var workers = new TestWorkers()) {
+            var transport = newLiveSse(transactions, acceptances);
+            for (int i = 0; i < hikari.getMaximumPoolSize(); i++) loans.add(dataSource.getConnection());
+            var attempt = workers.executor.submit(() -> {
+                long started = System.nanoTime();
+                assertThatThrownBy(() -> transport.publish(session.id(), event))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("Live transport acceptance is uncertain");
+                return Duration.ofNanos(System.nanoTime() - started);
+            });
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertThat(hikari.getHikariPoolMXBean().getThreadsAwaitingConnection()).isPositive());
+            assertThat(attempt.get(LiveEventTransport.CLAIM_LEASE_SECONDS, TimeUnit.SECONDS))
+                    .isLessThan(Duration.ofSeconds(LiveEventTransport.CLAIM_LEASE_SECONDS));
+            assertThat(hikari.getHikariPoolMXBean().getActiveConnections()).isEqualTo(loans.size());
+        } finally {
+            acceptances.shutdownNow();
+            for (var connection : loans) connection.close();
+        }
+        assertThat(acceptances.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(sseAcceptances(id)).isZero();
+        assertThat(outboxDelivery(newLiveSse()).deliverBatch(1)).isOne();
+        assertThat(sseAcceptances(id)).isOne();
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(opened.version());
+    }
+
     private LiveSseTransport newLiveSse() {
         return newLiveSse(transactions);
     }
 
     private LiveSseTransport newLiveSse(PlatformTransactionManager manager) {
+        return newLiveSse(manager, Runnable::run);
+    }
+
+    private LiveSseTransport newLiveSse(PlatformTransactionManager manager, java.util.concurrent.Executor acceptanceWorkers) {
         var credentials = mock(AuthSessionService.class);
         when(credentials.authenticateAccessToken(anyString())).thenAnswer(invocation -> {
             var principal = new UserDetailsServiceImpl(users).loadUserByUsername(invocation.getArgument(0));
             return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities());
         });
         return new LiveSseTransport(liveOutbox, beans.getBean(LiveSnapshotProjection.class), credentials,
-                manager, Runnable::run, metrics);
+                manager, Runnable::run, acceptanceWorkers, metrics);
     }
 
     private MockMvc liveSseMvc(LiveSseTransport transport) {
@@ -6491,13 +6650,17 @@ class QuizPublicationMySqlIntegrationTest {
 
     private MockHttpServletResponse openLiveStream(
             MockMvc api, UUID session, String grant, String account) throws Exception {
-        return api.perform(get("/api/v2/live/sessions/{id}/events", session)
-                        .header("Authorization", "Bearer " + account).header("X-Live-Join-Grant", grant))
+        return openSse(api, get(LiveEventStreamController.PARTICIPANT, session)
+                .header("Authorization", "Bearer " + account).header("X-Live-Join-Grant", grant)).getResponse();
+    }
+
+    private MvcResult openSse(MockMvc api, MockHttpServletRequestBuilder request) throws Exception {
+        return api.perform(request)
                 .andExpect(status().isOk()).andExpect(result -> {
                     assertThat(result.getRequest().isAsyncStarted()).isTrue();
                     assertThat(result.getResponse().getContentType()).startsWith("text/event-stream");
                     assertThat(result.getResponse().getContentAsString()).contains(":ready\n\n");
-                }).andReturn().getResponse();
+                }).andReturn();
     }
 
     private List<com.fasterxml.jackson.databind.JsonNode> liveStreamEvents(

@@ -170,11 +170,18 @@ replay. The transport closes connections after access expires or is removed,
 when it cannot verify access, or when a connection falls behind its bounded
 queue. Heartbeat comments keep idle streams alive and allow the server to
 detect disconnection. A reverse proxy must forward the stream without buffering.
+Subscription, heartbeat, and delivery checks use short database transactions.
+An idle HTTP stream releases the database connection to the pool.
 
 The adapter records acceptance on the existing outbox row before handing the
-notification to connected clients. Retrying the same accepted ID acknowledges
-the same acceptance without another send. A crash between acceptance and the
-socket write can leave a missing notification. Snapshot/resume reads the
+notification to connected clients. A locked pending row gives way to other
+rooms and follows the existing dispatch retry schedule. The adapter bounds
+its wait for acceptance inside the claim lease. If that wait expires during
+an uncertain commit, the worker cannot emit a late frame and the next attempt
+uses the original event ID to reconcile the durable outcome. Retrying the
+same accepted ID acknowledges the same acceptance without another send. A
+crash between acceptance and the socket write can leave a missing notification.
+Snapshot/resume reads the
 authoritative state and the retained outbox independently. Disabling streaming
 and its dispatch worker leaves those facts and queued events in storage.
 

@@ -228,7 +228,12 @@ writes with the previous outbox schema and delivers that event after V175. The c
 check both durable outcomes with a fresh observer. For removal and revocation,
 the authorized peer's ordered frames establish that the original connections
 were exercised. The OpenAPI cases check discovery, initial authentication and
-private diagnostics during stream completion. Finish with the standard
+private diagnostics when an open stream completes off-thread. With the actual
+MVC persistence interceptor and MySQL, the host and participant streams leave
+Hikari at its idle baseline. The host permission test revokes `QUIZ_UPDATE`
+before the expiry worker commits the next event. Lock and pool tests cover
+independent delivery while an event row stays locked, bounded acceptance when
+all pool connections are borrowed, and retry of the original event. Finish with the standard
 four-worker clean verification and the dedicated local Postman scenario.
 
 ## Individual Live provisional scoring (#656)

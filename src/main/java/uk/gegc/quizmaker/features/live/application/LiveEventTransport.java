@@ -4,6 +4,8 @@ import java.util.UUID;
 
 /** A transport adapter must enforce current audience authorization and durably deduplicate event IDs. */
 public interface LiveEventTransport {
+    int CLAIM_LEASE_SECONDS = 30;
+
     /**
      * Acknowledge only after durable acceptance. Repeated or overlapping calls for the same ID must
      * acknowledge the same acceptance without delivering it again, including after adapter restart.
