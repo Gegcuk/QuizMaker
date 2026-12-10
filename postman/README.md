@@ -429,6 +429,12 @@ Use **41 Individual Live event streaming** for the separate SSE check through
 the local Nginx proxy. Its fixture uses a finite stream so the Runner can
 assert the delivered frame and then check HTTP recovery.
 
+After loading the gateway configuration, run
+`python3 -B postman/fixtures/check_live_proxy_logs.py`. It sends anonymous
+synthetic requests and checks that the access log keeps the Live methods and
+statuses while masking identifiers and request metadata. An ordinary health
+request verifies that the existing access format is still active elsewhere.
+
 ## Individual Live roster (#654)
 
 Use the verified localhost build with Live admission, membership and roster
