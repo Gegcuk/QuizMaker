@@ -29,6 +29,7 @@ public class AttemptFormController {
             description = "Requires authentication, ATTEMPT_READ, the bound participant, and current quiz ownership or full question editing authority. " +
                     "Active flat ALL_AT_ONCE returns the complete permitted form; ONE_AT_A_TIME returns only its current permitted item and navigation version. Returns immutable content for the five baseline families, OPEN and MATCHING with publication-resolved inline images, " +
                     "stable item/option IDs and order; author edits do not replace saved content. No answer keys, correctness, explanations or private provenance. " +
+                    "When HOTSPOT presentation is enabled, its saved image and regions appear in content, including any original optional descriptions. An unavailable image prevents active delivery. " +
                     "Optional item accessibility metadata identifies instructions and answer controls by stable codes for client localization. Use existing visible text as the label; missing labels are marked explicitly. " +
                     "Translated practice uses the same captured language as the attempt view. A mixed-language form marks each question shown in its original language. " +
                     "Include flags confer no authority. Wrong, missing, legacy and unauthorized attempts share 404. " +
@@ -50,6 +51,16 @@ public class AttemptFormController {
                      "questionText":"Water freezes at 0 degrees Celsius at standard pressure.","content":{"kind":"TRUE_FALSE"}}],
                      "allowedActions":["VIEW_ATTEMPT"],
                      "navigation":{"currentFormItemId":"30000000-0000-0000-0000-000000000002","version":2}}
+                    """), @ExampleObject(name = "hotspot", value = """
+                    {"attemptId":"10000000-0000-0000-0000-000000000001","stateVersion":1,
+                     "formId":"20000000-0000-0000-0000-000000000001","schemaVersion":1,
+                     "items":[{"id":"30000000-0000-0000-0000-000000000001","position":0,"type":"HOTSPOT",
+                     "questionText":"Select a marked region.","content":{"kind":"HOTSPOT",
+                     "image":{"availability":"AVAILABLE","url":"https://cdn.example.invalid/retained/diagram.png"},
+                     "imageDescription":"Two numbered areas of a diagram.",
+                     "regions":[{"id":"40000000-0000-0000-0000-000000000001","x":2,"y":4,"width":20,"height":25,"label":"Upper area"},
+                     {"id":"40000000-0000-0000-0000-000000000002","x":30,"y":60,"width":32,"height":15}]}}],
+                     "allowedActions":["VIEW_ATTEMPT"]}
                     """), @ExampleObject(name = "translatedPractice", value = """
                     {"attemptId":"10000000-0000-0000-0000-000000000001","stateVersion":1,
                      "formId":"20000000-0000-0000-0000-000000000001","schemaVersion":1,

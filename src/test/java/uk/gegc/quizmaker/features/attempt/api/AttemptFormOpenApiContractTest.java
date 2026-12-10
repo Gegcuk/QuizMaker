@@ -165,12 +165,21 @@ class AttemptFormOpenApiContractTest {
             for (String name : List.of("AttemptFormResponse", "AttemptFormItem", "AttemptFormContent", "AttemptFormChoices",
                     "AttemptFormTrueFalse", "AttemptFormFillGap", "AttemptFormOrdering", "AttemptFormOpen", "AttemptFormMatching", "AttemptFormMatchingOption", "AttemptFormMatchingImage", "AttemptFormCompliance", "AttemptFormComplianceStatement", "AttemptFormComplianceImage", "AttemptFormOption", "AttemptFormGap"))
                 assertThat(schemas.has(name)).as(name).isTrue();
-            assertThat(schemas.path("AttemptFormItem").at("/properties/content/oneOf")).hasSize(7);
+            assertThat(schemas.path("AttemptFormItem").at("/properties/content/oneOf")).hasSize(8);
             assertThat(schemas.path("AttemptFormItem").at("/properties/accessibility/$ref").asText())
                     .isEqualTo("#/components/schemas/ParticipantAnswerSemantics");
             assertThat(schemas.path("AttemptFormItem").path("required").toString()).doesNotContain("accessibility");
             assertThat(schemas.path("AttemptFormContent").has("oneOf")).isFalse();
-            assertThat(schemas.path("AttemptFormContent").at("/discriminator/mapping").size()).isEqualTo(7);
+            assertThat(schemas.path("AttemptFormContent").at("/discriminator/mapping").size()).isEqualTo(8);
+            assertThat(schemas.path("AttemptFormContent").at("/discriminator/mapping/HOTSPOT").asText())
+                    .isEqualTo("#/components/schemas/AttemptFormHotspot");
+            var hotspot = operation.at("/responses/200/content/application~1json/examples/hotspot/value");
+            assertThat(matchesFormSchema(spec, schemas.path("AttemptFormResponse"), hotspot, 0)).isTrue();
+            var described = (AttemptFormResponse.Hotspot) json.treeToValue(hotspot, AttemptFormResponse.class)
+                    .items().get(0).content();
+            assertThat(described.imageDescription()).isEqualTo("Two numbered areas of a diagram.");
+            assertThat(described.regions()).extracting(AttemptFormResponse.HotspotRegion::label)
+                    .containsExactly("Upper area", null);
             assertThat(schemas.path("AttemptFormResponse").path("required").toString()).contains("formId", "stateVersion", "items", "allowedActions");
             assertThat(schemas.path("AttemptFormResponse").at("/properties/language/$ref").asText())
                     .isEqualTo("#/components/schemas/PracticeAttemptLanguage");

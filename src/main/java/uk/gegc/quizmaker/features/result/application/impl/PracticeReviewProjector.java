@@ -71,6 +71,7 @@ final class PracticeReviewProjector {
             case MCQ_SINGLE -> new Options(List.of(option(keys, response.path("selectedOptionId"))));
             case MCQ_MULTI -> new Options(values(response.path("selectedOptionIds")).stream().map(v -> option(keys, v)).toList());
             case COMPLIANCE -> new Options(values(response.path("selectedStatementIds")).stream().map(v -> option(keys, v)).toList());
+            case HOTSPOT -> new Options(List.of(option(keys, response.path("selectedRegionId"))));
             case TRUE_FALSE -> new BooleanAnswer(response.path("answer").booleanValue());
             case OPEN -> new TextAnswer(response.path("answer").textValue());
             case MATCHING -> new MatchingPairs(values(response.path("matches")).stream().map(pair ->
@@ -89,6 +90,8 @@ final class PracticeReviewProjector {
                     .filter(v -> v.path("correct").booleanValue()).map(v -> option(keys, v.path("id"))).toList());
             case COMPLIANCE -> new Options(values(content.path("statements")).stream()
                     .filter(v -> v.path("compliant").booleanValue()).map(v -> option(keys, v.path("id"))).toList());
+            case HOTSPOT -> new Options(values(content.path("regions")).stream()
+                    .filter(v -> v.path("correct").booleanValue()).map(v -> option(keys, v.path("id"))).toList());
             case TRUE_FALSE -> new BooleanAnswer(content.path("answer").booleanValue());
             case OPEN -> new TextAnswer(content.path("answer").textValue());
             case MATCHING -> new MatchingPairs(values(content.path("left")).stream().map(item ->

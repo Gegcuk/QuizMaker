@@ -21,7 +21,10 @@ public final class ParticipantFormMedia {
             if (!visible.contains(item.id())) continue;
             var question = sources.get(item.sourceItemId());
             if (question == null || !content.containsKey(item.id())) throw new AttemptDeliveryException(CORRUPT);
-            if (question.attachmentAssetId() != null || question.attachmentUrl() != null) {
+            if (content.get(item.id()) instanceof ParticipantContent.Hotspot hotspot) {
+                if (!hotspot.imageAssetId().equals(question.attachmentAssetId())) throw new AttemptDeliveryException(CORRUPT);
+                references.add(new ParticipantViewMediaReader.Reference(item.id(), question.id(), hotspot.imageAssetId(), null, true));
+            } else if (question.attachmentAssetId() != null || question.attachmentUrl() != null) {
                 if (question.attachmentAssetId() == null) throw new AttemptDeliveryException(CORRUPT);
                 references.add(new ParticipantViewMediaReader.Reference(item.id(), question.id(), question.attachmentAssetId()));
             }

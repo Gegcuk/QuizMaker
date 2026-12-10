@@ -49,7 +49,7 @@ public record ParticipantResultView(
     public sealed interface Answer permits Options, OrderedItems, BooleanAnswer, Gaps, TextAnswer, MatchingPairs {
         @JsonProperty("kind") String kind();
     }
-    @Schema(name = "ReleasedPracticeOptions", description = "Saved stable option UUIDs, never display indexes or authoring source keys.")
+    @Schema(name = "ReleasedPracticeOptions", description = "Saved stable option UUIDs, including region UUIDs for HOTSPOT. No display indexes or authoring source keys.")
     public record Options(@Schema(requiredMode = Schema.RequiredMode.REQUIRED) List<UUID> optionIds) implements Answer {
         public Options { optionIds = List.copyOf(optionIds); }
         @JsonProperty("kind") @Schema(requiredMode = Schema.RequiredMode.REQUIRED, allowableValues = "OPTIONS")

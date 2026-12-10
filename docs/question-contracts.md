@@ -404,11 +404,32 @@ transaction ownership: an unknown contract or reached binding failure rolls back
 new binding set while preserving an independently committed publication, pointer and receipt.
 Version resolution remains metadata-only, with no source-document or storage reads.
 
-This foundation adds no HOTSPOT alternative to public v2 request/form/review schemas and
-does not activate a participant route. Public immutable image/description delivery remains
-#818; activation and compatibility evidence remain #609. Legacy v1 authoring, submission,
-delivery and current-content review retain their existing payloads and behavior. Internal
-start/answer/grading evidence does not establish public rendering or provider availability.
+Issue #818 adds the named `HOTSPOT` alternative to the existing flat v2 form, attempt and
+released review projections. `content.image` identifies the display availability of the
+exact retained publication image. `content.regions` carries the saved order of stable region
+UUIDs and pixel geometry. `imageDescription`, region `label` and region `description` are
+omitted when absent. Released answers use the same stable region UUIDs in the existing
+`OPTIONS` result shape. Legacy v1 keeps its existing payloads and does not acquire historical
+descriptions from current author content.
+
+An unavailable image in a released review has no URL and leaves the permitted text and
+result intact. A restricted stimulus omits its image URL, description and regions. Missing
+publication binding or corrupt form evidence fails the read. Active delivery returns
+`503` for unavailability without changing the attempt clock, answers or score.
+An unfinished attempt's review and answer key return `409` before checking images.
+An authorized review without question context still validates the exact saved image binding and
+omits the image and its storage availability check.
+
+`quizmaker.attempts.hotspot-presentation-enabled` defaults to off. The #818 adapter obtains
+authorized object bindings, including for an active ungraded attempt, checks their exact
+current S3 metadata outside the database transaction, then rechecks authority and bindings
+before using those observations. If navigation reveals a different object during the check,
+the adapter checks the newly visible object and confirms authority and bindings again.
+Continued changes that leave an unverified object return the existing `409` busy response. A caller
+already inside a supported read transaction cannot perform a storage check while holding locks,
+so an unverified object is unavailable there. Public
+enablement requires #831 for current display restriction and delivery/cache enforcement,
+and #609 for compatible activation. The HOTSPOT answer-write API is outside this change.
 
 `HotspotContractV1Test` compares the real public legacy handler with the frozen adapter,
 including malformed inputs, geometry boundaries, optional descriptions, bounds and privacy.

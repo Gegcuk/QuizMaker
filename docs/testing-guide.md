@@ -2096,7 +2096,22 @@ Run `ImmediateResultReleaseMySqlIntegrationTest#hotspot*` through the existing d
 MySQL/offline launcher, then the full affected result/publication/form suites. The HOTSPOT
 fixture uses actual retained-image preparation and binding, publication, start, acceptance,
 batch, submission and automatic grading. External storage is fake; no remote URL is fetched.
-Public v2 HOTSPOT schemas/delivery are not implemented by this fixture and remain #818/#609.
+The #818 HTTP tests in the same suite verify exact HOTSPOT presentation on real starts and
+on authorized released review before and after an author edit. A loopback S3 HEAD returns
+503 while the persisted binding stays ready, and recovery proves the active clock advanced
+without changing its deadline. The fixture separately checks restriction, corruption, and
+authority revocation between object verification and the final read. It compares query counts
+through active and released review serialization. An active survey uses the same image check.
+Unfinished review and answer-key requests return `409` without any S3 requests. A released review
+without question context validates the saved image binding without S3, and missing binding
+evidence returns `500` with either context setting. The compatibility counter records one
+event for the final successful detail response even when media verification repeats the read.
+`RetainedHotspotMediaReaderTest` checks
+that a changed visible question gets its own storage observation and continued changes return
+the busy response. Restriction is a typed reader input, while
+#831 owns the real restriction source and delivery/cache proof. The Postman folder exercises
+the saved graded attempts, the survey and premature review requests through actual HTTP.
+Public activation remains #831/#609 gated.
 
 Assert distinguishable saved v1 and test-only v2 resolution after edits/reconstruction.
 Unknown-version and reached-INSERT binding failures must preserve the previously committed
@@ -2106,8 +2121,10 @@ lifecycle, trace and receipt SQL; inspect fresh transactions before retry and re
 replay. Keep unauthenticated, wrong-user, insufficient-permission and real cross-item-reference
 negatives with successful controls. Prove joined RC caller rollback with the real atomic batch.
 
-Measure internal-form reads for three parent attempts with 1 and 20 HOTSPOT questions and
-require equal bounded SELECT counts. Metadata-only contract resolution must select no question
+Measure internal-form, active and completed review reads for three parent attempts with 1 and
+20 HOTSPOT questions and require equal bounded SELECT counts. In the larger fixture, pairs of
+questions share an image across ten distinct images per attempt. Assert one HEAD per distinct
+visible object. Metadata-only contract resolution must select no question
 or document content and perform zero storage calls after preparation. Finish with the unchanged
 four-worker clean-verify launcher, complete-inventory checks, exclusive scheduling and merged
 coverage thresholds. Existing v1 and all other family fixtures remain enabled.

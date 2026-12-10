@@ -19,6 +19,7 @@ import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.*;
 
@@ -29,6 +30,13 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
     private static final String REVISION = """
             BIN_TO_UUID(p.revision_id) revision_id, BIN_TO_UUID(p.quiz_id) quiz_id,
             BIN_TO_UUID(p.published_by) published_by, p.canonical_version, p.content_hash, p.published_at
+            """;
+    private static final String IMAGES = """
+            SELECT BIN_TO_UUID(i.question_revision_id) question_id, BIN_TO_UUID(i.asset_id) asset_id,
+                   BIN_TO_UUID(i.binding_id) binding_id, BIN_TO_UUID(i.image_version_id) version_id,
+                   v.object_key, v.mime_type, v.size_bytes, v.width, v.height
+            FROM quiz_revision_images i LEFT JOIN saved_image_versions v ON v.id=i.image_version_id AND v.ready=TRUE
+            WHERE i.quiz_revision_id=UUID_TO_BIN(:quiz)
             """;
     public JdbcQuizPublicationRepository(NamedParameterJdbcTemplate sql) { this.sql = sql; }
 
@@ -192,15 +200,31 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
     }
 
     @Override public List<Image> images(UUID revisionId) {
-        return sql.query("""
+        return readImages("", ids(revisionId));
+    }
+
+    @Override public List<DisplayImage> displayImages(UUID revisionId, Set<UUID> questionRevisionIds) {
+        if (questionRevisionIds.isEmpty()) return List.of();
+        var questions = questionRevisionIds.stream().map(id -> ByteBuffer.allocate(16)
+                .putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array()).toList();
+        return safe(() -> sql.query("""
                 SELECT BIN_TO_UUID(i.question_revision_id) question_id, BIN_TO_UUID(i.asset_id) asset_id,
-                       BIN_TO_UUID(i.binding_id) binding_id, BIN_TO_UUID(i.image_version_id) version_id,
-                       v.object_key, v.mime_type, v.size_bytes, v.width, v.height
-                FROM quiz_revision_images i LEFT JOIN saved_image_versions v ON v.id=i.image_version_id AND v.ready=TRUE
-                WHERE i.quiz_revision_id=UUID_TO_BIN(:quiz) ORDER BY i.question_revision_id, i.asset_id
-                """, ids(revisionId), (rs, row) -> new Image(uuid(rs, "question_id"), uuid(rs, "asset_id"),
+                       BIN_TO_UUID(i.image_version_id) version_id,
+                       CASE WHEN v.ready THEN v.object_key END ready_object_key, v.mime_type, v.size_bytes
+                FROM quiz_revision_images i JOIN saved_image_versions v
+                  ON v.id=i.image_version_id AND v.asset_id=i.asset_id
+                WHERE i.quiz_revision_id=UUID_TO_BIN(:quiz) AND i.question_revision_id IN (:questions)
+                """,
+                ids(revisionId).addValue("questions", questions), (rs, row) -> new DisplayImage(
+                        uuid(rs, "question_id"), uuid(rs, "asset_id"), uuid(rs, "version_id"),
+                        rs.getString("ready_object_key"), rs.getString("mime_type"), rs.getLong("size_bytes"))));
+    }
+
+    private List<Image> readImages(String filter, MapSqlParameterSource parameters) {
+        return safe(() -> sql.query(IMAGES + filter + " ORDER BY i.question_revision_id, i.asset_id",
+                parameters, (rs, row) -> new Image(uuid(rs, "question_id"), uuid(rs, "asset_id"),
                 uuid(rs, "binding_id"), uuid(rs, "version_id"), rs.getString("object_key"), rs.getString("mime_type"),
-                rs.getLong("size_bytes"), rs.getInt("width"), rs.getInt("height")));
+                rs.getLong("size_bytes"), rs.getInt("width"), rs.getInt("height"))));
     }
 
     /** Discard driver diagnostics before this repository's transaction proxy formats a failure. */

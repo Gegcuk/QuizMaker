@@ -138,7 +138,9 @@ class HotspotContractV1Test {
         assertThatThrownBy(() -> projected.regions().clear()).isInstanceOf(UnsupportedOperationException.class);
         var form = new ParticipantForm(UUID.randomUUID(), 1, List.of(new ParticipantForm.Item(UUID.randomUUID(), 0,
                 QuestionType.HOTSPOT, "Diagram", projected)));
-        assertThatThrownBy(() -> AttemptFormResponse.items(form)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AttemptFormResponse.items(form)).isInstanceOfSatisfying(
+                uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.class,
+                failure -> assertThat(failure.reason().name()).isEqualTo("UNSUPPORTED"));
     }
 
     @Test void missingRetainedImageRejectsProjectionButDoesNotInventDifferentGrading() {

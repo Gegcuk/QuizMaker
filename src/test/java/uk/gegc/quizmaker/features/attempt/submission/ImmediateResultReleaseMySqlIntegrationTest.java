@@ -8,7 +8,9 @@ import ch.qos.logback.core.read.ListAppender;
 import org.slf4j.LoggerFactory;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -20,6 +22,18 @@ import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.CommandReceiptRepository;
+import uk.gegc.quizmaker.features.media.application.RetainedImageAvailability;
+import uk.gegc.quizmaker.features.media.infra.storage.S3SavedImageStorage;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.util.function.Function;
+import com.sun.net.httpserver.HttpServer;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.retry.RetryPolicy;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
@@ -55,9 +69,11 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
@@ -154,6 +170,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test-mysql")
 @TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true", "quizmaker.attempts.participant-view-enabled=true",
+        "quizmaker.attempts.ungraded-participant-enabled=true",
         "spring.datasource.hikari.transaction-isolation=${result.test.isolation:TRANSACTION_REPEATABLE_READ}"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -189,7 +206,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         uk.gegc.quizmaker.features.result.application.impl.ResultNotificationEventReaderImpl.class,
         ResultNoticeServiceImpl.class, ResultNoticeIntake.class, JdbcResultNoticeRepository.class, JdbcResultNoticeMailRepository.class,
         ImmediateResultReleaseServiceImpl.class, ResultDisclosureServiceImpl.class, ParticipantResultServiceImpl.class,
-        ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class,
+        ParticipantAttemptViewServiceImpl.class, UngradedActivityServiceImpl.class, UngradedParticipantServiceImpl.class,
+        JdbcAttemptViewRouteRepository.class,
         InitialParticipantViewDisclosureReader.class, InitialParticipantViewMediaReader.class,
         PracticeTranslationServiceImpl.class, QuestionTranslationServiceImpl.class,
         ImmediateResultReleaseMySqlIntegrationTest.Config.class})
@@ -221,7 +239,9 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableAspectJAutoProxy
     static class Config {
-        @Bean Clock clock() { return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC); }
+        @Bean AttemptSubmissionMySqlIntegrationTest.AdjustableClock clock() {
+            return new AttemptSubmissionMySqlIntegrationTest.AdjustableClock();
+        }
         @Bean SimpleMeterRegistry metrics() { return new SimpleMeterRegistry(); }
         @Bean MediaStorageProperties mediaProperties() { return new MediaStorageProperties(); }
         @Bean TestImageStorage storage() { return new TestImageStorage(); }
@@ -243,7 +263,9 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         public void retain(SavedImageVersion v) { called(); }
         public void verify(SavedImageVersion v) { called(); }
     }
-    @org.springframework.test.context.bean.override.mockito.MockitoBean ParticipantViewMediaReader mediaReader;
+    @org.springframework.test.context.bean.override.mockito.MockitoBean(extraInterfaces = ParticipantViewMediaReader.Checked.class)
+    ParticipantViewMediaReader mediaReader;
+    @Autowired AttemptSubmissionMySqlIntegrationTest.AdjustableClock fixtureClock;
     @Autowired TestImageStorage imageStorage;
     @Autowired uk.gegc.quizmaker.features.media.application.RetainedImageService retainedImages;
     @Autowired uk.gegc.quizmaker.features.media.domain.repository.MediaAssetRepository mediaAssets;
@@ -277,8 +299,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     static final List<String> TARGET_TABLES = List.of("result_notice_mail_attempt", "result_notice_mail_handoff",
             "result_notice_manual_mail", "result_notice_mail",
             "result_notice_operator_quiz", "result_notice_receipt", "result_notice", "result_notice_preferences","attempt_practice_language_selection",
-            "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture",
-            "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+            "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture", "attempt_navigation",
+            "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_ungraded_activity", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     SubmissionDataSource observer() { return (SubmissionDataSource) source; }
@@ -290,7 +312,9 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     @BeforeEach void setup() {
         tx = new TransactionTemplate(manager); observer().reset();
+        fixtureClock.now = Instant.parse("2026-11-05T12:00:00Z");
         imageStorage.preparing = false; imageStorage.calls = 0;
+        useDirectMediaProjection();
         doAnswer(call -> new InitialParticipantViewMediaReader()
                 .read(call.getArgument(0), call.getArgument(1), call.getArgument(2))).when(mediaReader).read(any(), any(), any());
         authoredExplanation = "protected-explanation";
@@ -420,7 +444,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             case MCQ_SINGLE -> "{\"options\":[{\"id\":\"a\",\"text\":\"Paris\",\"correct\":true},{\"id\":\"b\",\"text\":\"Rome\",\"correct\":false}]}";
             case MCQ_MULTI -> "{\"options\":[{\"id\":\"a\",\"text\":\"A\",\"correct\":true},{\"id\":\"b\",\"text\":\"B\",\"correct\":false},{\"id\":\"c\",\"text\":\"C\",\"correct\":true}]}";
             case COMPLIANCE -> "{\"statements\":[{\"id\":1,\"text\":\"One\",\"compliant\":true},{\"id\":2,\"text\":\"Two\",\"compliant\":false},{\"id\":3,\"text\":\"Three\",\"compliant\":true}]}";
-            case HOTSPOT -> "{\"imageUrl\":\"https://source.example.invalid/diagram\",\"imageDescription\":\"Three shapes\",\"regions\":[{\"id\":1,\"x\":0,\"y\":0,\"width\":20,\"height\":20,\"correct\":true,\"label\":\"Circle\"},{\"id\":2,\"x\":0,\"y\":0,\"width\":0,\"height\":0,\"correct\":false},{\"id\":3,\"x\":50,\"y\":10,\"width\":30,\"height\":40,\"correct\":true}]}";
+            case HOTSPOT -> "{\"imageUrl\":\"https://source.example.invalid/diagram\",\"imageDescription\":\"Three shapes\",\"regions\":[{\"id\":1,\"x\":0,\"y\":0,\"width\":20,\"height\":20,\"correct\":true,\"label\":\"Circle\",\"description\":\"Upper circle\"},{\"id\":2,\"x\":0,\"y\":0,\"width\":0,\"height\":0,\"correct\":false},{\"id\":3,\"x\":50,\"y\":10,\"width\":30,\"height\":40,\"correct\":true}]}";
             case TRUE_FALSE -> "{\"answer\":true}";
             case OPEN -> "{\"answer\":\"Paris\"}";
             case MATCHING -> "{\"left\":[{\"id\":1,\"text\":\"Apple\",\"matchId\":10},{\"id\":2,\"text\":\"Banana\",\"matchId\":11}],\"right\":[{\"id\":10,\"text\":\"Red\"},{\"id\":11,\"text\":\"Yellow\"}]}";
@@ -478,7 +502,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
     private MockMvc mvc() {
         return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-                new ParticipantAttemptViewController(context.getBean(ParticipantAttemptViewService.class), java.util.Optional.empty()))
+                new ParticipantAttemptViewController(context.getBean(ParticipantAttemptViewService.class),
+                        Optional.of(context.getBean(UngradedParticipantService.class))))
                 .setControllerAdvice(new ParticipantAttemptViewErrorHandler())
                 .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json)).build();
     }
@@ -945,25 +970,29 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(restarted().release(submitted.submissionId()).replayed()).isTrue();
     }
 
-    // HOTSPOT proves the internal response/scoring foundation. Public image/description delivery
-    // is deliberately not supplied by these fixtures and remains gated by #818/#609.
+    // The same genuine start and publication fixtures exercise scoring and participant presentation.
     record HotspotPublication(UUID revision, UUID asset, List<UUID> questions) { }
     record HotspotAttempt(HotspotPublication publication, AttemptStartService.Result start, ParticipantForm form) { }
 
     private HotspotPublication hotspotPublication(int size) {
+        return hotspotPublication(size, 1);
+    }
+
+    private HotspotPublication hotspotPublication(int size, int imageCount) {
         quizId = newQuiz();
-        UUID asset = tx.execute(s -> {
+        var assets = tx.execute(s -> IntStream.range(0, imageCount).mapToObj(index -> {
             var a = new uk.gegc.quizmaker.features.media.domain.model.MediaAsset(); a.setId(UUID.randomUUID());
             a.setType(uk.gegc.quizmaker.features.media.domain.model.MediaAssetType.IMAGE);
             a.setStatus(uk.gegc.quizmaker.features.media.domain.model.MediaAssetStatus.READY);
             a.setKey("hotspot/" + a.getId()); a.setMimeType("image/png"); a.setSizeBytes(1024L); a.setWidth(640); a.setHeight(480);
             a.setCreatedBy(username); return mediaAssets.saveAndFlush(a).getId();
-        });
+        }).toList());
         imageStorage.preparing = true;
-        try { retainedImages.prepare(Set.of(asset), username); } finally { imageStorage.preparing = false; }
+        try { retainedImages.prepare(Set.copyOf(assets), username); } finally { imageStorage.preparing = false; }
         var ids = new ArrayList<UUID>();
         for (int i = 0; i < size; i++) {
             var id = draft(QuestionType.HOTSPOT); ids.add(id);
+            var asset = assets.get(i % imageCount);
             tx.executeWithoutResult(s -> {
                 var q = questions.findById(id).orElseThrow(); q.setAttachmentAssetId(asset); questions.saveAndFlush(q);
                 retainedImages.bind(id, Set.of(asset), Set.of(), username);
@@ -971,10 +1000,13 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         }
         var revision = publish(0, ids);
         assertThat(publications.read(quizId, revision).images()).hasSize(size);
-        return new HotspotPublication(revision, asset, List.copyOf(ids));
+        return new HotspotPublication(revision, assets.get(0), List.copyOf(ids));
     }
     private HotspotAttempt hotspotAttempt(int size, AnswerOrder order) {
-        var publication = hotspotPublication(size); binding.bind(quizId, publication.revision());
+        return hotspotAttempt(hotspotPublication(size), order);
+    }
+    private HotspotAttempt hotspotAttempt(HotspotPublication publication, AnswerOrder order) {
+        binding.bind(quizId, publication.revision());
         var started = starts.start(command(publication.revision(), order, "hotspot-start-" + UUID.randomUUID()));
         return new HotspotAttempt(publication, started, hotspotForm(started.attemptId()));
     }
@@ -1046,7 +1078,313 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(restartedHotspotContracts().resolve(ownerId, attempt.publication().revision()).values())
                 .allSatisfy(pair -> assertThat(pair.binding().response()).isEqualTo(SupportedQuestionContracts.HOTSPOT_RESPONSE));
         assertThat(count("attempt_accepted_response")).isEqualTo(1); assertThat(imageStorage.calls).isEqualTo(storageCalls);
-        assertThatThrownBy(() -> AttemptFormResponse.items(attempt.form())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AttemptFormResponse.items(attempt.form())).isInstanceOfSatisfying(AttemptDeliveryException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(AttemptDeliveryException.Reason.UNSUPPORTED));
+    }
+
+    private void useDirectMediaProjection() {
+        doAnswer(call -> call.<Function<ParticipantViewMediaReader, ?>>getArgument(0).apply(mediaReader))
+                .when((ParticipantViewMediaReader.Checked) mediaReader).withVerifiedImages(any());
+    }
+
+    private void useRetainedHotspotReader(RetainedImageAvailability storage) {
+        var reader = new uk.gegc.quizmaker.features.attempt.application.impl.RetainedHotspotMediaReader(
+                context.getBean(QuizPublicationRepository.class), storage, context.getBean(MediaStorageProperties.class));
+        doAnswer(call -> reader.withVerifiedImages(call.getArgument(0)))
+                .when((ParticipantViewMediaReader.Checked) mediaReader).withVerifiedImages(any());
+        doAnswer(call -> reader.read(call.getArgument(0), call.getArgument(1), call.getArgument(2)))
+                .when(mediaReader).read(any(), any(), any());
+    }
+
+    private static final class HotspotObjectStorage implements AutoCloseable {
+        final AtomicInteger status = new AtomicInteger(200);
+        final AtomicInteger heads = new AtomicInteger();
+        final AtomicReference<String> path = new AtomicReference<>();
+        final HttpServer server;
+        final S3Client client;
+
+        HotspotObjectStorage() throws java.io.IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                try (exchange) {
+                    if (!exchange.getRequestMethod().equals("HEAD")) {
+                        exchange.sendResponseHeaders(405, -1);
+                        return;
+                    }
+                    String key = exchange.getRequestURI().getPath();
+                    path.set(key);
+                    heads.incrementAndGet();
+                    if (status.get() == 200) {
+                        exchange.getResponseHeaders().set("x-amz-meta-retained-version", key.substring(key.lastIndexOf('/') + 1));
+                        exchange.getResponseHeaders().set("Content-Length", "1024");
+                        exchange.getResponseHeaders().set("Content-Type", "image/png");
+                    }
+                    exchange.sendResponseHeaders(status.get(), -1);
+                }
+            });
+            server.start();
+            client = S3Client.builder().endpointOverride(URI.create("http://127.0.0.1:" + server.getAddress().getPort()))
+                    .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                            AwsBasicCredentials.create("fixture-only", "fixture-only")))
+                    .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
+                    .overrideConfiguration(configuration -> configuration.retryPolicy(RetryPolicy.none())).build();
+        }
+
+        RetainedImageAvailability reader(MediaStorageProperties properties) {
+            return new S3SavedImageStorage(client, properties);
+        }
+
+        @Override public void close() {
+            try { client.close(); } finally { server.stop(0); }
+        }
+    }
+
+    @Test void hotspotPresentationRetainsTheOriginalRegionsAcrossEditsAndReview() throws Exception {
+        try (var storage = new HotspotObjectStorage()) {
+            hotspotPresentationAcrossEditsAndReview(storage);
+        }
+    }
+
+    private void hotspotPresentationAcrossEditsAndReview(HotspotObjectStorage storage) throws Exception {
+        var reader = storage.reader(context.getBean(MediaStorageProperties.class));
+        useRetainedHotspotReader(object -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            reader.verify(object);
+        });
+        var attempt = hotspotAttempt(1, AnswerOrder.SHUFFLED_PER_ATTEMPT);
+        var attemptId = attempt.start().attemptId();
+        var original = (AttemptFormResponse.Hotspot) view(attemptId).items().get(0).content();
+        var saved = (ParticipantContent.Hotspot) attempt.form().items().get(0).content();
+        assertThat(original.imageDescription()).isEqualTo(saved.imageDescription()).isNotBlank();
+        assertThat(original.regions()).extracting(AttemptFormResponse.HotspotRegion::id)
+                .containsExactlyElementsOf(saved.regions().stream().map(ParticipantContent.HotspotRegion::id).toList());
+        assertThat(original.regions()).extracting(AttemptFormResponse.HotspotRegion::description)
+                .containsExactlyElementsOf(saved.regions().stream().map(ParticipantContent.HotspotRegion::description).toList());
+        assertThat(AttemptFormResponse.from(delivery.read(attemptId)).items().get(0).content()).isEqualTo(original);
+
+        tx.executeWithoutResult(status -> {
+            var question = questions.findById(attempt.publication().questions().get(0)).orElseThrow();
+            var edited = authored(QuestionType.HOTSPOT);
+            edited.remove("imageDescription");
+            edited.path("regions").forEach(region -> ((ObjectNode) region).remove("description"));
+            question.setContent(edited.toString());
+            questions.saveAndFlush(question);
+        });
+        var later = publish(1, attempt.publication().questions());
+        binding.bind(quizId, later);
+        var newStart = command(later, AnswerOrder.AUTHORED, "hotspot-new-revision");
+        var newAttempt = starts.start(new AttemptStartService.Command(1, quizId, content(later), 2,
+                newStart.key(), newStart.preset(), newStart.context(), newStart.legacyMode(), newStart.answerOrder(),
+                newStart.draftsEnabled(), newStart.navigation(), newStart.delivery(), newStart.selection(), newStart.attemptLimit(),
+                new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.ofMinutes(10), null)));
+        var timed = view(newAttempt.attemptId());
+        assertThat(timed.timingDetails().effectiveDeadline()).isEqualTo(timed.startedAt().plusSeconds(600));
+        var edited = (AttemptFormResponse.Hotspot) timed.items().get(0).content();
+        assertThat(edited.imageDescription()).isNull();
+        assertThat(edited.regions()).allSatisfy(region -> assertThat(region.description()).isNull());
+        assertThat(edited.regions()).extracting(AttemptFormResponse.HotspotRegion::id)
+                .doesNotContainAnyElementsOf(original.regions().stream().map(AttemptFormResponse.HotspotRegion::id).toList());
+        assertThat(view(attemptId).items().get(0).content()).isEqualTo(original);
+
+        var answer = responses.accept(hotspotCommand(attempt, "hotspot-presentation-answer", hotspotInput(attempt, 0, "3")));
+        var submitted = submissions.submit(new AttemptSubmissionService.Command(attemptId, answer.stateVersion(), true,
+                CommandReceipt.Key.from("hotspot-presentation-submit")));
+        assertThat(view(attemptId).items()).isNull();
+        assertThat(results.finalizeSubmission(submitted.submissionId()).score().earned()).isEqualTo(1);
+        releases.release(submitted.submissionId());
+        var released = views.review(attemptId, true, true, true);
+        assertThat(released.items().get(0).content()).isEqualTo(original);
+        assertThat(released.result().items().get(0).submittedAnswer()).isEqualTo(
+                new uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView.Options(
+                        List.of(UUID.fromString(hotspotInput(attempt, 0, "3").path("selectedRegionId").asText()))));
+
+        storage.status.set(503);
+        int headsBeforeOutage = storage.heads.get();
+        var review = mvc().perform(get("/api/v2/attempts/{id}/review", attemptId)
+                        .principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.items[0].content.image.availability").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.items[0].content.image.url").doesNotExist())
+                .andExpect(jsonPath("$.items[0].content.imageDescription").value(original.imageDescription()))
+                .andExpect(jsonPath("$.result.totalScore.earned").value(1)).andReturn().getResponse().getContentAsString();
+        assertThat(review).doesNotContain("assetId", "sourceKey", "versionId", original.image().url());
+        assertThat(storage.heads.get()).isEqualTo(headsBeforeOutage + 1);
+        assertThat(storage.path.get()).endsWith(URI.create(original.image().url()).getPath());
+        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId)
+                        .principal(SecurityContextHolder.getContext().getAuthentication())
+                        .param("includeQuestionContext", "false"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items").doesNotExist())
+                .andExpect(jsonPath("$.result.totalScore.earned").value(1));
+        assertThat(storage.heads.get()).isEqualTo(headsBeforeOutage + 1);
+        fixtureClock.now = timed.timingDetails().serverTime().plusSeconds(30);
+        mvc().perform(get("/api/v2/attempts/{id}", newAttempt.attemptId())
+                        .principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.items").doesNotExist());
+        org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new AttemptFormController(delivery))
+                .setControllerAdvice(new AttemptDeliveryErrorHandler()).build()
+                .perform(get("/api/v2/attempts/{id}/form", newAttempt.attemptId()))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.items").doesNotExist());
+        assertThat(storage.heads.get()).isEqualTo(headsBeforeOutage + 3);
+        assertThat(sql.queryForObject("SELECT ready FROM saved_image_versions WHERE asset_id=UUID_TO_BIN(?)",
+                Boolean.class, attempt.publication().asset().toString())).isTrue();
+        assertThat(count("attempt_accepted_response")).isEqualTo(1);
+        assertThat(count("attempt_result_release")).isEqualTo(1);
+
+        useDirectMediaProjection();
+        doAnswer(call -> {
+            List<ParticipantViewMediaReader.Reference> refs = call.getArgument(2);
+            assertThat(refs).singleElement().satisfies(ref -> assertThat(ref.hotspot()).isTrue());
+            return Map.of(refs.get(0), new ParticipantViewMediaReader.Image(ParticipantViewMediaReader.Availability.RESTRICTED, null));
+        }).when(mediaReader).read(eq(attemptId), any(), any());
+        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].content.image.availability").value("RESTRICTED"))
+                .andExpect(jsonPath("$.items[0].content.regions").doesNotExist())
+                .andExpect(jsonPath("$.items[0].content.imageDescription").doesNotExist())
+                .andExpect(jsonPath("$.result.totalScore.earned").value(1));
+
+        useRetainedHotspotReader(reader);
+        int headsBeforeDenial = storage.heads.get();
+        var differentUser = "acceptance-" + UUID.randomUUID();
+        grant(user(differentUser, true), "ATTEMPT_READ");
+        authenticate(differentUser);
+        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.items").doesNotExist());
+        assertThat(storage.heads.get()).isEqualTo(headsBeforeDenial);
+        authenticate(username);
+        storage.status.set(200);
+        assertThat(views.review(attemptId, true, true, true).items().get(0).content()).isEqualTo(original);
+        var resumed = view(newAttempt.attemptId());
+        assertThat(resumed.timingDetails().serverTime()).isEqualTo(timed.timingDetails().serverTime().plusSeconds(30));
+        assertThat(resumed.timingDetails().effectiveDeadline()).isEqualTo(timed.timingDetails().effectiveDeadline());
+        assertThat(resumed.stateVersion()).isEqualTo(timed.stateVersion());
+        assertThat(resumed.allowedActions()).isEqualTo(timed.allowedActions());
+
+        assertThat(sql.update("DELETE FROM quiz_revision_images WHERE quiz_revision_id=UUID_TO_BIN(?)",
+                attempt.publication().revision().toString())).isEqualTo(1);
+        int headsBeforeCorruptRead = storage.heads.get();
+        for (boolean includeContext : List.of(true, false)) {
+            mvc().perform(get("/api/v2/attempts/{id}/review", attemptId)
+                            .principal(SecurityContextHolder.getContext().getAuthentication())
+                            .param("includeQuestionContext", Boolean.toString(includeContext)))
+                    .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.items").doesNotExist())
+                    .andExpect(jsonPath("$.result").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(headsBeforeCorruptRead);
+        }
+    }
+
+    @Test void hotspotParticipantStatusMetricCountsOnlyTheFinalResponse() throws Exception {
+        var attemptId = hotspotAttempt(1, AnswerOrder.AUTHORED).start().attemptId();
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        var mapped = metrics.counter("quizmaker.attempt.legacy.status", "version", "1", "outcome", "mapped");
+        double before = mapped.count();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            mvc().perform(get("/api/v2/attempts/{id}", attemptId).principal(principal))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.legacyStatus").value("IN_PROGRESS"))
+                    .andExpect(jsonPath("$.items[0].content.image.availability").value("AVAILABLE"));
+            assertThat(storage.heads.get()).isEqualTo(1);
+            assertThat(mapped.count()).isEqualTo(before + 1);
+
+            storage.status.set(503);
+            mvc().perform(get("/api/v2/attempts/{id}", attemptId).principal(principal))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.legacyStatus").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(2);
+            assertThat(mapped.count()).isEqualTo(before + 1);
+        }
+    }
+
+    @Test void hotspotSequentialFormRecordsAgeOnlyForTheFinalSuccessfulDelivery() throws Exception {
+        var publication = hotspotPublication(2);
+        binding.bind(quizId, publication.revision());
+        var base = command(publication.revision(), AnswerOrder.AUTHORED, "hotspot-sequential-age");
+        var start = starts.start(new AttemptStartService.Command(base.version(), base.quizId(), base.content(),
+                base.publicationVersion(), base.key(), base.preset(), base.context(), base.legacyMode(), base.answerOrder(),
+                true, new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, true, true)),
+                DeliveryMode.ONE_AT_A_TIME));
+        fixtureClock.now = fixtureClock.now.plusSeconds(45);
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        var formApi = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new AttemptFormController(delivery))
+                .setControllerAdvice(new AttemptDeliveryErrorHandler()).build();
+        var age = metrics.summary("quizmaker.attempt.delivery.active.age", "version", "1");
+        long countBefore = age.count();
+        double totalBefore = age.totalAmount();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            formApi.perform(get("/api/v2/attempts/{id}/form", start.attemptId()).principal(principal))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(1))
+                    .andExpect(jsonPath("$.items[0].content.image.availability").value("AVAILABLE"));
+            assertThat(storage.heads.get()).isEqualTo(1);
+            assertThat(age.count()).isEqualTo(countBefore + 1);
+            assertThat(age.totalAmount()).isEqualTo(totalBefore + 45);
+
+            storage.status.set(503);
+            formApi.perform(get("/api/v2/attempts/{id}/form", start.attemptId()).principal(principal))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.items").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(2);
+            assertThat(age.count()).isEqualTo(countBefore + 1);
+            assertThat(age.totalAmount()).isEqualTo(totalBefore + 45);
+        }
+    }
+
+    @Test void hotspotUngradedViewChecksTheSavedImageOutsideItsReadTransaction() throws Exception {
+        var publication = hotspotPublication(1);
+        binding.bind(quizId, publication.revision());
+        var configuration = new AttemptStartService.UngradedConfiguration(
+                ActivityContract.ResponseRetention.RETAIN_IMMUTABLE_RESPONSES, Set.of(), new ActivityContract.StartFacts(false));
+        var start = starts.startUngraded(command(publication.revision(), AnswerOrder.AUTHORED, "hotspot-survey"), configuration);
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            mvc().perform(get("/api/v2/attempts/{id}", start.attemptId()).principal(principal))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.activityKind").value("UNGRADED"))
+                    .andExpect(jsonPath("$.items[0].question.content.image.availability").value("AVAILABLE"))
+                    .andExpect(jsonPath("$.items[0].question.content.image.url").isString());
+            assertThat(storage.heads.get()).isEqualTo(1);
+            storage.status.set(503);
+            mvc().perform(get("/api/v2/attempts/{id}", start.attemptId()).principal(principal))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.items").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(2);
+        }
+    }
+
+    @Test void hotspotUnfinishedReviewAndAnswerKeyDoNotCheckStorage() throws Exception {
+        var attemptId = hotspotAttempt(1, AnswerOrder.AUTHORED).start().attemptId();
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            for (int storageStatus : List.of(200, 503)) {
+                storage.status.set(storageStatus);
+                for (String path : List.of("/review", "/answer-key")) {
+                    mvc().perform(get("/api/v2/attempts/{id}" + path, attemptId).principal(principal))
+                            .andExpect(status().isConflict()).andExpect(jsonPath("$.detail").value("Attempt is not active"))
+                            .andExpect(jsonPath("$.items").doesNotExist());
+                    assertThat(storage.heads.get()).isZero();
+                }
+            }
+        }
+    }
+
+    @Test void hotspotRechecksCurrentAccessAfterStorageAndLeavesCallerOwnedTransactionsIntact() throws Exception {
+        var attemptId = hotspotAttempt(1, AnswerOrder.AUTHORED).start().attemptId();
+        var checks = new AtomicInteger();
+        useRetainedHotspotReader(object -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            checks.incrementAndGet();
+            assertThat(sql.update("""
+                    DELETE rp FROM role_permissions rp JOIN user_roles ur ON ur.role_id=rp.role_id
+                      JOIN permissions p ON p.permission_id=rp.permission_id
+                    WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='ATTEMPT_READ'
+                    """, ownerId.toString())).isEqualTo(1);
+        });
+        var read = new TransactionTemplate(manager);
+        read.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        assertThatThrownBy(() -> read.execute(status -> views.read(attemptId))).isInstanceOfSatisfying(
+                AttemptDeliveryException.class, failure -> assertThat(failure.reason())
+                        .isEqualTo(AttemptDeliveryException.Reason.UNAVAILABLE));
+        assertThat(checks).hasValue(0);
+        mvc().perform(get("/api/v2/attempts/{id}", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.items").doesNotExist());
+        assertThat(checks).hasValue(1);
     }
 
     @Test void hotspotExactSavedV1AndTestV2RemainDistinctAfterAuthorEdits() {
@@ -1166,10 +1504,17 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     @Test void hotspotInternalFormsHaveBoundedSqlAndVersionResolutionDoesNotReadContentOrStorage() throws Exception {
+        var checks = new AtomicInteger();
+        useRetainedHotspotReader(object -> checks.incrementAndGet());
         var totals = new ArrayList<Integer>();
+        var participantTotals = new ArrayList<Integer>();
+        var reviewTotals = new ArrayList<Integer>();
+        var reviewWithoutContextTotals = new ArrayList<Integer>();
         for (int size : List.of(1, 20)) {
+            int distinctImages = size == 1 ? 1 : size / 2;
             var attempts = new ArrayList<HotspotAttempt>();
-            for (int parent = 0; parent < 3; parent++) attempts.add(hotspotAttempt(size, AnswerOrder.SHUFFLED_PER_ATTEMPT));
+            for (int parent = 0; parent < 3; parent++) attempts.add(hotspotAttempt(
+                    hotspotPublication(size, distinctImages), AnswerOrder.SHUFFLED_PER_ATTEMPT));
             int storageCalls = imageStorage.calls; observer().selects.clear();
             for (var attempt : attempts) {
                 var rendered = json.readTree(json.writeValueAsString(hotspotForm(attempt.start().attemptId())));
@@ -1177,14 +1522,75 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 assertThat(rendered.toString()).doesNotContain("correct", "imageUrl", "sourceKey", "https:");
             }
             totals.add(observer().selects.size()); assertThat(imageStorage.calls).isEqualTo(storageCalls);
+            observer().selects.clear(); checks.set(0);
+            for (var attempt : attempts) {
+                var rendered = json.readTree(json.writeValueAsString(view(attempt.start().attemptId())));
+                assertThat(rendered.path("items")).hasSize(size);
+                assertThat(rendered.at("/items/0/content/image/availability").asText()).isEqualTo("AVAILABLE");
+            }
+            participantTotals.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(statement -> statement.contains("FROM quiz_revision_images")
+                    && statement.contains("question_revision_id IN"))).hasSize(6);
+            assertThat(checks).hasValue(3 * distinctImages);
+            assertThat(imageStorage.calls).isEqualTo(storageCalls);
             observer().selects.clear();
             assertThat(restartedHotspotContracts().resolve(ownerId, attempts.get(0).publication().revision())).hasSize(size);
             assertThat(observer().selects).isNotEmpty().hasSizeLessThan(10)
                     .allSatisfy(statement -> assertThat(statement).doesNotContain("content", "question_text", "normalized_text", "documents"));
             assertThat(imageStorage.calls).isEqualTo(storageCalls);
+            for (var attempt : attempts) {
+                String key = "hotspot-measure-" + UUID.randomUUID();
+                var answers = attempt.form().items().stream().map(item -> {
+                    var hotspot = (ParticipantContent.Hotspot) item.content();
+                    var answer = json.createObjectNode().put("selectedRegionId", hotspot.regions().get(0).id().toString());
+                    return new ResponseBatchAcceptanceService.BatchItem(item.id(), QuestionType.HOTSPOT, answer);
+                }).toList();
+                var accepted = batches.acceptBatch(new ResponseBatchAcceptanceService.BatchCommand(attempt.start().attemptId(),
+                        attempt.start().stateVersion(), CommandReceipt.Key.from(key + "-answers"), answers));
+                var submitted = submissions.submit(new AttemptSubmissionService.Command(attempt.start().attemptId(),
+                        accepted.stateVersion(), true, CommandReceipt.Key.from(key + "-submit")));
+                results.finalizeSubmission(submitted.submissionId());
+                releases.release(submitted.submissionId());
+            }
+            observer().selects.clear(); checks.set(0);
+            for (var attempt : attempts) {
+                var rendered = json.readTree(json.writeValueAsString(views.review(attempt.start().attemptId(),
+                        true, true, true)));
+                assertThat(rendered.path("items")).hasSize(size);
+                assertThat(rendered.at("/items/0/content/image/availability").asText()).isEqualTo("AVAILABLE");
+                assertThat(rendered.at("/result/items")).hasSize(size);
+                assertThat(rendered.at("/result/items").findValuesAsText("responseState"))
+                        .containsExactlyElementsOf(Collections.nCopies(size, "ACCEPTED"));
+            }
+            reviewTotals.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(statement -> statement.contains("FROM quiz_revision_images")
+                    && statement.contains("question_revision_id IN"))).hasSize(6);
+            assertThat(checks).hasValue(3 * distinctImages);
+            assertThat(imageStorage.calls).isEqualTo(storageCalls);
+            observer().selects.clear(); checks.set(0);
+            for (var attempt : attempts) {
+                var rendered = json.readTree(json.writeValueAsString(views.review(attempt.start().attemptId(),
+                        true, true, false)));
+                assertThat(rendered.has("items")).isFalse();
+                assertThat(rendered.at("/result/items")).hasSize(size);
+            }
+            reviewWithoutContextTotals.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(statement -> statement.contains("FROM quiz_revision_images")
+                    && statement.contains("question_revision_id IN"))).hasSize(attempts.size());
+            assertThat(checks).hasValue(0);
+            assertThat(imageStorage.calls).isEqualTo(storageCalls);
         }
         assertThat(totals.get(0)).isPositive().isLessThan(150); assertThat(totals.get(1)).isEqualTo(totals.get(0));
+        assertThat(participantTotals.get(0)).isPositive().isLessThan(180);
+        assertThat(participantTotals.get(1)).isEqualTo(participantTotals.get(0));
+        assertThat(reviewTotals.get(0)).isPositive().isLessThan(250);
+        assertThat(reviewTotals.get(1)).isEqualTo(reviewTotals.get(0));
+        assertThat(reviewWithoutContextTotals.get(0)).isPositive().isLessThan(reviewTotals.get(0));
+        assertThat(reviewWithoutContextTotals.get(1)).isEqualTo(reviewWithoutContextTotals.get(0));
         System.out.println("HOTSPOT internal form SQL for 3 parents with 1/20 items: " + totals);
+        System.out.println("HOTSPOT participant view SQL for 3 parents with 1/20 items: " + participantTotals);
+        System.out.println("HOTSPOT released review SQL for 3 parents with 1/20 items: " + reviewTotals);
+        System.out.println("HOTSPOT released review without context SQL for 3 parents with 1/20 items: " + reviewWithoutContextTotals);
     }
 
     private MediaFixture complianceMediaFixture(boolean complete) {
