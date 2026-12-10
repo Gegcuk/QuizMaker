@@ -26,6 +26,7 @@ import java.util.Map;
 
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_HEADER;
 import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.PREFIX;
+import static uk.gegc.quizmaker.features.live.api.LiveResumeController.CURSOR_HEADER;
 
 @Configuration(proxyBeanMethods = false)
 class LiveRequestPrivacy {
@@ -65,13 +66,14 @@ class LiveRequestPrivacy {
 
     private static HttpServletRequest protect(HttpServletRequest request, PathContainer path) {
         boolean grant = request.getHeader(GRANT_HEADER) != null;
+        boolean cursor = request.getHeader(CURSOR_HEADER) != null;
         boolean bearer = request.getHeader(HttpHeaders.AUTHORIZATION) != null;
         boolean query = request.getQueryString() != null;
-        if (!grant && !bearer && !query) return request;
+        if (!grant && !cursor && !bearer && !query) return request;
         boolean redactAuthorization = bearer && (path == null || LIVE_SESSIONS.matches(path));
         boolean redactVersion = query && (path == null || PARTICIPANT_ROSTER.matches(path) || HOST_ROSTER.matches(path));
         boolean redactStreamQuery = query && path != null && (PARTICIPANT_STREAM.matches(path) || HOST_STREAM.matches(path));
-        return grant || redactAuthorization || redactVersion || redactStreamQuery
+        return grant || cursor || redactAuthorization || redactVersion || redactStreamQuery
                 ? new ProtectedRequest(request, redactAuthorization, redactVersion, redactStreamQuery) : request;
     }
 
@@ -89,18 +91,24 @@ class LiveRequestPrivacy {
 
     static String grant(HttpServletRequest request) {
         var protectedRequest = WebUtils.getNativeRequest(request, ProtectedRequest.class);
-        return protectedRequest == null ? singleGrant(request) : protectedRequest.grant;
+        return protectedRequest == null ? singleHeader(request, GRANT_HEADER, null) : protectedRequest.grant;
     }
 
-    private static String singleGrant(HttpServletRequest request) {
-        var headers = request.getHeaders(GRANT_HEADER);
+    static String cursor(HttpServletRequest request) {
+        var protectedRequest = WebUtils.getNativeRequest(request, ProtectedRequest.class);
+        return protectedRequest == null ? singleHeader(request, CURSOR_HEADER, "") : protectedRequest.cursor;
+    }
+
+    private static String singleHeader(HttpServletRequest request, String name, String duplicate) {
+        var headers = request.getHeaders(name);
         if (headers == null || !headers.hasMoreElements()) return null;
-        String grant = headers.nextElement();
-        return headers.hasMoreElements() ? null : grant;
+        String value = headers.nextElement();
+        return headers.hasMoreElements() ? duplicate : value;
     }
 
     private static final class ProtectedRequest extends HttpServletRequestWrapper {
         private final String grant;
+        private final String cursor;
         private final boolean redactAuthorization;
         private final boolean redactVersion;
         private final boolean redactStreamQuery;
@@ -109,6 +117,7 @@ class LiveRequestPrivacy {
                                  boolean redactStreamQuery) {
             super(request);
             this.grant = grant(request);
+            this.cursor = cursor(request);
             this.redactAuthorization = redactAuthorization;
             this.redactVersion = redactVersion;
             this.redactStreamQuery = redactStreamQuery;
@@ -125,7 +134,7 @@ class LiveRequestPrivacy {
 
         @Override public String getHeader(String name) {
             // JwtAuthenticationFilter reads Authorization directly by name.
-            return GRANT_HEADER.equalsIgnoreCase(name) ? null : super.getHeader(name);
+            return privateLiveHeader(name) ? null : super.getHeader(name);
         }
 
         @Override public Enumeration<String> getHeaders(String name) {
@@ -160,7 +169,11 @@ class LiveRequestPrivacy {
         }
 
         private boolean privateHeader(String name) {
-            return GRANT_HEADER.equalsIgnoreCase(name) || redactAuthorization && HttpHeaders.AUTHORIZATION.equalsIgnoreCase(name);
+            return privateLiveHeader(name) || redactAuthorization && HttpHeaders.AUTHORIZATION.equalsIgnoreCase(name);
+        }
+
+        private static boolean privateLiveHeader(String name) {
+            return GRANT_HEADER.equalsIgnoreCase(name) || CURSOR_HEADER.equalsIgnoreCase(name);
         }
 
     }

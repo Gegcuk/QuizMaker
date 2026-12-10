@@ -22,10 +22,11 @@ LATE_ADMISSION_STATE = local.ROOT / 'postman/data/LiveLateAdmission.private.json
 CURRENT_QUESTION_STATE = local.ROOT / 'postman/data/LiveCurrentQuestion.private.json'
 SCORING_STATE = local.ROOT / 'postman/data/LiveScoring.private.json'
 STREAM_STATE = local.ROOT / 'postman/data/LiveStream.private.json'
+CONFORMANCE_STATE = local.ROOT / 'postman/data/LiveConformance.private.json'
 
 
 def prepare(groups, state, owner, token, resume=False, standings=False, late_admission=False, current_question=False,
-            scoring=False, stream=False):
+            scoring=False, stream=False, conformance=False):
     state_path = LATE_ADMISSION_STATE if late_admission else STATE
     if current_question:
         state_path = CURRENT_QUESTION_STATE
@@ -33,6 +34,8 @@ def prepare(groups, state, owner, token, resume=False, standings=False, late_adm
         state_path = SCORING_STATE
     if stream:
         state_path = STREAM_STATE
+    if conformance:
+        state_path = CONFORMANCE_STATE
     local.require(not state_path.exists(), 'Clean up the previous Live fixture for this scenario first.')
     swagger = local.api('GET', '/v3/api-docs/live')
     relative_path, method, operation_id = ('snapshot', 'get', 'getLiveParticipantSnapshot') if resume else (
@@ -111,7 +114,9 @@ def prepare(groups, state, owner, token, resume=False, standings=False, late_adm
     if standings:
         prepare_standings_facts(run, state['users'], question['content']['answer'])
     if scoring:
-        prepare_scoring_facts(run, state['users']['reader'], question['content']['answer'])
+        prepare_scoring_facts(run, state['users']['reader'], question['content']['answer'], state_path)
+        if not conformance:
+            finish_scoring_fixture(run)
     print('Live fixture ready. Load the private file into the local environment Value.')
 
 
@@ -277,7 +282,7 @@ def prepare_standings_facts(run, users, correct_answer):
     local.save_private(STATE, run)
 
 
-def prepare_scoring_facts(run, reader, correct_answer):
+def prepare_scoring_facts(run, reader, correct_answer, state_path):
     ids = local.identifier
     current = run['sessions']['current']
     sid, host, marker = map(ids, (current['id'], run['hostId'], current['marker']))
@@ -285,21 +290,44 @@ def prepare_scoring_facts(run, reader, correct_answer):
     local.require(local.sql(f"""UPDATE live_sessions SET standings_policy='END_OF_SESSION'
         WHERE {scope}; SELECT ROW_COUNT();""") == ['1'], 'Expected one scoring fixture session.')
     command, receipt = submit_prepared_response(run, reader, correct_answer)
-    accepted = ids(receipt['responseId'])
+    run['responseCommand'] = command
+    run['responseReceipt'] = receipt
+    local.save_private(state_path, run)
+
+
+def finish_scoring_fixture(run, conformance=False):
+    ids = local.identifier
+    current = run['sessions']['current']
+    sid, host, marker = map(ids, (current['id'], run['hostId'], current['marker']))
+    accepted = ids(run['responseReceipt']['responseId'])
     close = ids(str(uuid.uuid4()))
+    quiz_id = ids(run['quizId'])
+    title = local.text_literal('Local Live response ' + str(uuid.UUID(run['marker'])))
+    event_sql = ''
+    if conformance:
+        event = ids(str(uuid.uuid4()))
+        # The conformance room has a saved outbox head from the opening. Queue the next sequence.
+        event_sql = f"""INSERT INTO live_round_outbox_events (session_id,round_version,event_id,format_version,queued_at)
+            SELECT session_id,state_version,{event},1,UTC_TIMESTAMP(6) FROM live_round_transitions
+            WHERE session_id={sid} AND command_id={close};
+            SELECT ROW_COUNT();"""
     # Host round control is internal; seed the final close but never insert a score.
-    local.require(local.sql(f"""INSERT INTO live_round_transitions
+    changed = local.sql(f"""START TRANSACTION;
+        INSERT INTO live_round_transitions
         (session_id, revision_id, state_version, command_id, operation, actor_id, audit_reason,
             phase, round_number, item_id, item_position, opened_at, deadline, closed_at)
         SELECT t.session_id,t.revision_id,3,{close},'FORCE_CLOSE',{host},'Local scoring fixture',
                'FINISHED',t.round_number,t.item_id,t.item_position,t.opened_at,t.deadline,r.received_at
         FROM live_round_transitions t JOIN live_round_responses r
             ON r.session_id=t.session_id AND r.round_version=t.state_version
-        WHERE t.session_id={sid} AND r.id={accepted};
-        SELECT ROW_COUNT();""") == ['1'], 'Expected one final closure for the accepted response.')
-    run['responseCommand'] = command
-    run['responseReceipt'] = receipt
-    local.save_private(SCORING_STATE, run)
+        JOIN live_sessions l ON l.id=t.session_id JOIN quizzes q ON q.quiz_id=l.quiz_id
+        WHERE t.session_id={sid} AND r.id={accepted} AND l.host_id={host} AND l.create_command_id={marker}
+          AND l.quiz_id={quiz_id} AND q.creator_id={host} AND q.title={title};
+        SELECT ROW_COUNT();
+        {event_sql}
+        COMMIT;""")
+    local.require(changed == (['1', '1'] if conformance else ['1']),
+                  'Expected one final closure for the accepted response and the configured outbox event.')
 
 
 def cleanup(owner, token, state_path=STATE):
@@ -363,8 +391,9 @@ def cleanup(owner, token, state_path=STATE):
 def main():
     local.require(len(sys.argv) == 2 and sys.argv[1] in (
         'prepare', 'prepare-resume', 'prepare-standings', 'prepare-late-admission', 'prepare-current-question',
-        'prepare-scoring', 'prepare-stream', 'release-stream', 'cleanup', 'cleanup-late-admission',
-        'cleanup-current-question', 'cleanup-scoring', 'cleanup-stream'),
+        'prepare-scoring', 'prepare-stream', 'prepare-conformance', 'finish-conformance', 'release-stream',
+        'cleanup', 'cleanup-late-admission', 'cleanup-current-question', 'cleanup-scoring', 'cleanup-stream',
+        'cleanup-conformance'),
         'Choose a Live fixture prepare or cleanup command.')
     operation = sys.argv[1]
     descriptor = os.open(local.ROOT / 'server/local/fixtures.lock', os.O_CREAT | os.O_RDWR, 0o600)
@@ -378,16 +407,26 @@ def main():
         token = local.login(owner)
         try:
             if operation.startswith('prepare'):
-                prepare(groups, state, owner, token, resume=operation in ('prepare-resume', 'prepare-stream'),
+                prepare(groups, state, owner, token,
+                        resume=operation in ('prepare-resume', 'prepare-stream', 'prepare-conformance'),
                         standings=operation == 'prepare-standings', late_admission=operation == 'prepare-late-admission',
-                        current_question=operation == 'prepare-current-question', scoring=operation == 'prepare-scoring',
-                        stream=operation == 'prepare-stream')
+                        current_question=operation == 'prepare-current-question',
+                        scoring=operation in ('prepare-scoring', 'prepare-conformance'),
+                        stream=operation == 'prepare-stream', conformance=operation == 'prepare-conformance')
+            elif operation == 'finish-conformance':
+                local.require(CONFORMANCE_STATE.is_file() and CONFORMANCE_STATE.stat().st_mode & 0o077 == 0,
+                              'Prepare a private Live conformance fixture first.')
+                run = json.loads(CONFORMANCE_STATE.read_text())
+                local.require(run['hostId'] == owner['id'], 'The conformance fixture belongs to another author.')
+                finish_scoring_fixture(run, conformance=True)
+                print('The prepared conformance round is closed.')
             elif operation == 'release-stream':
                 release_stream(owner)
             else:
                 state_path = {'cleanup-late-admission': LATE_ADMISSION_STATE,
                               'cleanup-current-question': CURRENT_QUESTION_STATE,
-                              'cleanup-scoring': SCORING_STATE, 'cleanup-stream': STREAM_STATE}.get(operation, STATE)
+                              'cleanup-scoring': SCORING_STATE, 'cleanup-stream': STREAM_STATE,
+                              'cleanup-conformance': CONFORMANCE_STATE}.get(operation, STATE)
                 cleanup(owner, token, state_path)
         finally:
             local.api('POST', '/api/v1/auth/logout', token=token, expected=204)

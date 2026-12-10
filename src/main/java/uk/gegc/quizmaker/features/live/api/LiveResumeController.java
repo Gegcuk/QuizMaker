@@ -58,7 +58,11 @@ import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.PREFIX
 public class LiveResumeController {
     private static final String PARTICIPANT = PREFIX + "/{sessionId}";
     private static final String HOST = PARTICIPANT + "/host/{quizId}";
-    private static final String CURSOR_HEADER = "X-Live-Resume-Cursor";
+    static final String PARTICIPANT_SNAPSHOT = PARTICIPANT + "/snapshot";
+    static final String PARTICIPANT_RESUME = PARTICIPANT + "/resume";
+    static final String HOST_SNAPSHOT = HOST + "/snapshot";
+    static final String HOST_RESUME = HOST + "/resume";
+    static final String CURSOR_HEADER = "X-Live-Resume-Cursor";
     private static final String CURSOR_DESCRIPTION = "The opaque cursor token from the last successful response. "
             + "Send only in this header. Missing, invalid, expired, foreign or unsupported cursors trigger a snapshot.";
     private static final String RESUME = """
@@ -76,7 +80,7 @@ public class LiveResumeController {
 
     public LiveResumeController(LiveResumeService service) { this.service = service; }
 
-    @GetMapping(path = PARTICIPANT + "/snapshot", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(path = PARTICIPANT_SNAPSHOT, produces = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "getLiveParticipantSnapshot", summary = "Read your current individual Live state",
             description = MEMBER + "Only the currently visible round and your own answer status are available. "
                     + "The response is private, no-store and includes a new cursor. Online only.",
@@ -86,7 +90,7 @@ public class LiveResumeController {
         return ok(service.participant(sessionId, LiveAdmissionController.grantHeader(request), null));
     }
 
-    @PostMapping(path = PARTICIPANT + "/resume", produces = MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(path = PARTICIPANT_RESUME, produces = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "resumeLiveParticipantState", summary = "Resume your individual Live state",
             description = MEMBER + RESUME, parameters = {
             @Parameter(in = ParameterIn.HEADER, name = GRANT_HEADER, required = true,
@@ -94,30 +98,23 @@ public class LiveResumeController {
             @Parameter(in = ParameterIn.HEADER, name = CURSOR_HEADER, description = CURSOR_DESCRIPTION,
                     schema = @Schema(type = "string"))})
     public ResponseEntity<LiveResumeResult> participantResume(@PathVariable UUID sessionId, HttpServletRequest request) {
-        return ok(service.participant(sessionId, LiveAdmissionController.grantHeader(request), cursorHeader(request)));
+        return ok(service.participant(sessionId, LiveAdmissionController.grantHeader(request), LiveRequestPrivacy.cursor(request)));
     }
 
-    @GetMapping(path = HOST + "/snapshot", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(path = HOST_SNAPSHOT, produces = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "getLiveHostSnapshot", summary = "Read the current Live round as host",
             description = OWNER + "Returns current round metadata and a new cursor. Private, no-store and online only.")
     public ResponseEntity<LiveResumeResult> hostSnapshot(@PathVariable UUID sessionId, @PathVariable UUID quizId) {
         return ok(service.host(quizId, sessionId, null));
     }
 
-    @PostMapping(path = HOST + "/resume", produces = MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(path = HOST_RESUME, produces = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "resumeLiveHostState", summary = "Resume the current Live state as host",
             description = OWNER + RESUME, parameters = @Parameter(in = ParameterIn.HEADER, name = CURSOR_HEADER,
                     description = CURSOR_DESCRIPTION, schema = @Schema(type = "string")))
     public ResponseEntity<LiveResumeResult> hostResume(@PathVariable UUID sessionId, @PathVariable UUID quizId,
                                                       HttpServletRequest request) {
-        return ok(service.host(quizId, sessionId, cursorHeader(request)));
-    }
-
-    private static String cursorHeader(HttpServletRequest request) {
-        // Keep credentials and cursors out of the resolved arguments logged by MVC.
-        var headers = request.getHeaders(CURSOR_HEADER);
-        String cursor = headers.hasMoreElements() ? headers.nextElement() : null;
-        return headers.hasMoreElements() ? "" : cursor;
+        return ok(service.host(quizId, sessionId, LiveRequestPrivacy.cursor(request)));
     }
 
     private static ResponseEntity<LiveResumeResult> ok(LiveResumeService.Result result) {
