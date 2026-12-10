@@ -195,6 +195,45 @@ event or user identifiers. #671 owns the deployment and activation proof,
 including proxy behavior, real composed recovery and rollback. #1007 owns
 the raw event lifecycle.
 
+## Raw Live event retention (#1007)
+
+V176 adds the age index, a persisted scan position and an audited registry of
+holds scoped to one Live session. Apply V176 before enabling
+`quizmaker.live.event-retention.enabled`, which defaults to off. Older round
+writers and the SSE adapter can continue to use the outbox after the additive
+migration. #671 owns the combined rollout proof. Enable cleanup only once
+authorized operators have a working way to manage holds in that installation.
+
+The worker examines up to 32 raw events per poll on its own scheduler, with a
+ten-second delay between polls. A raw event becomes eligible 90 days after
+`queued_at` on the UTC MySQL clock. Deletion requires the dispatcher to have
+acknowledged that sequence and no active session hold. A transport acceptance
+marker alone is insufficient. An outstanding claim, unresolved handoff or
+quarantined queue continues to retain its event until resolved. Keep the existing
+transport retry and recovery procedure for these streams. The worker revisits busy
+and protected rows after wrapping its saved scan position. Each scan keeps its
+original age boundary so newly eligible rows cannot delay a wrap indefinitely.
+Committed round, response, score, result and release facts keep their
+respective lifecycles.
+
+The internal hold commands require an active operator with the explicitly granted
+`LIVE_EVENT_HOLD_MANAGE` permission in this installation. Each hold has a
+`LEGAL` or `SECURITY` reason and a UTC expiry. Multiple holds can protect the
+same session. An operator can extend an active hold or release it early. Use a
+distinct command ID for each change and keep the original command ID and input
+when retrying. The change and the audit record commit together, including the
+operator, operation, reason and expiry.
+
+Observe `quizmaker.live.event.retention.events` by `examined`, `expired`,
+`held` and `blocked`, and `quizmaker.live.event.retention.oldest.seconds` for
+the age of the oldest raw event at or past the cutoff. A blocked event may be
+busy or required for delivery. Compare an increasing age with the existing
+delivery and quarantine signals. A missing sequence in an authorized
+HTTP resume returns the current snapshot with an empty events array and a new
+cursor. If recovery or operator hold controls are impaired, disable the
+retention worker and use a forward fix. The snapshot remains available from
+committed state when notification history has already expired.
+
 ## Individual response scoring (#1005)
 
 Each newly accepted individual response and its scoring work commit together.

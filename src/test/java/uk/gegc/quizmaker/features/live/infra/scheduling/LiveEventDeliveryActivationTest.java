@@ -7,9 +7,13 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.transaction.PlatformTransactionManager;
 import uk.gegc.quizmaker.features.live.application.LiveEventDelivery;
 import uk.gegc.quizmaker.features.live.application.LiveEventTransport;
+import uk.gegc.quizmaker.features.live.application.LiveEventRetention;
 import uk.gegc.quizmaker.features.live.application.impl.LiveEventDeliveryImpl;
+import uk.gegc.quizmaker.features.live.application.impl.LiveEventRetentionImpl;
 import uk.gegc.quizmaker.features.live.config.LiveOutboxSchedulingConfig;
+import uk.gegc.quizmaker.features.live.config.LiveEventRetentionSchedulingConfig;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveEventRetentionRepository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
@@ -39,5 +43,24 @@ class LiveEventDeliveryActivationTest {
                     assertThat(application).hasSingleBean(LiveEventDeliveryScheduler.class);
                     assertThat(application).hasBean("liveOutboxScheduler");
                 });
+    }
+
+    @Test void retentionRequiresItsOwnOptInAndUsesItsOwnScheduler() {
+        var retention = context.withUserConfiguration(LiveEventRetentionImpl.class,
+                        LiveEventRetentionScheduler.class, LiveEventRetentionSchedulingConfig.class)
+                .withBean(LiveEventRetentionRepository.class, () -> mock(LiveEventRetentionRepository.class));
+        retention.withPropertyValues("quizmaker.live.outbox.enabled=true")
+                .withBean(LiveEventTransport.class, () -> (session, event) -> LiveEventTransport.Result.ACCEPTED)
+                .run(application -> {
+                    assertThat(application).hasSingleBean(LiveEventDelivery.class);
+                    assertThat(application).doesNotHaveBean(LiveEventRetention.class);
+                    assertThat(application).doesNotHaveBean("liveEventRetentionExecutor");
+                });
+        retention.withPropertyValues("quizmaker.live.event-retention.enabled=true").run(application -> {
+            assertThat(application).doesNotHaveBean(LiveEventDelivery.class);
+            assertThat(application).hasSingleBean(LiveEventRetention.class);
+            assertThat(application).hasSingleBean(LiveEventRetentionScheduler.class);
+            assertThat(application).hasBean("liveEventRetentionExecutor");
+        });
     }
 }
