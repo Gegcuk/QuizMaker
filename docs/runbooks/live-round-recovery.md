@@ -172,13 +172,17 @@ queue. Heartbeat comments keep idle streams alive and allow the server to
 detect disconnection. A reverse proxy must forward the stream without buffering.
 Subscription, heartbeat, and delivery checks use short database transactions.
 An idle HTTP stream releases the database connection to the pool.
+Closing an HTTP response runs on a writer or closer, so a slow flush does not
+hold the dispatcher. The heartbeat retries a close if the closer is at capacity.
 
 The adapter records acceptance on the existing outbox row before handing the
 notification to connected clients. A locked pending row gives way to other
 rooms and follows the existing dispatch retry schedule. The adapter bounds
 its wait for acceptance inside the claim lease. If that wait expires during
 an uncertain commit, the worker cannot emit a late frame and the next attempt
-uses the original event ID to reconcile the durable outcome. Retrying the
+uses the original event ID to reconcile the durable outcome. A locked row
+without a committed acceptance marker is uncertain, including when retries
+exhaust and the stream is quarantined with `UNKNOWN_OUTCOME`. Retrying the
 same accepted ID acknowledges the same acceptance without another send. A
 crash between acceptance and the socket write can leave a missing notification.
 Snapshot/resume reads the

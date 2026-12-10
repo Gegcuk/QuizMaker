@@ -71,9 +71,9 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
                 """;
         var locked = query(acceptedAt + " FOR UPDATE SKIP LOCKED", (row, index) -> row.getBoolean(1), key);
         if (locked.isEmpty()) {
-            // A consistent read distinguishes a skipped pending row from missing evidence or a committed replay.
+            // A committed marker proves acceptance. A skipped row with no marker may be committing one now.
             return query(acceptedAt, (row, index) -> row.getBoolean(1)
-                    ? TransportAcceptance.REPEATED : TransportAcceptance.BUSY, key).orElse(TransportAcceptance.MISSING);
+                    ? TransportAcceptance.REPEATED : TransportAcceptance.UNCONFIRMED, key).orElse(TransportAcceptance.MISSING);
         }
         if (locked.get()) return TransportAcceptance.REPEATED;
         int updated = update("""

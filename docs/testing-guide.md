@@ -235,6 +235,11 @@ before the expiry worker commits the next event. Lock and pool tests cover
 independent delivery while an event row stays locked, bounded acceptance when
 all pool connections are borrowed, and retry of the original event. Finish with the standard
 four-worker clean verification and the dedicated local Postman scenario.
+The close tests hold the first HTTP flush after a rejected write or an
+uncertain acceptance and observe the neighboring room through its original
+stream. They also check a close retried by the heartbeat. The delayed
+transaction tests retain an uncommitted acceptance through all four attempts,
+then observe commit and rollback separately and check `UNKNOWN_OUTCOME`.
 
 ## Individual Live provisional scoring (#656)
 

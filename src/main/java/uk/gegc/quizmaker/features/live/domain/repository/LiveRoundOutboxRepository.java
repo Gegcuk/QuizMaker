@@ -33,7 +33,7 @@ public interface LiveRoundOutboxRepository {
 
     enum DeadLetter { MISSING_EVENT, UNSUPPORTED_FORMAT, PERMANENT_FAILURE, RETRIES_EXHAUSTED, UNKNOWN_OUTCOME }
 
-    enum TransportAcceptance { FIRST, REPEATED, MISSING, BUSY }
+    enum TransportAcceptance { FIRST, REPEATED, MISSING, UNCONFIRMED }
 
     record Head(UUID sessionId, long sequence, int attempts) { }
 

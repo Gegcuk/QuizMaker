@@ -48,13 +48,15 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
     private final TransactionTemplate acceptanceTransaction;
     private final Executor writers;
     private final Executor acceptanceWorkers;
+    private final Executor closers;
     private final MeterRegistry metrics;
     private final ConcurrentMap<UUID, Room> rooms = new ConcurrentHashMap<>();
 
     public LiveSseTransport(LiveRoundOutboxRepository outbox, LiveSnapshotProjection projection,
                             AuthSessionService auth, PlatformTransactionManager manager,
                             @Qualifier("liveSseWriters") Executor writers,
-                            @Qualifier("liveSseAcceptanceWorkers") Executor acceptanceWorkers, MeterRegistry metrics) {
+                            @Qualifier("liveSseAcceptanceWorkers") Executor acceptanceWorkers,
+                            @Qualifier("liveSseClosers") Executor closers, MeterRegistry metrics) {
         this.outbox = outbox;
         this.projection = projection;
         this.auth = auth;
@@ -65,6 +67,7 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
         this.acceptanceTransaction.setTimeout(ACCEPTANCE_TIMEOUT_SECONDS);
         this.writers = writers;
         this.acceptanceWorkers = acceptanceWorkers;
+        this.closers = closers;
         this.metrics = metrics;
     }
 
@@ -163,7 +166,7 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
     private static Result outcome(TransportAcceptance accepted) {
         return switch (accepted) {
             case FIRST, REPEATED -> Result.ACCEPTED;
-            case BUSY -> Result.RETRYABLE_FAILURE;
+            case UNCONFIRMED -> throw new IllegalStateException("Live transport acceptance is uncertain");
             case MISSING -> Result.PERMANENT_FAILURE;
         };
     }
@@ -193,6 +196,8 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
         private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
         private boolean writing;
         private boolean stopped;
+        private boolean closeScheduled;
+        private boolean detached;
 
         private Connection(UUID sessionId, Runnable checkAccess, Sink sink) {
             this.sessionId = sessionId;
@@ -202,10 +207,13 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
         }
 
         private void keepAlive() {
+            boolean needsClose;
             synchronized (this) {
-                if (writing || stopped) return;
+                if (writing || detached) return;
+                needsClose = stopped;
             }
-            offer(sink::keepAlive);
+            if (needsClose) scheduleClose();
+            else offer(sink::keepAlive);
         }
 
         private void offer(Runnable send) {
@@ -232,7 +240,12 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
                 writers.execute(this::drain);
             } catch (RejectedExecutionException rejected) {
                 record("overloaded");
-                finish();
+                synchronized (this) {
+                    writing = false;
+                    stopped = true;
+                    pending.clear();
+                }
+                scheduleClose();
             }
         }
 
@@ -265,17 +278,30 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
         }
 
         private void stop() {
-            boolean closeNow;
             synchronized (this) {
-                closeNow = !writing;
                 stopped = true;
                 pending.clear();
             }
-            if (closeNow) finish();
+            scheduleClose();
+        }
+
+        private void scheduleClose() {
+            synchronized (this) {
+                if (writing || detached || closeScheduled) return;
+                closeScheduled = true;
+            }
+            try {
+                closers.execute(this::finish);
+            } catch (RejectedExecutionException rejected) {
+                // Keep the stopped connection registered. The heartbeat can retry without queueing closes.
+                synchronized (this) {
+                    closeScheduled = false;
+                }
+            }
         }
 
         private void finish() {
-            detach();
+            if (!detach()) return;
             try {
                 sink.close();
             } catch (RuntimeException ignored) {
@@ -283,8 +309,10 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
             }
         }
 
-        private void detach() {
+        private boolean detach() {
             synchronized (this) {
+                if (detached) return false;
+                detached = true;
                 stopped = true;
                 pending.clear();
             }
@@ -292,6 +320,7 @@ public class LiveSseTransport implements LiveEventTransport, LiveEventSubscripti
                 room.connections.remove(this);
                 return room.connections.isEmpty() ? null : room;
             });
+            return true;
         }
     }
 }

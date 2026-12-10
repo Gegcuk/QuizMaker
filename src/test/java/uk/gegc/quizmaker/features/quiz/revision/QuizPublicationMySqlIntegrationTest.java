@@ -6426,6 +6426,198 @@ class QuizPublicationMySqlIntegrationTest {
                 """, Integer.class, eventId.toString());
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void liveSseDispatchDoesNotWaitForAnHttpResponseToClose(boolean unknownAcceptance, boolean closerInitiallyBusy)
+            throws Exception {
+        var fixture = liveAnswerFixture(2);
+        var session = fixture.session();
+        var peer = startLiveRoundSession(session.revisionId());
+        var peerOpening = rounds.openNext(roundCommand(peer, 1));
+        var originalId = UUID.fromString(outboxEventIds(session.id()).get(0));
+        var peerId = UUID.fromString(outboxEventIds(peer.id()).get(0));
+        assertThat(sql.update("""
+                UPDATE live_round_outbox_streams SET ready_at=ready_at-INTERVAL 10 SECOND
+                WHERE session_id=UUID_TO_BIN(?)
+                """, session.id().toString())).isOne();
+
+        var flush = new Gate();
+        var delayFlush = new AtomicBoolean();
+        var rejectNextWrite = new AtomicBoolean();
+        var rejectNextClose = new AtomicBoolean(closerInitiallyBusy);
+        var rejectedClose = new CountDownLatch(1);
+        var closers = Executors.newSingleThreadExecutor();
+        java.util.concurrent.Executor writers = command -> {
+            if (rejectNextWrite.getAndSet(false)) throw new java.util.concurrent.RejectedExecutionException();
+            command.run();
+        };
+        var transport = newLiveSse(transactions, writers, Runnable::run, command -> {
+            if (rejectNextClose.getAndSet(false)) {
+                rejectedClose.countDown();
+                throw new java.util.concurrent.RejectedExecutionException();
+            }
+            closers.execute(command);
+        });
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM live_round_outbox_events
+                WHERE event_id=UUID_TO_BIN(?) AND transport_accepted_at IS NOT NULL
+                """, originalId, true, new AtomicBoolean());
+        jakarta.servlet.Filter slowResponse = (request, response, chain) -> {
+            var http = (jakarta.servlet.http.HttpServletRequest) request;
+            if (!http.getRequestURI().equals("/api/v2/live/sessions/" + session.id() + "/events")) {
+                chain.doFilter(request, response);
+                return;
+            }
+            chain.doFilter(request, new jakarta.servlet.http.HttpServletResponseWrapper(
+                    (jakarta.servlet.http.HttpServletResponse) response) {
+                @Override public void flushBuffer() throws java.io.IOException {
+                    if (delayFlush.get()) {
+                        flush.entered.countDown();
+                        await(flush.release);
+                    }
+                    super.flushBuffer();
+                }
+            });
+        };
+        try (var workers = new TestWorkers()) {
+            var api = MockMvcBuilders.standaloneSetup(new LiveEventStreamController(transport))
+                    .addFilters(slowResponse).build();
+            var original = openSse(api, get(LiveEventStreamController.PARTICIPANT, session.id())
+                    .header("Authorization", "Bearer pub-response-first")
+                    .header("X-Live-Join-Grant", fixture.firstGrant().credential()));
+            var neighbor = openSse(api, get(LiveEventStreamController.HOST, peer.id(), quizId)
+                    .header("Authorization", "Bearer " + username));
+            delayFlush.set(true);
+            rejectNextWrite.set(!unknownAcceptance);
+            var delivery = outboxDelivery((route, event) -> {
+                if (!unknownAcceptance || !route.equals(session.id())) return transport.publish(route, event);
+                CountingSource.liveCommitFault.set(fault);
+                try {
+                    return transport.publish(route, event);
+                } finally {
+                    CountingSource.liveCommitFault.remove();
+                }
+            });
+            var batch = workers.executor.submit(() -> delivery.deliverBatch(2));
+            try {
+                if (closerInitiallyBusy) {
+                    await(rejectedClose);
+                    assertThat(batch.get(5, TimeUnit.SECONDS)).isEqualTo(2);
+                    assertThat(flush.entered.getCount()).isOne();
+                    transport.keepAlive();
+                }
+                await(flush.entered);
+                assertThat(batch.get(5, TimeUnit.SECONDS)).isEqualTo(2);
+                assertThat(flush.release.getCount()).isOne();
+                assertThat(fault.reached().get()).isEqualTo(unknownAcceptance);
+                assertThat(sseAcceptances(originalId)).isOne();
+                assertThat(deliveredOutboxVersion(session.id()))
+                        .isEqualTo(unknownAcceptance ? null : Long.valueOf(fixture.open().version()));
+                assertThat(liveStreamEvents(original.getResponse())).isEmpty();
+                assertThat(deliveredOutboxVersion(peer.id())).isEqualTo(peerOpening.version());
+                assertThat(liveStreamEvents(neighbor.getResponse())).singleElement()
+                        .satisfies(event -> assertThat(event.path("eventId").asText()).isEqualTo(peerId.toString()));
+            } finally {
+                flush.release.countDown();
+            }
+            original.getAsyncResult(5_000);
+            api.perform(asyncDispatch(original)).andExpect(status().isOk());
+        } finally {
+            flush.release.countDown();
+            closers.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void liveSseRetriesPreserveAnUnconfirmedAcceptanceUntilTheFirstTransactionSettles(boolean committed) throws Exception {
+        var session = startedLiveRoundSession();
+        var opened = rounds.openNext(roundCommand(session, 1));
+        UUID id = UUID.fromString(outboxEventIds(session.id()).get(0));
+        var exactEvent = new LiveEventTransport.Event(id, opened.version(), 1, LiveEventTransport.Type.ROUND_STATE_CHANGED);
+        var commitEntered = new CountDownLatch(1);
+        var finishTransaction = new java.util.concurrent.CompletableFuture<Void>();
+        var transactionFinished = new java.util.concurrent.CompletableFuture<Void>();
+        var delayed = delayedSseAcceptance(id, committed, commitEntered, finishTransaction, transactionFinished);
+        var acceptances = Executors.newFixedThreadPool(2);
+        try (var workers = new TestWorkers()) {
+            var transport = newLiveSse(delayed, acceptances);
+            var attempts = new ArrayList<LiveEventTransport.Event>();
+            var registry = new SimpleMeterRegistry();
+            var delivery = new LiveEventDeliveryImpl(liveOutbox, (route, event) -> {
+                attempts.add(event);
+                return transport.publish(route, event);
+            }, transactions, registry);
+            var first = workers.executor.submit(() -> delivery.deliverBatch(1));
+            try {
+                await(commitEntered);
+                assertThat(first.get(LiveEventTransport.CLAIM_LEASE_SECONDS, TimeUnit.SECONDS)).isOne();
+                // Keep the written acceptance uncommitted for every retry in the current budget.
+                for (int retry = 0; retry < 3; retry++) {
+                    makeOutboxReady(session.id());
+                    assertThat(delivery.deliverBatch(1)).isOne();
+                }
+                assertThat(sseAcceptances(id)).isZero();
+                assertThat(outboxDeadLetter(session.id())).isEqualTo("UNKNOWN_OUTCOME");
+                assertThat(registry.get("quizmaker.live.outbox.delivery").tag("outcome", "unknown_retry")
+                        .counter().count()).isEqualTo(3);
+                assertThat(attempts).containsExactly(exactEvent, exactEvent, exactEvent, exactEvent);
+                assertThat(deliveredOutboxVersion(session.id())).isNull();
+            } finally {
+                finishTransaction.complete(null);
+            }
+            transactionFinished.get(5, TimeUnit.SECONDS);
+            assertThat(sseAcceptances(id)).isEqualTo(committed ? 1 : 0);
+            assertThat(outboxDeadLetter(session.id())).isEqualTo("UNKNOWN_OUTCOME");
+            assertThat(delivery.deliverBatch(1)).isZero();
+            if (committed) {
+                assertThat(transport.publish(session.id(), exactEvent)).isEqualTo(LiveEventTransport.Result.ACCEPTED);
+                assertThat(sseAcceptances(id)).isOne();
+            }
+        } finally {
+            finishTransaction.complete(null);
+            acceptances.shutdownNow();
+        }
+    }
+
+    private PlatformTransactionManager delayedSseAcceptance(UUID eventId, boolean committed, CountDownLatch entered,
+            java.util.concurrent.CompletableFuture<Void> release, java.util.concurrent.CompletableFuture<Void> finished) {
+        var delegate = new DataSourceTransactionManager(dataSource);
+        var first = new AtomicBoolean(true);
+        return new PlatformTransactionManager() {
+            @Override public org.springframework.transaction.TransactionStatus getTransaction(
+                    org.springframework.transaction.TransactionDefinition definition) {
+                return delegate.getTransaction(definition);
+            }
+
+            @Override public void commit(org.springframework.transaction.TransactionStatus status) {
+                if (!first.getAndSet(false)) {
+                    delegate.commit(status);
+                    return;
+                }
+                assertThat(sseAcceptances(eventId)).isOne();
+                entered.countDown();
+                // Simulate a DB call that has reached COMMIT and outlives cancellation by its caller.
+                release.orTimeout(45, TimeUnit.SECONDS).join();
+                boolean interrupted = Thread.interrupted();
+                try {
+                    if (committed) delegate.commit(status);
+                    else delegate.rollback(status);
+                    finished.complete(null);
+                } catch (RuntimeException failure) {
+                    finished.completeExceptionally(failure);
+                    throw failure;
+                } finally {
+                    if (interrupted) Thread.currentThread().interrupt();
+                }
+            }
+
+            @Override public void rollback(org.springframework.transaction.TransactionStatus status) {
+                delegate.rollback(status);
+            }
+        };
+    }
+
     @Test void liveSseSkipsALockedAcceptanceAndDeliversAnIndependentRoomBeforeUnlock() throws Exception {
         var fixture = liveAnswerFixture(2);
         var session = fixture.session();
@@ -6634,13 +6826,18 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveSseTransport newLiveSse(PlatformTransactionManager manager, java.util.concurrent.Executor acceptanceWorkers) {
+        return newLiveSse(manager, Runnable::run, acceptanceWorkers, Runnable::run);
+    }
+
+    private LiveSseTransport newLiveSse(PlatformTransactionManager manager, java.util.concurrent.Executor writers,
+            java.util.concurrent.Executor acceptanceWorkers, java.util.concurrent.Executor closers) {
         var credentials = mock(AuthSessionService.class);
         when(credentials.authenticateAccessToken(anyString())).thenAnswer(invocation -> {
             var principal = new UserDetailsServiceImpl(users).loadUserByUsername(invocation.getArgument(0));
             return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities());
         });
         return new LiveSseTransport(liveOutbox, beans.getBean(LiveSnapshotProjection.class), credentials,
-                manager, Runnable::run, acceptanceWorkers, metrics);
+                manager, writers, acceptanceWorkers, closers, metrics);
     }
 
     private MockMvc liveSseMvc(LiveSseTransport transport) {
