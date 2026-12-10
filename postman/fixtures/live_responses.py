@@ -205,12 +205,14 @@ def prepare_standings_facts(run, users, correct_answer):
     _, receipt = submit_prepared_response(run, users['reader'], correct_answer)
     accepted = local.identifier(receipt['responseId'])
 
-    # The scorer and close command are internal. Seed only their committed prerequisites for the HTTP scenario.
+    # Lock the response before checking for a score, as the worker does.
     ids = local.identifier
     sid, host, marker, peer = map(ids, (current['id'], run['hostId'], current['marker'], users['author_b']['id']))
     grant, membership, join, close = (ids(str(uuid.uuid4())) for _ in range(4))
     digest = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
     result = local.sql(f"""START TRANSACTION;
+        SELECT id INTO @scoring_response FROM live_round_responses
+        WHERE id={accepted} AND session_id={sid} FOR UPDATE;
         UPDATE live_sessions SET standings_policy='HOST_RELEASE'
         WHERE id={sid} AND host_id={host} AND create_command_id={marker};
         INSERT INTO live_join_grants (id, session_id, participant_id, credential_digest, expires_at)
@@ -224,14 +226,17 @@ def prepare_standings_facts(run, users, correct_answer):
                TIMESTAMPDIFF(MICROSECOND, t.opened_at, t.deadline),
                TIMESTAMPDIFF(MICROSECOND, t.opened_at, r.received_at)
         FROM live_round_responses r JOIN live_round_transitions t ON t.session_id=r.session_id
-             AND t.state_version=r.round_version WHERE r.id={accepted} AND r.session_id={sid};
+             AND t.state_version=r.round_version
+        WHERE r.id=@scoring_response
+          AND NOT EXISTS (SELECT 1 FROM live_round_scores s WHERE s.response_id=r.id);
         INSERT INTO live_round_transitions (session_id, revision_id, state_version, command_id, operation,
             actor_id, audit_reason, phase, round_number, item_id, item_position, opened_at, deadline, closed_at)
         SELECT t.session_id, t.revision_id, 3, {close}, 'FORCE_CLOSE', {host}, 'Local standings fixture',
                'FINISHED', t.round_number, t.item_id, t.item_position, t.opened_at, t.deadline, r.received_at
         FROM live_round_transitions t JOIN live_round_responses r ON r.session_id=t.session_id
              AND r.round_version=t.state_version WHERE r.id={accepted} AND t.session_id={sid};
-        SELECT tie_time_us FROM live_round_scores WHERE response_id={accepted};
+        SELECT tie_time_us FROM live_round_scores
+        WHERE response_id=@scoring_response AND earned_points=1 AND possible_points=1;
         COMMIT;""")
     local.require(len(result) == 1 and result[0].isdigit(), 'Expected a single scored Live response fixture.')
     run['tieTimeMicros'] = int(result[0])

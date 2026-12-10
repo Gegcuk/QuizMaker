@@ -319,8 +319,9 @@ persistence, logs and results upload disabled.
 1. Run `python3 -B postman/fixtures/live_responses.py prepare-standings`.
    It creates two run-owned rooms and submits one real HTTP response. It then
    seeds the internal scoring and close facts and a second eligible member in
-   the manual-release room. MySQL integration tests exercise the actual scorer
-   and round closure services.
+   the manual-release room. When the background worker has already scored the
+   answer, setup preserves that score and uses its committed tie time. MySQL
+   integration tests exercise the actual scorer and round closure services.
 2. Load `postman/data/LiveResponses.private.json` into the unshared
    `liveResponseFixtureData` Value, with the existing unshared
    `accessFixtureData` Value. Both Shared Values stay empty.

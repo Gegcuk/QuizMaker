@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.live.application.impl;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -51,8 +52,11 @@ public class LiveScoringWorkImpl implements LiveScoringWork {
                     break;
                 }
             }
-            transaction.executeWithoutResult(status -> backfill());
-        } catch (DataAccessException | TransactionException failure) {
+            execute(() -> {
+                backfill();
+                return null;
+            });
+        } catch (DataAccessException | TransactionException | WorkFailure failure) {
             throw new LiveRoundScoringException(Reason.UNAVAILABLE);
         }
     }
@@ -60,7 +64,7 @@ public class LiveScoringWorkImpl implements LiveScoringWork {
     private boolean scoreNext(List<UUID> failedThisPoll) {
         var attempt = new Attempt();
         try {
-            return Boolean.TRUE.equals(transaction.execute(status -> {
+            return Boolean.TRUE.equals(execute(() -> {
                 var candidate = work.lockReady(failedThisPoll).orElse(null);
                 if (candidate == null) {
                     return false;
@@ -80,17 +84,40 @@ public class LiveScoringWorkImpl implements LiveScoringWork {
                 throw failure;
             }
             failedThisPoll.add(candidate.responseId());
-            if (attempt.stage != Stage.SCORE || !(failure instanceof LiveRoundScoringException)) {
+            if (attempt.stage != Stage.SCORE || !(failure instanceof LiveRoundScoringException classified)
+                    || classified.reason() == Reason.UNAVAILABLE) {
                 log.warn("Live scoring work failed at stage={}", attempt.stage);
             }
             try {
                 // A committed score has removed the work. A rolled-back score leaves the same work due.
-                transaction.executeWithoutResult(status -> work.retryIfCurrent(candidate, RETRY_SECONDS));
+                execute(() -> {
+                    work.retryIfCurrent(candidate, RETRY_SECONDS);
+                    return null;
+                });
             } catch (RuntimeException retryFailure) {
                 // Even if deferral fails, the next selection in this poll must advance past this item.
                 log.warn("Live scoring work failed at stage=RETRY");
             }
             return true;
+        }
+    }
+
+    private <T> T execute(Supplier<T> operation) {
+        return transaction.execute(status -> {
+            try {
+                return operation.get();
+            } catch (LiveRoundScoringException failure) {
+                throw new LiveRoundScoringException(failure.reason());
+            } catch (RuntimeException failure) {
+                // TransactionTemplate logs the callback failure before returning control to the worker.
+                throw new WorkFailure();
+            }
+        });
+    }
+
+    private static final class WorkFailure extends RuntimeException {
+        private WorkFailure() {
+            super("Live scoring work failed", null, false, false);
         }
     }
 

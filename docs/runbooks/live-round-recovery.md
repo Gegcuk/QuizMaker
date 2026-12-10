@@ -188,3 +188,5 @@ commits leave the worker free to process other answers in the same poll. If
 recording the retry delay fails, the answer stays eligible for the next poll.
 That poll can resume the normal 30-second deferral when storage recovers.
 Warnings omit response IDs, scores and exception details.
+The scoring and worker transaction callbacks also replace private exceptions
+before Spring writes rollback diagnostics, including at DEBUG.

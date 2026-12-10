@@ -3654,8 +3654,8 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void liveScoringWorkerIsolatesItemFailuresAndReportsSafeStages(boolean removalFails) {
+    @EnumSource(ScoringFailurePoint.class)
+    void liveScoringWorkerIsolatesItemFailuresAndReportsSafeStages(ScoringFailurePoint point) {
         var original = liveAnswerFixture(1);
         var first = acceptLiveAnswer(original, true, true, original.open().round().openedAt());
         var peer = liveAnswerSession(original.session().revisionId(), original.firstQuestion(), null);
@@ -3667,41 +3667,74 @@ class QuizPublicationMySqlIntegrationTest {
         makeScoringReady(second);
 
         String privateDetail = "Private failure detail " + first;
+        var privateCause = new SQLException(privateDetail);
+        privateCause.setNextException(new SQLException(privateDetail));
+        privateCause.addSuppressed(new IllegalArgumentException(privateDetail));
+        LiveRoundScoringService calculator = liveScoring;
+        if (point == ScoringFailurePoint.NESTED_SCORER) {
+            var scoreRepository = org.mockito.Mockito.spy(new JdbcLiveRoundScoreRepository(sql));
+            org.mockito.Mockito.doAnswer(call -> {
+                LiveRoundScore candidate = call.getArgument(0);
+                call.callRealMethod();
+                if (candidate.responseId().equals(first)) {
+                    assertThat(scoringRowCount("live_round_scores", "response_id", first)).isOne();
+                    throw new IllegalStateException(privateDetail, privateCause);
+                }
+                return null;
+            }).when(scoreRepository).append(org.mockito.ArgumentMatchers.any(LiveRoundScore.class));
+            calculator = new LiveRoundScoringServiceImpl(scoreRepository, liveContent,
+                    beans.getBean(QuestionContractRegistry.class), metrics, transactions);
+        }
+        var scoring = calculator;
         var firstAttempts = new AtomicInteger();
         LiveRoundScoringService scorer = responseId -> {
-            var score = liveScoring.score(responseId);
             if (responseId.equals(first)) {
                 firstAttempts.incrementAndGet();
+            }
+            var score = scoring.score(responseId);
+            if (responseId.equals(first)) {
                 assertThat(score).isPresent();
                 assertThat(scoringRowCount("live_round_scores", "response_id", first)).isOne();
-                if (!removalFails) {
-                    throw new IllegalStateException(privateDetail);
+                if (point == ScoringFailurePoint.WORKER) {
+                    throw new IllegalStateException(privateDetail, privateCause);
                 }
             }
             return score;
         };
         var work = org.mockito.Mockito.spy(new JdbcLiveScoringWorkRepository(sql));
         var retryReached = new AtomicBoolean();
-        if (removalFails) {
+        if (point == ScoringFailurePoint.REMOVE_AND_RETRY) {
             org.mockito.Mockito.doAnswer(call -> {
                 call.callRealMethod();
                 assertThat(scoringRowCount("live_scoring_work", "response_id", first)).isZero();
-                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail);
+                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail, privateCause);
             }).when(work).complete(first);
             org.mockito.Mockito.doAnswer(call -> {
                 call.callRealMethod();
                 assertThat(scoringRetrySeconds(first)).isBetween(27L, 30L);
                 retryReached.set(true);
-                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail);
+                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail, privateCause);
             }).when(work).retryIfCurrent(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(30));
         }
         var logger = (Logger) LoggerFactory.getLogger(LiveScoringWorkImpl.class);
         var captured = new ListAppender<ILoggingEvent>();
         captured.start();
         logger.addAppender(captured);
+        var transactionLogger = (Logger) LoggerFactory.getLogger(TransactionTemplate.class);
+        var capturedTransactions = new ListAppender<ILoggingEvent>();
+        capturedTransactions.start();
+        var previousLevel = transactionLogger.getLevel();
+        boolean previousAdditive = transactionLogger.isAdditive();
+        transactionLogger.setLevel(Level.DEBUG);
+        transactionLogger.setAdditive(false);
+        transactionLogger.addAppender(capturedTransactions);
         try {
             new LiveScoringWorkImpl(work, scorer, transactions).poll();
         } finally {
+            transactionLogger.detachAppender(capturedTransactions);
+            transactionLogger.setAdditive(previousAdditive);
+            transactionLogger.setLevel(previousLevel);
+            capturedTransactions.stop();
             logger.detachAppender(captured);
             captured.stop();
         }
@@ -3710,7 +3743,7 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(scoringRowCount("live_round_scores", "response_id", first)).isZero();
         assertThat(scoringRowCount("live_round_scores", "response_id", second)).isOne();
         assertThat(scoringRowCount("live_scoring_work", "response_id", second)).isZero();
-        if (removalFails) {
+        if (point == ScoringFailurePoint.REMOVE_AND_RETRY) {
             assertThat(retryReached.get()).isTrue();
             assertThat(scoringRetrySeconds(first)).isNegative();
             assertThat(captured.list).extracting(ILoggingEvent::getFormattedMessage)
@@ -3726,10 +3759,25 @@ class QuizPublicationMySqlIntegrationTest {
             assertThat(event.getThrowableProxy()).isNull();
             assertThat(event.getFormattedMessage()).doesNotContain(privateDetail, first.toString());
         });
+        var rollbackLogs = capturedTransactions.list.stream()
+                .filter(event -> event.getFormattedMessage().contains("Initiating transaction rollback on application exception"))
+                .toList();
+        assertThat(rollbackLogs).hasSize(point == ScoringFailurePoint.WORKER ? 1 : 2);
+        assertThat(rollbackLogs).allSatisfy(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
+            var failure = event.getThrowableProxy();
+            assertThat(failure).isNotNull();
+            assertThat(Set.of("Live scoring work failed", "UNAVAILABLE").contains(failure.getMessage()))
+                    .as("Rollback logging uses an approved diagnostic without private details").isTrue();
+            assertThat(failure.getCause()).isNull();
+            assertThat(failure.getSuppressed()).isNullOrEmpty();
+        });
         new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
         assertThat(count("live_round_scores")).isEqualTo(2);
         assertThat(count("live_scoring_work")).isZero();
     }
+
+    private enum ScoringFailurePoint { WORKER, NESTED_SCORER, REMOVE_AND_RETRY }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
