@@ -1,10 +1,14 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Locale;
 import java.util.UUID;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -17,6 +21,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDelive
 
 @Service
 public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
+    private record Delivery(View view, @Nullable Instant sequentialStartedAt) { }
+
     private final AttemptReadFactsService facts;
     private final TransactionTemplate transaction;
     private final MeterRegistry metrics;
@@ -52,7 +58,8 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
                 });
             });
             outcome = "delivered";
-            return result;
+            if (result.sequentialStartedAt() != null) recordActiveAge(result.sequentialStartedAt());
+            return result.view();
         } catch (RuntimeException failure) {
             var safe = AttemptReadFailures.translate(failure);
             outcome = safe.reason().name().toLowerCase(Locale.ROOT);
@@ -64,7 +71,16 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
         }
     }
 
-    private View readAuthorized(UUID attemptId, java.time.Instant receivedAt, ParticipantViewMediaReader current) {
+    private void recordActiveAge(Instant startedAt) {
+        // Sample execution age only for the final authorized delivery.
+        try {
+            DistributionSummary.builder("quizmaker.attempt.delivery.active.age")
+                    .baseUnit("seconds").tag("version", "1").register(metrics)
+                    .record(Math.max(0, Duration.between(startedAt, clock.instant()).toSeconds()));
+        } catch (RuntimeException ignored) { /* optional telemetry never changes disclosure */ }
+    }
+
+    private Delivery readAuthorized(UUID attemptId, Instant receivedAt, ParticipantViewMediaReader current) {
         var saved = facts.read(attemptId, AttemptReadFactsService.Purpose.ACTIVE_DELIVERY, receivedAt);
         var granted = saved.access();
         var state = granted.lifecycle().state();
@@ -76,16 +92,11 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
                 .collect(java.util.stream.Collectors.toSet());
         var images = ParticipantFormMedia.read(current, attemptId, saved.form(), saved.revision(), participant, visible, false);
         var localized = languages.apply(saved, participant, null);
-        // Sample execution age only; this never establishes a per-question timer or write authority.
-        if (saved.oneAtATime()) try {
-            io.micrometer.core.instrument.DistributionSummary.builder("quizmaker.attempt.delivery.active.age")
-                    .baseUnit("seconds").tag("version", "1").register(metrics)
-                    .record(Math.max(0, java.time.Duration.between(granted.lifecycle().startedAt(), clock.instant()).toSeconds()));
-        } catch (RuntimeException ignored) { /* optional telemetry never changes disclosure */ }
         var context = new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, saved.policy(), state,
                 granted.stateVersion(), null, null);
-        return new View(attemptId, granted.stateVersion(), localized.form(), saved.oneAtATime()
+        var view = new View(attemptId, granted.stateVersion(), localized.form(), saved.oneAtATime()
                 ? CurrentItemDelivery.actions(saved) : AttemptCommands.allowedActions(context).actions(),
                 saved.oneAtATime() ? saved.navigation().cursor() : null, images, localized.language(), localized.originalItems());
+        return new Delivery(view, saved.oneAtATime() ? granted.lifecycle().startedAt() : null);
     }
 }

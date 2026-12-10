@@ -299,7 +299,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     static final List<String> TARGET_TABLES = List.of("result_notice_mail_attempt", "result_notice_mail_handoff",
             "result_notice_manual_mail", "result_notice_mail",
             "result_notice_operator_quiz", "result_notice_receipt", "result_notice", "result_notice_preferences","attempt_practice_language_selection",
-            "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture",
+            "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture", "attempt_navigation",
             "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_ungraded_activity", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
@@ -1290,6 +1290,39 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                     .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.legacyStatus").doesNotExist());
             assertThat(storage.heads.get()).isEqualTo(2);
             assertThat(mapped.count()).isEqualTo(before + 1);
+        }
+    }
+
+    @Test void hotspotSequentialFormRecordsAgeOnlyForTheFinalSuccessfulDelivery() throws Exception {
+        var publication = hotspotPublication(2);
+        binding.bind(quizId, publication.revision());
+        var base = command(publication.revision(), AnswerOrder.AUTHORED, "hotspot-sequential-age");
+        var start = starts.start(new AttemptStartService.Command(base.version(), base.quizId(), base.content(),
+                base.publicationVersion(), base.key(), base.preset(), base.context(), base.legacyMode(), base.answerOrder(),
+                true, new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, true, true)),
+                DeliveryMode.ONE_AT_A_TIME));
+        fixtureClock.now = fixtureClock.now.plusSeconds(45);
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        var formApi = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new AttemptFormController(delivery))
+                .setControllerAdvice(new AttemptDeliveryErrorHandler()).build();
+        var age = metrics.summary("quizmaker.attempt.delivery.active.age", "version", "1");
+        long countBefore = age.count();
+        double totalBefore = age.totalAmount();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            formApi.perform(get("/api/v2/attempts/{id}/form", start.attemptId()).principal(principal))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(1))
+                    .andExpect(jsonPath("$.items[0].content.image.availability").value("AVAILABLE"));
+            assertThat(storage.heads.get()).isEqualTo(1);
+            assertThat(age.count()).isEqualTo(countBefore + 1);
+            assertThat(age.totalAmount()).isEqualTo(totalBefore + 45);
+
+            storage.status.set(503);
+            formApi.perform(get("/api/v2/attempts/{id}/form", start.attemptId()).principal(principal))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.items").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(2);
+            assertThat(age.count()).isEqualTo(countBefore + 1);
+            assertThat(age.totalAmount()).isEqualTo(totalBefore + 45);
         }
     }
 
