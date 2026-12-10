@@ -21,15 +21,18 @@ STATE = local.ROOT / 'postman/data/LiveResponses.private.json'
 LATE_ADMISSION_STATE = local.ROOT / 'postman/data/LiveLateAdmission.private.json'
 CURRENT_QUESTION_STATE = local.ROOT / 'postman/data/LiveCurrentQuestion.private.json'
 SCORING_STATE = local.ROOT / 'postman/data/LiveScoring.private.json'
+STREAM_STATE = local.ROOT / 'postman/data/LiveStream.private.json'
 
 
 def prepare(groups, state, owner, token, resume=False, standings=False, late_admission=False, current_question=False,
-            scoring=False):
+            scoring=False, stream=False):
     state_path = LATE_ADMISSION_STATE if late_admission else STATE
     if current_question:
         state_path = CURRENT_QUESTION_STATE
     if scoring:
         state_path = SCORING_STATE
+    if stream:
+        state_path = STREAM_STATE
     local.require(not state_path.exists(), 'Clean up the previous Live fixture for this scenario first.')
     swagger = local.api('GET', '/v3/api-docs/live')
     relative_path, method, operation_id = ('snapshot', 'get', 'getLiveParticipantSnapshot') if resume else (
@@ -40,6 +43,8 @@ def prepare(groups, state, owner, token, resume=False, standings=False, late_adm
         relative_path, method, operation_id = 'join', 'post', 'joinLiveSession'
     if current_question:
         relative_path, method, operation_id = 'rounds/{roundVersion}/items/{itemId}', 'get', 'getLiveCurrentQuestion'
+    if stream:
+        relative_path, method, operation_id = 'events', 'get', 'streamLiveParticipantEvents'
     operation = swagger['paths'].get(f'/api/v2/live/sessions/{{sessionId}}/{relative_path}', {}).get(method, {})
     local.require(operation.get('operationId') == operation_id, 'The requested Live operation must be enabled.')
     if scoring:
@@ -102,7 +107,7 @@ def prepare(groups, state, owner, token, resume=False, standings=False, late_adm
     local.save_private(state_path, run)
     local.sql('START TRANSACTION;\n' + '\n'.join(statements) + '\nCOMMIT;')
     if resume:
-        prepare_resume_openings(run, state['users']['reader'], revision)
+        prepare_resume_openings(run, state['users']['reader'], revision, state_path, stream)
     if standings:
         prepare_standings_facts(run, state['users'], question['content']['answer'])
     if scoring:
@@ -150,7 +155,7 @@ def finish_round_sql(run):
         FROM live_round_transitions WHERE session_id={session} AND state_version=2;"""
 
 
-def prepare_resume_openings(run, reader, revision):
+def prepare_resume_openings(run, reader, revision, state_path, stream):
     reader_token = local.login(reader)
     try:
         for session in run['sessions'].values():
@@ -170,16 +175,45 @@ def prepare_resume_openings(run, reader, revision):
     current = run['sessions']['current']
     current['eventId'] = str(uuid.uuid4())
     sid, event = (local.identifier(current[name]) for name in ('id', 'eventId'))
-    local.save_private(STATE, run)
+    local.save_private(state_path, run)
     openings = '\n'.join(open_round_sql(run, session, revision) for session in run['sessions'].values())
+    ready = '@opened + INTERVAL 1 DAY' if stream else '@opened'
     local.sql(f"""START TRANSACTION;
         SET @opened=UTC_TIMESTAMP(6);
         {openings}
         INSERT INTO live_round_outbox_events(session_id,round_version,event_id,format_version,queued_at)
         VALUES ({sid},2,{event},1,@opened);
         INSERT INTO live_round_outbox_streams(session_id,head_version,head_queued_at,ready_at)
-        VALUES ({sid},2,@opened,@opened);
+        VALUES ({sid},2,@opened,{ready});
         COMMIT;""")
+
+
+def release_stream(owner):
+    local.require(STREAM_STATE.is_file() and STREAM_STATE.stat().st_mode & 0o077 == 0,
+                  'Prepare a private Live stream fixture first.')
+    run = json.loads(STREAM_STATE.read_text())
+    local.require(run['hostId'] == owner['id'], 'The stream fixture belongs to another author.')
+    current = run['sessions']['current']
+    ids = local.identifier
+    digest = hashlib.sha256(current['grant'].encode('ascii')).hexdigest()
+    title = local.text_literal('Local Live response ' + str(uuid.UUID(run['marker'])))
+    # Release one prepared event and give the real stream a finite lifetime for the Runner.
+    changed = local.sql(f"""
+        UPDATE live_round_outbox_streams s
+        JOIN live_sessions l ON l.id=s.session_id
+        JOIN quizzes q ON q.quiz_id=l.quiz_id
+        JOIN live_round_outbox_events e ON e.session_id=s.session_id AND e.round_version=s.head_version
+        JOIN live_join_grants g ON g.session_id=l.id AND g.credential_digest=UNHEX('{digest}')
+        SET s.ready_at=UTC_TIMESTAMP(6) + INTERVAL 2 SECOND,
+            g.expires_at=UTC_TIMESTAMP(6) + INTERVAL 12 SECOND
+        WHERE l.id={ids(current['id'])} AND l.host_id={ids(owner['id'])}
+          AND q.quiz_id={ids(run['quizId'])} AND q.creator_id=l.host_id AND q.title={title}
+          AND l.create_command_id={ids(current['marker'])} AND e.event_id={ids(current['eventId'])}
+          AND e.transport_accepted_at IS NULL AND s.attempts=0
+          AND s.ready_at > UTC_TIMESTAMP(6) + INTERVAL 1 HOUR;
+        SELECT ROW_COUNT();""")
+    local.require(changed == ['2'], 'Expected one parked event and its original grant in the current fixture.')
+    print('Prepared stream event released.')
 
 
 def submit_prepared_response(run, reader, correct_answer):
@@ -329,7 +363,8 @@ def cleanup(owner, token, state_path=STATE):
 def main():
     local.require(len(sys.argv) == 2 and sys.argv[1] in (
         'prepare', 'prepare-resume', 'prepare-standings', 'prepare-late-admission', 'prepare-current-question',
-        'prepare-scoring', 'cleanup', 'cleanup-late-admission', 'cleanup-current-question', 'cleanup-scoring'),
+        'prepare-scoring', 'prepare-stream', 'release-stream', 'cleanup', 'cleanup-late-admission',
+        'cleanup-current-question', 'cleanup-scoring', 'cleanup-stream'),
         'Choose a Live fixture prepare or cleanup command.')
     operation = sys.argv[1]
     descriptor = os.open(local.ROOT / 'server/local/fixtures.lock', os.O_CREAT | os.O_RDWR, 0o600)
@@ -343,13 +378,16 @@ def main():
         token = local.login(owner)
         try:
             if operation.startswith('prepare'):
-                prepare(groups, state, owner, token, resume=operation == 'prepare-resume',
+                prepare(groups, state, owner, token, resume=operation in ('prepare-resume', 'prepare-stream'),
                         standings=operation == 'prepare-standings', late_admission=operation == 'prepare-late-admission',
-                        current_question=operation == 'prepare-current-question', scoring=operation == 'prepare-scoring')
+                        current_question=operation == 'prepare-current-question', scoring=operation == 'prepare-scoring',
+                        stream=operation == 'prepare-stream')
+            elif operation == 'release-stream':
+                release_stream(owner)
             else:
                 state_path = {'cleanup-late-admission': LATE_ADMISSION_STATE,
                               'cleanup-current-question': CURRENT_QUESTION_STATE,
-                              'cleanup-scoring': SCORING_STATE}.get(operation, STATE)
+                              'cleanup-scoring': SCORING_STATE, 'cleanup-stream': STREAM_STATE}.get(operation, STATE)
                 cleanup(owner, token, state_path)
         finally:
             local.api('POST', '/api/v1/auth/logout', token=token, expected=204)

@@ -150,6 +150,51 @@ format in the latest authoritative round transition returns HTTP 503 and records
 `quizmaker.live.resume.oldest.event.lag.seconds` measures the age of the first
 event in each nonempty replay using MySQL's UTC clock at the start of the replay
 query. The short cursor window does not delete events.
+
+## Individual Live event stream (#1006)
+
+The SSE transport serves one Live application instance. Enable
+`quizmaker.live.sse.enabled` together with `quizmaker.live.join.enabled`,
+`quizmaker.live.resume.enabled` and `quizmaker.live.outbox.enabled` for local
+verification. The SSE switch defaults to off. Apply V175 before enabling the
+adapter. Existing outbox rows and their writers remain compatible with the
+nullable acceptance timestamp.
+
+Open the participant or host `GET .../events` route in the `live` OpenAPI
+group. Send the existing bearer and participant grant in headers. A browser
+client can use streaming Fetch to set both headers. On the `:ready` comment,
+request the corresponding snapshot or resume endpoint to reconcile events
+committed while connecting. Events carry the outbox ID, round sequence, format
+version and type. Use HTTP resume on reconnect or a gap. SSE has no historical
+replay. The transport closes connections after access expires or is removed,
+when it cannot verify access, or when a connection falls behind its bounded
+queue. Heartbeat comments keep idle streams alive and allow the server to
+detect disconnection. A reverse proxy must forward the stream without buffering.
+Subscription, heartbeat, and delivery checks use short database transactions.
+An idle HTTP stream releases the database connection to the pool.
+Closing an HTTP response runs on a writer or closer, so a slow flush does not
+hold the dispatcher. The heartbeat retries a close if the closer is at capacity.
+
+The adapter records acceptance on the existing outbox row before handing the
+notification to connected clients. A locked pending row gives way to other
+rooms and follows the existing dispatch retry schedule. The adapter bounds
+its wait for acceptance inside the claim lease. If that wait expires during
+an uncertain commit, the worker cannot emit a late frame and the next attempt
+uses the original event ID to reconcile the durable outcome. A locked row
+without a committed acceptance marker is uncertain, including when retries
+exhaust and the stream is quarantined with `UNKNOWN_OUTCOME`. Retrying the
+same accepted ID acknowledges the same acceptance without another send. A
+crash between acceptance and the socket write can leave a missing notification.
+Snapshot/resume reads the
+authoritative state and the retained outbox independently. Disabling streaming
+and its dispatch worker leaves those facts and queued events in storage.
+
+Inspect `quizmaker.live.sse.connection` by bounded outcome and the existing
+outbox backlog, lag and quarantine signals. Connection metrics carry no room,
+event or user identifiers. #671 owns the deployment and activation proof,
+including proxy behavior, real composed recovery and rollback. #1007 owns
+the raw event lifecycle.
+
 ## Individual response scoring (#1005)
 
 Each newly accepted individual response and its scoring work commit together.

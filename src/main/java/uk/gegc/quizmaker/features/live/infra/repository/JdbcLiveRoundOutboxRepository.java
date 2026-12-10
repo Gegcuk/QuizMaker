@@ -62,6 +62,30 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
     }
 
     @Override
+    public TransportAcceptance acceptForTransport(UUID sessionId, long sequence, UUID eventId, int formatVersion) {
+        var key = new Object[]{sessionId.toString(), sequence, eventId.toString(), formatVersion};
+        String acceptedAt = """
+                SELECT transport_accepted_at IS NOT NULL FROM live_round_outbox_events
+                WHERE session_id=UUID_TO_BIN(?) AND round_version=? AND event_id=UUID_TO_BIN(?)
+                    AND format_version=?
+                """;
+        var locked = query(acceptedAt + " FOR UPDATE SKIP LOCKED", (row, index) -> row.getBoolean(1), key);
+        if (locked.isEmpty()) {
+            // A committed marker proves acceptance. A skipped row with no marker may be committing one now.
+            return query(acceptedAt, (row, index) -> row.getBoolean(1)
+                    ? TransportAcceptance.REPEATED : TransportAcceptance.UNCONFIRMED, key).orElse(TransportAcceptance.MISSING);
+        }
+        if (locked.get()) return TransportAcceptance.REPEATED;
+        int updated = update("""
+                UPDATE live_round_outbox_events SET transport_accepted_at=UTC_TIMESTAMP(6)
+                WHERE session_id=UUID_TO_BIN(?) AND round_version=? AND event_id=UUID_TO_BIN(?)
+                    AND format_version=? AND transport_accepted_at IS NULL
+                """, key);
+        if (updated != 1) throw new IllegalStateException("Locked Live event acceptance did not complete");
+        return TransportAcceptance.FIRST;
+    }
+
+    @Override
     public List<ReplayEvent> replay(UUID sessionId, long afterSequence, long throughSequence, int limit) {
         try {
             return sql.query("""
@@ -154,9 +178,9 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
         }
     }
 
-    private void update(String statement, Object... values) {
+    private int update(String statement, Object... values) {
         try {
-            sql.update(statement, ps -> bind(ps, values));
+            return sql.update(statement, ps -> bind(ps, values));
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

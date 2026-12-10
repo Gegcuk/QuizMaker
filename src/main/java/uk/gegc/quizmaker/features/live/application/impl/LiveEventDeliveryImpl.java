@@ -20,12 +20,12 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static uk.gegc.quizmaker.features.live.application.LiveEventTransport.CLAIM_LEASE_SECONDS;
 import static uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository.FORMAT_VERSION;
 
 @Service
 @ConditionalOnProperty(name = "quizmaker.live.outbox.enabled", havingValue = "true")
 public class LiveEventDeliveryImpl implements LiveEventDelivery {
-    private static final int LEASE_SECONDS = 30;
     private static final int[] RETRY_SECONDS = {1, 5, 15};
     private static final int MAX_ATTEMPTS = RETRY_SECONDS.length + 1;
     private static final String METRIC_PREFIX = "quizmaker.live.outbox.";
@@ -82,7 +82,7 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
         var token = UUID.randomUUID();
         // If the worker disappears, reclaim after both the lease and the applicable retry delay.
         int recoveryDelay = head.attempts() < RETRY_SECONDS.length ? RETRY_SECONDS[head.attempts()] : 0;
-        outbox.claim(head, token, LEASE_SECONDS + recoveryDelay);
+        outbox.claim(head, token, CLAIM_LEASE_SECONDS + recoveryDelay);
         return new Work(head, token, new Event(stored.eventId(), head.sequence(), FORMAT_VERSION,
                 LiveEventTransport.Type.ROUND_STATE_CHANGED), null);
     }

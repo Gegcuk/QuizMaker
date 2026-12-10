@@ -12,6 +12,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.convert.ConversionException;
 import org.springframework.core.convert.ConversionService;
 import org.springframework.http.server.PathContainer;
+import org.springframework.web.context.request.async.WebAsyncManager;
 import org.springframework.web.util.pattern.PathPattern;
 import org.springframework.web.util.pattern.PathPatternParser;
 
@@ -20,10 +21,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
-/** Drops messages containing the current question's private route identifiers before they reach appenders. */
+/** Drops messages containing private Live question or stream route identifiers before they reach appenders. */
 final class LiveCurrentQuestionLogFilter extends TurboFilter {
     private static final PathPattern QUESTION =
             PathPatternParser.defaultInstance.parse(LiveCurrentQuestionController.PATH);
+    private static final PathPattern PARTICIPANT_STREAM =
+            PathPatternParser.defaultInstance.parse(LiveEventStreamController.PARTICIPANT);
+    private static final PathPattern HOST_STREAM =
+            PathPatternParser.defaultInstance.parse(LiveEventStreamController.HOST);
+    private static final int PARTICIPANT_STREAM_LENGTH = PathContainer.parsePath(LiveEventStreamController.PARTICIPANT).elements().size();
+    private static final int HOST_STREAM_LENGTH = PathContainer.parsePath(LiveEventStreamController.HOST).elements().size();
     private static final Scope UNPROTECTED = () -> {};
     private final ThreadLocal<List<String>> identifiers = new ThreadLocal<>();
     private final ObjectProvider<ConversionService> mvcConversionService;
@@ -47,10 +54,11 @@ final class LiveCurrentQuestionLogFilter extends TurboFilter {
     Scope protect(String requestUri, PathContainer path) {
         if (path == null) return UNPROTECTED;
         var match = QUESTION.matchAndExtract(path);
+        if (match == null) match = PARTICIPANT_STREAM.matchAndExtract(path);
+        if (match == null) match = HOST_STREAM.matchAndExtract(path);
         if (match == null) return UNPROTECTED;
 
-        var variables = match.getUriVariables();
-        var decodedIds = List.of(variables.get("sessionId"), variables.get("itemId"));
+        var decodedIds = match.getUriVariables().values();
         var protectedValues = new ArrayList<String>();
         protectedValues.add(requestUri);
         for (var element : path.elements()) {
@@ -79,10 +87,33 @@ final class LiveCurrentQuestionLogFilter extends TurboFilter {
                               Throwable failure) {
         if (message == null && failure == null) return FilterReply.NEUTRAL;
         var values = identifiers.get();
-        if (values == null) return FilterReply.NEUTRAL;
+        boolean asyncManager = WebAsyncManager.class.getName().equals(logger.getName());
+        if (values == null && !asyncManager) return FilterReply.NEUTRAL;
         var formatted = arguments == null ? message : MessageFormatter.arrayFormat(message, arguments).getMessage();
+        // Async result and container notifications can run without the request thread's scope.
+        if (asyncManager && containsStreamUri(formatted)) return FilterReply.DENY;
+        if (values == null) return FilterReply.NEUTRAL;
         return containsIdentifier(formatted, values) || failure != null && containsIdentifier(failure.getMessage(), values)
                 ? FilterReply.DENY : FilterReply.NEUTRAL;
+    }
+
+    private static boolean containsStreamUri(String message) {
+        if (message == null) return false;
+        int start = message.indexOf('"');
+        int end = start < 0 ? -1 : message.indexOf('"', start + 1);
+        if (end < 0) return false;
+        try {
+            var path = PathContainer.parsePath(message.substring(start + 1, end));
+            return matchesTail(path, PARTICIPANT_STREAM, PARTICIPANT_STREAM_LENGTH)
+                    || matchesTail(path, HOST_STREAM, HOST_STREAM_LENGTH);
+        } catch (IllegalArgumentException malformedPath) {
+            return false;
+        }
+    }
+
+    private static boolean matchesTail(PathContainer path, PathPattern pattern, int length) {
+        int start = path.elements().size() - length;
+        return start >= 0 && pattern.matches(path.subPath(start));
     }
 
     private static boolean containsIdentifier(String message, List<String> values) {
