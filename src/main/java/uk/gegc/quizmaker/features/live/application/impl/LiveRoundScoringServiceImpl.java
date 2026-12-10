@@ -63,11 +63,18 @@ public class LiveRoundScoringServiceImpl implements LiveRoundScoringService {
             if (acceptedResponseId == null) throw new LiveRoundScoringException(INVALID);
             requireWritableReadCommitted();
             return transaction.execute(status -> {
-                var outcome = scoreInTransaction(acceptedResponseId);
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override public void afterCommit() { record(sample, outcome.metric()); }
-                });
-                return outcome.score();
+                try {
+                    var outcome = scoreInTransaction(acceptedResponseId);
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override public void afterCommit() { record(sample, outcome.metric()); }
+                    });
+                    return outcome.score();
+                } catch (LiveRoundScoringException failure) {
+                    throw new LiveRoundScoringException(failure.reason());
+                } catch (RuntimeException failure) {
+                    // This callback may roll back a joined transaction before the worker sees the failure.
+                    throw new LiveRoundScoringException(UNAVAILABLE);
+                }
             });
         } catch (LiveRoundScoringException failure) {
             record(sample, failure.reason().name().toLowerCase(Locale.ROOT));

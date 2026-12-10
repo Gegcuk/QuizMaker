@@ -31,7 +31,6 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.*;
@@ -134,6 +133,15 @@ import uk.gegc.quizmaker.features.live.application.impl.LiveCurrentQuestionServi
 import uk.gegc.quizmaker.features.live.api.LiveCurrentQuestionController;
 import uk.gegc.quizmaker.features.live.api.LiveResumeErrorHandler;
 import uk.gegc.quizmaker.features.live.api.LiveResponseController;
+import uk.gegc.quizmaker.features.live.api.LiveStandingsController;
+import uk.gegc.quizmaker.features.live.application.impl.LiveScoringWorkImpl;
+import uk.gegc.quizmaker.features.live.config.LiveScoringSchedulingConfig;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveScoringWorkRepository;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveScoringWorkRepository;
+import uk.gegc.quizmaker.features.live.infra.scheduling.LiveScoringScheduler;
+import org.springframework.boot.test.util.TestPropertyValues;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.scheduling.annotation.EnableScheduling;
 import uk.gegc.quizmaker.features.live.application.LiveRoundSnapshotSource;
 import uk.gegc.quizmaker.features.live.application.impl.LiveAdmissionServiceImpl;
 import uk.gegc.quizmaker.features.live.application.impl.LiveEventDeliveryImpl;
@@ -252,7 +260,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         LiveRoundRecoveryServiceImpl.class, LiveRoundSnapshotSourceImpl.class,
         LiveSnapshotProjection.class, LiveResumeServiceImpl.class, LiveResumeCursor.class,
         LiveResponseServiceImpl.class, JdbcLiveResponseRepository.class, LiveCurrentQuestionServiceImpl.class,
-        LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class,
+        LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class, JdbcLiveScoringWorkRepository.class,
         LiveStandingsServiceImpl.class, JdbcLiveStandingsRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         QuizPublicationMySqlIntegrationTest.Config.class})
@@ -338,6 +346,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveResponseService liveResponses;
     @Autowired LiveCurrentQuestionService liveQuestions;
     @Autowired LiveRoundScoringService liveScoring;
+    @Autowired LiveScoringWorkRepository scoringQueue;
     @Autowired LiveStandingsService standings;
     @Autowired LiveStandingsEvidence standingEvidence;
     @Autowired QuizLiveSourceService liveContent;
@@ -363,6 +372,7 @@ class QuizPublicationMySqlIntegrationTest {
 
     @BeforeEach void fixture() {
         tx = new TransactionTemplate(transactions); storage.reset(); faults.reset();
+        sql.update("UPDATE live_scoring_backfill SET after_response_id=NULL, rescan_required=FALSE, complete=FALSE WHERE id=1");
         username = "pub-" + UUID.randomUUID().toString().substring(0, 12);
         ownerId = user(username, true);
         quizId = tx.execute(status -> {
@@ -2053,7 +2063,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
 
         removeLiveTeamMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
 
         assertThat(restartedLive().read(quizId, before.id())).isEqualTo(before);
         authenticateLive("pub-team-v169");
@@ -2582,13 +2592,16 @@ class QuizPublicationMySqlIntegrationTest {
         var rolledBack = rc().execute(status -> {
             var response = liveResponses.submit(current.sessionId(), command, credential);
             assertThat(count("live_round_responses")).isOne();
+            assertThat(scoringRowCount("live_scoring_work", "response_id", response.responseId())).isOne();
             status.setRollbackOnly();
             return response;
         });
         assertThat(count("live_round_responses")).isZero();
+        assertThat(count("live_scoring_work")).isZero();
         assertThat(liveResponses.submit(current.sessionId(), command, credential).responseId())
                 .isNotEqualTo(rolledBack.responseId());
         assertThat(count("live_round_responses")).isOne();
+        assertThat(count("live_scoring_work")).isOne();
     }
 
     @Test void liveResponseUsesTheServerTimeSampleTakenBeforeAuthorityWait() {
@@ -2618,7 +2631,7 @@ class QuizPublicationMySqlIntegrationTest {
         };
         var responses = new LiveResponseServiceImpl(delayedAuthority,
                 new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
-                new JdbcLiveRoundRepository(sql), beans.getBean(LiveResponseRepository.class), liveContent,
+                new JdbcLiveRoundRepository(sql), beans.getBean(LiveResponseRepository.class), scoringQueue, liveContent,
                 beans.getBean(QuestionContractRegistry.class), metrics, transactions);
         authenticateLive("pub-response-first");
         var saved = atLiveTime(beforeDeadline, () -> responses.submit(current.sessionId(), liveAnswer(current, true),
@@ -3124,7 +3137,7 @@ class QuizPublicationMySqlIntegrationTest {
                     """, command.commandId().toString(), ownerId.toString(), LocalDateTime.ofInstant(endedAt, ZoneOffset.UTC),
                     member.toString(), session.toString())).isOne();
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(6);
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
         }
 
         assertThat(sql.queryForObject("SELECT terminal_round_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
@@ -3483,6 +3496,447 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
         return atLiveTime(fixture.open().round().openedAt().plusSeconds(15),
                 () -> rounds.forceClose(roundCommand(fixture.session(), fixture.open().version()), "Close standings fixture"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveScoringWorkerRecoversBeforeHttpReplayEvenAfterLeave(boolean leaves) throws Exception {
+        var fixture = standingsFixture(StandingsPolicy.END_OF_SESSION, 1);
+        var command = liveAnswer(fixture.open(), true);
+        String body = json.writeValueAsString(command);
+        var mvc = MockMvcBuilders.standaloneSetup(new LiveResponseController(liveResponses),
+                        new LiveMembershipController(membership), new LiveStandingsController(standings))
+                .setControllerAdvice(beans.createBean(Class.forName(LiveResponseController.class.getPackageName()
+                        + ".LiveResponseErrorHandler"))).build();
+        String path = "/api/v2/live/sessions/{sessionId}";
+        UUID sessionId = fixture.session().id();
+        String grant = fixture.firstGrant().credential();
+        authenticateLive("pub-response-first");
+        var original = mvc.perform(post(path + "/responses", sessionId).header("X-Live-Join-Grant", grant)
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isOk()).andReturn();
+        var acknowledgement = json.readTree(original.getResponse().getContentAsByteArray());
+        var responseId = UUID.fromString(acknowledgement.path("responseId").asText());
+        assertThat(acknowledgement.hasNonNull("receivedAt")).isTrue();
+        assertThat(scoringRowCount("live_round_responses", "id", responseId)).isOne();
+        assertThat(scoringRowCount("live_round_scores", "response_id", responseId)).isZero();
+        assertThat(scoringRowCount("live_scoring_work", "response_id", responseId)).isOne();
+
+        if (leaves) {
+            var active = membership.reconnect(sessionId, grant);
+            var leave = new LiveMembershipController.LiveLeaveRequest(UUID.randomUUID(), active.version());
+            mvc.perform(post(path + "/leave", sessionId).header("X-Live-Join-Grant", grant)
+                            .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(leave)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("LEFT"));
+            assertThat(sql.queryForObject("SELECT terminal_kind FROM live_memberships WHERE id=UUID_TO_BIN(?)",
+                    String.class, active.membershipId().toString())).isEqualTo("LEFT");
+        } else {
+            assertThat(closeStandingsRound(fixture).phase()).isEqualTo(Phase.FINISHED);
+            authenticateLive("pub-response-first");
+            mvc.perform(get(path + "/standings", sessionId).header("X-Live-Join-Grant", grant))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.visibility").value("PENDING"))
+                    .andExpect(jsonPath("$.entries").doesNotExist());
+        }
+
+        var checkpoint = new CountDownLatch(1);
+        var scoreFacts = beans.getBean(LiveRoundScoreRepository.class);
+        var interrupted = new LiveRoundScoreRepository() {
+            @Override public boolean lockAcceptedResponse(UUID id) { return scoreFacts.lockAcceptedResponse(id); }
+            @Override public Optional<LiveRoundScore> find(UUID id) { return scoreFacts.find(id); }
+            @Override public Optional<AcceptedEvidence> acceptedEvidence(UUID id) { return scoreFacts.acceptedEvidence(id); }
+            @Override public void append(LiveRoundScore score) {
+                assertThat(score.responseId()).isEqualTo(responseId);
+                checkpoint.countDown();
+                throw new org.springframework.dao.DataAccessResourceFailureException("Interrupted before score append");
+            }
+        };
+        var contracts = beans.getBean(QuestionContractRegistry.class);
+        var interruptedScorer = new LiveRoundScoringServiceImpl(interrupted, liveContent, contracts, metrics, transactions);
+        try (var running = scoringContext(interruptedScorer, true)) {
+            assertThat(checkpoint.await(10, TimeUnit.SECONDS)).isTrue();
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(scoringRetrySeconds(responseId)).isBetween(10L, 30L));
+        }
+        assertThat(scoringRowCount("live_round_responses", "id", responseId)).isOne();
+        assertThat(scoringRowCount("live_round_scores", "response_id", responseId)).isZero();
+        makeScoringReady(responseId);
+        try (var restarted = scoringContext(beans.createBean(LiveRoundScoringServiceImpl.class), true)) {
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(scoringRowCount("live_round_scores", "response_id", responseId)).isOne());
+        }
+        assertThat(scoreFacts.find(responseId).orElseThrow().earnedPoints()).isOne();
+        assertThat(scoringRowCount("live_scoring_work", "response_id", responseId)).isZero();
+        authenticateLive("pub-response-first");
+        if (!leaves) {
+            mvc.perform(get(path + "/standings", sessionId).header("X-Live-Join-Grant", grant))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.visibility").value("RELEASED"))
+                    .andExpect(jsonPath("$.entries[0].points").value(1));
+        }
+        var replay = mvc.perform(post(path + "/responses", sessionId).header("X-Live-Join-Grant", grant)
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(leaves ? status().isNotFound() : status().isOk())
+                .andReturn().getResponse();
+        var result = json.readTree(replay.getContentAsByteArray());
+        if (leaves) {
+            assertThat(result.has("responseId")).isFalse();
+        } else {
+            assertThat(result).isEqualTo(acknowledgement);
+        }
+        assertThat(scoringRowCount("live_round_responses", "id", responseId)).isOne();
+        assertThat(scoringRowCount("live_round_scores", "response_id", responseId)).isOne();
+        assertThat(scoringRowCount("live_scoring_work", "response_id", responseId)).isZero();
+    }
+
+    @Test void liveScoringWorkerSkipsLockedResponseInTheSameRound() throws Exception {
+        var fixture = liveAnswerFixture(1);
+        var openedAt = fixture.open().round().openedAt();
+        var first = acceptLiveAnswer(fixture, true, true, openedAt);
+        var second = acceptLiveAnswer(fixture, false, false, openedAt.plusSeconds(1));
+        makeScoringReady(second);
+        assertThat(sql.update("""
+                UPDATE live_scoring_work SET ready_at=UTC_TIMESTAMP(6)-INTERVAL 10 SECOND
+                WHERE response_id=UUID_TO_BIN(?)
+                """, first.toString())).isOne();
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var workers = new TestWorkers()) {
+            var held = workers.executor.submit(() -> rc().executeWithoutResult(status -> {
+                assertThat(beans.getBean(LiveRoundScoreRepository.class).lockAcceptedResponse(first)).isTrue();
+                reached.countDown();
+                awaitLiveMembershipTestGate(release, 15);
+            }));
+            try {
+                assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+                workers.executor.submit(new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions)::poll)
+                        .get(10, TimeUnit.SECONDS);
+                assertThat(scoringRowCount("live_round_scores", "response_id", second)).isOne();
+                assertThat(scoringRowCount("live_round_scores", "response_id", first)).isZero();
+            } finally {
+                release.countDown();
+            }
+            held.get(10, TimeUnit.SECONDS);
+        }
+        new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+        assertThat(count("live_round_scores")).isEqualTo(2);
+        assertThat(count("live_scoring_work")).isZero();
+    }
+
+    @Test void liveScoringWorkerDefersUnsupportedEvidenceAndScoresTheNextResponse() {
+        var original = liveAnswerFixture(1);
+        var first = acceptLiveAnswer(original, true, true, original.open().round().openedAt());
+        authenticate(username);
+        var newerQuestion = question(QuestionType.TRUE_FALSE, null);
+        var revision = service.publish(command(1, newerQuestion, original.firstQuestion())).publication().revision().id();
+        var next = liveAnswerSession(revision, newerQuestion, null);
+        var second = acceptLiveAnswer(next, true, true, next.open().round().openedAt());
+        var facts = beans.getBean(LiveRoundScoreRepository.class);
+        var unsupported = facts.acceptedEvidence(first).orElseThrow().questionRevisionId();
+        var registry = beans.getBean(QuestionContractRegistry.class);
+        var scorer = new LiveRoundScoringServiceImpl(facts, liveContent, binding -> {
+            if (binding.questionRevisionId().equals(unsupported)) {
+                throw new ContractResolutionException(ContractResolutionException.Reason.UNSUPPORTED_CONTRACT);
+            }
+            return registry.resolve(binding);
+        }, metrics, transactions);
+        var unsupportedTimer = metrics.timer("quizmaker.live.round.scoring",
+                "outcome", "unsupported_version", "algorithm", "1");
+        long before = unsupportedTimer.count();
+        var worker = new LiveScoringWorkImpl(scoringQueue, scorer, transactions);
+        worker.poll();
+        assertThat(unsupportedTimer.count()).isEqualTo(before + 1);
+        assertThat(facts.find(first)).isEmpty();
+        assertThat(facts.find(second)).isPresent();
+        assertThat(scoringRetrySeconds(first)).isBetween(27L, 30L);
+        worker.poll();
+        assertThat(unsupportedTimer.count()).isEqualTo(before + 1);
+        makeScoringReady(first);
+        new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+        assertThat(count("live_round_scores")).isEqualTo(2);
+        assertThat(count("live_scoring_work")).isZero();
+    }
+
+    @ParameterizedTest
+    @EnumSource(ScoringFailurePoint.class)
+    void liveScoringWorkerIsolatesItemFailuresAndReportsSafeStages(ScoringFailurePoint point) {
+        var original = liveAnswerFixture(1);
+        var first = acceptLiveAnswer(original, true, true, original.open().round().openedAt());
+        var peer = liveAnswerSession(original.session().revisionId(), original.firstQuestion(), null);
+        var second = acceptLiveAnswer(peer, true, true, peer.open().round().openedAt());
+        assertThat(sql.update("""
+                UPDATE live_scoring_work SET ready_at=UTC_TIMESTAMP(6)-INTERVAL 10 SECOND
+                WHERE response_id=UUID_TO_BIN(?)
+                """, first.toString())).isOne();
+        makeScoringReady(second);
+
+        String privateDetail = "Private failure detail " + first;
+        var privateCause = new SQLException(privateDetail);
+        privateCause.setNextException(new SQLException(privateDetail));
+        privateCause.addSuppressed(new IllegalArgumentException(privateDetail));
+        LiveRoundScoringService calculator = liveScoring;
+        if (point == ScoringFailurePoint.NESTED_SCORER) {
+            var scoreRepository = org.mockito.Mockito.spy(new JdbcLiveRoundScoreRepository(sql));
+            org.mockito.Mockito.doAnswer(call -> {
+                LiveRoundScore candidate = call.getArgument(0);
+                call.callRealMethod();
+                if (candidate.responseId().equals(first)) {
+                    assertThat(scoringRowCount("live_round_scores", "response_id", first)).isOne();
+                    throw new IllegalStateException(privateDetail, privateCause);
+                }
+                return null;
+            }).when(scoreRepository).append(org.mockito.ArgumentMatchers.any(LiveRoundScore.class));
+            calculator = new LiveRoundScoringServiceImpl(scoreRepository, liveContent,
+                    beans.getBean(QuestionContractRegistry.class), metrics, transactions);
+        }
+        var scoring = calculator;
+        var firstAttempts = new AtomicInteger();
+        LiveRoundScoringService scorer = responseId -> {
+            if (responseId.equals(first)) {
+                firstAttempts.incrementAndGet();
+            }
+            var score = scoring.score(responseId);
+            if (responseId.equals(first)) {
+                assertThat(score).isPresent();
+                assertThat(scoringRowCount("live_round_scores", "response_id", first)).isOne();
+                if (point == ScoringFailurePoint.WORKER) {
+                    throw new IllegalStateException(privateDetail, privateCause);
+                }
+            }
+            return score;
+        };
+        var work = org.mockito.Mockito.spy(new JdbcLiveScoringWorkRepository(sql));
+        var retryReached = new AtomicBoolean();
+        if (point == ScoringFailurePoint.REMOVE_AND_RETRY) {
+            org.mockito.Mockito.doAnswer(call -> {
+                call.callRealMethod();
+                assertThat(scoringRowCount("live_scoring_work", "response_id", first)).isZero();
+                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail, privateCause);
+            }).when(work).complete(first);
+            org.mockito.Mockito.doAnswer(call -> {
+                call.callRealMethod();
+                assertThat(scoringRetrySeconds(first)).isBetween(27L, 30L);
+                retryReached.set(true);
+                throw new org.springframework.dao.DataAccessResourceFailureException(privateDetail, privateCause);
+            }).when(work).retryIfCurrent(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(30));
+        }
+        var logger = (Logger) LoggerFactory.getLogger(LiveScoringWorkImpl.class);
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        logger.addAppender(captured);
+        var transactionLogger = (Logger) LoggerFactory.getLogger(TransactionTemplate.class);
+        var capturedTransactions = new ListAppender<ILoggingEvent>();
+        capturedTransactions.start();
+        var previousLevel = transactionLogger.getLevel();
+        boolean previousAdditive = transactionLogger.isAdditive();
+        transactionLogger.setLevel(Level.DEBUG);
+        transactionLogger.setAdditive(false);
+        transactionLogger.addAppender(capturedTransactions);
+        try {
+            new LiveScoringWorkImpl(work, scorer, transactions).poll();
+        } finally {
+            transactionLogger.detachAppender(capturedTransactions);
+            transactionLogger.setAdditive(previousAdditive);
+            transactionLogger.setLevel(previousLevel);
+            capturedTransactions.stop();
+            logger.detachAppender(captured);
+            captured.stop();
+        }
+        assertThat(firstAttempts.get()).isOne();
+        assertThat(scoringRowCount("live_round_responses", "id", first)).isOne();
+        assertThat(scoringRowCount("live_round_scores", "response_id", first)).isZero();
+        assertThat(scoringRowCount("live_round_scores", "response_id", second)).isOne();
+        assertThat(scoringRowCount("live_scoring_work", "response_id", second)).isZero();
+        if (point == ScoringFailurePoint.REMOVE_AND_RETRY) {
+            assertThat(retryReached.get()).isTrue();
+            assertThat(scoringRetrySeconds(first)).isNegative();
+            assertThat(captured.list).extracting(ILoggingEvent::getFormattedMessage)
+                    .containsExactly("Live scoring work failed at stage=REMOVE", "Live scoring work failed at stage=RETRY");
+        } else {
+            assertThat(scoringRetrySeconds(first)).isBetween(27L, 30L);
+            assertThat(captured.list).extracting(ILoggingEvent::getFormattedMessage)
+                    .containsExactly("Live scoring work failed at stage=SCORE");
+            makeScoringReady(first);
+        }
+        assertThat(captured.list).allSatisfy(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.WARN);
+            assertThat(event.getThrowableProxy()).isNull();
+            assertThat(event.getFormattedMessage()).doesNotContain(privateDetail, first.toString());
+        });
+        var rollbackLogs = capturedTransactions.list.stream()
+                .filter(event -> event.getFormattedMessage().contains("Initiating transaction rollback on application exception"))
+                .toList();
+        assertThat(rollbackLogs).hasSize(point == ScoringFailurePoint.WORKER ? 1 : 2);
+        assertThat(rollbackLogs).allSatisfy(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
+            var failure = event.getThrowableProxy();
+            assertThat(failure).isNotNull();
+            assertThat(Set.of("Live scoring work failed", "UNAVAILABLE").contains(failure.getMessage()))
+                    .as("Rollback logging uses an approved diagnostic without private details").isTrue();
+            assertThat(failure.getCause()).isNull();
+            assertThat(failure.getSuppressed()).isNullOrEmpty();
+        });
+        new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+        assertThat(count("live_round_scores")).isEqualTo(2);
+        assertThat(count("live_scoring_work")).isZero();
+    }
+
+    private enum ScoringFailurePoint { WORKER, NESTED_SCORER, REMOVE_AND_RETRY }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveScoringWorkerRestartsTheBoundedBackfillFromItsStoredPosition(boolean firstBusy) throws Exception {
+        var fixture = standingsFixture(StandingsPolicy.END_OF_SESSION, 9);
+        var round = fixture.open();
+        for (int number = 1; number <= 9; number++) {
+            var opening = round;
+            var at = opening.round().openedAt();
+            authenticateLive("pub-response-first");
+            atLiveTime(at, () -> liveResponses.submit(fixture.session().id(), liveAnswer(opening, true),
+                    fixture.firstGrant().credential()));
+            authenticateLive("pub-response-second");
+            atLiveTime(at, () -> liveResponses.submit(fixture.session().id(), liveAnswer(opening, false),
+                    fixture.secondGrant().credential()));
+            if (number < 9) {
+                authenticateLive(username);
+                var closed = atLiveTime(at.plusSeconds(1), () -> rounds.forceClose(
+                        roundCommand(fixture.session(), opening.version()), "Close backfill fixture"));
+                round = atLiveTime(at.plusSeconds(2), () -> rounds.openNext(
+                        roundCommand(fixture.session(), closed.version())));
+            }
+        }
+        assertThat(count("live_scoring_work")).isEqualTo(18);
+        // Reconstruct V173 while retaining the exact accepted response facts.
+        removeLiveScoringWorkMigration();
+        List<String> accepted;
+        try {
+            accepted = sql.queryForList("SELECT BIN_TO_UUID(id) FROM live_round_responses ORDER BY id", String.class);
+            assertThat(accepted).hasSize(18);
+        } finally {
+            assertThat(flyway.migrate().migrationsExecuted).isOne();
+        }
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(id) FROM live_round_responses ORDER BY id", String.class))
+                .containsExactlyElementsOf(accepted);
+        assertThat(count("live_scoring_work")).isZero();
+        try (var disabled = scoringContext(liveScoring, false)) {
+            assertThat(disabled.getBeansOfType(LiveScoringScheduler.class)).isEmpty();
+            assertThat(disabled.getBeansOfType(uk.gegc.quizmaker.features.live.application.LiveScoringWork.class)).isEmpty();
+        }
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var first = UUID.fromString(accepted.get(0));
+        var restarted = new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions);
+        try (var workers = new TestWorkers()) {
+            Future<?> held = firstBusy ? workers.executor.submit(() -> rc().executeWithoutResult(status -> {
+                assertThat(beans.getBean(LiveRoundScoreRepository.class).lockAcceptedResponse(first)).isTrue();
+                reached.countDown();
+                awaitLiveMembershipTestGate(release, 15);
+            })) : CompletableFuture.completedFuture(null);
+            try {
+                if (firstBusy) {
+                    assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+                }
+                new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+                assertThat(count("live_round_scores")).isZero();
+                assertThat(count("live_scoring_work")).isEqualTo(firstBusy ? 15 : 16);
+                assertThat(scoringBackfillPosition()).isEqualTo(accepted.get(15));
+                assertThat(sql.queryForObject("SELECT rescan_required FROM live_scoring_backfill WHERE id=1",
+                        Boolean.class)).isEqualTo(firstBusy);
+                assertScoringUsesReadyIndex();
+
+                restarted.poll();
+                assertThat(count("live_round_scores")).isEqualTo(firstBusy ? 15 : 16);
+                assertThat(count("live_scoring_work")).isEqualTo(2);
+                assertThat(scoringBackfillPosition()).isEqualTo(firstBusy ? null : accepted.get(17));
+                assertThat(sql.queryForObject("SELECT complete FROM live_scoring_backfill WHERE id=1",
+                        Boolean.class)).isEqualTo(!firstBusy);
+            } finally {
+                release.countDown();
+            }
+            held.get(10, TimeUnit.SECONDS);
+        }
+        restarted.poll();
+        if (firstBusy) {
+            assertThat(scoringRowCount("live_scoring_work", "response_id", first)).isOne();
+            restarted.poll();
+        }
+        assertThat(count("live_round_scores")).isEqualTo(18);
+        assertThat(count("live_scoring_work")).isZero();
+    }
+
+    private void assertScoringUsesReadyIndex() {
+        var reads = new ArrayList<String>();
+        CountingSource.scoringWorkReads.set(reads);
+        try {
+            boolean available = Boolean.TRUE.equals(rc().execute(status -> scoringQueue.lockReady(List.of()).isPresent()));
+            assertThat(available).isTrue();
+        } finally {
+            CountingSource.scoringWorkReads.remove();
+        }
+        assertThat(reads).hasSize(1);
+        assertThat(sql.queryForObject("EXPLAIN FORMAT=JSON " + reads.get(0), String.class))
+                .contains("ix_live_scoring_ready", "eq_ref");
+    }
+
+    private String scoringBackfillPosition() {
+        return sql.queryForObject("SELECT BIN_TO_UUID(after_response_id) FROM live_scoring_backfill WHERE id=1", String.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveScoringWorkerReconcilesAnUnknownCommit(boolean committed) {
+        var fixture = liveAnswerFixture(1);
+        var id = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt());
+        var fault = new LiveCommitFault("SELECT COUNT(*) FROM live_round_scores WHERE response_id=UUID_TO_BIN(?)",
+                id, committed, new AtomicBoolean());
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        var scorer = new LiveRoundScoringServiceImpl(beans.getBean(LiveRoundScoreRepository.class), liveContent,
+                beans.getBean(QuestionContractRegistry.class), metrics, manager);
+        CountingSource.liveCommitFault.set(fault);
+        try {
+            new LiveScoringWorkImpl(scoringQueue, scorer, manager).poll();
+        } finally {
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        assertThat(scoringRowCount("live_round_scores", "response_id", id)).isEqualTo(committed ? 1 : 0);
+        assertThat(scoringRowCount("live_scoring_work", "response_id", id)).isEqualTo(committed ? 0 : 1);
+        if (!committed) {
+            assertThat(scoringRetrySeconds(id)).isBetween(27L, 30L);
+            makeScoringReady(id);
+        }
+        new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+        assertThat(count("live_round_scores")).isOne();
+        assertThat(count("live_scoring_work")).isZero();
+    }
+
+    private AnnotationConfigApplicationContext scoringContext(LiveRoundScoringService scorer, boolean enabled) {
+        var context = new AnnotationConfigApplicationContext();
+        if (enabled) {
+            TestPropertyValues.of("quizmaker.live.scoring.enabled=true").applyTo(context);
+        }
+        context.registerBean(LiveRoundScoringService.class, () -> scorer);
+        context.registerBean(LiveScoringWorkRepository.class, () -> scoringQueue);
+        context.registerBean(PlatformTransactionManager.class, () -> transactions);
+        context.register(LiveSchedulingTestConfig.class, LiveScoringSchedulingConfig.class, LiveScoringWorkImpl.class,
+                LiveScoringScheduler.class);
+        context.refresh();
+        return context;
+    }
+
+    private int scoringRowCount(String table, String key, UUID id) {
+        return sql.queryForObject("SELECT COUNT(*) FROM " + table + " WHERE " + key + "=UUID_TO_BIN(?)",
+                Integer.class, id.toString());
+    }
+
+    private long scoringRetrySeconds(UUID id) {
+        return sql.queryForObject("""
+                SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(6), ready_at)
+                FROM live_scoring_work WHERE response_id=UUID_TO_BIN(?)
+                """, Long.class, id.toString());
+    }
+
+    private void makeScoringReady(UUID id) {
+        assertThat(sql.update("UPDATE live_scoring_work SET ready_at=UTC_TIMESTAMP(6) WHERE response_id=UUID_TO_BIN(?)",
+                id.toString())).isOne();
     }
 
     @Test void liveScoringUsesTheOriginalWindowAfterEarlyCloseAndReplaysWithoutRescoring() {
@@ -4488,7 +4942,7 @@ class QuizPublicationMySqlIntegrationTest {
         try {
             closed = atLiveTime(open.round().deadline(), () -> rounds.closeDue(due));
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isOne();
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
         }
         assertThat(restartedRounds().closeDue(due)).isEqualTo(closed);
         var next = atLiveTime(closed.round().closedAt(), () -> rounds.openNext(roundCommand(fixture.session(), closed.version())));
@@ -4957,7 +5411,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive("pub-retained");
         var retained = admission.join(session.id(), retainedCommand, retainedGrant.credential());
         removeAdmissionRoundVersionMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
         assertThat(admittedRoundVersion(retained.id())).isNull();
         authenticateLive(username);
         live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
@@ -5016,6 +5470,19 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(measure(() -> assertThat(standingsFacts.members(session.id())).hasSize(2)))
                 .isPositive().isEqualTo(membershipReadCount);
 
+        var earlyClose = roundCommand(session, first.version());
+        if (!joinFirst) {
+            // The versioned late join missed this round. Only the retained pre-V172 membership can block closure.
+            authenticateLive(username);
+            var openingEvents = outboxEventIds(session.id());
+            assertThat(liveResponseIds(session.id())).isEmpty();
+            rejectRound(() -> atLiveTime(sameMicrosecond.plusSeconds(1), () -> rounds.closeEarly(earlyClose)),
+                    LiveRoundException.Reason.ANSWERS_PENDING);
+            assertThat(restartedRounds().read(quizId, session.id())).isEqualTo(first);
+            assertThat(roundFacts.receipt(session.id(), earlyClose.commandId())).isEmpty();
+            assertThat(outboxEventIds(session.id())).isEqualTo(openingEvents);
+        }
+
         authenticateLive("pub-retained");
         assertThat(admission.join(session.id(), retainedCommand, retainedGrant.credential())).isEqualTo(retained);
         var retainedResponse = atLiveTime(sameMicrosecond.plusSeconds(2),
@@ -5024,7 +5491,7 @@ class QuizPublicationMySqlIntegrationTest {
         if (joinFirst) {
             authenticateLive(username);
             rejectRound(() -> atLiveTime(sameMicrosecond.plusSeconds(3),
-                    () -> rounds.closeEarly(roundCommand(session, first.version()))), LiveRoundException.Reason.ANSWERS_PENDING);
+                    () -> rounds.closeEarly(earlyClose)), LiveRoundException.Reason.ANSWERS_PENDING);
         }
 
         authenticateLive("pub-late");
@@ -5065,7 +5532,8 @@ class QuizPublicationMySqlIntegrationTest {
 
         authenticateLive(username);
         var closeTime = sameMicrosecond.plusSeconds(3);
-        var closed = atLiveTime(closeTime, () -> rounds.closeEarly(roundCommand(session, first.version())));
+        var closed = atLiveTime(closeTime, () -> rounds.closeEarly(earlyClose));
+        assertThat(closed.phase()).isEqualTo(Phase.CLOSED);
         authenticateLive("pub-late");
         assertThat(atLiveQuestionTime(closeTime, () -> currentQuestion(session, first, grant.credential()).getStatus())).isEqualTo(404);
         var closedSnapshot = roundSnapshots.read(session.id(), grant.credential());
@@ -5951,7 +6419,7 @@ class QuizPublicationMySqlIntegrationTest {
         removeLiveStandingsMigration();
         sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(8);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(9);
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
 
         var restartedMetrics = new SimpleMeterRegistry();
@@ -6042,7 +6510,7 @@ class QuizPublicationMySqlIntegrationTest {
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(9);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(10);
         assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
                 .isEqualTo(StandingsPolicy.CONTINUOUS);
         assertThat(count("live_standings_publications")).isZero();
@@ -6088,6 +6556,7 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private void removeEarlyRoundClosureMigration() {
+        removeLiveScoringWorkMigration();
         sql.execute("""
                 ALTER TABLE live_round_transitions DROP CHECK ck_live_round_window,
                 ADD CONSTRAINT ck_live_round_window CHECK (
@@ -6099,6 +6568,11 @@ class QuizPublicationMySqlIntegrationTest {
                 )
                 """);
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='173'")).isOne();
+    }
+
+    private void removeLiveScoringWorkMigration() {
+        sql.execute("DROP TABLE live_scoring_work, live_scoring_backfill");
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='174'")).isOne();
     }
 
     private void removeTerminalRoundVersionMigration() {
@@ -8543,6 +9017,7 @@ class QuizPublicationMySqlIntegrationTest {
         static final ThreadLocal<Gate> questionBeforeCommit = new ThreadLocal<>();
         static final ThreadLocal<LiveCommitFault> liveCommitFault = new ThreadLocal<>();
         static final ThreadLocal<List<String>> scoringReads = new ThreadLocal<>();
+        static final ThreadLocal<List<String>> scoringWorkReads = new ThreadLocal<>();
         static final ThreadLocal<List<String>> outboxReadyReads = new ThreadLocal<>();
         static final ThreadLocal<ResumeQueryProbe> resumeReads = new ThreadLocal<>();
         static volatile boolean enabled; static final AtomicInteger calls = new AtomicInteger();
@@ -8599,6 +9074,14 @@ class QuizPublicationMySqlIntegrationTest {
                         if (reads != null && m.getName().equals("executeQuery")
                                 && (prepared.contains("FROM live_round_responses") || prepared.contains("FROM live_round_scores"))) {
                             reads.add(prepared);
+                        }
+                        var scoringWork = scoringWorkReads.get();
+                        if (scoringWork != null && m.getName().equals("executeQuery")) {
+                            String executedQuery = a != null && a.length > 0 && a[0] instanceof String query
+                                    ? query : prepared;
+                            if (executedQuery.contains("ix_live_scoring_ready")) {
+                                scoringWork.add(executedQuery);
+                            }
                         }
                         var readyReads = outboxReadyReads.get();
                         if (readyReads != null && m.getName().equals("executeQuery") && prepared.contains("ix_live_round_outbox_ready")) {

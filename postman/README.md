@@ -88,6 +88,7 @@ computer's localhost.
 | `37 Bulk question deletion` | Issue #89 checks atomic deletion, mixed-owner denial, exact retry, and guarded cleanup |
 | `38 Live late admission` | Issue #1002 checks active-session join, missed-round visibility, reconnect, exact replay, and finished-session denial |
 | `39 Live current question` | Issue #1003 reads a pinned question discovered from the participant snapshot and checks foreign grants, stale versions, and the saved deadline |
+| `40 Individual Live scoring recovery` | Issue #1005 checks a score released by the worker before exact HTTP replay |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -318,8 +319,9 @@ persistence, logs and results upload disabled.
 1. Run `python3 -B postman/fixtures/live_responses.py prepare-standings`.
    It creates two run-owned rooms and submits one real HTTP response. It then
    seeds the internal scoring and close facts and a second eligible member in
-   the manual-release room. MySQL integration tests exercise the actual scorer
-   and round closure services.
+   the manual-release room. When the background worker has already scored the
+   answer, setup preserves that score and uses its committed tie time. MySQL
+   integration tests exercise the actual scorer and round closure services.
 2. Load `postman/data/LiveResponses.private.json` into the unshared
    `liveResponseFixtureData` Value, with the existing unshared
    `accessFixtureData` Value. Both Shared Values stay empty.
@@ -332,6 +334,41 @@ persistence, logs and results upload disabled.
    run and clear `liveResponseFixtureData`. Cleanup verifies run ownership
    before removing the publication, score, response and Live fixtures. Use a
    fresh fixture for a second independent run.
+
+## Individual Live scoring recovery (#1005)
+
+Build the dedicated local stack with scoring enabled for this scenario.
+
+```bash
+POSTMAN_LIVE_SCORING_ENABLED=true ./tools/local-api.sh up
+python3 -B postman/fixtures/live_responses.py prepare-scoring
+```
+
+The disposable fixture submits the original answer through the Live response
+route and records its receipt. It prepares the internal host's final close in
+the local database. The application worker alone creates the score.
+
+Load `postman/data/LiveScoring.private.json` into the local-only
+`liveScoringFixtureData` Value, or use a local JSON iteration file with one
+row whose `liveScoringFixtureData` is the JSON-encoded fixture string. Reuse
+the unshared `accessFixtureData` Value for the prepared reader. Leave Shared
+Values empty. Run **40 Individual Live scoring recovery** with one iteration
+and a 500 ms request delay, with persistence, redirects, cookies, Runner logs,
+and results upload disabled. The folder checks live discovery and schemas,
+authentication, the automatically released one-point table, exact response
+replay, and logout. A pending page is checked and polled before replay.
+
+The bundled Postman CLI can run the same folder with a local collection and
+environment file. Use `--delay-request 500 --ignore-redirects --no-report-events
+--no-upload-request-bodies --no-upload-response-bodies --no-upload-headers`.
+The requests disable cookies. Keep the environment file private and remove it
+after the run.
+
+After each run, execute `python3 -B postman/fixtures/live_responses.py cleanup-scoring`
+and remove the local scenario value or private iteration file. Prepare a fresh
+fixture for the second run. The scoring switch for the local stack defaults to
+off for the other scenarios. With scoring enabled, the ordinary Live fixture
+cleanup also removes its own queued work, scores, and standings data.
 
 ## Individual Live roster (#654)
 

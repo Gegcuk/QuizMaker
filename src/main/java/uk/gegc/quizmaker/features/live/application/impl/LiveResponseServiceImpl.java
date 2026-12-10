@@ -29,6 +29,7 @@ import uk.gegc.quizmaker.features.live.domain.model.LiveRoundProgress.Phase;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveResponseRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveResponseRepository.Receipt;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundRepository;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveScoringWorkRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveSessionRepository;
 import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
@@ -47,6 +48,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
     private final LiveSessionRepository sessions;
     private final LiveRoundRepository rounds;
     private final LiveResponseRepository responses;
+    private final LiveScoringWorkRepository scoringWork;
     private final QuizLiveSourceService source;
     private final QuestionContractRegistry contracts;
     private final MeterRegistry metrics;
@@ -54,12 +56,14 @@ public class LiveResponseServiceImpl implements LiveResponseService {
 
     public LiveResponseServiceImpl(LiveMembershipAuthority authority, LiveSessionRepository sessions,
                                    LiveRoundRepository rounds, LiveResponseRepository responses,
+                                   LiveScoringWorkRepository scoringWork,
                                    QuizLiveSourceService source, QuestionContractRegistry contracts,
                                    MeterRegistry metrics, PlatformTransactionManager manager) {
         this.authority = authority;
         this.sessions = sessions;
         this.rounds = rounds;
         this.responses = responses;
+        this.scoringWork = scoringWork;
         this.source = source;
         this.contracts = contracts;
         this.metrics = metrics;
@@ -129,6 +133,7 @@ public class LiveResponseServiceImpl implements LiveResponseService {
         String normalized = normalize(type, stable, bound);
         var ack = new Acknowledgement(UUID.randomUUID(), round.number(), progress.version(), round.itemId(), receivedAt);
         responses.append(sessionId, member.id(), command.commandId(), new Receipt(hash, ack), bound.binding(), normalized);
+        scoringWork.enqueue(ack.responseId());
         return new Outcome(ack, "accepted");
     }
 

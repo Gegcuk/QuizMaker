@@ -26,6 +26,7 @@ services:
         SOURCE_REVISION: ${SOURCE_REVISION:-unknown}
     environment:
       SPRING_PROFILES_ACTIVE: local
+      QUIZMAKER_LIVE_SCORING_ENABLED: "${POSTMAN_LIVE_SCORING_ENABLED:-false}"
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/quizmaker_local?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
       SPRING_DATASOURCE_USERNAME: quizmaker
       SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:?Run tools/local-api.sh up first}

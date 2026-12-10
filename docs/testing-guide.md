@@ -231,6 +231,32 @@ v1 configuration independently of the session writer. A successful score write
 keeps its bound values out of Spring JDBC TRACE. The existing Live HTTP contract
 tests cover the response boundary. Scoring is internal and adds no HTTP scenario.
 
+## Individual Live scoring recovery (#1005)
+
+Use JDK 17, disposable MySQL and the offline test environment.
+
+```bash
+./mvnw -o test '-Dtest=QuizPublicationMySqlIntegrationTest#liveScoringWorker*+liveResponseJoinedRollbackRemovesReachedWriteAndPermitsSameCommand,LiveAdmissionOpenApiContractTest'
+```
+
+The HTTP fixture observes a committed receipt, interrupts the configured
+scheduler at the score append, then starts a fresh scheduler on the same
+database. Check the persisted score before replay and check the released
+standings after the final close. The leave case proves the durable score and
+the existing 404 for replay. Additional MySQL cases cover answer/queue rollback,
+a locked response with an independent peer in the same round, both outcomes
+of a lost score commit acknowledgement, unsupported scoring versions and
+a bounded upgrade scan that resumes from its saved checkpoint after V174
+migrates existing response facts. Inject unexpected scoring, work-removal and
+deferral failures after reached writes. A separate response on the same
+publication must commit in the same poll and the warnings must identify only
+the failed stage. Capture Spring transaction DEBUG logs at both callback
+boundaries and verify that the original exception graph is absent. Run the
+entire publication integration class when changing Live migrations so its
+older-schema fixtures are covered.
+Finish with the four-worker clean verification gate and the local Postman
+scoring scenario.
+
 ## Individual Live response acceptance (#586)
 
 On JDK 17 and disposable MySQL, run the Live response cases in

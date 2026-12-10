@@ -39826,6 +39826,376 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "40 Individual Live scoring recovery",
+      "description": "Issue #1005. Before replaying the exact answer, read the points released after the real worker scores the accepted response. The disposable fixture prepares the internal host operations and uses HTTP for the original answer.",
+      "item": [
+        {
+          "name": "01 Discover the Live scoring operations",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const localFixture = pm.environment.get('liveScoringFixtureData') || pm.iterationData.get('liveScoringFixtureData');",
+                  "const fixture = JSON.parse(localFixture);",
+                  "const [accounts] = JSON.parse(pm.environment.get('accessFixtureData'));",
+                  "const room = fixture.sessions.current;",
+                  "const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;",
+                  "const valid = uuid.test(room.id) && /^[A-Za-z0-9_-]{43}$/.test(room.grant)",
+                  "    && uuid.test(fixture.responseCommand.commandId) && uuid.test(fixture.responseReceipt.responseId)",
+                  "    && accounts.readerUsername && accounts.readerPassword;",
+                  "if (!valid) throw new Error('Prepare the Live scoring fixture and select the local environment.');",
+                  "pm.variables.set('liveScoringSession', room.id);",
+                  "pm.variables.set('liveScoringGrant', room.grant);",
+                  "pm.variables.set('liveScoringBody', JSON.stringify(fixture.responseCommand));",
+                  "pm.variables.set('liveScoringReceipt', JSON.stringify(fixture.responseReceipt));",
+                  "pm.variables.set('liveScoringLogin', JSON.stringify({",
+                  "    username: accounts.readerUsername, password: accounts.readerPassword",
+                  "}));",
+                  "pm.variables.set('liveScoringPolls', '0');",
+                  "pm.variables.unset('liveScoringReleased');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live API discovery includes its named OpenAPI group', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(value => value.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "02 Read the Live scoring contract",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live OpenAPI describes authorized replay and standings after scoring', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const paths = pm.response.json().paths;",
+                  "    const session = '/api/v2/live/sessions/{sessionId}/';",
+                  "    const standings = paths[session + 'standings'].get;",
+                  "    const response = paths[session + 'responses'].post;",
+                  "    pm.expect(standings.operationId).to.equal('getLiveParticipantStandings');",
+                  "    pm.expect(response.operationId).to.equal('submitLiveRoundResponse');",
+                  "    pm.expect(standings.description).to.include('END_OF_SESSION remains PENDING');",
+                  "    pm.expect(standings.description).to.include('all accepted responses have');",
+                  "    for (const [operation, schema] of [[standings, 'ParticipantStandings'], [response, 'LiveRoundResponseAcknowledgement']]) {",
+                  "        pm.expect(operation.security.some(value => Object.hasOwn(value, 'bearerAuth'))).to.equal(true);",
+                  "        pm.expect(operation.parameters.some(value => value.name === 'X-Live-Join-Grant' && value.in === 'header')).to.equal(true);",
+                  "        pm.expect(operation.responses['200'].content['application/json'].schema.$ref).to.equal('#/components/schemas/' + schema);",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "03 Require participant authentication for standings",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveScoringGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveScoringSession}}/standings",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Public requests cannot read the finished table', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.json()).not.to.have.property('entries');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "04 Sign in as the scoring participant",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveScoringLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared reader can sign in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    if (typeof token !== 'string' || !token) throw new Error('Missing session credential.');",
+                  "    pm.variables.set('liveScoringToken', token);",
+                  "});",
+                  "pm.variables.unset('liveScoringLogin');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "05 Read the standings after automatic scoring",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveScoringGrant}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveScoringSession}}/standings",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveScoringToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const polls = Number(pm.variables.get('liveScoringPolls')) + 1;",
+                  "pm.variables.set('liveScoringPolls', String(polls));",
+                  "const page = pm.response.json();",
+                  "if (pm.response.code === 200 && page.visibility === 'PENDING' && polls < 20) {",
+                  "    pm.test('Pending standings omit entries and version', () => {",
+                  "        pm.expect(page).not.to.have.property('entries');",
+                  "        pm.expect(page).not.to.have.property('version');",
+                  "    });",
+                  "    pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "    pm.test('The accepted answer has one point in the released table before client replay', () => {",
+                  "        pm.response.to.have.status(200);",
+                  "        pm.expect(page.visibility).to.equal('RELEASED');",
+                  "        pm.expect(page.version).to.be.a('string').and.not.empty;",
+                  "        pm.expect(page.entries).to.have.lengthOf(1);",
+                  "        pm.expect(page.entries[0].rank).to.equal(1);",
+                  "        pm.expect(page.entries[0].points).to.equal(1);",
+                  "        pm.variables.set('liveScoringReleased', 'true');",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "06 Replay the saved response after scoring",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{liveScoringGrant}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{liveScoringSession}}/responses",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveScoringToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{liveScoringBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('liveScoringReleased') !== 'true') pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Exact replay returns the original acknowledgement', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get('liveScoringReceipt')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "07 Sign out and erase transient scoring values",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{liveScoringToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The participant session is closed', () => pm.response.to.have.status(204));",
+                  "for (const key of ['Session', 'Grant', 'Body', 'Receipt', 'Login', 'Token', 'Polls', 'Released']) {",
+                  "    pm.variables.unset('liveScoring' + key);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
     }
   ]
 }
