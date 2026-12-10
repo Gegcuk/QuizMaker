@@ -241,6 +241,27 @@ stream. They also check a close retried by the heartbeat. The delayed
 transaction tests retain an uncommitted acceptance through all four attempts,
 then observe commit and rollback separately and check `UNKNOWN_OUTCOME`.
 
+## Raw Live event retention (#1007)
+
+With JDK 17 and the offline disposable MySQL environment, run:
+
+```bash
+./mvnw -o test '-Dtest=LiveEventDeliveryActivationTest,QuizPublicationMySqlIntegrationTest#liveRetention*'
+```
+
+The fixtures enqueue and acknowledge real round transitions, verify microseconds
+on both sides of the 90-day cutoff, and reuse an issued HTTP cursor across a
+gap produced by the worker. They check the released standings and accepted
+response, score and transition rows from committed state. The durable SSE
+acceptance and quarantine cases keep the original events available to delivery
+recovery. Hold tests cover current authorization, replay, overlap and the exact
+expiry boundary. The lock test observes a peer deletion before the first session
+commits its hold. The index plan and a larger backlog check the bounded scan,
+and both outcomes of a lost commit acknowledgement exercise restart from saved
+state. The V175 upgrade fixture retains the old writer's events and SSE evidence.
+These paths use scalar JDBC queries. Finish with the four-worker clean
+verification gate.
+
 ## Individual Live provisional scoring (#656)
 
 Use JDK 17 and the existing offline launcher with disposable MySQL. Start with
