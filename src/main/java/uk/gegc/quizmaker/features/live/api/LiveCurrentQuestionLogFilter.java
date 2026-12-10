@@ -20,10 +20,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
-/** Drops messages containing the current question's private route identifiers before they reach appenders. */
+/** Drops messages containing private Live question or stream route identifiers before they reach appenders. */
 final class LiveCurrentQuestionLogFilter extends TurboFilter {
     private static final PathPattern QUESTION =
             PathPatternParser.defaultInstance.parse(LiveCurrentQuestionController.PATH);
+    private static final PathPattern PARTICIPANT_STREAM =
+            PathPatternParser.defaultInstance.parse(LiveEventStreamController.PARTICIPANT);
+    private static final PathPattern HOST_STREAM =
+            PathPatternParser.defaultInstance.parse(LiveEventStreamController.HOST);
     private static final Scope UNPROTECTED = () -> {};
     private final ThreadLocal<List<String>> identifiers = new ThreadLocal<>();
     private final ObjectProvider<ConversionService> mvcConversionService;
@@ -47,10 +51,11 @@ final class LiveCurrentQuestionLogFilter extends TurboFilter {
     Scope protect(String requestUri, PathContainer path) {
         if (path == null) return UNPROTECTED;
         var match = QUESTION.matchAndExtract(path);
+        if (match == null) match = PARTICIPANT_STREAM.matchAndExtract(path);
+        if (match == null) match = HOST_STREAM.matchAndExtract(path);
         if (match == null) return UNPROTECTED;
 
-        var variables = match.getUriVariables();
-        var decodedIds = List.of(variables.get("sessionId"), variables.get("itemId"));
+        var decodedIds = match.getUriVariables().values();
         var protectedValues = new ArrayList<String>();
         protectedValues.add(requestUri);
         for (var element : path.elements()) {

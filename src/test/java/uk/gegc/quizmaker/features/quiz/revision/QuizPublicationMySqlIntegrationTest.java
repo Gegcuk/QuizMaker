@@ -186,6 +186,13 @@ import org.junit.jupiter.params.provider.CsvSource;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
+import uk.gegc.quizmaker.features.live.api.LiveEventStreamController;
+import uk.gegc.quizmaker.features.live.api.LiveResumeErrorHandler;
+import uk.gegc.quizmaker.features.live.application.impl.LiveSseTransport;
 import uk.gegc.quizmaker.features.learning.api.LearningSessionApi;
 import uk.gegc.quizmaker.features.learning.api.LearningSessionController;
 import uk.gegc.quizmaker.features.learning.LearningTransactionLogs;
@@ -2063,7 +2070,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
 
         removeLiveTeamMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(6);
 
         assertThat(restartedLive().read(quizId, before.id())).isEqualTo(before);
         authenticateLive("pub-team-v169");
@@ -3137,7 +3144,7 @@ class QuizPublicationMySqlIntegrationTest {
                     """, command.commandId().toString(), ownerId.toString(), LocalDateTime.ofInstant(endedAt, ZoneOffset.UTC),
                     member.toString(), session.toString())).isOne();
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(8);
         }
 
         assertThat(sql.queryForObject("SELECT terminal_round_version FROM live_memberships WHERE id=UUID_TO_BIN(?)",
@@ -3809,7 +3816,7 @@ class QuizPublicationMySqlIntegrationTest {
             accepted = sql.queryForList("SELECT BIN_TO_UUID(id) FROM live_round_responses ORDER BY id", String.class);
             assertThat(accepted).hasSize(18);
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isOne();
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
         }
         assertThat(sql.queryForList("SELECT BIN_TO_UUID(id) FROM live_round_responses ORDER BY id", String.class))
                 .containsExactlyElementsOf(accepted);
@@ -4942,7 +4949,7 @@ class QuizPublicationMySqlIntegrationTest {
         try {
             closed = atLiveTime(open.round().deadline(), () -> rounds.closeDue(due));
         } finally {
-            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
         }
         assertThat(restartedRounds().closeDue(due)).isEqualTo(closed);
         var next = atLiveTime(closed.round().closedAt(), () -> rounds.openNext(roundCommand(fixture.session(), closed.version())));
@@ -5411,7 +5418,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive("pub-retained");
         var retained = admission.join(session.id(), retainedCommand, retainedGrant.credential());
         removeAdmissionRoundVersionMigration();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
         assertThat(admittedRoundVersion(retained.id())).isNull();
         authenticateLive(username);
         live.start(new LiveSessionService.Start(quizId, session.id(), UUID.randomUUID(), 0));
@@ -6298,6 +6305,214 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(outboxDeadLetter(session.id())).isNull();
     }
 
+    @Test void liveSseMigrationKeepsAnOutboxEventFromThePreviousWriter() {
+        var session = startedLiveRoundSession();
+        removeLiveSseMigration();
+        List<String> originalEvents;
+        try {
+            rounds.openNext(roundCommand(session, 1));
+            originalEvents = outboxEventIds(session.id());
+            assertThat(originalEvents).hasSize(1);
+        } finally {
+            assertThat(flyway.migrate().migrationsExecuted).isOne();
+        }
+        var eventId = UUID.fromString(originalEvents.get(0));
+        assertThat(outboxEventIds(session.id())).containsExactlyElementsOf(originalEvents);
+        assertThat(sseAcceptances(eventId)).isZero();
+        assertThat(outboxDelivery(newLiveSse()).deliverBatch(1)).isOne();
+        assertThat(sseAcceptances(eventId)).isOne();
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(2L);
+    }
+
+    @Test void liveSseRetriesTheAcceptedEventAfterRestartWithoutAnotherFrame() throws Exception {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var session = fixture.session();
+        var grant = fixture.firstGrant().credential();
+        var transport = newLiveSse();
+        var original = openLiveStream(liveSseMvc(transport), session.id(), grant, "pub-response-first");
+        String eventId = outboxEventIds(session.id()).get(0);
+        var deliveries = new ArrayList<LiveEventTransport.Event>();
+        var worker = outboxDelivery((route, event) -> {
+            deliveries.add(event);
+            assertThat(transport.publish(route, event)).isEqualTo(LiveEventTransport.Result.ACCEPTED);
+            assertThat(liveStreamEvents(original)).hasSize(1);
+            throw new IllegalStateException("Lost acknowledgement after the SSE frame");
+        });
+        assertThat(worker.deliverBatch(1)).isOne();
+        assertThat(liveStreamEvents(original).get(0).path("eventId").asText()).isEqualTo(eventId);
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+        assertThat(sseAcceptances(UUID.fromString(eventId))).isOne();
+
+        makeOutboxReady(session.id());
+        var restarted = newLiveSse();
+        var connected = openLiveStream(liveSseMvc(restarted), session.id(), grant, "pub-response-first");
+        assertThat(outboxDelivery((route, event) -> {
+            assertThat(event).isEqualTo(deliveries.get(0));
+            var result = restarted.publish(route, event);
+            assertThat(result).isEqualTo(LiveEventTransport.Result.ACCEPTED);
+            return result;
+        }).deliverBatch(1)).isOne();
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(fixture.open().version());
+        assertThat(liveStreamEvents(original)).hasSize(1);
+        assertThat(liveStreamEvents(connected)).isEmpty();
+
+        authenticateLive(username);
+        var closed = expiry.closeDue(session.id(), UUID.randomUUID(), fixture.open().version());
+        assertThat(outboxDelivery(restarted).deliverBatch(1)).isOne();
+        assertThat(liveStreamEvents(connected)).singleElement()
+                .satisfies(event -> assertThat(event.path("sequence").asLong()).isEqualTo(closed.version()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveSseReconcilesEitherAcceptanceCommitOutcome(boolean committed) throws Exception {
+        var fixture = liveAnswerFixture(2);
+        var session = fixture.session();
+        var grant = fixture.firstGrant().credential();
+        var sequence = fixture.open().version();
+        var id = UUID.fromString(outboxEventIds(session.id()).get(0));
+        var event = new LiveEventTransport.Event(id, sequence, 1, LiveEventTransport.Type.ROUND_STATE_CHANGED);
+        String evidence = """
+                SELECT COUNT(*) FROM live_round_outbox_events
+                WHERE event_id=UUID_TO_BIN(?) AND transport_accepted_at IS NOT NULL
+                """;
+        var fault = new LiveCommitFault(evidence, id, committed, new AtomicBoolean());
+        var manager = new SafeJpaTransactionManager();
+        manager.setEntityManagerFactory(entityManagers);
+        manager.afterPropertiesSet();
+        var original = newLiveSse(manager);
+        var firstConnection = openLiveStream(liveSseMvc(original), session.id(), grant, "pub-response-first");
+        var interrupted = outboxDelivery((route, actual) -> {
+            assertThat(actual).isEqualTo(event);
+            CountingSource.liveCommitFault.set(fault);
+            try {
+                return original.publish(route, actual);
+            } finally {
+                CountingSource.liveCommitFault.remove();
+            }
+        });
+        assertThat(interrupted.deliverBatch(1)).isOne();
+        assertThat(fault.reached()).isTrue();
+        assertThat(sseAcceptances(id)).isEqualTo(committed ? 1 : 0);
+        assertThat(liveStreamEvents(firstConnection)).isEmpty();
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+
+        var restarted = newLiveSse();
+        var secondConnection = openLiveStream(liveSseMvc(restarted), session.id(), grant, "pub-response-first");
+        makeOutboxReady(session.id());
+        assertThat(outboxDelivery((route, actual) -> {
+            assertThat(actual).isEqualTo(event);
+            return restarted.publish(route, actual);
+        }).deliverBatch(1)).isOne();
+        assertThat(sseAcceptances(id)).isOne();
+        assertThat(deliveredOutboxVersion(session.id())).isEqualTo(sequence);
+        assertThat(liveStreamEvents(secondConnection)).hasSize(committed ? 0 : 1);
+        authenticateLive("pub-response-first");
+        assertThat(liveResume.participant(session.id(), grant, null).snapshot().roundVersion()).isEqualTo(sequence);
+    }
+
+    private int sseAcceptances(UUID eventId) {
+        return sql.queryForObject("""
+                SELECT COUNT(*) FROM live_round_outbox_events
+                WHERE event_id=UUID_TO_BIN(?) AND transport_accepted_at IS NOT NULL
+                """, Integer.class, eventId.toString());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void liveSseChecksBothExistingConnectionsAfterRemovalOrGrantRevocation(boolean remove) throws Exception {
+        var fixture = liveAnswerFixture(2, null, QuestionType.TRUE_FALSE, databaseTime().minusSeconds(120));
+        var session = fixture.session();
+        var firstGrant = fixture.firstGrant().credential();
+        var secondGrant = fixture.secondGrant().credential();
+        var transport = newLiveSse();
+        var api = liveSseMvc(transport);
+        var first = openLiveStream(api, session.id(), firstGrant, "pub-response-first");
+        var second = openLiveStream(api, session.id(), secondGrant, "pub-response-second");
+        var worker = outboxDelivery(transport);
+        assertThat(worker.deliverBatch(1)).isOne();
+        assertThat(liveStreamEvents(first)).hasSize(1).isEqualTo(liveStreamEvents(second));
+        authenticateLive("pub-response-second");
+        String cursor = liveResume.participant(session.id(), secondGrant, null).cursor().token();
+
+        if (remove) {
+            authenticateLive("pub-response-first");
+            var member = membership.reconnect(session.id(), firstGrant);
+            authenticateLive(username);
+            membership.remove(quizId, session.id(), member.membershipId(),
+                    new LiveMembershipService.Command(UUID.randomUUID(), member.version()));
+        } else {
+            authenticateLive(username);
+            admission.revoke(quizId, session.id(), fixture.firstGrant().id());
+        }
+        var closed = expiry.closeDue(session.id(), UUID.randomUUID(), fixture.open().version());
+        var opened = rounds.openNext(roundCommand(session, closed.version()));
+        assertThat(worker.deliverBatch(2)).isEqualTo(2);
+        assertThat(liveStreamEvents(first)).hasSize(1);
+        assertThat(liveStreamEvents(second)).extracting(event -> event.path("sequence").asLong())
+                .containsExactly(fixture.open().version(), closed.version(), opened.version());
+        var event = liveStreamEvents(second).get(2);
+        assertThat(event.fieldNames()).toIterable().containsExactlyInAnyOrder("eventId", "sequence", "formatVersion", "type");
+        assertThat(event.path("eventId").asText()).isEqualTo(outboxEventIds(session.id()).get(2));
+        api.perform(get("/api/v2/live/sessions/{id}/events", session.id())
+                        .header("Authorization", "Bearer pub-response-first").header("X-Live-Join-Grant", firstGrant))
+                .andExpect(status().isNotFound());
+        authenticateLive(username);
+        var otherRoom = startLiveRoundSession(session.revisionId());
+        api.perform(get("/api/v2/live/sessions/{id}/events", otherRoom.id())
+                        .header("Authorization", "Bearer pub-response-second").header("X-Live-Join-Grant", secondGrant))
+                .andExpect(status().isNotFound());
+
+        authenticateLive("pub-response-second");
+        var resumed = liveResume.participant(session.id(), secondGrant, cursor);
+        assertThat(resumed.snapshot().roundVersion()).isEqualTo(opened.version());
+        assertThat(resumed.events()).extracting(LiveEventTransport.Event::sequence)
+                .containsExactly(closed.version(), opened.version());
+    }
+
+    private LiveSseTransport newLiveSse() {
+        return newLiveSse(transactions);
+    }
+
+    private LiveSseTransport newLiveSse(PlatformTransactionManager manager) {
+        var credentials = mock(AuthSessionService.class);
+        when(credentials.authenticateAccessToken(anyString())).thenAnswer(invocation -> {
+            var principal = new UserDetailsServiceImpl(users).loadUserByUsername(invocation.getArgument(0));
+            return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities());
+        });
+        return new LiveSseTransport(liveOutbox, beans.getBean(LiveSnapshotProjection.class), credentials,
+                manager, Runnable::run, metrics);
+    }
+
+    private MockMvc liveSseMvc(LiveSseTransport transport) {
+        return MockMvcBuilders.standaloneSetup(new LiveEventStreamController(transport))
+                .setControllerAdvice(new LiveResumeErrorHandler()).build();
+    }
+
+    private MockHttpServletResponse openLiveStream(
+            MockMvc api, UUID session, String grant, String account) throws Exception {
+        return api.perform(get("/api/v2/live/sessions/{id}/events", session)
+                        .header("Authorization", "Bearer " + account).header("X-Live-Join-Grant", grant))
+                .andExpect(status().isOk()).andExpect(result -> {
+                    assertThat(result.getRequest().isAsyncStarted()).isTrue();
+                    assertThat(result.getResponse().getContentType()).startsWith("text/event-stream");
+                    assertThat(result.getResponse().getContentAsString()).contains(":ready\n\n");
+                }).andReturn().getResponse();
+    }
+
+    private List<com.fasterxml.jackson.databind.JsonNode> liveStreamEvents(
+            MockHttpServletResponse response) {
+        var json = new ObjectMapper();
+        return new String(response.getContentAsByteArray(), java.nio.charset.StandardCharsets.UTF_8).lines()
+                .filter(line -> line.startsWith("data:")).map(line -> {
+                    try {
+                        return json.readTree(line.substring("data:".length()));
+                    } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+                        throw new AssertionError("Invalid SSE JSON frame", invalid);
+                    }
+                }).toList();
+    }
+
     @Test void liveOutboxKeepsAnUncertainHandoffRetryableAndStopsImmediatelyOnConfirmedPermanentFailure() {
         var session = startedLiveRoundSession();
         var opened = rounds.openNext(roundCommand(session, 1));
@@ -6419,7 +6634,7 @@ class QuizPublicationMySqlIntegrationTest {
         removeLiveStandingsMigration();
         sql.execute("ALTER TABLE live_round_outbox_streams DROP INDEX ix_live_round_outbox_quarantine");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='166'")).isOne();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(9);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(10);
         assertThat(outboxDeadLetter(session.id())).isEqualTo("UNSUPPORTED_FORMAT");
 
         var restartedMetrics = new SimpleMeterRegistry();
@@ -6510,7 +6725,7 @@ class QuizPublicationMySqlIntegrationTest {
         sql.execute("DROP TABLE live_round_outbox_streams");
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(10);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(11);
         assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
                 .isEqualTo(StandingsPolicy.CONTINUOUS);
         assertThat(count("live_standings_publications")).isZero();
@@ -6571,8 +6786,14 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private void removeLiveScoringWorkMigration() {
+        removeLiveSseMigration();
         sql.execute("DROP TABLE live_scoring_work, live_scoring_backfill");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='174'")).isOne();
+    }
+
+    private void removeLiveSseMigration() {
+        sql.execute("ALTER TABLE live_round_outbox_events DROP COLUMN transport_accepted_at");
+        assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version='175'")).isOne();
     }
 
     private void removeTerminalRoundVersionMigration() {

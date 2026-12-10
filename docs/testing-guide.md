@@ -211,6 +211,26 @@ publication lag with a skewed application clock and during a real InnoDB lock
 wait. Finish with the standard four-worker clean verification. #587 adds no
 public HTTP scenario.
 
+## Individual Live event streaming (#1006)
+
+Run the stream contract and focused MySQL cases with the offline test
+environment:
+
+```bash
+./mvnw -o test '-Dtest=LiveAdmissionOpenApiContractTest,LiveEventDeliveryActivationTest,QuizPublicationMySqlIntegrationTest#liveSse*'
+```
+
+The MySQL cases invoke the outbox worker and SSE adapter with real Live
+authority, committed transitions and MVC streams. They count emitted frames
+before client processing, simulate an acknowledgement loss after the first frame,
+and retry the saved event after recreating the adapter. The V174 upgrade case
+writes with the previous outbox schema and delivers that event after V175. The commit fault cases
+check both durable outcomes with a fresh observer. For removal and revocation,
+the authorized peer's ordered frames establish that the original connections
+were exercised. The OpenAPI cases check discovery, initial authentication and
+private diagnostics during stream completion. Finish with the standard
+four-worker clean verification and the dedicated local Postman scenario.
+
 ## Individual Live provisional scoring (#656)
 
 Use JDK 17 and the existing offline launcher with disposable MySQL. Start with

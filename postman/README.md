@@ -89,6 +89,7 @@ computer's localhost.
 | `38 Live late admission` | Issue #1002 checks active-session join, missed-round visibility, reconnect, exact replay, and finished-session denial |
 | `39 Live current question` | Issue #1003 reads a pinned question discovered from the participant snapshot and checks foreign grants, stale versions, and the saved deadline |
 | `40 Individual Live scoring recovery` | Issue #1005 checks a score released by the worker before exact HTTP replay |
+| `41 Individual Live event streaming` | Issue #1006 reads a committed SSE notification, checks subscription denial, and recovers from an event gap |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -369,6 +370,30 @@ and remove the local scenario value or private iteration file. Prepare a fresh
 fixture for the second run. The scoring switch for the local stack defaults to
 off for the other scenarios. With scoring enabled, the ordinary Live fixture
 cleanup also removes its own queued work, scores, and standings data.
+
+## Individual Live event streaming (#1006)
+
+Use the prepared local accounts and the dedicated localhost stack:
+
+```bash
+POSTMAN_LIVE_SSE_ENABLED=true ./tools/local-api.sh up
+python3 -B postman/fixtures/live_responses.py prepare-stream
+```
+
+Load `postman/data/LiveStream.private.json` as the unshared local
+`liveStreamFixtureData` Value. Reuse the unshared `accessFixtureData` Value.
+Run **41 Individual Live event streaming** with one iteration, no redirects
+or cookies, and response persistence and results upload disabled. When the
+Runner starts **07 Open the authorized event stream**, run
+`python3 -B postman/fixtures/live_responses.py release-stream` in a second
+terminal. The helper makes the fixture's original outbox event eligible for
+dispatch and expires that run's grant so the open response ends. The Runner
+checks the real SSE frame, denies the original expired grant, and recovers an
+independent event gap through HTTP resume.
+
+After every run, execute `python3 -B postman/fixtures/live_responses.py cleanup-stream`
+and clear the local fixture Value. Prepare a new fixture for the next run.
+The SSE and dispatch switches default to off in the local stack.
 
 ## Individual Live roster (#654)
 

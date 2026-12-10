@@ -47,6 +47,8 @@ import org.springframework.web.method.HandlerMethod;
 import uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionMetricsService;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
+import uk.gegc.quizmaker.features.live.application.LiveEventSubscription;
+import uk.gegc.quizmaker.features.live.application.LiveEventTransport;
 import uk.gegc.quizmaker.features.auth.infra.security.CustomOAuth2UserService;
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthenticationFailureHandler;
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthenticationSuccessHandler;
@@ -93,10 +95,11 @@ import static uk.gegc.quizmaker.features.live.api.LiveAdmissionController.GRANT_
 
 @WebMvcTest(controllers = {LiveAdmissionController.class, LiveMembershipController.class, LiveResponseController.class,
         LiveResumeController.class, LiveRosterController.class, LiveStandingsController.class,
-        LiveCurrentQuestionController.class, ApiDiscoveryController.class})
+        LiveCurrentQuestionController.class, LiveEventStreamController.class, ApiDiscoveryController.class})
 @TestPropertySource(properties = {LiveJoinProperties.ENABLED + "=true", LiveMembershipService.HTTP_ENABLED + "=true",
         LiveResponseService.HTTP_ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true",
-        LiveStandingsService.HTTP_ENABLED + "=true", LiveRosterService.HTTP_ENABLED + "=true"})
+        LiveStandingsService.HTTP_ENABLED + "=true", LiveRosterService.HTTP_ENABLED + "=true",
+        "quizmaker.live.sse.enabled=true", "quizmaker.live.outbox.enabled=true"})
 @Import({SecurityConfig.class, CorsConfig.class, LiveAdmissionErrorHandler.class, LiveMembershipErrorHandler.class,
         LiveJoinJsonConfig.class, LiveRequestPrivacy.class,
         LiveResumeErrorHandler.class, LiveRosterErrorHandler.class, LiveStandingsErrorHandler.class, OpenApiConfig.class, OpenApiGroupConfig.class,
@@ -133,6 +136,7 @@ class LiveAdmissionOpenApiContractTest {
     @MockitoBean LiveCurrentQuestionService currentQuestions;
     @MockitoBean LiveRosterService rosters;
     @MockitoBean LiveStandingsService standings;
+    @MockitoBean LiveEventSubscription subscriptions;
     @MockitoBean AuthSessionService authSessions;
     @MockitoBean AuthSessionMetricsService authMetrics;
     @MockitoBean TrustedProxyUtil proxy;
@@ -150,6 +154,82 @@ class LiveAdmissionOpenApiContractTest {
         mvc.perform(get(ROSTER, SESSION).header(GRANT_HEADER, GRANT)).andExpect(status().isUnauthorized());
         mvc.perform(get(HOST_ROSTER, SESSION, UUID.randomUUID())).andExpect(status().isUnauthorized());
         verifyNoInteractions(rosters);
+    }
+
+    @Test void liveStreamIsOptInAndPublishesTheAuthorizedSseContract() throws Exception {
+        new ApplicationContextRunner().withUserConfiguration(LiveEventStreamController.class)
+                .withPropertyValues(LiveJoinProperties.ENABLED + "=true", LiveResumeService.HTTP_ENABLED + "=true",
+                        "quizmaker.live.outbox.enabled=true")
+                .withBean(LiveEventSubscription.class, () -> subscriptions)
+                .run(context -> assertThat(context).doesNotHaveBean(LiveEventStreamController.class));
+        for (String path : List.of(LiveEventStreamController.PARTICIPANT, LiveEventStreamController.HOST)) {
+            mvc.perform(get(path, SESSION, UUID.randomUUID()).accept(MediaType.TEXT_EVENT_STREAM))
+                    .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+            mvc.perform(get(path, SESSION, UUID.randomUUID()).with(request -> {
+                request.setDispatcherType(DispatcherType.ASYNC);
+                return request;
+            }).accept(MediaType.TEXT_EVENT_STREAM)).andExpect(status().isUnauthorized());
+        }
+        verifyNoInteractions(subscriptions);
+
+        var docs = json.readTree(mvc.perform(get("/v3/api-docs/live")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        var participant = docs.path("paths").path(LiveEventStreamController.PARTICIPANT).path("get");
+        assertThat(participant.path("operationId").asText()).isEqualTo("streamLiveParticipantEvents");
+        assertThat(participant.path("security").get(0).has("bearerAuth")).isTrue();
+        assertThat(participant.path("parameters")).anySatisfy(parameter -> {
+            assertThat(parameter.path("name").asText()).isEqualTo(GRANT_HEADER);
+            assertThat(parameter.path("required").asBoolean()).isTrue();
+        });
+        var stream = participant.at("/responses/200/content/text~1event-stream");
+        assertThat(stream.at("/schema/$ref").asText()).isEqualTo("#/components/schemas/LiveStreamEvent");
+        assertThat(docs.path("paths").path(LiveEventStreamController.HOST).at("/get/operationId").asText())
+                .isEqualTo("streamLiveHostEvents");
+        assertThat(docs.at("/components/schemas/LiveStreamEvent/properties").fieldNames())
+                .toIterable().containsExactlyInAnyOrder("eventId", "sequence", "formatVersion", "type");
+    }
+
+    @Test void streamFrameAndAuthorizationArePrivateInDetailedMvcLogs() throws Exception {
+        String bearer = "synthetic-stream-bearer";
+        String strayQuery = "synthetic-stream-cursor";
+        UUID eventId = UUID.randomUUID();
+        var principal = User.withUsername("stream-log-viewer").password("unused").authorities("ROLE_USER").build();
+        when(authSessions.authenticateAccessToken(bearer)).thenReturn(
+                UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities()));
+        when(subscriptions.participant(org.mockito.ArgumentMatchers.eq(SESSION), org.mockito.ArgumentMatchers.eq(bearer),
+                org.mockito.ArgumentMatchers.eq(GRANT), org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            LiveEventSubscription.Sink sink = call.getArgument(3);
+            sink.ready();
+            sink.event(new LiveEventTransport.Event(eventId, 2L, 1, LiveEventTransport.Type.ROUND_STATE_CHANGED));
+            sink.close();
+            return (Runnable) () -> {};
+        });
+        var dispatcher = mvc.getDispatcherServlet();
+        var logger = (Logger) LoggerFactory.getLogger(dispatcher.getClass());
+        var level = logger.getLevel();
+        var details = dispatcher.isEnableLoggingRequestDetails();
+        var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.TRACE);
+        dispatcher.setEnableLoggingRequestDetails(true);
+        try {
+            var result = mvc.perform(get(LiveEventStreamController.PARTICIPANT, SESSION)
+                            .header("Authorization", "Bearer " + bearer).header(GRANT_HEADER, GRANT)
+                            .queryParam("cursor", strayQuery).accept(MediaType.TEXT_EVENT_STREAM))
+                    .andExpect(status().isOk()).andReturn();
+            assertThat(result.getResponse().getContentAsString()).contains(eventId.toString());
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(result))
+                    .andExpect(status().isOk());
+            assertThat(appender.list).isNotEmpty().allSatisfy(entry ->
+                    assertThat(entry.getFormattedMessage()).doesNotContain(bearer, GRANT, strayQuery,
+                            SESSION.toString(), eventId.toString()));
+        } finally {
+            dispatcher.setEnableLoggingRequestDetails(details);
+            logger.setLevel(level);
+            logger.detachAppender(appender);
+            appender.stop();
+        }
     }
 
     @ParameterizedTest
@@ -930,6 +1010,7 @@ class LiveAdmissionOpenApiContractTest {
         paths.fieldNames().forEachRemaining(actualPaths::add);
         assertThat(actualPaths).containsExactlyInAnyOrder(PATH, RECONNECT, LEAVE, REMOVE, RESPONSE, SNAPSHOT, RESUME,
                 HOST_RESUME, ROSTER, HOST_ROSTER, LiveCurrentQuestionController.PATH,
+                LiveEventStreamController.PARTICIPANT, LiveEventStreamController.HOST,
                 LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/snapshot",
                 LiveAdmissionController.PREFIX + "/{sessionId}/standings",
                 LiveAdmissionController.PREFIX + "/{sessionId}/host/{quizId}/standings",

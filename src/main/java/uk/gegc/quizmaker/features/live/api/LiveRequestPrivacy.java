@@ -34,6 +34,10 @@ class LiveRequestPrivacy {
     private static final PathPattern LIVE_SESSIONS = PathPatternParser.defaultInstance.parse(PREFIX + "/**");
     private static final PathPattern PARTICIPANT_ROSTER = PathPatternParser.defaultInstance.parse(PREFIX + "/{sessionId}/roster");
     private static final PathPattern HOST_ROSTER = PathPatternParser.defaultInstance.parse(PREFIX + "/{sessionId}/host/{quizId}/roster");
+    private static final PathPattern PARTICIPANT_STREAM =
+            PathPatternParser.defaultInstance.parse(LiveEventStreamController.PARTICIPANT);
+    private static final PathPattern HOST_STREAM =
+            PathPatternParser.defaultInstance.parse(LiveEventStreamController.HOST);
 
     @Bean
     FilterRegistrationBean<Filter> liveRequestPrivacyFilter(LiveCurrentQuestionLogFilter questionLogs) {
@@ -66,8 +70,9 @@ class LiveRequestPrivacy {
         if (!grant && !bearer && !query) return request;
         boolean redactAuthorization = bearer && (path == null || LIVE_SESSIONS.matches(path));
         boolean redactVersion = query && (path == null || PARTICIPANT_ROSTER.matches(path) || HOST_ROSTER.matches(path));
-        return grant || redactAuthorization || redactVersion
-                ? new ProtectedRequest(request, redactAuthorization, redactVersion) : request;
+        boolean redactStreamQuery = query && path != null && (PARTICIPANT_STREAM.matches(path) || HOST_STREAM.matches(path));
+        return grant || redactAuthorization || redactVersion || redactStreamQuery
+                ? new ProtectedRequest(request, redactAuthorization, redactVersion, redactStreamQuery) : request;
     }
 
     private static PathContainer applicationPath(HttpServletRequest request) {
@@ -98,12 +103,15 @@ class LiveRequestPrivacy {
         private final String grant;
         private final boolean redactAuthorization;
         private final boolean redactVersion;
+        private final boolean redactStreamQuery;
 
-        private ProtectedRequest(HttpServletRequest request, boolean redactAuthorization, boolean redactVersion) {
+        private ProtectedRequest(HttpServletRequest request, boolean redactAuthorization, boolean redactVersion,
+                                 boolean redactStreamQuery) {
             super(request);
             this.grant = grant(request);
             this.redactAuthorization = redactAuthorization;
             this.redactVersion = redactVersion;
+            this.redactStreamQuery = redactStreamQuery;
         }
 
         @Override
@@ -134,10 +142,11 @@ class LiveRequestPrivacy {
 
         @Override public String getQueryString() {
             String query = super.getQueryString();
-            return redactVersion && query != null ? REDACTED : query;
+            return (redactVersion || redactStreamQuery) && query != null ? REDACTED : query;
         }
 
         @Override public Map<String, String[]> getParameterMap() {
+            if (redactStreamQuery) return Map.of();
             // MVC formats this map for detailed logs. Direct lookup still supplies the paging input.
             var original = super.getParameterMap();
             if (!redactVersion || !original.containsKey(VERSION_PARAMETER)) return original;
@@ -147,7 +156,7 @@ class LiveRequestPrivacy {
         }
 
         @Override public Enumeration<String> getParameterNames() {
-            return redactVersion ? Collections.enumeration(getParameterMap().keySet()) : super.getParameterNames();
+            return redactVersion || redactStreamQuery ? Collections.enumeration(getParameterMap().keySet()) : super.getParameterNames();
         }
 
         private boolean privateHeader(String name) {

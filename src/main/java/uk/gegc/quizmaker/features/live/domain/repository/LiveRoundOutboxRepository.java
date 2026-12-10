@@ -13,6 +13,8 @@ public interface LiveRoundOutboxRepository {
 
     Optional<EventRecord> event(Head head);
 
+    TransportAcceptance acceptForTransport(UUID sessionId, long sequence, UUID eventId, int formatVersion);
+
     /** Committed events up to the captured round version, with age measured by the database. */
     List<ReplayEvent> replay(UUID sessionId, long afterSequence, long throughSequence, int limit);
 
@@ -30,6 +32,8 @@ public interface LiveRoundOutboxRepository {
     Backlog backlog();
 
     enum DeadLetter { MISSING_EVENT, UNSUPPORTED_FORMAT, PERMANENT_FAILURE, RETRIES_EXHAUSTED, UNKNOWN_OUTCOME }
+
+    enum TransportAcceptance { FIRST, REPEATED, MISSING }
 
     record Head(UUID sessionId, long sequence, int attempts) { }
 

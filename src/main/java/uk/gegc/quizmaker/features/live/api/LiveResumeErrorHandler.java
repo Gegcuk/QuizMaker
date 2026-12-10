@@ -17,7 +17,7 @@ import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 
 import java.net.URI;
 
-@RestControllerAdvice(assignableTypes = {LiveResumeController.class, LiveCurrentQuestionController.class})
+@RestControllerAdvice(assignableTypes = {LiveResumeController.class, LiveCurrentQuestionController.class, LiveEventStreamController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class LiveResumeErrorHandler {
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)

@@ -33,6 +33,7 @@ import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthenticationFailur
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthenticationSuccessHandler;
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2AuthorizationRequestContextRepository;
 import uk.gegc.quizmaker.features.auth.infra.security.OAuth2LoginAuthorizationRequestResolver;
+import uk.gegc.quizmaker.features.live.api.LiveEventStreamController;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
@@ -114,6 +115,7 @@ public class SecurityConfig {
                         .failureHandler(oAuth2AuthenticationFailureHandler)
                 )
                 .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(LiveEventStreamController::isCompletionDispatch).permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers(PublicApiRoutes.anyMethodPatterns()).permitAll()
                         .requestMatchers(HttpMethod.GET, PublicApiRoutes.patternsFor(HttpMethod.GET)).permitAll()

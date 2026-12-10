@@ -40196,6 +40196,459 @@
           }
         }
       ]
+    },
+    {
+      "name": "41 Individual Live event streaming",
+      "description": "Issue #1006. Validate the live SSE contract, an actual round notification, denial after grant expiry, and HTTP snapshot recovery. Run with the dedicated local stream fixture and release its pending event while the stream is open.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.environment.get('baseUrl') !== 'http://127.0.0.1:8080') {",
+              "    throw new Error('Run this scenario only on the dedicated localhost stack.');",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const route = '/api/v2/live/sessions/{sessionId}';",
+              "const cases = {",
+              "    '03 Reject an anonymous event subscription': [route + '/events', 'get', '401'],",
+              "    '05 Deny the participant on the host stream': [route + '/host/{quizId}/events', 'get', '404'],",
+              "    '06 Deny a grant issued for another room': [route + '/events', 'get', '404'],",
+              "    '07 Open the authorized event stream': [route + '/events', 'get', '200'],",
+              "    '08 Reject the expired stream grant': [route + '/events', 'get', '404'],",
+              "    '09 Recover the other room after an event gap': [route + '/resume', 'post', '200']",
+              "};",
+              "const expected = cases[pm.info.requestName];",
+              "if (expected) {",
+              "    pm.test('The status and media type match the live OpenAPI response', () => {",
+              "        const [path, method, status] = expected;",
+              "        const spec = JSON.parse(pm.variables.get('lsContract'));",
+              "        const response = spec.paths[path][method].responses[status];",
+              "        const actual = pm.response.headers.get('Content-Type').split(';')[0];",
+              "        pm.response.to.have.status(Number(status));",
+              "        pm.expect(Object.keys(response.content)).to.include(actual);",
+              "        if (status !== '200') {",
+              "            pm.expect(pm.response.json().status).to.equal(Number(status));",
+              "        }",
+              "    });",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "01 Discover Live streaming",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "description": "Locate the deployed Live OpenAPI group."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Discovery points to the Live contract', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(entry => entry.group === 'live');",
+                  "    pm.expect(group && group.specUrl).to.equal('/v3/api-docs/live');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Read the Live stream contract",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/live",
+            "description": "Read the stream and recovery operations from the running application."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Both stream operations publish the named frame with bearer authentication', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const route = '/api/v2/live/sessions/{sessionId}';",
+                  "    const client = spec.paths[route + '/events'].get;",
+                  "    const host = spec.paths[route + '/host/{quizId}/events'].get;",
+                  "    pm.expect(client.operationId).to.equal('streamLiveParticipantEvents');",
+                  "    pm.expect(host.operationId).to.equal('streamLiveHostEvents');",
+                  "    for (const operation of [client, host]) {",
+                  "        pm.expect(operation.security.some(entry => 'bearerAuth' in entry)).to.equal(true);",
+                  "        pm.expect(operation.responses['200'].content['text/event-stream'].schema.$ref)",
+                  "            .to.equal('#/components/schemas/LiveStreamEvent');",
+                  "    }",
+                  "    pm.expect(client.parameters.some(p => p.in === 'header' && p.name === 'X-Live-Join-Grant' && p.required))",
+                  "        .to.equal(true);",
+                  "    pm.expect(spec.paths[route + '/resume'].post.operationId).to.equal('resumeLiveParticipantState');",
+                  "    pm.variables.set('lsContract', JSON.stringify(spec));",
+                  "});",
+                  "const state = JSON.parse(pm.environment.get('liveStreamFixtureData') || 'null');",
+                  "const source = JSON.parse(pm.environment.get('accessFixtureData') || 'null');",
+                  "const access = Array.isArray(source) ? source[0] : source;",
+                  "if (!state?.sessions?.current?.eventId || !state?.sessions?.gap?.cursor || !access?.readerPassword) {",
+                  "    throw new Error('Prepare a fresh stream fixture and load both unshared local values.');",
+                  "}",
+                  "pm.variables.set('lsQuiz', state.quizId);",
+                  "pm.variables.set('lsCurrent', state.sessions.current.id);",
+                  "pm.variables.set('lsCurrentGrant', state.sessions.current.grant);",
+                  "pm.variables.set('lsEvent', state.sessions.current.eventId);",
+                  "pm.variables.set('lsGap', state.sessions.gap.id);",
+                  "pm.variables.set('lsGapGrant', state.sessions.gap.grant);",
+                  "pm.variables.set('lsGapCursor', state.sessions.gap.cursor);",
+                  "pm.variables.set('lsItem', state.itemId);",
+                  "pm.variables.set('lsLogin', JSON.stringify({username: access.readerUsername, password: access.readerPassword}));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Reject an anonymous event subscription",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "text/event-stream",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lsCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lsCurrent}}/events",
+            "description": "A grant does not replace bearer authentication."
+          },
+          "response": [],
+          "event": []
+        },
+        {
+          "name": "04 Sign in as the participant",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Start a local session for the prepared participant.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{lsLogin}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The prepared participant can sign in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const access = pm.response.json().accessToken;",
+                  "    if (typeof access !== 'string' || !access) throw new Error('Missing local session credential.');",
+                  "    pm.variables.set('lsReader', access);",
+                  "});",
+                  "pm.variables.unset('lsLogin');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Deny the participant on the host stream",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{lsReader}}",
+                "type": "text"
+              },
+              {
+                "key": "Accept",
+                "value": "text/event-stream",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lsCurrent}}/host/{{lsQuiz}}/events",
+            "description": "A current participant does not have the recorded host authority for the room."
+          },
+          "response": [],
+          "event": []
+        },
+        {
+          "name": "06 Deny a grant issued for another room",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{lsReader}}",
+                "type": "text"
+              },
+              {
+                "key": "Accept",
+                "value": "text/event-stream",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lsCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lsGap}}/events",
+            "description": "An otherwise authenticated member cannot subscribe with a grant issued for the other room."
+          },
+          "response": [],
+          "event": []
+        },
+        {
+          "name": "07 Open the authorized event stream",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{lsReader}}",
+                "type": "text"
+              },
+              {
+                "key": "Accept",
+                "value": "text/event-stream",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lsCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lsCurrent}}/events",
+            "description": "Read the pending notification through the real adapter. Release the fixture when this request starts. Its grant expires so the Runner can assert the completed stream."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The stream delivered the original committed notification once with safe fields', () => {",
+                  "    const cache = pm.response.headers.get('Cache-Control');",
+                  "    pm.expect(cache).to.include('private').and.to.include('no-store');",
+                  "    const newline = String.fromCharCode(10);",
+                  "    const frames = pm.response.text().replaceAll(String.fromCharCode(13), '').split(newline + newline)",
+                  "        .map(frame => frame.split(newline)).filter(lines => lines.some(line => line.startsWith('data:')));",
+                  "    pm.expect(frames.length).to.equal(1);",
+                  "    const field = name => frames[0].find(line => line.startsWith(name + ':')).slice(name.length + 1).trim();",
+                  "    const body = JSON.parse(field('data'));",
+                  "    const spec = JSON.parse(pm.variables.get('lsContract'));",
+                  "    const fields = Object.keys(spec.components.schemas.LiveStreamEvent.properties);",
+                  "    pm.expect(Object.keys(body).sort()).to.deep.equal(fields.sort());",
+                  "    const eventId = pm.variables.get('lsEvent');",
+                  "    pm.expect(field('id')).to.equal(eventId);",
+                  "    pm.expect(field('event')).to.equal('ROUND_STATE_CHANGED');",
+                  "    pm.expect(body).to.deep.equal({eventId, sequence: 2, formatVersion: 1, type: 'ROUND_STATE_CHANGED'});",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "08 Reject the expired stream grant",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{lsReader}}",
+                "type": "text"
+              },
+              {
+                "key": "Accept",
+                "value": "text/event-stream",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lsCurrentGrant}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lsCurrent}}/events",
+            "description": "Reconnect with the original expired grant while the account remains authenticated."
+          },
+          "response": [],
+          "event": []
+        },
+        {
+          "name": "09 Recover the other room after an event gap",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{lsReader}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Join-Grant",
+                "value": "{{lsGapGrant}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Live-Resume-Cursor",
+                "value": "{{lsGapCursor}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/live/sessions/{{lsGap}}/resume",
+            "description": "Read the authoritative snapshot through the still-authorized membership and original cursor."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The authorized gap returns the current snapshot without replaying missing events', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.mode).to.equal('SNAPSHOT');",
+                  "    pm.expect(result.snapshot).to.include({roundVersion: 2, phase: 'OPEN'});",
+                  "    pm.expect(result.snapshot.round.openItemId).to.equal(pm.variables.get('lsItem'));",
+                  "    pm.expect(result.events).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "10 Sign out and clear transient values",
+          "protocolProfileBehavior": {
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{lsReader}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Revoke the run-owned account session and clear the local run state."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The local session is signed out', () => pm.response.to.have.status(204));",
+                  "for (const name of ['Contract', 'Quiz', 'Current', 'CurrentGrant', 'Event', 'Gap', 'GapGrant', 'GapCursor',",
+                  "    'Item', 'Reader', 'Login']) pm.variables.unset('ls' + name);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
