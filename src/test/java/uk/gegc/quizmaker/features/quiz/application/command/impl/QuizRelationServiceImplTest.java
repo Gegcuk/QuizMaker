@@ -272,10 +272,12 @@ class QuizRelationServiceImplTest {
     class RemoveQuestionFromQuizTests {
         
         @Test
-        @DisplayName("Owner removes question from their quiz - succeeds")
-        void owner_removeQuestion_succeeds() {
+        @DisplayName("Owner removes only the selected question from their quiz")
+        void owner_removeQuestion_preservesOtherQuestions() {
             // Given
-            quiz.getQuestions().add(question);
+            Question remainingQuestion = new Question();
+            remainingQuestion.setId(UUID.randomUUID());
+            quiz.getQuestions().addAll(List.of(question, remainingQuestion));
             
             when(quizRepository.findById(quiz.getId())).thenReturn(Optional.of(quiz));
             when(userRepository.findByUsername("owner")).thenReturn(Optional.of(ownerUser));
@@ -286,7 +288,7 @@ class QuizRelationServiceImplTest {
             relationService.removeQuestionFromQuiz("owner", quiz.getId(), question.getId());
             
             // Then
-            assertThat(quiz.getQuestions()).doesNotContain(question);
+            assertThat(quiz.getQuestions()).containsExactly(remainingQuestion);
             verify(quizRepository).save(quiz);
         }
         

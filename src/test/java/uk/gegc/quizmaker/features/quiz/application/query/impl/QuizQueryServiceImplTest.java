@@ -12,8 +12,10 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.security.core.Authentication;
+import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizDto;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizGenerationStatus;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizSearchCriteria;
@@ -36,6 +38,7 @@ import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.*;
@@ -555,6 +558,43 @@ class QuizQueryServiceImplTest {
             // Then
             assertThat(result).isNotNull();
             assertThat(result.getContent()).hasSize(1);
+        }
+
+        @Test
+        void ownedPage_preservesIdPageOrderAndTotalsWhenRowsLoadInAnotherOrder() {
+            var criteria = new QuizSearchCriteria(null, null, null, null, null);
+            var request = PageRequest.of(1, 2, Sort.by("title", "id"));
+            Quiz induction = createQuiz(UUID.randomUUID(), "Workshop induction", testUser,
+                    Visibility.PRIVATE, QuizStatus.DRAFT);
+            Quiz refresher = createQuiz(UUID.randomUUID(), "Workshop refresher", testUser,
+                    Visibility.PRIVATE, QuizStatus.DRAFT);
+            var category = new Category();
+            category.setId(UUID.randomUUID());
+            induction.setCategory(category);
+            refresher.setCategory(category);
+            var ids = List.of(induction.getId(), refresher.getId());
+            var realMapper = new QuizMapper();
+
+            when(authentication.isAuthenticated()).thenReturn(true);
+            when(authentication.getName()).thenReturn("testuser");
+            when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));
+            when(quizRepository.findPageIds(any(Specification.class), eq(request)))
+                    .thenReturn(new PageImpl<>(ids, request, 5));
+            when(quizRepository.findByIdIn(ids)).thenReturn(List.of(refresher, induction));
+            when(questionRepository.countQuestionsForQuizzes(anyList())).thenReturn(List.of(
+                    new Object[]{refresher.getId(), 4L}, new Object[]{induction.getId(), 2L}));
+            when(freshnessService.findNewQuizIds(eq(testUser.getId()), anyList())).thenReturn(Set.of(induction.getId()));
+            when(quizMapper.toDto(any(Quiz.class), anyInt(), anyBoolean())).thenAnswer(call ->
+                    realMapper.toDto(call.getArgument(0), call.getArgument(1), call.getArgument(2)));
+
+            Page<QuizDto> result = queryService.getQuizzes(request, criteria, "me", authentication);
+
+            assertThat(result.getPageable()).isEqualTo(request);
+            assertThat(result.getTotalElements()).isEqualTo(5);
+            assertThat(result.getTotalPages()).isEqualTo(3);
+            assertThat(result.getContent()).extracting(QuizDto::id).containsExactlyElementsOf(ids);
+            assertThat(result.getContent()).extracting(QuizDto::questionCount).containsExactly(2, 4);
+            assertThat(result.getContent()).extracting(QuizDto::isNew).containsExactly(true, false);
         }
         
         @Test
