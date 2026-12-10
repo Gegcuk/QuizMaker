@@ -5,7 +5,9 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -46,6 +48,12 @@ import uk.gegc.quizmaker.features.attempt.application.FixedFormService;
 import uk.gegc.quizmaker.features.attempt.application.impl.FixedFormServiceImpl;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFixedFormRepository;
+import uk.gegc.quizmaker.features.admin.aplication.PermissionService;
+import uk.gegc.quizmaker.features.admin.aplication.impl.PermissionServiceImpl;
+import uk.gegc.quizmaker.features.admin.application.impl.PolicyReconciliationServiceImpl;
+import uk.gegc.quizmaker.features.user.domain.repository.PermissionRepository;
+import uk.gegc.quizmaker.features.user.domain.repository.RoleRepository;
+import uk.gegc.quizmaker.shared.util.XssSanitizer;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.media.application.*;
@@ -287,6 +295,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         LiveStandingsServiceImpl.class, JdbcLiveStandingsRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         LiveEventHoldServiceImpl.class, JdbcLiveEventRetentionRepository.class,
+        PermissionServiceImpl.class,
         QuizPublicationMySqlIntegrationTest.Config.class})
 class QuizPublicationMySqlIntegrationTest {
     static final String SCHEMA = "publication_" + UUID.randomUUID().toString().replace("-", "");
@@ -366,6 +375,7 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveRoundSnapshotSource roundSnapshots;
     @Autowired LiveResumeService liveResume;
     @Autowired LiveEventHoldService liveHolds;
+    @Autowired PermissionService permissions;
     @Autowired LiveRoundRepository roundFacts;
     @Autowired LiveRoundOutboxRepository liveOutbox;
     @Autowired LiveResponseService liveResponses;
@@ -6163,6 +6173,67 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(atRetentionTime(extended, () -> retentionWorker(registry).poll(2))).isOne();
         assertThat(outboxEventIds(session.id())).isEmpty();
         assertThat(count("live_event_retention_hold_audit")).isEqualTo(4);
+    }
+
+    @Test void liveRetentionOperatorGrantSurvivesStartupRoleReconciliation() {
+        var session = startedLiveRoundSession();
+        UUID operator = user("pub-live-hold-operator", false);
+        String operatorRole = "PUB-LIVE-EVENT-HOLD-OPERATOR";
+        sql.update("INSERT INTO roles (role_name,is_default) VALUES (?,FALSE)", operatorRole);
+        Long custom = sql.queryForObject("SELECT role_id FROM roles WHERE role_name=?", Long.class, operatorRole);
+        Long managed = sql.queryForObject("SELECT role_id FROM roles WHERE role_name='ROLE_ADMIN'", Long.class);
+        Long holdPermission = permissions.getPermissionByName("LIVE_EVENT_HOLD_MANAGE").getPermissionId();
+        permissions.assignPermissionToRole(custom, holdPermission);
+        permissions.assignPermissionToRole(managed, holdPermission);
+        sql.update("INSERT INTO user_roles (user_id,role_id) VALUES (UUID_TO_BIN(?),?)", operator.toString(), custom);
+        try {
+            var rolePolicy = new PolicyReconciliationServiceImpl(beans.getBean(RoleRepository.class),
+                    beans.getBean(PermissionRepository.class), permissions, json, new XssSanitizer());
+            var result = tx.execute(status -> rolePolicy.reconcileAll());
+            assertThat(result.success()).isTrue();
+            assertThat(permissions.getRolePermissions(managed)).noneMatch(
+                    item -> item.getPermissionName().equals("LIVE_EVENT_HOLD_MANAGE"));
+            assertThat(permissions.getRolePermissions(custom)).extracting("permissionName")
+                    .containsExactly("LIVE_EVENT_HOLD_MANAGE");
+
+            authenticateLive("pub-live-hold-operator");
+            liveHolds.place(session.id(), UUID.randomUUID(), LiveEventHoldReason.LEGAL, databaseTime().plusSeconds(60));
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM live_event_retention_hold_audit
+                    WHERE session_id=UUID_TO_BIN(?) AND actor_id=UUID_TO_BIN(?) AND operation='PLACE'
+                    """, Integer.class, session.id().toString(), operator.toString())).isOne();
+        } finally {
+            sql.update("DELETE FROM role_permissions WHERE role_id=? AND permission_id=?", managed, holdPermission);
+        }
+    }
+
+    @Test void liveRetentionReturnsTheCommittedDeletionWhenOneMeterCannotBeRegistered() {
+        var session = startedLiveRoundSession();
+        rounds.openNext(roundCommand(session, 1));
+        assertThat(outboxDelivery(newLiveSse()).deliverBatch(1)).isOne();
+        var event = outboxEventIds(session.id()).get(0);
+        var now = databaseTime();
+        setRetainedEventTime(event, now.minus(91, ChronoUnit.DAYS));
+        var registry = new SimpleMeterRegistry();
+        var rejected = new AtomicInteger();
+        registry.config().meterFilter(new MeterFilter() {
+            @Override public Meter.Id map(Meter.Id id) {
+                if (id.getName().equals("quizmaker.live.event.retention.events") && "examined".equals(id.getTag("outcome"))) {
+                    rejected.incrementAndGet();
+                    throw new IllegalStateException("Synthetic counter registration failure");
+                }
+                return id;
+            }
+        });
+
+        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isOne();
+        assertThat(rejected.get()).isOne();
+        assertThat(outboxEventIds(session.id())).isEmpty();
+        assertThat(sql.queryForObject("SELECT BIN_TO_UUID(after_event_id) FROM live_event_retention_cursor WHERE id=1",
+                String.class)).isEqualTo(event);
+        assertThat(retentionSamples(registry, "expired")).isOne();
+        assertThat(atRetentionTime(now, () -> retentionWorker(registry).poll(1))).isZero();
+        assertThat(retentionSamples(registry, "expired")).isOne();
     }
 
     @ParameterizedTest

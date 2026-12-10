@@ -81,7 +81,12 @@ public class LiveEventRetentionImpl implements LiveEventRetention {
     }
 
     private void record(String outcome, int count) {
-        if (count > 0) metrics.counter(METRIC_PREFIX + "events", "outcome", outcome).increment(count);
+        if (count == 0) return;
+        try {
+            metrics.counter(METRIC_PREFIX + "events", "outcome", outcome).increment(count);
+        } catch (RuntimeException ignored) {
+            // The deletion and scan position have committed independently of telemetry.
+        }
     }
 
     private record Batch(int examined, int expired, int held, int blocked, long oldestAgeSeconds) { }

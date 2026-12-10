@@ -217,8 +217,31 @@ Committed round, response, score, result and release facts keep their
 respective lifecycles.
 
 The internal hold commands require an active operator with the explicitly granted
-`LIVE_EVENT_HOLD_MANAGE` permission in this installation. Each hold has a
-`LEGAL` or `SECURITY` reason and a UTC expiry. Multiple holds can protect the
+`LIVE_EVENT_HOLD_MANAGE` permission in this installation. Grant it through a
+dedicated non-default role outside the canonical role manifest. Startup
+reconciliation resets managed roles such as `ROLE_ADMIN` and `ROLE_SUPER_ADMIN`
+to their manifest permissions.
+
+1. After applying V176, use a read-only database connection to look up the
+   installation's permission ID with
+   `SELECT permission_id FROM permissions WHERE permission_name = 'LIVE_EVENT_HOLD_MANAGE'`.
+2. With `ROLE_CREATE`, create a role via `POST /api/v1/admin/roles` using
+   `{"roleName":"LIVE_EVENT_HOLD_OPERATOR","description":"Manage Live event holds","isDefault":false}`.
+   Reuse the existing dedicated role if it has already been provisioned. Use its
+   returned `roleId` for the next two requests.
+3. With `ROLE_ASSIGN`, add the permission via
+   `POST /api/v1/admin/roles/{roleId}/permissions/{permissionId}`. Assign
+   that role to each approved active operator with
+   `POST /api/v1/admin/users/{userId}/roles/{roleId}`. Keep the role limited to
+   this permission.
+4. After restart, use `GET /api/v1/admin/roles/{roleId}` with `ROLE_READ` to
+   verify that the permission remains attached. Confirm that the installation's
+   hold command can be invoked as the assigned operator. Use a dedicated
+   operator account and tooling that works independently of `GET /api/v1/auth/me`.
+   That endpoint currently rejects custom role names when mapping them to the
+   public role enum. Verify the chosen workflow before enabling cleanup.
+
+Each hold has a `LEGAL` or `SECURITY` reason and a UTC expiry. Multiple holds can protect the
 same session. An operator can extend an active hold or release it early. Use a
 distinct command ID for each change and keep the original command ID and input
 when retrying. The change and the audit record commit together, including the
@@ -227,7 +250,8 @@ operator, operation, reason and expiry.
 Observe `quizmaker.live.event.retention.events` by `examined`, `expired`,
 `held` and `blocked`, and `quizmaker.live.event.retention.oldest.seconds` for
 the age of the oldest raw event at or past the cutoff. A blocked event may be
-busy or required for delivery. Compare an increasing age with the existing
+busy or required for delivery. A counter failure leaves the committed cleanup
+and the other counters intact. Compare an increasing age with the existing
 delivery and quarantine signals. A missing sequence in an authorized
 HTTP resume returns the current snapshot with an empty events array and a new
 cursor. If recovery or operator hold controls are impaired, disable the
