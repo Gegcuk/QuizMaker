@@ -417,9 +417,11 @@ result intact. A restricted stimulus omits its image URL, description and region
 publication binding or corrupt form evidence fails the read. Active delivery returns
 `503` for unavailability without changing the attempt clock, answers or score.
 
-`quizmaker.attempts.hotspot-presentation-enabled` defaults to off. The #818 adapter reads
-retained readiness metadata in the authorized transaction without contacting storage. Local
-evidence exercises the real immutable binding and synthetic retained image metadata. Public
+`quizmaker.attempts.hotspot-presentation-enabled` defaults to off. The #818 adapter obtains
+authorized object bindings, checks their exact current S3 metadata outside the database
+transaction, then rechecks authority and bindings before using those observations. A caller
+already inside a supported read transaction cannot perform a storage check while holding locks,
+so an unverified object is unavailable there. Public
 enablement requires #831 for current display restriction and delivery/cache enforcement,
 and #609 for compatible activation. The HOTSPOT answer-write API is outside this change.
 

@@ -4,6 +4,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
 
 /**
  * Batched reader of exact published image bindings and current display authority. No mutable/external
@@ -11,6 +12,15 @@ import java.util.UUID;
  */
 public interface ParticipantViewMediaReader {
     Map<Reference, Image> read(UUID attemptId, UUID quizRevisionId, List<Reference> references);
+
+    /** An authorized read may run again after checking object availability outside its transaction. */
+    interface Checked extends ParticipantViewMediaReader {
+        <T> T withVerifiedImages(Function<ParticipantViewMediaReader, T> authorizedRead);
+    }
+
+    static <T> T withCurrentImages(ParticipantViewMediaReader media, Function<ParticipantViewMediaReader, T> authorizedRead) {
+        return media instanceof Checked checked ? checked.withVerifiedImages(authorizedRead) : authorizedRead.apply(media);
+    }
 
     /** Null optionId identifies the top-level attachment; inline occurrences retain their own scope. */
     record Reference(UUID formItemId, UUID questionRevisionId, UUID assetId, UUID optionId, boolean hotspot) {

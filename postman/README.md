@@ -155,8 +155,16 @@ decks, detaching one membership, wrong-owner reads and owner-readable archive.
 
 ## Immutable HOTSPOT presentation (#818)
 
-On an idle dedicated local stack, run `POSTMAN_HOTSPOT_ENABLED=true ./tools/local-api.sh up`
-with the approved backend tree. Prepare the shared local personas with `./tools/local-api.sh fixtures`
+On an idle dedicated local stack, use the approved backend tree and enable the internal
+synthetic S3 route before running the scenario:
+
+```sh
+POSTMAN_HOTSPOT_ENABLED=true POSTMAN_HOTSPOT_STORAGE_ENDPOINT=http://gateway:8082 ./tools/local-api.sh up
+docker exec quizmaker-postman-gateway-1 nginx -t
+docker exec quizmaker-postman-gateway-1 nginx -s reload
+```
+
+Prepare the shared local personas with `./tools/local-api.sh fixtures`
 if needed. Then run `python3 -B postman/fixtures/hotspot_presentation.py prepare`.
 The fixture uses the application's real publication and start services and a synthetic image
 storage adapter. It creates one isolated quiz and two attempts on different revisions.
@@ -164,8 +172,8 @@ storage adapter. It creates one isolated quiz and two attempts on different revi
 Run **43 Immutable HOTSPOT presentation** with `postman/data/HotspotPresentationRunner.private.json`
 as local iteration data. The scenario discovers the live contract, reads the older saved form
 and the republished attempt, and checks that a different author cannot read the older attempt.
-The returned image URL identifies the original retained object. The local scenario makes no
-request to media storage.
+The returned image URL identifies the original retained object. The backend checks metadata
+through the internal synthetic S3 route. The collection itself only calls the loopback API.
 
 Run `python3 -B postman/fixtures/hotspot_presentation.py cleanup` after each run, including
 failed runs. Repeat setup for the next run and keep the two private data files unshared.

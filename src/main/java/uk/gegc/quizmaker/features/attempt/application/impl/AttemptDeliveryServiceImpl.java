@@ -44,10 +44,12 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
         Timer.Sample timer = Timer.start();
         String outcome = "unavailable";
         try {
-            var receivedAt = clock.instant();
-            var result = transaction.execute(status -> {
-                try { return readAuthorized(attemptId, receivedAt); }
-                catch (RuntimeException failure) { throw AttemptReadFailures.translate(failure); }
+            var result = ParticipantViewMediaReader.withCurrentImages(media, current -> {
+                var receivedAt = clock.instant();
+                return transaction.execute(status -> {
+                    try { return readAuthorized(attemptId, receivedAt, current); }
+                    catch (RuntimeException failure) { throw AttemptReadFailures.translate(failure); }
+                });
             });
             outcome = "delivered";
             return result;
@@ -62,7 +64,7 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
         }
     }
 
-    private View readAuthorized(UUID attemptId, java.time.Instant receivedAt) {
+    private View readAuthorized(UUID attemptId, java.time.Instant receivedAt, ParticipantViewMediaReader current) {
         var saved = facts.read(attemptId, AttemptReadFactsService.Purpose.ACTIVE_DELIVERY, receivedAt);
         var granted = saved.access();
         var state = granted.lifecycle().state();
@@ -72,7 +74,7 @@ public class AttemptDeliveryServiceImpl implements AttemptDeliveryService {
                 participant.items().stream().filter(i -> saved.visible(i.id())).toList());
         var visible = participant.items().stream().map(uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm.Item::id)
                 .collect(java.util.stream.Collectors.toSet());
-        var images = ParticipantFormMedia.read(media, attemptId, saved.form(), saved.revision(), participant, visible, false);
+        var images = ParticipantFormMedia.read(current, attemptId, saved.form(), saved.revision(), participant, visible, false);
         var localized = languages.apply(saved, participant, null);
         // Sample execution age only; this never establishes a per-question timer or write authority.
         if (saved.oneAtATime()) try {

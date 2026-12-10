@@ -70,13 +70,13 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), false);
         Timer.Sample timer = Timer.start(); String outcome = "unavailable";
         try {
-            var result = transaction.execute(status -> {
+            var result = ParticipantViewMediaReader.withCurrentImages(media, current -> transaction.execute(status -> {
                 try {
-                    var view = readAuthorized(attemptId, readbackItemId, details);
+                    var view = readAuthorized(attemptId, readbackItemId, details, current);
                     return details ? withCompatibilityStatus(view) : view;
                 }
                 catch (RuntimeException failure) { throw AttemptReadFailures.translate(failure); }
-            });
+            }));
             if (result.section() == null) outcome = "view";
             else if (result.section().readOnly()) outcome = "section_readback";
             else outcome = result.items() == null ? "section_withheld" : "section_view";
@@ -100,7 +100,8 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         return status.map(view::withLegacyStatus).orElse(view);
     }
 
-    private ParticipantAttemptView readAuthorized(UUID attemptId, UUID readbackItemId, boolean allowSections) {
+    private ParticipantAttemptView readAuthorized(UUID attemptId, UUID readbackItemId, boolean allowSections,
+                                                  ParticipantViewMediaReader currentMedia) {
         if (attemptId == null) throw new AttemptDeliveryException(NOT_FOUND);
         var subject = identity.resolveCurrent(attemptId);
         var route = routes.classify(attemptId, subject.userId());
@@ -127,7 +128,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         var result = disclosed.result();
         if (visibility == VISIBLE) {
             var localized = languages.apply(saved, ParticipantViewItems.visible(saved, projected), result);
-            items = ParticipantViewItems.response(attemptId, saved, projected, media, localized.form(), localized.originalItems());
+            items = ParticipantViewItems.response(attemptId, saved, projected, currentMedia, localized.form(), localized.originalItems());
             language = localized.language();
             result = localized.result();
         }

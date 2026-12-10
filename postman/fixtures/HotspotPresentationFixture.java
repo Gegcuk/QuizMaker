@@ -78,7 +78,7 @@ public final class HotspotPresentationFixture {
                 row.setType(MediaAssetType.IMAGE);
                 row.setStatus(MediaAssetStatus.READY);
                 row.setMimeType("image/png");
-                row.setSizeBytes(1024L);
+                row.setSizeBytes(4L);
                 row.setWidth(640);
                 row.setHeight(480);
                 row.setCreatedBy(username);
@@ -145,7 +145,7 @@ public final class HotspotPresentationFixture {
         @Primary
         @Bean SavedImageStorage fixtureImageStorage() {
             return new SavedImageStorage() {
-                @Override public Source inspect(String key) { return new Source("local-q818", 1024, "image/png"); }
+                @Override public Source inspect(String key) { return new Source("local-q818", 4, "image/png"); }
                 @Override public void retain(SavedImageVersion version) { }
                 @Override public void verify(SavedImageVersion version) { }
             };

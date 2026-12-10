@@ -6,6 +6,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 import software.amazon.awssdk.utils.http.SdkHttpUtils;
 import uk.gegc.quizmaker.features.media.application.SavedImageStorage;
+import uk.gegc.quizmaker.features.media.application.RetainedImageAvailability;
 import uk.gegc.quizmaker.features.media.config.MediaStorageProperties;
 import uk.gegc.quizmaker.features.media.domain.model.SavedImageException;
 import uk.gegc.quizmaker.features.media.domain.model.SavedImageVersion;
@@ -15,7 +16,7 @@ import java.util.Map;
 import static uk.gegc.quizmaker.features.media.domain.model.SavedImageException.Reason.*;
 
 @Component
-public class S3SavedImageStorage implements SavedImageStorage {
+public class S3SavedImageStorage implements SavedImageStorage, RetainedImageAvailability {
     private final S3Client client;
     private final MediaStorageProperties properties;
     public S3SavedImageStorage(S3Client client, MediaStorageProperties properties) {
@@ -38,7 +39,7 @@ public class S3SavedImageStorage implements SavedImageStorage {
         outsideTransaction();
         try {
             try {
-                validate(version, head(version.getObjectKey()));
+                validate(reference(version), head(version.getObjectKey()));
                 return; // Includes response loss / restart after an already successful copy.
             } catch (S3Exception missing) {
                 if (missing.statusCode() != 404) throw missing;
@@ -50,24 +51,32 @@ public class S3SavedImageStorage implements SavedImageStorage {
                     .metadataDirective(MetadataDirective.REPLACE)
                     .metadata(Map.of("retained-version", version.getId().toString()))
                     .contentType(version.getMimeType()).acl(ObjectCannedACL.PUBLIC_READ).build());
-            validate(version, head(version.getObjectKey()));
+            validate(reference(version), head(version.getObjectKey()));
         } catch (RuntimeException failure) { throw sanitize(failure); }
     }
 
     @Override public void verify(SavedImageVersion version) {
+        verify(reference(version));
+    }
+
+    @Override public void verify(Reference object) {
         outsideTransaction();
-        try { validate(version, head(version.getObjectKey())); }
+        try { validate(object, head(object.objectKey())); }
         catch (RuntimeException failure) { throw sanitize(failure); }
+    }
+
+    private static Reference reference(SavedImageVersion version) {
+        return new Reference(version.getId(), version.getObjectKey(), version.getMimeType(), version.getSizeBytes());
     }
 
     private HeadObjectResponse head(String key) {
         return client.headObject(HeadObjectRequest.builder().bucket(properties.getBucket()).key(key).build());
     }
 
-    private void validate(SavedImageVersion version, HeadObjectResponse head) {
-        if (!version.getId().toString().equals(head.metadata().get("retained-version"))
-                || head.contentLength() == null || head.contentLength() != version.getSizeBytes()
-                || !version.getMimeType().equalsIgnoreCase(head.contentType())) throw new SavedImageException(CONFLICT);
+    private void validate(Reference object, HeadObjectResponse head) {
+        if (!object.versionId().toString().equals(head.metadata().get("retained-version"))
+                || head.contentLength() == null || head.contentLength() != object.sizeBytes()
+                || !object.mimeType().equalsIgnoreCase(head.contentType())) throw new SavedImageException(CONFLICT);
     }
 
     private static SavedImageException sanitize(RuntimeException failure) {

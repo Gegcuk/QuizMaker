@@ -2097,9 +2097,11 @@ MySQL/offline launcher, then the full affected result/publication/form suites. T
 fixture uses actual retained-image preparation and binding, publication, start, acceptance,
 batch, submission and automatic grading. External storage is fake; no remote URL is fetched.
 The #818 HTTP tests in the same suite verify exact HOTSPOT presentation on real starts and
-on authorized released review before and after an author edit. They check unavailable,
-restricted and corrupt outcomes separately, preserve active timing and assert distinct
-region UUIDs across revisions. Restriction is a typed reader input in this fixture, while
+on authorized released review before and after an author edit. A loopback S3 HEAD returns
+503 while the persisted binding stays ready, and recovery proves the active clock advanced
+without changing its deadline. The fixture separately checks restriction, corruption, and
+authority revocation between object verification and the final read. It compares query counts
+through active and released review serialization. Restriction is a typed reader input, while
 #831 owns the real restriction source and delivery/cache proof. The Postman folder exercises
 the two saved attempts through actual HTTP. Public activation remains #831/#609 gated.
 

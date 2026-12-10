@@ -207,9 +207,17 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
         if (questionRevisionIds.isEmpty()) return List.of();
         var questions = questionRevisionIds.stream().map(id -> ByteBuffer.allocate(16)
                 .putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array()).toList();
-        return safe(() -> sql.query(IMAGES + " AND i.question_revision_id IN (:questions)",
+        return safe(() -> sql.query("""
+                SELECT BIN_TO_UUID(i.question_revision_id) question_id, BIN_TO_UUID(i.asset_id) asset_id,
+                       BIN_TO_UUID(i.image_version_id) version_id,
+                       CASE WHEN v.ready THEN v.object_key END ready_object_key, v.mime_type, v.size_bytes
+                FROM quiz_revision_images i JOIN saved_image_versions v
+                  ON v.id=i.image_version_id AND v.asset_id=i.asset_id
+                WHERE i.quiz_revision_id=UUID_TO_BIN(:quiz) AND i.question_revision_id IN (:questions)
+                """,
                 ids(revisionId).addValue("questions", questions), (rs, row) -> new DisplayImage(
-                        uuid(rs, "question_id"), uuid(rs, "asset_id"), rs.getString("object_key"))));
+                        uuid(rs, "question_id"), uuid(rs, "asset_id"), uuid(rs, "version_id"),
+                        rs.getString("ready_object_key"), rs.getString("mime_type"), rs.getLong("size_bytes"))));
     }
 
     private List<Image> readImages(String filter, MapSqlParameterSource parameters) {

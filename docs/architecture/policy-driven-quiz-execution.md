@@ -4368,10 +4368,13 @@ text and represents each top-level attachment as `AVAILABLE` with its original p
 to text projection with a separately represented attachment; embedded media is still unsupported.
 Corrupt/missing form evidence fails before either reader can authorize partial content.
 The default media adapter rejects unsupported media with `422`. With the separate #818
-presentation flag, the HOTSPOT reader loads exact retained publication bindings for visible
-question revisions in one metadata query under that read transaction. Current author media
-and URLs are not consulted. A known binding without a ready image produces `UNAVAILABLE`.
-Missing binding evidence is a corrupt read. Active-media failure from a typed reader rejects
+presentation flag, the HOTSPOT reader batches retained publication bindings for visible
+question revisions. It checks each distinct exact object with a storage HEAD outside the
+authorized read transaction, then revalidates authority and the current binding before using the
+observation. The result of a joined read cannot treat a ready flag as verified availability.
+Current author media and URLs are not consulted. A known binding without a reachable ready
+object produces `UNAVAILABLE`. Missing or inconsistent binding evidence is a corrupt read.
+Active-media failure from a typed reader rejects
 the whole read with `503` without changing timing, accepted responses or results. The flag
 remains off for public use until #831 display enforcement and #609 compatible activation.
 
