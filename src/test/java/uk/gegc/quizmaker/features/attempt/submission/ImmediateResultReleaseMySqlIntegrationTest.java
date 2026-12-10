@@ -73,6 +73,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
@@ -169,6 +170,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test-mysql")
 @TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true", "quizmaker.attempts.participant-view-enabled=true",
+        "quizmaker.attempts.ungraded-participant-enabled=true",
         "spring.datasource.hikari.transaction-isolation=${result.test.isolation:TRANSACTION_REPEATABLE_READ}"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -204,7 +206,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         uk.gegc.quizmaker.features.result.application.impl.ResultNotificationEventReaderImpl.class,
         ResultNoticeServiceImpl.class, ResultNoticeIntake.class, JdbcResultNoticeRepository.class, JdbcResultNoticeMailRepository.class,
         ImmediateResultReleaseServiceImpl.class, ResultDisclosureServiceImpl.class, ParticipantResultServiceImpl.class,
-        ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class,
+        ParticipantAttemptViewServiceImpl.class, UngradedActivityServiceImpl.class, UngradedParticipantServiceImpl.class,
+        JdbcAttemptViewRouteRepository.class,
         InitialParticipantViewDisclosureReader.class, InitialParticipantViewMediaReader.class,
         PracticeTranslationServiceImpl.class, QuestionTranslationServiceImpl.class,
         ImmediateResultReleaseMySqlIntegrationTest.Config.class})
@@ -297,7 +300,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             "result_notice_manual_mail", "result_notice_mail",
             "result_notice_operator_quiz", "result_notice_receipt", "result_notice", "result_notice_preferences","attempt_practice_language_selection",
             "attempt_practice_language_question", "attempt_practice_language_option", "attempt_practice_language_capture",
-            "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+            "attempt_result_notification_event", "attempt_scheduled_release", "result_release_configuration_receipts", "result_release_configuration_heads", "result_release_configurations", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_ungraded_activity", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     SubmissionDataSource observer() { return (SubmissionDataSource) source; }
@@ -499,7 +502,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
     private MockMvc mvc() {
         return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-                new ParticipantAttemptViewController(context.getBean(ParticipantAttemptViewService.class), java.util.Optional.empty()))
+                new ParticipantAttemptViewController(context.getBean(ParticipantAttemptViewService.class),
+                        Optional.of(context.getBean(UngradedParticipantService.class))))
                 .setControllerAdvice(new ParticipantAttemptViewErrorHandler())
                 .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json)).build();
     }
@@ -971,19 +975,24 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     record HotspotAttempt(HotspotPublication publication, AttemptStartService.Result start, ParticipantForm form) { }
 
     private HotspotPublication hotspotPublication(int size) {
+        return hotspotPublication(size, 1);
+    }
+
+    private HotspotPublication hotspotPublication(int size, int imageCount) {
         quizId = newQuiz();
-        UUID asset = tx.execute(s -> {
+        var assets = tx.execute(s -> IntStream.range(0, imageCount).mapToObj(index -> {
             var a = new uk.gegc.quizmaker.features.media.domain.model.MediaAsset(); a.setId(UUID.randomUUID());
             a.setType(uk.gegc.quizmaker.features.media.domain.model.MediaAssetType.IMAGE);
             a.setStatus(uk.gegc.quizmaker.features.media.domain.model.MediaAssetStatus.READY);
             a.setKey("hotspot/" + a.getId()); a.setMimeType("image/png"); a.setSizeBytes(1024L); a.setWidth(640); a.setHeight(480);
             a.setCreatedBy(username); return mediaAssets.saveAndFlush(a).getId();
-        });
+        }).toList());
         imageStorage.preparing = true;
-        try { retainedImages.prepare(Set.of(asset), username); } finally { imageStorage.preparing = false; }
+        try { retainedImages.prepare(Set.copyOf(assets), username); } finally { imageStorage.preparing = false; }
         var ids = new ArrayList<UUID>();
         for (int i = 0; i < size; i++) {
             var id = draft(QuestionType.HOTSPOT); ids.add(id);
+            var asset = assets.get(i % imageCount);
             tx.executeWithoutResult(s -> {
                 var q = questions.findById(id).orElseThrow(); q.setAttachmentAssetId(asset); questions.saveAndFlush(q);
                 retainedImages.bind(id, Set.of(asset), Set.of(), username);
@@ -991,10 +1000,13 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         }
         var revision = publish(0, ids);
         assertThat(publications.read(quizId, revision).images()).hasSize(size);
-        return new HotspotPublication(revision, asset, List.copyOf(ids));
+        return new HotspotPublication(revision, assets.get(0), List.copyOf(ids));
     }
     private HotspotAttempt hotspotAttempt(int size, AnswerOrder order) {
-        var publication = hotspotPublication(size); binding.bind(quizId, publication.revision());
+        return hotspotAttempt(hotspotPublication(size), order);
+    }
+    private HotspotAttempt hotspotAttempt(HotspotPublication publication, AnswerOrder order) {
+        binding.bind(quizId, publication.revision());
         var started = starts.start(command(publication.revision(), order, "hotspot-start-" + UUID.randomUUID()));
         return new HotspotAttempt(publication, started, hotspotForm(started.attemptId()));
     }
@@ -1196,6 +1208,12 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(review).doesNotContain("assetId", "sourceKey", "versionId", original.image().url());
         assertThat(storage.heads.get()).isEqualTo(headsBeforeOutage + 1);
         assertThat(storage.path.get()).endsWith(URI.create(original.image().url()).getPath());
+        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId)
+                        .principal(SecurityContextHolder.getContext().getAuthentication())
+                        .param("includeQuestionContext", "false"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items").doesNotExist())
+                .andExpect(jsonPath("$.result.totalScore.earned").value(1));
+        assertThat(storage.heads.get()).isEqualTo(headsBeforeOutage + 1);
         fixtureClock.now = timed.timingDetails().serverTime().plusSeconds(30);
         mvc().perform(get("/api/v2/attempts/{id}", newAttempt.attemptId())
                         .principal(SecurityContextHolder.getContext().getAuthentication()))
@@ -1243,6 +1261,44 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 attempt.publication().revision().toString())).isEqualTo(1);
         mvc().perform(get("/api/v2/attempts/{id}/review", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
                 .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.items").doesNotExist());
+    }
+
+    @Test void hotspotUngradedViewChecksTheSavedImageOutsideItsReadTransaction() throws Exception {
+        var publication = hotspotPublication(1);
+        binding.bind(quizId, publication.revision());
+        var configuration = new AttemptStartService.UngradedConfiguration(
+                ActivityContract.ResponseRetention.RETAIN_IMMUTABLE_RESPONSES, Set.of(), new ActivityContract.StartFacts(false));
+        var start = starts.startUngraded(command(publication.revision(), AnswerOrder.AUTHORED, "hotspot-survey"), configuration);
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            mvc().perform(get("/api/v2/attempts/{id}", start.attemptId()).principal(principal))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.activityKind").value("UNGRADED"))
+                    .andExpect(jsonPath("$.items[0].question.content.image.availability").value("AVAILABLE"))
+                    .andExpect(jsonPath("$.items[0].question.content.image.url").isString());
+            assertThat(storage.heads.get()).isEqualTo(1);
+            storage.status.set(503);
+            mvc().perform(get("/api/v2/attempts/{id}", start.attemptId()).principal(principal))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.items").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(2);
+        }
+    }
+
+    @Test void hotspotUnfinishedReviewAndAnswerKeyDoNotCheckStorage() throws Exception {
+        var attemptId = hotspotAttempt(1, AnswerOrder.AUTHORED).start().attemptId();
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            for (int storageStatus : List.of(200, 503)) {
+                storage.status.set(storageStatus);
+                for (String path : List.of("/review", "/answer-key")) {
+                    mvc().perform(get("/api/v2/attempts/{id}" + path, attemptId).principal(principal))
+                            .andExpect(status().isConflict()).andExpect(jsonPath("$.detail").value("Attempt is not active"))
+                            .andExpect(jsonPath("$.items").doesNotExist());
+                    assertThat(storage.heads.get()).isZero();
+                }
+            }
+        }
     }
 
     @Test void hotspotRechecksCurrentAccessAfterStorageAndLeavesCallerOwnedTransactionsIntact() throws Exception {
@@ -1391,8 +1447,10 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var participantTotals = new ArrayList<Integer>();
         var reviewTotals = new ArrayList<Integer>();
         for (int size : List.of(1, 20)) {
+            int distinctImages = size == 1 ? 1 : size / 2;
             var attempts = new ArrayList<HotspotAttempt>();
-            for (int parent = 0; parent < 3; parent++) attempts.add(hotspotAttempt(size, AnswerOrder.SHUFFLED_PER_ATTEMPT));
+            for (int parent = 0; parent < 3; parent++) attempts.add(hotspotAttempt(
+                    hotspotPublication(size, distinctImages), AnswerOrder.SHUFFLED_PER_ATTEMPT));
             int storageCalls = imageStorage.calls; observer().selects.clear();
             for (var attempt : attempts) {
                 var rendered = json.readTree(json.writeValueAsString(hotspotForm(attempt.start().attemptId())));
@@ -1409,7 +1467,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             participantTotals.add(observer().selects.size());
             assertThat(observer().selects.stream().filter(statement -> statement.contains("FROM quiz_revision_images")
                     && statement.contains("question_revision_id IN"))).hasSize(6);
-            assertThat(checks).hasValue(3);
+            assertThat(checks).hasValue(3 * distinctImages);
             assertThat(imageStorage.calls).isEqualTo(storageCalls);
             observer().selects.clear();
             assertThat(restartedHotspotContracts().resolve(ownerId, attempts.get(0).publication().revision())).hasSize(size);
@@ -1443,7 +1501,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             reviewTotals.add(observer().selects.size());
             assertThat(observer().selects.stream().filter(statement -> statement.contains("FROM quiz_revision_images")
                     && statement.contains("question_revision_id IN"))).hasSize(6);
-            assertThat(checks).hasValue(3);
+            assertThat(checks).hasValue(3 * distinctImages);
             assertThat(imageStorage.calls).isEqualTo(storageCalls);
         }
         assertThat(totals.get(0)).isPositive().isLessThan(150); assertThat(totals.get(1)).isEqualTo(totals.get(0));

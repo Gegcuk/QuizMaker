@@ -72,7 +72,7 @@ def prepare():
     result = seed(quiz, owner, asset)
     local.save_private(DATA, [{**result, 'username': owner['username'], 'password': owner['password'],
                                 'otherUsername': other['username'], 'otherPassword': other['password']}])
-    print('Prepared two real v2 attempts. Use the private Runner data file.')
+    print('Prepared two graded v2 attempts and an ungraded survey. Use the private Runner data file.')
 
 
 def cleanup():
@@ -97,6 +97,7 @@ def cleanup():
         DELETE FROM attempt_start_binding WHERE revision_id IN (SELECT id FROM revisions);
         DELETE FROM attempt_allowance_scope WHERE revision_id IN (SELECT id FROM revisions);
         DELETE FROM attempt_command_receipt WHERE attempt_id IN (SELECT attempt_id FROM subjects);
+        DELETE FROM attempt_ungraded_activity WHERE attempt_id IN (SELECT attempt_id FROM subjects);
         DELETE FROM attempt_trace_event WHERE attempt_id IN (SELECT attempt_id FROM subjects);
         DELETE FROM attempt_trace_identity WHERE attempt_id IN (SELECT attempt_id FROM subjects);
         DELETE FROM attempt_trace_stream WHERE attempt_id IN (SELECT attempt_id FROM subjects);

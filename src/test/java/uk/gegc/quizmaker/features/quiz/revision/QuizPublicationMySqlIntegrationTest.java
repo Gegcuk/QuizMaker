@@ -7717,12 +7717,15 @@ class QuizPublicationMySqlIntegrationTest {
                     assertThat(hikari.getHikariPoolMXBean().getThreadsAwaitingConnection()).isPositive());
             assertThat(attempt.get(LiveEventTransport.CLAIM_LEASE_SECONDS, TimeUnit.SECONDS))
                     .isLessThan(Duration.ofSeconds(LiveEventTransport.CLAIM_LEASE_SECONDS));
+            // Cancellation signals the worker, but it can still compete for a just-returned connection.
+            // Keep the pool exhausted until that worker has actually stopped.
+            acceptances.shutdown();
+            assertThat(acceptances.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
             assertThat(hikari.getHikariPoolMXBean().getActiveConnections()).isEqualTo(loans.size());
         } finally {
             acceptances.shutdownNow();
             for (var connection : loans) connection.close();
         }
-        assertThat(acceptances.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         assertThat(sseAcceptances(id)).isZero();
         assertThat(outboxDelivery(newLiveSse()).deliverBatch(1)).isOne();
         assertThat(sseAcceptances(id)).isOne();

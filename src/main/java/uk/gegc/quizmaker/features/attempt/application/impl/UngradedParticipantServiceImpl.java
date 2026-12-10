@@ -61,17 +61,17 @@ public class UngradedParticipantServiceImpl implements UngradedParticipantServic
     @Override public Optional<View> read(UUID attemptId, boolean hasQueryParameters) {
         AttemptTransactions.requireCompatible(reads.getTransactionManager(), false);
         try {
-            Optional<View> result = reads.execute(status -> {
+            Optional<View> result = ParticipantViewMediaReader.withCurrentImages(media, current -> reads.execute(status -> {
                 try {
                     var actor = subjects.resolve(attemptId).userId();
                     if (!activities.isOwnedUngraded(attemptId, actor)) return Optional.empty();
                     var saved = facts.read(attemptId, AttemptReadFactsService.Purpose.UNGRADED_VIEW);
                     if (hasQueryParameters) throw new AttemptDeliveryException(NOT_FOUND);
-                    return Optional.of(view(saved));
+                    return Optional.of(view(saved, current));
                 } catch (RuntimeException failure) {
                     throw readFailure(failure);
                 }
-            });
+            }));
             if (result.isPresent()) recordRead("returned");
             return result;
         } catch (RuntimeException failure) {
@@ -102,7 +102,7 @@ public class UngradedParticipantServiceImpl implements UngradedParticipantServic
         return AttemptReadFailures.translate(failure);
     }
 
-    private View view(AttemptReadFactsService.Facts saved) {
+    private View view(AttemptReadFactsService.Facts saved, ParticipantViewMediaReader currentMedia) {
         var access = saved.access();
         var state = access.lifecycle();
         var binding = activities.read(access.attemptId(), access.formId())
@@ -123,7 +123,7 @@ public class UngradedParticipantServiceImpl implements UngradedParticipantServic
         }
         if (state.state().execution() != AttemptLifecycle.Execution.IN_PROGRESS || state.submittedAt() != null)
             throw new AttemptDeliveryException(CORRUPT);
-        var questions = ParticipantViewItems.visible(access.attemptId(), saved, ParticipantViewItems.project(saved), media);
+        var questions = ParticipantViewItems.visible(access.attemptId(), saved, ParticipantViewItems.project(saved), currentMedia);
         var items = questions.stream().map(q -> new Item(q, required.contains(q.id()), participated.contains(q.id()))).toList();
         var actions = new ArrayList<Action>();
         actions.add(Action.VIEW_ATTEMPT);

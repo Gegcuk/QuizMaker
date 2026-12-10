@@ -13,6 +13,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.QuizMakerApplication;
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.LegacyPracticeRequest;
@@ -101,7 +102,10 @@ public final class HotspotPresentationFixture {
             var publication = application.getBean(QuizRevisionPublicationService.class);
             var contracts = application.getBean(PublishedQuestionContractService.class);
             var starts = application.getBean(AttemptStartService.class);
-            var original = start(quiz, question, 0, publication, contracts, starts);
+            var first = publish(quiz, question, 0, publication, contracts);
+            var original = starts.start(command(quiz, first));
+            var survey = starts.startUngraded(command(quiz, first), new AttemptStartService.UngradedConfiguration(
+                    ActivityContract.ResponseRetention.RETAIN_IMMUTABLE_RESPONSES, Set.of(), new ActivityContract.StartFacts(false)));
             transaction.executeWithoutResult(status -> {
                 var draft = questions.findById(question).orElseThrow();
                 content.remove("imageDescription");
@@ -110,24 +114,28 @@ public final class HotspotPresentationFixture {
                 draft.setContent(content.toString());
                 questions.saveAndFlush(draft);
             });
-            var edited = start(quiz, question, 1, publication, contracts, starts);
+            var edited = starts.start(command(quiz, publish(quiz, question, 1, publication, contracts)));
             System.out.println("Q818_FIXTURE " + json.writeValueAsString(Map.of(
-                    "questionId", question, "original", original.attemptId(), "edited", edited.attemptId())));
+                    "questionId", question, "original", original.attemptId(), "edited", edited.attemptId(),
+                    "survey", survey.attemptId())));
         } finally {
             SecurityContextHolder.clearContext();
         }
     }
 
-    private static AttemptStartService.Result start(UUID quiz, UUID question, long expected,
-            QuizRevisionPublicationService publication, PublishedQuestionContractService contracts, AttemptStartService starts) {
+    private static QuizPublication.Current publish(UUID quiz, UUID question, long expected,
+            QuizRevisionPublicationService publication, PublishedQuestionContractService contracts) {
         var current = publication.publish(new QuizPublication.Command(1, quiz, UUID.randomUUID(), expected, List.of(question)))
                 .publication();
-        var revision = current.revision().id();
-        contracts.bind(quiz, revision);
-        return starts.start(new AttemptStartService.Command(1, quiz,
-                new ContentPolicy(revision, 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED),
-                current.version(), CommandReceipt.Key.from("local-q818-" + UUID.randomUUID()), BuiltInPracticePreset.REFERENCE,
-                LegacyPracticeRequest.LaunchContext.ORDINARY, "ALL_AT_ONCE", AnswerOrder.AUTHORED));
+        contracts.bind(quiz, current.revision().id());
+        return current;
+    }
+
+    private static AttemptStartService.Command command(UUID quiz, QuizPublication.Current publication) {
+        return new AttemptStartService.Command(1, quiz,
+                new ContentPolicy(publication.revision().id(), 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED),
+                publication.version(), CommandReceipt.Key.from("local-q818-" + UUID.randomUUID()), BuiltInPracticePreset.REFERENCE,
+                LegacyPracticeRequest.LaunchContext.ORDINARY, "ALL_AT_ONCE", AnswerOrder.AUTHORED);
     }
 
     @Configuration(proxyBeanMethods = false)

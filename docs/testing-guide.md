@@ -2101,9 +2101,14 @@ on authorized released review before and after an author edit. A loopback S3 HEA
 503 while the persisted binding stays ready, and recovery proves the active clock advanced
 without changing its deadline. The fixture separately checks restriction, corruption, and
 authority revocation between object verification and the final read. It compares query counts
-through active and released review serialization. Restriction is a typed reader input, while
+through active and released review serialization. An active survey uses the same image check.
+Unfinished review and answer-key requests return `409` without any S3 requests, and a released
+review that omits question context needs no S3 check. `RetainedHotspotMediaReaderTest` checks
+that a changed visible question gets its own storage observation and continued changes return
+the busy response. Restriction is a typed reader input, while
 #831 owns the real restriction source and delivery/cache proof. The Postman folder exercises
-the two saved attempts through actual HTTP. Public activation remains #831/#609 gated.
+the saved graded attempts, the survey and premature review requests through actual HTTP.
+Public activation remains #831/#609 gated.
 
 Assert distinguishable saved v1 and test-only v2 resolution after edits/reconstruction.
 Unknown-version and reached-INSERT binding failures must preserve the previously committed
@@ -2113,8 +2118,10 @@ lifecycle, trace and receipt SQL; inspect fresh transactions before retry and re
 replay. Keep unauthenticated, wrong-user, insufficient-permission and real cross-item-reference
 negatives with successful controls. Prove joined RC caller rollback with the real atomic batch.
 
-Measure internal-form reads for three parent attempts with 1 and 20 HOTSPOT questions and
-require equal bounded SELECT counts. Metadata-only contract resolution must select no question
+Measure internal-form, active and completed review reads for three parent attempts with 1 and
+20 HOTSPOT questions and require equal bounded SELECT counts. In the larger fixture, pairs of
+questions share an image across ten distinct images per attempt. Assert one HEAD per distinct
+visible object. Metadata-only contract resolution must select no question
 or document content and perform zero storage calls after preparation. Finish with the unchanged
 four-worker clean-verify launcher, complete-inventory checks, exclusive scheduling and merged
 coverage thresholds. Existing v1 and all other family fixtures remain enabled.

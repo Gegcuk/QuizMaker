@@ -416,10 +416,15 @@ An unavailable image in a released review has no URL and leaves the permitted te
 result intact. A restricted stimulus omits its image URL, description and regions. Missing
 publication binding or corrupt form evidence fails the read. Active delivery returns
 `503` for unavailability without changing the attempt clock, answers or score.
+An unfinished attempt's review and answer key return `409` before checking images.
+An authorized review without question context also skips the image check.
 
 `quizmaker.attempts.hotspot-presentation-enabled` defaults to off. The #818 adapter obtains
-authorized object bindings, checks their exact current S3 metadata outside the database
-transaction, then rechecks authority and bindings before using those observations. A caller
+authorized object bindings, including for an active ungraded attempt, checks their exact
+current S3 metadata outside the database transaction, then rechecks authority and bindings
+before using those observations. If navigation reveals a different object during the check,
+the adapter checks the newly visible object and confirms authority and bindings again.
+Continued changes that leave an unverified object return the existing `409` busy response. A caller
 already inside a supported read transaction cannot perform a storage check while holding locks,
 so an unverified object is unavailable there. Public
 enablement requires #831 for current display restriction and delivery/cache enforcement,

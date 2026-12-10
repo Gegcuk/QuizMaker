@@ -17,9 +17,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.BUSY;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.CORRUPT;
 import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.UNSUPPORTED;
 
@@ -42,21 +44,29 @@ public class RetainedHotspotMediaReader implements ParticipantViewMediaReader.Ch
     @Override public <T> T withVerifiedImages(Function<ParticipantViewMediaReader, T> authorizedRead) {
         // A joined read cannot release its caller's locks or verify storage independently.
         if (TransactionSynchronizationManager.isActualTransactionActive()) return authorizedRead.apply(this);
-        var planned = new LinkedHashSet<RetainedImageAvailability.Reference>();
-        T preliminary = authorizedRead.apply((attempt, revision, references) -> project(revision, references, object -> {
-            planned.add(object);
-            return Availability.AVAILABLE;
-        }));
-        if (planned.isEmpty()) return preliminary;
-
         var verified = new HashMap<RetainedImageAvailability.Reference, Probe>();
-        for (var object : planned) verified.put(object, probe(object));
-        // Reuse evidence only for an object still bound to currently visible content.
-        return authorizedRead.apply((attempt, revision, references) -> project(revision, references, object -> {
-            var outcome = verified.get(object);
-            if (outcome == Probe.INCONSISTENT) throw new AttemptDeliveryException(CORRUPT);
-            return outcome == Probe.REACHABLE ? Availability.AVAILABLE : Availability.UNAVAILABLE;
-        }));
+        // If navigation changes the visible question, verify its object before assembling the response.
+        for (int pass = 0; pass < 2; pass++) {
+            var pending = new LinkedHashSet<RetainedImageAvailability.Reference>();
+            T result = authorizedRead.apply((attempt, revision, references) -> project(revision, references,
+                    object -> availability(verified.get(object), object, pending::add)));
+            if (pending.isEmpty()) return result;
+            for (var object : pending) verified.put(object, probe(object));
+        }
+        // Repeated navigation can invalidate the second observation as well. Bound the read without
+        // returning stale content or treating a newly visible object as an outage.
+        return authorizedRead.apply((attempt, revision, references) -> project(revision, references,
+                object -> availability(verified.get(object), object, ignored -> { throw new AttemptDeliveryException(BUSY); })));
+    }
+
+    private static Availability availability(Probe outcome, RetainedImageAvailability.Reference object,
+                                             Consumer<RetainedImageAvailability.Reference> unverified) {
+        if (outcome == null) {
+            unverified.accept(object);
+            return Availability.AVAILABLE;
+        }
+        if (outcome == Probe.INCONSISTENT) throw new AttemptDeliveryException(CORRUPT);
+        return outcome == Probe.REACHABLE ? Availability.AVAILABLE : Availability.UNAVAILABLE;
     }
 
     @Override public Map<Reference, Image> read(UUID attemptId, UUID quizRevisionId, List<Reference> references) {

@@ -167,11 +167,13 @@ docker exec quizmaker-postman-gateway-1 nginx -s reload
 Prepare the shared local personas with `./tools/local-api.sh fixtures`
 if needed. Then run `python3 -B postman/fixtures/hotspot_presentation.py prepare`.
 The fixture uses the application's real publication and start services and a synthetic image
-storage adapter. It creates one isolated quiz and two attempts on different revisions.
+storage adapter. It creates one isolated quiz, two graded attempts on different revisions and
+an ungraded survey on the first revision.
 
 Run **43 Immutable HOTSPOT presentation** with `postman/data/HotspotPresentationRunner.private.json`
-as local iteration data. The scenario discovers the live contract, reads the older saved form
-and the republished attempt, and checks that a different author cannot read the older attempt.
+as local iteration data. The scenario discovers the live contract, reads the older saved form,
+the republished attempt and the survey, and checks that the unfinished review and answer key
+return `409`. A different author receives `404` for the older attempt.
 The returned image URL identifies the original retained object. The backend checks metadata
 through the internal synthetic S3 route. The collection itself only calls the loopback API.
 

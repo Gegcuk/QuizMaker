@@ -19,6 +19,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycl
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.Route;
+import uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView;
 
 import static uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader.ContentVisibility.*;
 import static uk.gegc.quizmaker.features.attempt.application.impl.LegacyAttemptStatusMetrics.Outcome.*;
@@ -27,6 +28,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDelive
 @Service
 @ConditionalOnProperty(name = "quizmaker.attempts.participant-view-enabled", havingValue = "true")
 public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptViewService {
+    private enum Purpose { DETAILS, REVIEW, REVIEW_WITH_CONTEXT }
+
     private final AuthenticatedSubjectResolver identity;
     private final AttemptViewRouteRepository routes;
     private final AttemptReadFactsService facts;
@@ -63,17 +66,17 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
     }
 
     @Override public ParticipantAttemptView read(UUID attemptId, UUID readbackItemId) {
-        return read(attemptId, readbackItemId, true);
+        return read(attemptId, readbackItemId, Purpose.DETAILS);
     }
 
-    private ParticipantAttemptView read(UUID attemptId, UUID readbackItemId, boolean details) {
+    private ParticipantAttemptView read(UUID attemptId, UUID readbackItemId, Purpose purpose) {
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), false);
         Timer.Sample timer = Timer.start(); String outcome = "unavailable";
         try {
             var result = ParticipantViewMediaReader.withCurrentImages(media, current -> transaction.execute(status -> {
                 try {
-                    var view = readAuthorized(attemptId, readbackItemId, details, current);
-                    return details ? withCompatibilityStatus(view) : view;
+                    var view = readAuthorized(attemptId, readbackItemId, purpose, current);
+                    return purpose == Purpose.DETAILS ? withCompatibilityStatus(view) : view;
                 }
                 catch (RuntimeException failure) { throw AttemptReadFailures.translate(failure); }
             }));
@@ -100,7 +103,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         return status.map(view::withLegacyStatus).orElse(view);
     }
 
-    private ParticipantAttemptView readAuthorized(UUID attemptId, UUID readbackItemId, boolean allowSections,
+    private ParticipantAttemptView readAuthorized(UUID attemptId, UUID readbackItemId, Purpose purpose,
                                                   ParticipantViewMediaReader currentMedia) {
         if (attemptId == null) throw new AttemptDeliveryException(NOT_FOUND);
         var subject = identity.resolveCurrent(attemptId);
@@ -109,7 +112,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             LegacyAttemptStatusMetrics.record(metrics, route == Route.LEGACY ? LEGACY : MIXED_AUTHORITY);
             throw new AttemptDeliveryException(NOT_FOUND);
         }
-        if (route == Route.SECTIONED && allowSections) {
+        if (route == Route.SECTIONED && purpose == Purpose.DETAILS) {
             if (sectionView == null) throw new AttemptDeliveryException(UNAVAILABLE);
             return sectionView.read(attemptId, readbackItemId);
         }
@@ -126,9 +129,12 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         List<ParticipantAttemptView.Item> items = null;
         ParticipantAttemptView.PracticeLanguage language = null;
         var result = disclosed.result();
-        if (visibility == VISIBLE) {
+        // An ineligible review does not need question media. Reject it after the read completes
+        // so a caller-owned transaction stays usable.
+        if (visibility == VISIBLE && (purpose == Purpose.DETAILS || reviewAvailable(result))) {
             var localized = languages.apply(saved, ParticipantViewItems.visible(saved, projected), result);
-            items = ParticipantViewItems.response(attemptId, saved, projected, currentMedia, localized.form(), localized.originalItems());
+            if (purpose != Purpose.REVIEW)
+                items = ParticipantViewItems.response(attemptId, saved, projected, currentMedia, localized.form(), localized.originalItems());
             language = localized.language();
             result = localized.result();
         }
@@ -168,17 +174,21 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
 
     @Override public ParticipantAttemptView review(UUID attemptId, boolean includeUserAnswers,
             boolean includeCorrectAnswers, boolean includeQuestionContext) {
-        var view = read(attemptId, null, false);
+        var view = read(attemptId, null, includeQuestionContext ? Purpose.REVIEW_WITH_CONTEXT : Purpose.REVIEW);
         var result = view.result();
-        if (result == null || !Boolean.TRUE.equals(result.reviewAvailable())) throw new AttemptDeliveryException(INACTIVE);
-        var filtered = new uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView(result.releaseVersion(), result.releasedAt(),
+        if (!reviewAvailable(result)) throw new AttemptDeliveryException(INACTIVE);
+        var filtered = new ParticipantResultView(result.releaseVersion(), result.releasedAt(),
                 result.totalScore(), result.reviewAvailable(), result.items() == null ? null : result.items().stream().map(item ->
-                new uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView.Item(item.formItemId(), item.score(), item.correctness(),
+                new ParticipantResultView.Item(item.formItemId(), item.score(), item.correctness(),
                         includeUserAnswers ? item.responseState() : null, includeUserAnswers ? item.submittedAnswer() : null,
                         includeCorrectAnswers ? item.correctAnswer() : null, includeCorrectAnswers ? item.explanation() : null)).toList());
         return new ParticipantAttemptView(view.representation(), view.schemaVersion(), view.attemptId(), view.quizId(), view.quizRevisionId(),
                 view.formId(), view.stateVersion(), view.policyVersion(), view.execution(), view.answerCollection(), view.startedAt(),
-                view.submittedAt(), view.timing(), view.contentVisibility(), includeQuestionContext ? view.items() : null,
+                view.submittedAt(), view.timing(), view.contentVisibility(), view.items(),
                 view.allowedActions(), filtered, view.navigation(), view.timingDetails(), view.branchProgress(), view.language());
+    }
+
+    private static boolean reviewAvailable(ParticipantResultView result) {
+        return result != null && Boolean.TRUE.equals(result.reviewAvailable());
     }
 }
