@@ -1092,6 +1092,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 context.getBean(QuizPublicationRepository.class), storage, context.getBean(MediaStorageProperties.class));
         doAnswer(call -> reader.withVerifiedImages(call.getArgument(0)))
                 .when((ParticipantViewMediaReader.Checked) mediaReader).withVerifiedImages(any());
+        doAnswer(call -> reader.read(call.getArgument(0), call.getArgument(1), call.getArgument(2)))
+                .when(mediaReader).read(any(), any(), any());
     }
 
     private static final class HotspotObjectStorage implements AutoCloseable {
@@ -1259,8 +1261,36 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
         assertThat(sql.update("DELETE FROM quiz_revision_images WHERE quiz_revision_id=UUID_TO_BIN(?)",
                 attempt.publication().revision().toString())).isEqualTo(1);
-        mvc().perform(get("/api/v2/attempts/{id}/review", attemptId).principal(SecurityContextHolder.getContext().getAuthentication()))
-                .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.items").doesNotExist());
+        int headsBeforeCorruptRead = storage.heads.get();
+        for (boolean includeContext : List.of(true, false)) {
+            mvc().perform(get("/api/v2/attempts/{id}/review", attemptId)
+                            .principal(SecurityContextHolder.getContext().getAuthentication())
+                            .param("includeQuestionContext", Boolean.toString(includeContext)))
+                    .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.items").doesNotExist())
+                    .andExpect(jsonPath("$.result").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(headsBeforeCorruptRead);
+        }
+    }
+
+    @Test void hotspotParticipantStatusMetricCountsOnlyTheFinalResponse() throws Exception {
+        var attemptId = hotspotAttempt(1, AnswerOrder.AUTHORED).start().attemptId();
+        var principal = SecurityContextHolder.getContext().getAuthentication();
+        var mapped = metrics.counter("quizmaker.attempt.legacy.status", "version", "1", "outcome", "mapped");
+        double before = mapped.count();
+        try (var storage = new HotspotObjectStorage()) {
+            useRetainedHotspotReader(storage.reader(context.getBean(MediaStorageProperties.class)));
+            mvc().perform(get("/api/v2/attempts/{id}", attemptId).principal(principal))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.legacyStatus").value("IN_PROGRESS"))
+                    .andExpect(jsonPath("$.items[0].content.image.availability").value("AVAILABLE"));
+            assertThat(storage.heads.get()).isEqualTo(1);
+            assertThat(mapped.count()).isEqualTo(before + 1);
+
+            storage.status.set(503);
+            mvc().perform(get("/api/v2/attempts/{id}", attemptId).principal(principal))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.legacyStatus").doesNotExist());
+            assertThat(storage.heads.get()).isEqualTo(2);
+            assertThat(mapped.count()).isEqualTo(before + 1);
+        }
     }
 
     @Test void hotspotUngradedViewChecksTheSavedImageOutsideItsReadTransaction() throws Exception {
@@ -1446,6 +1476,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var totals = new ArrayList<Integer>();
         var participantTotals = new ArrayList<Integer>();
         var reviewTotals = new ArrayList<Integer>();
+        var reviewWithoutContextTotals = new ArrayList<Integer>();
         for (int size : List.of(1, 20)) {
             int distinctImages = size == 1 ? 1 : size / 2;
             var attempts = new ArrayList<HotspotAttempt>();
@@ -1503,15 +1534,30 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                     && statement.contains("question_revision_id IN"))).hasSize(6);
             assertThat(checks).hasValue(3 * distinctImages);
             assertThat(imageStorage.calls).isEqualTo(storageCalls);
+            observer().selects.clear(); checks.set(0);
+            for (var attempt : attempts) {
+                var rendered = json.readTree(json.writeValueAsString(views.review(attempt.start().attemptId(),
+                        true, true, false)));
+                assertThat(rendered.has("items")).isFalse();
+                assertThat(rendered.at("/result/items")).hasSize(size);
+            }
+            reviewWithoutContextTotals.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(statement -> statement.contains("FROM quiz_revision_images")
+                    && statement.contains("question_revision_id IN"))).hasSize(attempts.size());
+            assertThat(checks).hasValue(0);
+            assertThat(imageStorage.calls).isEqualTo(storageCalls);
         }
         assertThat(totals.get(0)).isPositive().isLessThan(150); assertThat(totals.get(1)).isEqualTo(totals.get(0));
         assertThat(participantTotals.get(0)).isPositive().isLessThan(180);
         assertThat(participantTotals.get(1)).isEqualTo(participantTotals.get(0));
         assertThat(reviewTotals.get(0)).isPositive().isLessThan(250);
         assertThat(reviewTotals.get(1)).isEqualTo(reviewTotals.get(0));
+        assertThat(reviewWithoutContextTotals.get(0)).isPositive().isLessThan(reviewTotals.get(0));
+        assertThat(reviewWithoutContextTotals.get(1)).isEqualTo(reviewWithoutContextTotals.get(0));
         System.out.println("HOTSPOT internal form SQL for 3 parents with 1/20 items: " + totals);
         System.out.println("HOTSPOT participant view SQL for 3 parents with 1/20 items: " + participantTotals);
         System.out.println("HOTSPOT released review SQL for 3 parents with 1/20 items: " + reviewTotals);
+        System.out.println("HOTSPOT released review without context SQL for 3 parents with 1/20 items: " + reviewWithoutContextTotals);
     }
 
     private MediaFixture complianceMediaFixture(boolean complete) {

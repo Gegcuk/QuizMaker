@@ -2102,8 +2102,11 @@ on authorized released review before and after an author edit. A loopback S3 HEA
 without changing its deadline. The fixture separately checks restriction, corruption, and
 authority revocation between object verification and the final read. It compares query counts
 through active and released review serialization. An active survey uses the same image check.
-Unfinished review and answer-key requests return `409` without any S3 requests, and a released
-review that omits question context needs no S3 check. `RetainedHotspotMediaReaderTest` checks
+Unfinished review and answer-key requests return `409` without any S3 requests. A released review
+without question context validates the saved image binding without S3, and missing binding
+evidence returns `500` with either context setting. The compatibility counter records one
+event for the final successful detail response even when media verification repeats the read.
+`RetainedHotspotMediaReaderTest` checks
 that a changed visible question gets its own storage observation and continued changes return
 the busy response. Restriction is a typed reader input, while
 #831 owns the real restriction source and delivery/cache proof. The Postman folder exercises

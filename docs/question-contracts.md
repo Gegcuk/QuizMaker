@@ -417,7 +417,8 @@ result intact. A restricted stimulus omits its image URL, description and region
 publication binding or corrupt form evidence fails the read. Active delivery returns
 `503` for unavailability without changing the attempt clock, answers or score.
 An unfinished attempt's review and answer key return `409` before checking images.
-An authorized review without question context also skips the image check.
+An authorized review without question context still validates the exact saved image binding and
+omits the image and its storage availability check.
 
 `quizmaker.attempts.hotspot-presentation-enabled` defaults to off. The #818 adapter obtains
 authorized object bindings, including for an active ungraded attempt, checks their exact

@@ -11,6 +11,7 @@ import java.util.function.Function;
  * fallback. #818/#831 own runtime integration. No storage network I/O may run under the caller's locks.
  */
 public interface ParticipantViewMediaReader {
+    /** Resolves the saved bindings without a storage request. */
     Map<Reference, Image> read(UUID attemptId, UUID quizRevisionId, List<Reference> references);
 
     /** An authorized read may run again after checking object availability outside its transaction. */

@@ -28,7 +28,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDelive
 @Service
 @ConditionalOnProperty(name = "quizmaker.attempts.participant-view-enabled", havingValue = "true")
 public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptViewService {
-    private enum Purpose { DETAILS, REVIEW, REVIEW_WITH_CONTEXT }
+    private enum Purpose { DETAILS, REVIEW_WITHOUT_CONTEXT, REVIEW_WITH_CONTEXT }
 
     private final AuthenticatedSubjectResolver identity;
     private final AttemptViewRouteRepository routes;
@@ -73,13 +73,12 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), false);
         Timer.Sample timer = Timer.start(); String outcome = "unavailable";
         try {
-            var result = ParticipantViewMediaReader.withCurrentImages(media, current -> transaction.execute(status -> {
-                try {
-                    var view = readAuthorized(attemptId, readbackItemId, purpose, current);
-                    return purpose == Purpose.DETAILS ? withCompatibilityStatus(view) : view;
-                }
-                catch (RuntimeException failure) { throw AttemptReadFailures.translate(failure); }
-            }));
+            var result = purpose == Purpose.REVIEW_WITHOUT_CONTEXT
+                    ? readInTransaction(attemptId, readbackItemId, purpose, media)
+                    : ParticipantViewMediaReader.withCurrentImages(media,
+                            current -> readInTransaction(attemptId, readbackItemId, purpose, current));
+            if (purpose == Purpose.DETAILS)
+                LegacyAttemptStatusMetrics.record(metrics, result.legacyStatus() == null ? UNMAPPABLE : MAPPED);
             if (result.section() == null) outcome = "view";
             else if (result.section().readOnly()) outcome = "section_readback";
             else outcome = result.items() == null ? "section_withheld" : "section_view";
@@ -93,14 +92,24 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         }
     }
 
+    private ParticipantAttemptView readInTransaction(UUID attemptId, UUID readbackItemId, Purpose purpose,
+                                                     ParticipantViewMediaReader current) {
+        return transaction.execute(status -> {
+            try {
+                var view = readAuthorized(attemptId, readbackItemId, purpose, current);
+                return purpose == Purpose.DETAILS ? withCompatibilityStatus(view) : view;
+            } catch (RuntimeException failure) {
+                throw AttemptReadFailures.translate(failure);
+            }
+        });
+    }
+
     private ParticipantAttemptView withCompatibilityStatus(ParticipantAttemptView view) {
         // SUBMITTED includes expiry. The immutable submission row decides whether the old label applies.
         boolean voluntary = view.execution() == AttemptLifecycle.Execution.SUBMITTED && view.submittedAt() != null
                 && submissions.hasVoluntarySubmission(view.attemptId(), view.formId(), view.quizRevisionId(),
                         view.stateVersion(), view.submittedAt());
-        var status = LegacyCompatibility.projectStatus(view.execution(), voluntary);
-        LegacyAttemptStatusMetrics.record(metrics, status.isPresent() ? MAPPED : UNMAPPABLE);
-        return status.map(view::withLegacyStatus).orElse(view);
+        return LegacyCompatibility.projectStatus(view.execution(), voluntary).map(view::withLegacyStatus).orElse(view);
     }
 
     private ParticipantAttemptView readAuthorized(UUID attemptId, UUID readbackItemId, Purpose purpose,
@@ -133,8 +142,11 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         // so a caller-owned transaction stays usable.
         if (visibility == VISIBLE && (purpose == Purpose.DETAILS || reviewAvailable(result))) {
             var localized = languages.apply(saved, ParticipantViewItems.visible(saved, projected), result);
-            if (purpose != Purpose.REVIEW)
+            if (purpose == Purpose.REVIEW_WITHOUT_CONTEXT) {
+                ParticipantViewItems.readImages(attemptId, saved, projected, currentMedia, localized.form());
+            } else {
                 items = ParticipantViewItems.response(attemptId, saved, projected, currentMedia, localized.form(), localized.originalItems());
+            }
             language = localized.language();
             result = localized.result();
         }
@@ -174,7 +186,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
 
     @Override public ParticipantAttemptView review(UUID attemptId, boolean includeUserAnswers,
             boolean includeCorrectAnswers, boolean includeQuestionContext) {
-        var view = read(attemptId, null, includeQuestionContext ? Purpose.REVIEW_WITH_CONTEXT : Purpose.REVIEW);
+        var view = read(attemptId, null, includeQuestionContext ? Purpose.REVIEW_WITH_CONTEXT : Purpose.REVIEW_WITHOUT_CONTEXT);
         var result = view.result();
         if (!reviewAvailable(result)) throw new AttemptDeliveryException(INACTIVE);
         var filtered = new ParticipantResultView(result.releaseVersion(), result.releasedAt(),

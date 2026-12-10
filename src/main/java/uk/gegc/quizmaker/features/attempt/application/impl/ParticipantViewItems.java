@@ -38,8 +38,7 @@ final class ParticipantViewItems {
 
     static List<ParticipantAttemptView.Item> response(UUID attemptId, AttemptReadFactsService.Facts saved,
             ParticipantForm projected, ParticipantViewMediaReader media, ParticipantForm permitted, Set<UUID> originalItems) {
-        var visible = permitted.items().stream().map(ParticipantForm.Item::id).collect(Collectors.toSet());
-        var images = ParticipantFormMedia.read(media, attemptId, saved.form(), saved.revision(), projected, visible, saved.access().lifecycle().state().terminal());
+        var images = readImages(attemptId, saved, projected, media, permitted);
         var attachments = images.entrySet().stream().filter(e -> e.getKey().optionId() == null && !e.getKey().hotspot())
                 .collect(Collectors.toMap(e -> e.getKey().formItemId(), Map.Entry::getValue));
         return AttemptFormResponse.items(permitted, images, originalItems).stream().map(item -> {
@@ -48,5 +47,12 @@ final class ParticipantViewItems {
                     image == null ? null : new ParticipantAttemptView.Image(image.availability(), image.url()),
                     item.originalLanguageFallback());
         }).toList();
+    }
+
+    static Map<ParticipantViewMediaReader.Reference, ParticipantViewMediaReader.Image> readImages(UUID attemptId,
+            AttemptReadFactsService.Facts saved, ParticipantForm projected, ParticipantViewMediaReader media, ParticipantForm permitted) {
+        var visible = permitted.items().stream().map(ParticipantForm.Item::id).collect(Collectors.toSet());
+        return ParticipantFormMedia.read(media, attemptId, saved.form(), saved.revision(), projected, visible,
+                saved.access().lifecycle().state().terminal());
     }
 }
