@@ -771,39 +771,127 @@ class LiveAdmissionOpenApiContractTest {
         }
     }
 
-    @Test @WithMockUser void resumeLogsNeitherCursorNorGrantOnSuccessOrFailure() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void snapshotAndResumeKeepIdentifiersAndCredentialsOutOfDetailedLogs(boolean host, boolean resume) throws Exception {
+        String bearer = "synthetic-live-recovery-bearer";
         String sent = "C".repeat(66);
-        String returned = "A".repeat(66);
-        when(resumes.participant(SESSION, GRANT, sent)).thenReturn(new LiveResumeService.Result(LiveResumeService.Mode.SNAPSHOT,
-                new LiveResumeService.Snapshot(1, 0, Phase.LOBBY, null), new LiveResumeService.Cursor(returned, Instant.EPOCH), List.of()));
+        String returned = "D".repeat(66);
+        UUID quiz = UUID.randomUUID();
         UUID missing = UUID.randomUUID();
-        when(resumes.participant(missing, GRANT, sent)).thenThrow(new LiveAdmissionException(LiveAdmissionException.Reason.NOT_FOUND));
-        var loggers = List.of((Logger) LoggerFactory.getLogger(HandlerMethod.class),
+        UUID item = UUID.randomUUID();
+        UUID event = UUID.randomUUID();
+        var principal = User.withUsername("live-recovery-log-viewer").password("unused").authorities("ROLE_USER").build();
+        when(authSessions.authenticateAccessToken(bearer)).thenReturn(
+                UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities()));
+        var failure = new LiveAdmissionException(LiveAdmissionException.Reason.NOT_FOUND);
+        var mode = resume ? LiveResumeService.Mode.REPLAY : LiveResumeService.Mode.SNAPSHOT;
+        var round = new LiveResumeService.Round(1, item, Instant.EPOCH, Instant.EPOCH.plusSeconds(30), null,
+                host ? null : true);
+        var result = new LiveResumeService.Result(mode, new LiveResumeService.Snapshot(1, 2, Phase.OPEN, round),
+                new LiveResumeService.Cursor(returned, Instant.EPOCH.plusSeconds(900)), resume
+                        ? List.of(new LiveEventTransport.Event(event, 2, 1, LiveEventTransport.Type.ROUND_STATE_CHANGED))
+                        : List.of());
+        String cursor = resume ? sent : null;
+        if (host) {
+            when(resumes.host(quiz, SESSION, cursor)).thenReturn(result);
+            when(resumes.host(quiz, missing, cursor)).thenThrow(failure);
+        } else {
+            when(resumes.participant(SESSION, GRANT, cursor)).thenReturn(result);
+            when(resumes.participant(missing, GRANT, cursor)).thenThrow(failure);
+        }
+        var dispatcher = mvc.getDispatcherServlet();
+        var handlerLog = (Logger) LoggerFactory.getLogger(HandlerMethod.class);
+        var loggers = List.of((Logger) LoggerFactory.getLogger(dispatcher.getClass()), handlerLog,
+                (Logger) LoggerFactory.getLogger(FilterChainProxy.class),
                 (Logger) LoggerFactory.getLogger("org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor"));
         var levels = loggers.stream().map(Logger::getLevel).toList();
-        var captured = new ListAppender<ILoggingEvent>();
+        var additivities = loggers.stream().map(Logger::isAdditive).toList();
+        boolean details = dispatcher.isEnableLoggingRequestDetails();
+        Thread requestThread = Thread.currentThread();
+        var captured = new ListAppender<ILoggingEvent>() {
+            @Override protected void append(ILoggingEvent event) {
+                if (Thread.currentThread() == requestThread) super.append(event);
+            }
+        };
+        var argumentCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var probe = new ch.qos.logback.classic.turbo.TurboFilter() {
+            @Override public ch.qos.logback.core.spi.FilterReply decide(org.slf4j.Marker marker, Logger source,
+                    Level severity, String message, Object[] arguments, Throwable throwable) {
+                if (Thread.currentThread() == requestThread && source == handlerLog && severity == Level.TRACE
+                        && message != null && message.startsWith("Arguments:")) argumentCalls.incrementAndGet();
+                return ch.qos.logback.core.spi.FilterReply.NEUTRAL;
+            }
+        };
+        var context = handlerLog.getLoggerContext();
+        context.getTurboFilterList().add(0, probe);
         captured.start();
-        loggers.forEach(logger -> { logger.addAppender(captured); logger.setLevel(Level.TRACE); });
+        loggers.forEach(logger -> { logger.addAppender(captured); logger.setLevel(Level.TRACE); logger.setAdditive(false); });
+        dispatcher.setEnableLoggingRequestDetails(true);
         try {
-            var response = mvc.perform(post(RESUME, SESSION).header(GRANT_HEADER, GRANT).header(CURSOR_HEADER, sent))
-                    .andExpect(status().isOk()).andExpect(header().string("Cache-Control", containsString("no-store")))
-                    .andExpect(jsonPath("$.snapshot.round").doesNotExist()).andReturn().getResponse();
-            String actual = json.readTree(response.getContentAsString()).at("/cursor/token").asText();
+            String route = LiveAdmissionController.PREFIX + "/";
+            String operation = (host ? "/host/" + questionPathId(quiz, true) : "") + (resume ? "/resume" : "/snapshot");
+            var okUri = URI.create(route + questionPathId(SESSION, host) + operation);
+            var missingUri = URI.create(route + questionPathId(missing, host) + operation);
+            var okRequest = (resume ? post(okUri) : get(okUri)).header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer);
+            var missingRequest = (resume ? post(missingUri) : get(missingUri))
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer);
+            if (!host) {
+                okRequest.header(GRANT_HEADER, GRANT);
+                missingRequest.header(GRANT_HEADER, GRANT);
+            }
+            if (resume) {
+                okRequest.header(CURSOR_HEADER, sent);
+                missingRequest.header(CURSOR_HEADER, sent);
+            }
+            var response = mvc.perform(okRequest).andExpect(status().isOk())
+                    .andExpect(header().string("Cache-Control", containsString("no-store")))
+                    .andExpect(jsonPath("$.snapshot.round.openItemId").value(item.toString()))
+                    .andReturn().getResponse();
+            var payload = json.readTree(response.getContentAsString());
+            String actual = payload.at("/cursor/token").asText();
             assertThat(actual).isEqualTo(returned);
-            mvc.perform(post(RESUME, missing).header(GRANT_HEADER, GRANT).header(CURSOR_HEADER, sent))
+            assertThat(payload.path("mode").asText()).isEqualTo(mode.name());
+            if (resume) assertThat(payload.at("/events/0/eventId").asText()).isEqualTo(event.toString());
+            else assertThat(payload.path("events")).isEmpty();
+            mvc.perform(missingRequest)
                     .andExpect(status().isNotFound()).andExpect(jsonPath("$.snapshot").doesNotExist())
-                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
-            var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
-            assertThat(messages).anyMatch(message -> message.startsWith("Arguments:") && message.contains(SESSION.toString()));
-            assertThat(messages).anyMatch(message -> message.contains("Writing [LiveResumeResult[SNAPSHOT]]"));
-            assertThat(messages).noneMatch(message -> message.contains(actual) || message.contains(sent) || message.contains(GRANT));
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(jsonPath("$.instance").value(missingUri.getRawPath()));
+            if (host) verify(resumes).host(quiz, SESSION, cursor);
+            else verify(resumes).participant(SESSION, GRANT, cursor);
+            assertThat(argumentCalls.get()).isGreaterThanOrEqualTo(2);
+            var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage)
+                    .map(message -> message.toLowerCase(java.util.Locale.ROOT)).toList();
+            assertThat(messages).anyMatch(message -> message.contains("completed 200"));
+            assertThat(messages).anyMatch(message -> message.contains("completed 404"));
+            assertThat(messages).anyMatch(message -> message.contains("writing [liveresumeresult["
+                    + mode.name().toLowerCase(java.util.Locale.ROOT) + "]]"));
+            for (String privateValue : List.of(actual, sent, GRANT, bearer, SESSION.toString(), missing.toString(),
+                    quiz.toString(), questionPathId(SESSION, host), questionPathId(missing, host), questionPathId(quiz, host),
+                    item.toString(), event.toString())) {
+                assertThat(messages.stream().anyMatch(message -> message.contains(privateValue.toLowerCase(java.util.Locale.ROOT))))
+                        .as("Detailed logs omit private recovery values").isFalse();
+            }
         } finally {
             for (int i = 0; i < loggers.size(); i++) {
                 loggers.get(i).detachAppender(captured);
                 loggers.get(i).setLevel(levels.get(i));
+                loggers.get(i).setAdditive(additivities.get(i));
             }
+            dispatcher.setEnableLoggingRequestDetails(details);
+            context.getTurboFilterList().remove(probe);
             captured.stop();
         }
+    }
+
+    @Test @WithMockUser void resumeTreatsRepeatedCursorHeadersAsUnusable() throws Exception {
+        when(resumes.participant(SESSION, GRANT, "")).thenReturn(new LiveResumeService.Result(
+                LiveResumeService.Mode.SNAPSHOT, new LiveResumeService.Snapshot(1, 0, Phase.LOBBY, null),
+                new LiveResumeService.Cursor("D".repeat(66), Instant.EPOCH.plusSeconds(900)), List.of()));
+        mvc.perform(post(RESUME, SESSION).header(GRANT_HEADER, GRANT).header(CURSOR_HEADER, "A".repeat(66), "B".repeat(66)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.mode").value("SNAPSHOT"));
+        verify(resumes).participant(SESSION, GRANT, "");
     }
 
     @Test @WithMockUser void roundResponseParsesBoundedCommandsAndReturnsOnlyTheReceipt() throws Exception {

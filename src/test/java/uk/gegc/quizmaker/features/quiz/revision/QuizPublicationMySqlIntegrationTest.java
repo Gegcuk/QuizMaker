@@ -126,6 +126,7 @@ import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
 import uk.gegc.quizmaker.features.live.application.LiveSessionService;
 import uk.gegc.quizmaker.features.live.application.LiveTeamService;
 import uk.gegc.quizmaker.features.live.application.LiveRosterService;
+import uk.gegc.quizmaker.features.live.api.LiveRosterController;
 import uk.gegc.quizmaker.features.live.application.impl.LiveRosterServiceImpl;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRosterException;
 import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRosterRepository;
@@ -3582,6 +3583,10 @@ class QuizPublicationMySqlIntegrationTest {
 
         var lateJoin = liveConformanceJoin(path, late);
         atLiveTime(firstAt.plusSeconds(1), () -> liveConformanceRequest(original, "pub-conformance-late", lateJoin, 200));
+        String borisPseudonym = liveConformancePseudonym(original, path, boris, "pub-conformance-boris");
+        String veraPseudonym = liveConformancePseudonym(original, path, vera, "pub-conformance-vera");
+        String latePseudonym = liveConformancePseudonym(original, path, late, "pub-conformance-late");
+        assertThat(List.of(borisPseudonym, veraPseudonym, latePseudonym)).doesNotHaveDuplicates();
         var missed = liveConformanceSnapshot(original, path, late, "pub-conformance-late");
         assertThat(missed.path("snapshot").has("round")).isFalse();
         liveConformanceRequest(original, "pub-conformance-late",
@@ -3605,6 +3610,7 @@ class QuizPublicationMySqlIntegrationTest {
         authenticateLive(username);
         var closed = atLiveTime(firstAt.plusSeconds(12), () -> rounds.closeEarly(closeCommand));
         var second = atLiveTime(firstAt.plusSeconds(13), () -> rounds.openNext(roundCommand(session, closed.version())));
+        var pendingEventIds = outboxEventIds(session.id()).subList(1, 3);
         assertThat(deliveredOutboxVersion(session.id())).isEqualTo(first.version());
         assertThat(liveOutbox.backlog().pendingStreams()).isOne();
         assertThat(liveOutbox.backlog().quarantinePresent()).isFalse();
@@ -3620,13 +3626,28 @@ class QuizPublicationMySqlIntegrationTest {
         var replay = liveConformanceResume(restarted, path, boris, cursor);
         assertThat(replay.path("mode").asText()).isEqualTo("REPLAY");
         assertThat(replay.path("events")).extracting(event -> event.path("eventId").asText())
-                .containsExactlyElementsOf(outboxEventIds(session.id()).subList(1, 3));
+                .containsExactlyElementsOf(pendingEventIds);
         assertThat(replay.at("/snapshot/round/openItemId").asText()).isEqualTo(second.round().itemId().toString());
         assertThat(replay.at("/snapshot/round/answered").asBoolean()).isFalse();
         String secondQuestion = path + "/rounds/" + second.version() + "/items/" + second.round().itemId();
         atLiveConnectionTime(second.round().openedAt().plusSeconds(1), () -> liveConformanceRequest(restarted,
                 "pub-conformance-late", get(secondQuestion).header("X-Live-Join-Grant", late.credential()), 200));
-        assertThat(outboxDelivery(restartedTransport).deliverBatch(2)).isEqualTo(2);
+        var restoredConnection = openSse(restarted, get(LiveEventStreamController.PARTICIPANT, session.id())
+                .header("Authorization", "Bearer pub-conformance-boris")
+                .header("X-Live-Join-Grant", boris.credential()));
+        var restoredStream = restoredConnection.getResponse();
+        assertThat(liveStreamEvents(restoredStream)).isEmpty();
+        try {
+            var restoredDispatcher = outboxDelivery(restartedTransport);
+            assertThat(restoredDispatcher.deliverBatch(2)).isEqualTo(2);
+            assertThat(restoredDispatcher.deliverBatch(2)).isZero();
+            assertThat(liveStreamEvents(restoredStream)).extracting(frame ->
+                            tuple(frame.path("eventId").asText(), frame.path("sequence").asLong()))
+                    .containsExactly(tuple(pendingEventIds.get(0), closed.version()),
+                            tuple(pendingEventIds.get(1), second.version()));
+        } finally {
+            restoredConnection.getRequest().getAsyncContext().complete();
+        }
         assertThat(deliveredOutboxVersion(session.id())).isEqualTo(second.version());
         assertThat(liveOutbox.backlog().pendingStreams()).isZero();
 
@@ -3682,9 +3703,10 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(count("live_scoring_work")).isZero();
         var released = liveConformanceStandings(restarted, path, boris);
         assertThat(released.path("visibility").asText()).isEqualTo("RELEASED");
-        assertThat(released.path("entries")).extracting(entry -> entry.path("tieTimeMicros").asLong())
-                .containsExactly(40_000_000L, 50_000_000L, 30_000_000L);
-        assertThat(released.path("entries")).extracting(entry -> entry.path("points").asInt()).containsExactly(1, 1, 0);
+        assertThat(released.path("entries")).extracting(entry -> tuple(entry.path("rank").asInt(),
+                        entry.path("pseudonym").asText(), entry.path("points").asInt(), entry.path("tieTimeMicros").asLong()))
+                .containsExactly(tuple(1, borisPseudonym, 1, 40_000_000L), tuple(2, veraPseudonym, 1, 50_000_000L),
+                        tuple(3, latePseudonym, 0, 30_000_000L));
 
         assertThat(atLiveConnectionTime(databaseTime().plusSeconds(60),
                 () -> outboxDelivery(restartedTransport).deliverBatch(1))).isOne();
@@ -3866,6 +3888,7 @@ class QuizPublicationMySqlIntegrationTest {
                         new LiveMembershipController(membership), new LiveResponseController(liveResponses),
                         new LiveResumeController(beans.createBean(LiveResumeServiceImpl.class)),
                         new LiveCurrentQuestionController(liveQuestions), new LiveStandingsController(standings),
+                        new LiveRosterController(liveRoster),
                         new LiveEventStreamController(transport))
                 .setControllerAdvice(new LiveResumeErrorHandler(),
                         beans.createBean(Class.forName(api + ".LiveAdmissionErrorHandler")),
@@ -3920,6 +3943,16 @@ class QuizPublicationMySqlIntegrationTest {
     private JsonNode liveConformanceStandings(MockMvc mvc, String path, LiveAdmissionService.IssuedGrant grant) {
         return liveConformanceRequest(mvc, "pub-conformance-boris", get(path + "/standings")
                 .header("X-Live-Join-Grant", grant.credential()), 200);
+    }
+
+    private String liveConformancePseudonym(MockMvc mvc, String path, LiveAdmissionService.IssuedGrant grant,
+                                            String account) {
+        var roster = liveConformanceRequest(mvc, account, get(path + "/roster")
+                .header("X-Live-Join-Grant", grant.credential()), 200);
+        var self = java.util.stream.StreamSupport.stream(roster.path("entries").spliterator(), false)
+                .filter(entry -> entry.path("self").asBoolean()).map(entry -> entry.path("pseudonym").asText()).toList();
+        assertThat(self).singleElement().asString().isNotBlank();
+        return self.get(0);
     }
 
     private void assertNoNonIndividualConformanceWrites() {

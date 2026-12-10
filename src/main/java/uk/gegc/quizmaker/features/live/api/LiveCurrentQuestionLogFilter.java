@@ -19,16 +19,21 @@ import org.springframework.web.util.pattern.PathPatternParser;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 
-/** Drops messages containing private Live question or stream route identifiers before they reach appenders. */
+/** Drops messages containing protected Live route identifiers before they reach appenders. */
 final class LiveCurrentQuestionLogFilter extends TurboFilter {
-    private static final PathPattern QUESTION =
-            PathPatternParser.defaultInstance.parse(LiveCurrentQuestionController.PATH);
     private static final PathPattern PARTICIPANT_STREAM =
             PathPatternParser.defaultInstance.parse(LiveEventStreamController.PARTICIPANT);
     private static final PathPattern HOST_STREAM =
             PathPatternParser.defaultInstance.parse(LiveEventStreamController.HOST);
+    private static final List<PathPattern> PROTECTED_ROUTES = List.of(PARTICIPANT_STREAM, HOST_STREAM,
+            PathPatternParser.defaultInstance.parse(LiveCurrentQuestionController.PATH),
+            PathPatternParser.defaultInstance.parse(LiveResumeController.PARTICIPANT_SNAPSHOT),
+            PathPatternParser.defaultInstance.parse(LiveResumeController.PARTICIPANT_RESUME),
+            PathPatternParser.defaultInstance.parse(LiveResumeController.HOST_SNAPSHOT),
+            PathPatternParser.defaultInstance.parse(LiveResumeController.HOST_RESUME));
     private static final int PARTICIPANT_STREAM_LENGTH = PathContainer.parsePath(LiveEventStreamController.PARTICIPANT).elements().size();
     private static final int HOST_STREAM_LENGTH = PathContainer.parsePath(LiveEventStreamController.HOST).elements().size();
     private static final Scope UNPROTECTED = () -> {};
@@ -53,9 +58,8 @@ final class LiveCurrentQuestionLogFilter extends TurboFilter {
 
     Scope protect(String requestUri, PathContainer path) {
         if (path == null) return UNPROTECTED;
-        var match = QUESTION.matchAndExtract(path);
-        if (match == null) match = PARTICIPANT_STREAM.matchAndExtract(path);
-        if (match == null) match = HOST_STREAM.matchAndExtract(path);
+        var match = PROTECTED_ROUTES.stream().map(pattern -> pattern.matchAndExtract(path))
+                .filter(Objects::nonNull).findFirst().orElse(null);
         if (match == null) return UNPROTECTED;
 
         var decodedIds = match.getUriVariables().values();
