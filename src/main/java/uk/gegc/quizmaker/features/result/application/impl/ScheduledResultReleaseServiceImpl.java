@@ -17,7 +17,7 @@ import uk.gegc.quizmaker.features.result.domain.model.*;
 import uk.gegc.quizmaker.features.result.domain.model.release.*;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
 import uk.gegc.quizmaker.features.result.domain.repository.*;
-import uk.gegc.quizmaker.features.result.domain.repository.ScheduledReleaseRepository.Source;
+import uk.gegc.quizmaker.features.result.domain.repository.ResultReleaseRepository.Source;
 import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.*;
 import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.Reason.*;
 
@@ -44,7 +44,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
     @Override public ScheduledRelease register(UUID submission, UUID expectedResult, UUID configuration) {
         require(submission!=null && expectedResult!=null && configuration!=null,INVALID_INPUT);
         return transaction(write,()->{
-            var source=work.lockSource(submission);
+            var source=releases.lockSource(submission);
             require(source.resultId().equals(expectedResult),CORRUPT);
             var rule=rule(source,configuration);
             var existing=work.find(submission,true);
@@ -82,7 +82,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         return result;
     }
     private Result executeLocked(UUID submission, AtomicReference<ScheduledRelease> attempted) {
-        var source=work.lockSource(submission); // Same intent/lifecycle order as grading and immediate release.
+        var source=releases.lockSource(submission); // Same intent/lifecycle order as grading and immediate release.
         var saved=work.find(submission,true).orElseThrow(()->new ResultReleaseException(NOT_FOUND));
         // Another worker may have advanced the hint. Charge a reached retry to its actual locked version.
         attempted.set(saved);

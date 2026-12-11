@@ -1,5 +1,20 @@
 package uk.gegc.quizmaker.features.attempt.submission;
 
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditSink;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditExportServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
+import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
+import uk.gegc.quizmaker.features.result.application.ManualResultReleaseContext;
+import uk.gegc.quizmaker.features.result.application.ManualResultReleaseService;
+import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationReader;
+import uk.gegc.quizmaker.features.result.application.impl.ManualResultReleaseServiceImpl;
+import uk.gegc.quizmaker.features.result.domain.model.release.ManualRelease.Assignment;
+import uk.gegc.quizmaker.features.result.domain.repository.AutomaticResultRepository;
+import uk.gegc.quizmaker.features.result.domain.repository.ManualResultReleaseRepository;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcManualResultReleaseRepository;
+import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
+
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -113,7 +128,6 @@ import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import uk.gegc.quizmaker.features.result.application.AutomaticResultService;
 import uk.gegc.quizmaker.features.result.application.impl.AutomaticResultServiceImpl;
 import uk.gegc.quizmaker.features.result.domain.model.*;
-import uk.gegc.quizmaker.features.result.domain.repository.AutomaticResultRepository;
 import uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository;
 import uk.gegc.quizmaker.features.result.application.ImmediateResultReleaseService;
 import uk.gegc.quizmaker.features.result.application.impl.*;
@@ -234,6 +248,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             default -> throw new IllegalArgumentException("Unsupported result test isolation");
         });
     }
+    @BeforeAll static void createManualGrantFixture(@Autowired JdbcTemplate sql) {
+        sql.execute("""
+                CREATE TABLE manual_release_test_grants (
+                    actor_id BINARY(16), assignment_id BINARY(16), organization_id BINARY(16),
+                    PRIMARY KEY (actor_id, assignment_id, organization_id)
+                ) ENGINE=InnoDB
+                """);
+    }
+
     @AfterAll static void dropDatabase() { if (schemaCreated) admin.execute("DROP DATABASE " + SCHEMA); }
 
     @TestConfiguration(proxyBeanMethods = false)
@@ -308,6 +331,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     String username;
     UUID ownerId, quizId;
     String authoredExplanation;
+    boolean manualFixtures;
 
 
     @BeforeEach void setup() {
@@ -327,6 +351,24 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     @AfterEach void cleanup() {
         observer().reset(); SecurityContextHolder.clearContext();
+        if (manualFixtures) {
+            // Only this disposable catalog is cleaned. All scenarios run with the original constraints/triggers.
+            sql.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+                try (var statement = connection.createStatement()) {
+                    statement.execute("SET SESSION FOREIGN_KEY_CHECKS=0");
+                    try {
+                        for (String table : List.of("manual_release_test_grants", "attempt_manual_release_receipt",
+                                "attempt_assignment_start_binding", "assignment_versions", "assignments",
+                                "execution_audit_delivery", "execution_audit_fact", "execution_audit_export_incident")) {
+                            statement.execute("TRUNCATE TABLE " + table);
+                        }
+                    } finally {
+                        statement.execute("SET SESSION FOREIGN_KEY_CHECKS=1");
+                    }
+                    return null;
+                }
+            });
+        }
         tx.executeWithoutResult(s -> {
             TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
             for (String table : List.of("question_translation_versions", "question_translation_streams",
@@ -4429,6 +4471,518 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         } finally { resume.countDown(); observer().reset(); pool.shutdownNow(); assertThat(pool.awaitTermination(10,TimeUnit.SECONDS)).isTrue(); }
         var second=saved(f); assertThat(second.failures()).isEqualTo(2); assertThat(second.nextAt()).isEqualTo(due.plusSeconds(360));
         time.set(second.nextAt()); assertThat(reconstructedWorker().execute(f.attempt().submission()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+    }
+
+    private record ManualFixture(Fixture attempt, AutomaticResult result, UUID assignment, UUID version,
+                                 UUID organization, UUID installation, UUID configuration) {
+        ManualResultReleaseService.Command command() {
+            return new ManualResultReleaseService.Command(attempt.submission(), result.id(), UUID.randomUUID());
+        }
+    }
+
+    private ManualFixture manualFixture(ReleaseConfiguration rule, boolean finalize) {
+        return bindManualFixture(fixture(2, 2, 2), rule, finalize);
+    }
+
+    private ManualFixture bindManualFixture(Fixture attempt, ReleaseConfiguration rule, boolean finalize) {
+        var revision = UUID.fromString(sql.queryForObject("""
+                SELECT BIN_TO_UUID(quiz_revision_id) FROM attempt_submission WHERE id=UUID_TO_BIN(?)
+                """, String.class, attempt.submission().toString()));
+        var configuration = author().publish(new ReleaseConfigurationService.Command(
+                quizId, revision, UUID.randomUUID(), 0, rule));
+        // The formal start writer is a separate activation gate. Fixture only the captured assignment
+        // version and authorization source. Start, acceptance, submission, grading and rules are real.
+        var assignment = UUID.randomUUID();
+        var version = UUID.randomUUID();
+        var organization = UUID.randomUUID();
+        var installation = UUID.randomUUID();
+        manualFixtures = true;
+        sql.update("INSERT INTO assignments VALUES (UUID_TO_BIN(?), UTC_TIMESTAMP(6))", assignment.toString());
+        sql.update("""
+                INSERT INTO assignment_versions
+                    (id, assignment_id, version, schema_version, status, owner_id, scope_kind,
+                     organization_id, quiz_revision_id, content_schema_version, policy_schema_version, preset_id,
+                     preset_version, audience_schema_version, audience_kind, audience_source_version_id,
+                     audience_members, guest_access, guest_display_name, guest_email, recorded_at)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), 1, 1, 'PUBLISHED', UUID_TO_BIN(?), 'ORGANIZATION',
+                        UUID_TO_BIN(?), UUID_TO_BIN(?), 1, 1, 'FREE_PRACTICE', 1, 1, 'ROSTER',
+                        UUID_TO_BIN(UUID()), JSON_ARRAY(?), FALSE, 'NONE', 'NONE', UTC_TIMESTAMP(6))
+                """, version.toString(), assignment.toString(), ownerId.toString(), organization.toString(),
+                revision.toString(), ownerId.toString());
+        bindManualAttempt(attempt.attempt(), assignment, version);
+        return new ManualFixture(attempt, finalize ? results.finalizeSubmission(attempt.submission()) : null,
+                assignment, version, organization, installation, configuration.id());
+    }
+
+    private void bindManualAttempt(UUID attempt, UUID assignment, UUID version) {
+        sql.update("""
+                INSERT INTO attempt_assignment_start_binding VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))
+                """, attempt.toString(), assignment.toString(), version.toString());
+    }
+
+    private void grantManual(UUID actor, UUID assignment, UUID organization) {
+        sql.update("""
+                INSERT INTO manual_release_test_grants VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))
+                """, actor.toString(), assignment.toString(), organization.toString());
+    }
+
+    private ManualResultReleaseContext manualContext(ManualFixture fixture, UUID configuration) {
+        return new ManualResultReleaseContext() {
+            @Override public Optional<UUID> lockGrant(UUID actor, Assignment scope) {
+                return sql.query("""
+                        SELECT 1 FROM manual_release_test_grants
+                        WHERE actor_id=UUID_TO_BIN(?) AND assignment_id=UUID_TO_BIN(?) AND organization_id=UUID_TO_BIN(?)
+                        FOR SHARE
+                        """, (row, n) -> fixture.installation(), actor.toString(), scope.id().toString(),
+                        scope.organizationId().toString()).stream().findFirst();
+            }
+
+            @Override public Optional<CapturedRule> capturedRule(Assignment scope) {
+                if (!fixture.version().equals(scope.versionId())) return Optional.empty();
+                return Optional.ofNullable(configuration).map(id -> new CapturedRule(id, time.get().plusSeconds(3600)));
+            }
+        };
+    }
+
+    private ManualResultReleaseService manualCommand(ManualFixture fixture) {
+        return manualCommand(manager, List.of(manualContext(fixture, fixture.configuration())));
+    }
+
+    private ManualResultReleaseService manualCommand(PlatformTransactionManager transactions,
+                                                      List<ManualResultReleaseContext> authority) {
+        var readConfigurations = transactional(ReleaseConfigurationReader.class,
+                new ReleaseConfigurationReaderImpl(transactional(ReleaseConfigurationRepository.class,
+                        new JdbcReleaseConfigurationRepository(named()), transactions), transactions), transactions);
+        return new ManualResultReleaseServiceImpl(authority, context.getBean(AuthenticatedUserLookup.class),
+                transactional(ManualResultReleaseRepository.class, new JdbcManualResultReleaseRepository(sql), transactions),
+                transactional(ResultReleaseRepository.class, new JdbcResultReleaseRepository(named()), transactions),
+                readConfigurations, context.getBean(ExecutionTraceService.class), new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), transactions, clock),
+                clock, metrics, transactions);
+    }
+
+    private static ReleaseConfiguration manualRule() {
+        return ReleaseConfiguration.formal(1, Set.of(ReleaseConfiguration.Trigger.MANUAL), null, null);
+    }
+
+    private void rejectManual(ManualResultReleaseService service, ManualResultReleaseService.Command command,
+                              ResultReleaseException.Reason reason) {
+        assertThatThrownBy(() -> service.release(command)).isInstanceOfSatisfying(ResultReleaseException.class, failure -> {
+            assertThat(failure.reason()).isEqualTo(reason);
+            assertThat(failure.getCause()).isNull();
+            assertThat(failure.getSuppressed()).isEmpty();
+        });
+    }
+
+    private void assertManualEffects(int expected) {
+        for (String table : List.of("attempt_result_release", "attempt_manual_release_receipt",
+                "execution_audit_fact", "execution_audit_delivery")) {
+            assertThat(count(table)).as(table).isEqualTo(expected);
+        }
+        assertThat(releaseEvents()).isEqualTo(expected);
+    }
+
+    @Test void manualReleaseChecksExactCurrentAuthorityAndReadsOnlyCapturedCategories() {
+        var f = manualFixture(manualRule(), true);
+        var service = manualCommand(f);
+        var command = f.command();
+        assertThat(view(f.attempt().attempt()).result()).isNull();
+        rejectManual(service, command, ResultReleaseException.Reason.NOT_FOUND); // Quiz owner only.
+        SecurityContextHolder.clearContext();
+        rejectManual(service, command, ResultReleaseException.Reason.NOT_FOUND);
+        String operator = "release-operator-" + UUID.randomUUID().toString().substring(0, 8);
+        var actor = user(operator, true);
+        authenticate(operator);
+        grantManual(actor, UUID.randomUUID(), f.organization());
+        grantManual(actor, f.assignment(), UUID.randomUUID());
+        rejectManual(service, command, ResultReleaseException.Reason.NOT_FOUND);
+        grantManual(actor, f.assignment(), f.organization());
+        rejectManual(manualCommand(manager, List.of()), command, ResultReleaseException.Reason.NOT_FOUND);
+        rejectManual(service, new ManualResultReleaseService.Command(UUID.randomUUID(), f.result().id(), command.commandId()),
+                ResultReleaseException.Reason.NOT_FOUND);
+        rejectManual(service, new ManualResultReleaseService.Command(command.submissionId(), UUID.randomUUID(), command.commandId()),
+                ResultReleaseException.Reason.CONFLICT);
+        assertManualEffects(0);
+
+        var ack = service.release(command);
+        assertThat(ack.replayed()).isFalse();
+        assertThat(ack.release().manual()).isTrue();
+        var fact = new JdbcExecutionAuditRepository(sql).evidence(ack.release().id()).orElseThrow().fact();
+        assertThat(fact.actorId()).isEqualTo(actor);
+        assertThat(fact.scope()).isEqualTo(new ExecutionAudit.Scope(f.installation(), f.organization()));
+        assertThat(fact.resourceId()).isEqualTo(f.result().id());
+        assertThat(fact.operation()).isEqualTo(ExecutionAudit.Operation.RELEASE_RESULT);
+        assertThat(fact.correlationId()).isEqualTo(command.commandId());
+
+        authenticate(username);
+        publishRule(f.result(), 1, rule(due)); // New authoring head cannot change the saved manual release.
+        var projected = view(f.attempt().attempt()).result();
+        assertThat(projected.totalScore().earned()).isEqualTo(2);
+        assertThat(projected.items()).isNull();
+        var decisions = rc(() -> {
+            var persisted = context.getBean(AutomaticResultRepository.class).find(command.submissionId()).orElseThrow();
+            var repository = context.getBean(ResultReleaseRepository.class);
+            var saved = repository.find(persisted.id()).orElseThrow();
+            var rule = repository.manualRule(persisted.id()).orElseThrow();
+            var b = ResultDisclosure.Binding.of(persisted);
+            return context.getBean(ResultDisclosureService.class).evaluate(new ResultDisclosure.Context(1,
+                    new ResultDisclosure.Audience(ResultDisclosure.Access.VERIFIED, b.attemptId(), ownerId, ownerId),
+                    new ResultDisclosure.Policy(1, b, rule.family(), rule.categories()),
+                    new ResultDisclosure.AttemptFacts(b, lifecycle.lock(b.attemptId()).state()),
+                    ResultDisclosure.ResultFacts.finalized(persisted),
+                    new ResultDisclosure.ReleaseFacts(saved.version(), b, persisted.id(), ResultDisclosure.ReleaseState.RELEASED),
+                    ResultDisclosure.ReviewAccess.WITHHELD, EnumSet.allOf(ResultDisclosure.Category.class)));
+        });
+        for (var category : ResultDisclosure.Category.values()) {
+            assertThat(decisions.allows(category)).as(category.name()).isEqualTo(
+                    category == ResultDisclosure.Category.TOTAL_SCORE || category == ResultDisclosure.Category.PASS_FAIL);
+        }
+        reject(command.submissionId(), ResultReleaseException.Reason.UNSUPPORTED); // No crossover into practice release.
+        authenticate(operator);
+        var restarted = manualCommand(manager, List.of(manualContext(f, null)));
+        assertThat(restarted.release(command)).isEqualTo(new ManualResultReleaseService.Acknowledgement(ack.release(), true));
+        rejectManual(restarted, new ManualResultReleaseService.Command(command.submissionId(), UUID.randomUUID(), command.commandId()),
+                ResultReleaseException.Reason.CONFLICT);
+        sql.update("DELETE FROM manual_release_test_grants WHERE organization_id=UUID_TO_BIN(?)", f.organization().toString());
+        rejectManual(restarted, command, ResultReleaseException.Reason.NOT_FOUND);
+        assertManualEffects(1);
+    }
+
+    @Test void manualReleaseWithMissingMismatchedOrScheduledRuleDoesNotWriteAndUnfinalizedResultStaysHidden() {
+        var f = manualFixture(rule(due), true);
+        grantManual(ownerId, f.assignment(), f.organization());
+        for (var configuration : Arrays.asList(null, UUID.randomUUID(), f.configuration())) {
+            rejectManual(manualCommand(manager, List.of(manualContext(f, configuration))), f.command(),
+                    ResultReleaseException.Reason.UNSUPPORTED);
+        }
+        var awaiting = manualFixture(manualRule(), false);
+        grantManual(ownerId, awaiting.assignment(), awaiting.organization());
+        var command = new ManualResultReleaseService.Command(awaiting.attempt().submission(), UUID.randomUUID(), UUID.randomUUID());
+        rejectManual(manualCommand(awaiting), command, ResultReleaseException.Reason.NOT_READY);
+        assertManualEffects(0);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"audit", "rollback", "committed"})
+    void manualReleaseReconcilesReachedAuditFaultAndBothCommitOutcomes(String failurePoint) {
+        var f = manualFixture(manualRule(), true);
+        grantManual(ownerId, f.assignment(), f.organization());
+        var service = manualCommand(f);
+        var command = f.command();
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO execution_audit_delivery") && reached.compareAndSet(false, true)) {
+                switch (failurePoint) {
+                    case "rollback" -> observer().failBeforeCommit.set(true);
+                    case "committed" -> observer().failAfterCommit.set(true);
+                    default -> throw new SQLException("private-audit-fault", "08006");
+                }
+            }
+        };
+        rejectManual(service, command, ResultReleaseException.Reason.UNAVAILABLE);
+        assertThat(reached).isTrue();
+        observer().reset();
+        boolean committed = failurePoint.equals("committed");
+        assertManualEffects(committed ? 1 : 0);
+        var restarted = manualCommand(manager, List.of(manualContext(f, f.configuration())));
+        assertThat(restarted.release(command).replayed()).isEqualTo(committed);
+        assertManualEffects(1);
+    }
+
+    @Test void manualReleaseJoinsCallerRollbackAndAuditExportFailureCannotUndoCommittedRelease() {
+        var f = manualFixture(manualRule(), true);
+        grantManual(ownerId, f.assignment(), f.organization());
+        var service = manualCommand(f);
+        var command = f.command();
+        var caller = uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions.readCommitted(manager);
+        caller.executeWithoutResult(status -> {
+            assertThat(service.release(command).replayed()).isFalse();
+            assertManualEffects(1);
+            status.setRollbackOnly();
+        });
+        assertManualEffects(0);
+
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO execution_audit_fact") && reached.compareAndSet(false, true)) {
+                throw new SQLException("private-audit-fault", "08006");
+            }
+        };
+        assertThatThrownBy(() -> caller.executeWithoutResult(status -> {
+            rejectManual(service, command, ResultReleaseException.Reason.UNAVAILABLE);
+            assertThat(status.isRollbackOnly()).isTrue();
+        })).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
+        assertThat(reached).isTrue();
+        observer().reset();
+        assertManualEffects(0);
+
+        var committed = service.release(command);
+        var sinkCalled = new AtomicBoolean();
+        var repository = new JdbcExecutionAuditRepository(sql);
+        new ExecutionAuditExportServiceImpl(repository, manager, clock, List.of(new ExecutionAuditSink() {
+            @Override public UUID installationId() { return f.installation(); }
+            @Override public ExecutionAudit.ExportResult deliver(ExecutionAudit.Evidence evidence) {
+                assertThat(evidence.fact().id()).isEqualTo(committed.release().id());
+                assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                sinkCalled.set(true);
+                return ExecutionAudit.ExportResult.TEMPORARY_FAILURE;
+            }
+        }), List.of(), metrics).poll();
+        assertThat(sinkCalled).isTrue();
+        assertThat(repository.evidence(committed.release().id())).isPresent();
+        assertThat(sql.queryForObject("SELECT failures FROM execution_audit_delivery", Integer.class)).isEqualTo(1);
+        assertThat(service.release(command).release()).isEqualTo(committed.release());
+        assertManualEffects(1);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void manualReleaseSerializesCompetingCommandsWhileAnotherParticipantCommitsOnSameRevision(boolean exactRetry) throws Exception {
+        var f = manualFixture(manualRule(), true);
+        grantManual(ownerId, f.assignment(), f.organization());
+        var operator = username;
+        var peerName = "release-peer-" + UUID.randomUUID().toString().substring(0, 8);
+        var peerActor = user(peerName, true);
+        grant(peerActor, "ATTEMPT_READ", "ATTEMPT_CREATE", "QUESTION_UPDATE", "QUIZ_MODERATE");
+        authenticate(peerName);
+        var start = starts.start(command(f.result().quizRevisionId(), AnswerOrder.AUTHORED, "peer-" + UUID.randomUUID()));
+        var items = delivery.read(start.attemptId()).form().items();
+        for (int index = 0; index < items.size(); index++) {
+            var item = items.get(index);
+            responses.accept(new ResponseAcceptanceService.Command(start.attemptId(), item.id(), index + 1,
+                    CommandReceipt.Key.from("answer-" + UUID.randomUUID()), item.type(), input(item, true)));
+        }
+        var submit = submissions.submit(new AttemptSubmissionService.Command(start.attemptId(), 3, true,
+                CommandReceipt.Key.from("submit-" + UUID.randomUUID())));
+        var peerResult = results.finalizeSubmission(submit.submissionId());
+        bindManualAttempt(start.attemptId(), f.assignment(), f.version());
+        assertThat(peerResult.quizRevisionId()).isEqualTo(f.result().quizRevisionId());
+        assertThat(peerActor).isNotEqualTo(ownerId);
+        authenticate(operator);
+        var service = manualCommand(f);
+        var primary = f.command();
+        var competing = exactRetry ? primary : f.command();
+        var peer = new ManualResultReleaseService.Command(submit.submissionId(), peerResult.id(), UUID.randomUUID());
+        var holderReachedWrite = new CountDownLatch(1);
+        var competitorReachedLock = new CountDownLatch(1);
+        var allowCommit = new CountDownLatch(1);
+        var firstWrite = new AtomicBoolean();
+        var competitorThread = new AtomicReference<Thread>();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_manual_release_receipt")
+                    && firstWrite.compareAndSet(false, true)) {
+                holderReachedWrite.countDown();
+                await(allowCommit);
+            }
+        };
+        observer().beforeSql = (statement, connection) -> {
+            if (Thread.currentThread() == competitorThread.get() && statement.contains("FOR UPDATE OF i,l")) {
+                competitorReachedLock.countDown();
+            }
+        };
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var held = pool.submit(() -> {
+                authenticate(operator);
+                try { return service.release(primary); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            await(holderReachedWrite);
+            var blocked = pool.submit(() -> {
+                authenticate(operator);
+                competitorThread.set(Thread.currentThread());
+                try {
+                    if (exactRetry) return service.release(competing);
+                    rejectManual(service, competing, ResultReleaseException.Reason.CONFLICT);
+                    return null;
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            });
+            await(competitorReachedLock);
+            var independent = pool.submit(() -> {
+                authenticate(operator);
+                try { return service.release(peer); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            assertThat(independent.get(10, TimeUnit.SECONDS).release().resultId()).isEqualTo(peerResult.id());
+            assertThat(held.isDone()).isFalse();
+            assertThat(blocked.isDone()).isFalse();
+            assertManualEffects(1);
+            assertThat(sql.queryForObject("SELECT BIN_TO_UUID(result_id) FROM attempt_manual_release_receipt", String.class))
+                    .isEqualTo(peerResult.id().toString());
+            allowCommit.countDown();
+            var winner = held.get(10, TimeUnit.SECONDS);
+            assertThat(winner.release().resultId()).isEqualTo(f.result().id());
+            var competingOutcome = blocked.get(10, TimeUnit.SECONDS);
+            if (exactRetry) {
+                assertThat(competingOutcome).isEqualTo(new ManualResultReleaseService.Acknowledgement(winner.release(), true));
+            } else {
+                assertThat(competingOutcome).isNull();
+            }
+        } finally {
+            allowCommit.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+        assertThat(service.release(primary).replayed()).isTrue();
+        assertManualEffects(2);
+    }
+
+    @Test void manualReleaseCannotBePreemptedByImmediatePracticeRelease() {
+        var f = manualFixture(manualRule(), true);
+        grantManual(ownerId, f.assignment(), f.organization());
+        var command = f.command();
+
+        reject(command.submissionId(), ResultReleaseException.Reason.UNSUPPORTED);
+        assertThat(view(f.attempt().attempt()).result()).isNull();
+        assertThat(count("attempt_result_notification_event")).isZero();
+        assertManualEffects(0);
+
+        var released = manualCommand(f).release(command);
+        assertThat(released.release().manual()).isTrue();
+        assertThat(view(f.attempt().attempt()).result().totalScore().earned()).isEqualTo(2);
+        assertThat(count("attempt_result_notification_event")).isZero();
+        assertManualEffects(1);
+    }
+
+    @Test void manualReleaseAssignmentReadWithholdsAnExistingPracticePublication() {
+        var attempt = fixture(2, 2, 2);
+        results.finalizeSubmission(attempt.submission());
+        var practice = releases.release(attempt.submission());
+        assertThat(view(attempt.attempt()).result().totalScore().earned()).isEqualTo(2);
+
+        // Recreate the retained inconsistent state using the actual practice writer and the assignment fixture.
+        bindManualFixture(attempt, manualRule(), false);
+        assertThat(view(attempt.attempt()).result()).isNull();
+        reject(attempt.submission(), ResultReleaseException.Reason.UNSUPPORTED);
+        assertThat(rc(() -> context.getBean(ResultReleaseRepository.class).find(practice.release().resultId())))
+                .contains(practice.release());
+        assertThat(count("attempt_manual_release_receipt")).isZero();
+        assertThat(count("execution_audit_fact")).isZero();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void manualReleaseWinsOverCompetingImmediatePracticeReleaseInEitherLockOrder(boolean immediateFirst) throws Exception {
+        var f = manualFixture(manualRule(), true);
+        grantManual(ownerId, f.assignment(), f.organization());
+        var service = manualCommand(f);
+        var command = f.command();
+        var operator = username;
+        var firstLocked = new CountDownLatch(1);
+        var finishFirst = new CountDownLatch(1);
+        var held = new AtomicBoolean();
+        var firstSql = immediateFirst ? "FOR UPDATE OF i FOR SHARE OF s" : "FOR UPDATE OF i,l";
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains(firstSql) && held.compareAndSet(false, true)) {
+                firstLocked.countDown();
+                await(finishFirst);
+            }
+        };
+        Runnable automatic = () -> reject(command.submissionId(), ResultReleaseException.Reason.UNSUPPORTED);
+        java.util.concurrent.Callable<ManualResultReleaseService.Acknowledgement> manual = () -> {
+            authenticate(operator);
+            try { return service.release(command); }
+            finally { SecurityContextHolder.clearContext(); }
+        };
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = immediateFirst ? pool.submit(automatic) : pool.submit(manual);
+            await(firstLocked);
+            var second = immediateFirst ? pool.submit(manual) : pool.submit(automatic);
+            awaitReleaseLockWait("attempt_finalization_intent");
+            assertManualEffects(0);
+            finishFirst.countDown();
+            assertThat((immediateFirst ? first : second).get(10, TimeUnit.SECONDS)).isNull();
+            assertThat((immediateFirst ? second : first).get(10, TimeUnit.SECONDS))
+                    .isInstanceOfSatisfying(ManualResultReleaseService.Acknowledgement.class,
+                            acknowledgement -> assertThat(acknowledgement.release().manual()).isTrue());
+        } finally {
+            finishFirst.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+        assertThat(count("attempt_result_notification_event")).isZero();
+        assertManualEffects(1);
+    }
+
+    @Test void manualReleaseReusedKeyConflictsBeforeDifferentAuthorizedSubmissionIsGraded() {
+        var original = manualFixture(manualRule(), true);
+        var awaiting = manualFixture(manualRule(), false);
+        grantManual(ownerId, original.assignment(), original.organization());
+        var command = original.command();
+        var changed = new ManualResultReleaseService.Command(awaiting.attempt().submission(),
+                command.expectedResultId(), command.commandId());
+        var service = manualCommand(original);
+        var originalRelease = service.release(command);
+
+        rejectManual(service, changed, ResultReleaseException.Reason.NOT_FOUND);
+        grantManual(ownerId, awaiting.assignment(), awaiting.organization());
+        rejectManual(service, new ManualResultReleaseService.Command(awaiting.attempt().submission(),
+                command.expectedResultId(), UUID.randomUUID()), ResultReleaseException.Reason.NOT_READY);
+        rejectManual(service, changed, ResultReleaseException.Reason.CONFLICT);
+        assertThat(service.release(command)).isEqualTo(
+                new ManualResultReleaseService.Acknowledgement(originalRelease.release(), true));
+        assertManualEffects(1);
+    }
+
+    private void awaitReleaseLockWait(String table) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        do {
+            if (Boolean.TRUE.equals(sql.queryForObject("""
+                    SELECT EXISTS (
+                      SELECT 1 FROM performance_schema.data_lock_waits w
+                      JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                      WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME=?
+                    )
+                    """, Boolean.class, SCHEMA, table))) return;
+            Thread.sleep(20);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("No MySQL lock wait reached for " + table);
+    }
+
+    @Test void manualReleaseProtectsCurrentGrantThroughDatabaseCommit() throws Exception {
+        var f = manualFixture(manualRule(), true);
+        var actor = ownerId;
+        var operator = username;
+        grantManual(actor, f.assignment(), f.organization());
+        var service = manualCommand(f);
+        var command = f.command();
+        var receiptWritten = new CountDownLatch(1);
+        var finishRelease = new CountDownLatch(1);
+        var atReceipt = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_manual_release_receipt")
+                    && atReceipt.compareAndSet(false, true)) {
+                receiptWritten.countDown();
+                await(finishRelease);
+            }
+        };
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var release = pool.submit(() -> {
+                authenticate(operator);
+                try { return service.release(command); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            await(receiptWritten);
+            var revoke = pool.submit(() -> rc(() -> sql.update("""
+                    DELETE FROM manual_release_test_grants WHERE actor_id=UUID_TO_BIN(?)
+                      AND assignment_id=UUID_TO_BIN(?) AND organization_id=UUID_TO_BIN(?)
+                    """, actor.toString(), f.assignment().toString(), f.organization().toString())));
+            awaitReleaseLockWait("manual_release_test_grants");
+            assertThat(revoke.isDone()).isFalse();
+            assertManualEffects(0);
+            finishRelease.countDown();
+            assertThat(release.get(10, TimeUnit.SECONDS).release().resultId()).isEqualTo(f.result().id());
+            assertThat(revoke.get(10, TimeUnit.SECONDS)).isEqualTo(1);
+        } finally {
+            finishRelease.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+        assertManualEffects(1);
+        rejectManual(service, command, ResultReleaseException.Reason.NOT_FOUND);
     }
 
     private static void await(CountDownLatch latch) {

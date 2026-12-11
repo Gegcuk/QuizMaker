@@ -10,7 +10,6 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.*;
 import uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.Cursor;
 import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
-import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure.Binding;
 import uk.gegc.quizmaker.features.result.domain.model.release.ScheduledRelease;
 import uk.gegc.quizmaker.features.result.domain.repository.ScheduledReleaseRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
@@ -23,46 +22,6 @@ public class JdbcScheduledReleaseRepository implements ScheduledReleaseRepositor
     private final NamedParameterJdbcTemplate sql;
     public JdbcScheduledReleaseRepository(NamedParameterJdbcTemplate sql) { this.sql = sql; }
 
-    @Override public Source lockSource(UUID submissionId) {
-        return safe(() -> sql.query("""
-                SELECT BIN_TO_UUID(r.id) result_id,BIN_TO_UUID(r.attempt_id) attempt_id,
-                    BIN_TO_UUID(r.form_id) form_id,BIN_TO_UUID(r.policy_snapshot_id) policy_id,
-                    BIN_TO_UUID(r.quiz_revision_id) revision_id,r.policy_hash,r.created_at,
-                    BIN_TO_UUID(q.quiz_id) quiz_id,BIN_TO_UUID(q.owner_id) owner_id,
-                    BIN_TO_UUID(u.user_id) user_id,
-                    r.schema_version=1 AND r.scoring_contract='binary-result/v1' AND s.schema_version=1
-                    AND i.schema_version=1 AND p.schema_version=1 AND p.resolver_version=1 AND p.canonical_version=1
-                    AND p.hash_algorithm='SHA-256' AND q.schema_version=1 AND f.schema_version=1
-                    AND t.schema_version=1 AND u.schema_version=1 AND u.subject_type='AUTHENTICATED_USER'
-                    AND l.lifecycle_version=1 AND l.execution_state='SUBMITTED' AND l.answer_collection_state='COMPLETE'
-                    AND l.row_version=s.state_version AND l.submitted_at=s.submitted_at
-                    AND r.created_at>=s.submitted_at AND r.attempt_id=s.attempt_id
-                    AND r.form_id=s.form_id AND r.policy_snapshot_id=s.policy_snapshot_id
-                    AND r.quiz_revision_id=s.quiz_revision_id AND r.policy_hash=p.policy_hash
-                    AND t.form_id=r.form_id AND t.policy_snapshot_id=r.policy_snapshot_id
-                    AND f.quiz_revision_id=r.quiz_revision_id AND p.quiz_revision_id=r.quiz_revision_id
-                    AND e.schema_version=1 AND e.created_at=r.created_at AND g.schema_version=1
-                    AND g.event_type='AUTOMATIC_GRADE_PRODUCED' AND g.actor_type='SYSTEM' AND g.reason_code='GRADED'
-                    AND g.attempt_id=r.attempt_id AND g.form_id=r.form_id AND g.command_id=s.command_id AS consistent
-                FROM attempt_finalization_intent i
-                JOIN attempt_submission s ON s.id=i.submission_id AND s.attempt_id=i.attempt_id
-                JOIN attempt_lifecycle_state l ON l.attempt_id=s.attempt_id
-                JOIN attempt_automatic_result r ON r.submission_id=s.id
-                JOIN attempt_policy_snapshot p ON p.id=r.policy_snapshot_id
-                JOIN quiz_revisions q ON q.id=r.quiz_revision_id
-                JOIN attempt_form f ON f.id=r.form_id
-                JOIN attempt_trace_stream t ON t.attempt_id=r.attempt_id
-                JOIN attempt_participant_subject u ON u.attempt_id=r.attempt_id
-                JOIN attempt_result_created e ON e.result_id=r.id
-                JOIN attempt_trace_event g ON g.event_id=r.id
-                WHERE i.submission_id=UUID_TO_BIN(:id) FOR UPDATE OF i,l
-                """, id(submissionId), (r, n) -> {
-            require(r.getBoolean("consistent"), CORRUPT);
-            return new Source(submissionId, uuid(r,"result_id"), new Binding(uuid(r,"attempt_id"),uuid(r,"form_id"),
-                    uuid(r,"policy_id"),uuid(r,"revision_id"),r.getString("policy_hash")),uuid(r,"quiz_id"),
-                    uuid(r,"owner_id"),uuid(r,"user_id"), time(r,"created_at"));
-        }).stream().findFirst().orElseThrow(() -> new ResultReleaseException(NOT_READY)));
-    }
     @Override public Optional<ScheduledRelease> find(UUID submissionId, boolean lock) {
         return safe(() -> sql.query("""
                 SELECT BIN_TO_UUID(submission_id) submission,BIN_TO_UUID(result_id) result,
