@@ -161,6 +161,8 @@ uk/gegc/quizmaker/features/attempt/application/impl/LegacyAnswerMembershipMySqlI
 uk/gegc/quizmaker/features/attempt/application/impl/LegacyAnswerMembershipMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/application/impl/LegacyAttemptTimeoutMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/application/impl/LegacyAttemptTimeoutMySqlIntegrationTest$*.java
+uk/gegc/quizmaker/features/attempt/audit/ExecutionAuditMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/attempt/audit/ExecutionAuditMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/compatibility/LegacyAnswerUniquenessMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/compatibility/LegacyAnswerUniquenessMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/compatibility/LegacyCompatibilityHttpIntegrationTest.java

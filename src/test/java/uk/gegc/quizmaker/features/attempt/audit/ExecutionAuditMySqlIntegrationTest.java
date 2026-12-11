@@ -1,0 +1,520 @@
+package uk.gegc.quizmaker.features.attempt.audit;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.UnexpectedRollbackException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditExportAuthority;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditSink;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditExportServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.*;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException.Reason;
+import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
+import static org.assertj.core.api.Assertions.*;
+import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.DeliveryState.*;
+import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.ExportResult.TEMPORARY_FAILURE;
+import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.ExportResult.UNEXPORTABLE;
+
+@Tag("db-serial")
+class ExecutionAuditMySqlIntegrationTest {
+    private static final Instant NOW = Instant.parse("2026-10-23T08:00:00Z");
+    private static JdbcTemplate admin;
+    private static JdbcTemplate sql;
+    private static HikariDataSource pool;
+    private static String database;
+    private static DataSourceTransactionManager manager;
+    private static TransactionTemplate transaction;
+
+    private final UUID installation = UUID.randomUUID();
+    private final Scope scope = new Scope(installation, UUID.randomUUID());
+    private final UUID operator = UUID.randomUUID();
+    private final AtomicReference<Scope> grant = new AtomicReference<>(scope);
+    private final AdjustableClock clock = new AdjustableClock();
+    private SimpleMeterRegistry metrics;
+    private JdbcExecutionAuditRepository repository;
+    private ExecutionAuditServiceImpl audit;
+
+    @BeforeAll
+    static void migrate() {
+        String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
+        if (!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid test MySQL port");
+        String user = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root");
+        String password = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root");
+        String base = "jdbc:mysql://127.0.0.1:" + port + "/";
+        String options = "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
+        admin = new JdbcTemplate(new DriverManagerDataSource(base + options, user, password));
+        database = "quizmaker_698_" + UUID.randomUUID().toString().replace("-", "");
+        admin.execute("CREATE DATABASE " + database + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        var config = new HikariConfig();
+        config.setJdbcUrl(base + database + options);
+        config.setUsername(user);
+        config.setPassword(password);
+        config.setMaximumPoolSize(6);
+        pool = new HikariDataSource(config);
+        sql = new JdbcTemplate(pool);
+        manager = new DataSourceTransactionManager(pool);
+        transaction = AttemptTransactions.readCommitted(manager);
+        Flyway.configure().dataSource(pool).locations("classpath:db/migration").target("176").load().migrate();
+        sql.update("""
+                INSERT INTO users(user_id, username, email, password, is_active, is_deleted, email_verified,
+                    created_at, password_changed_at, version)
+                VALUES (UUID_TO_BIN(UUID()), 'audit-existing-user', 'audit-existing@example.invalid', 'unused',
+                    TRUE, FALSE, FALSE, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), 0)
+                """);
+        Flyway.configure().dataSource(pool).locations("classpath:db/migration").load().migrate();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM users WHERE username = 'audit-existing-user'",
+                Integer.class)).isOne();
+        sql.execute("CREATE TABLE audit_fixture_action (id INT PRIMARY KEY, marker INT NOT NULL)");
+        sql.execute("CREATE TABLE audit_fixture_rejection (fact_id BINARY(16) PRIMARY KEY)");
+        sql.execute("""
+                CREATE TRIGGER reject_audit_delivery BEFORE INSERT ON execution_audit_delivery FOR EACH ROW
+                BEGIN
+                    IF EXISTS (SELECT 1 FROM audit_fixture_rejection WHERE fact_id = NEW.fact_id)
+                      AND EXISTS (SELECT 1 FROM execution_audit_fact WHERE fact_id = NEW.fact_id) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'private-audit-canary';
+                    END IF;
+                END
+                """);
+    }
+
+    @BeforeEach
+    void setup() {
+        metrics = new SimpleMeterRegistry();
+        repository = new JdbcExecutionAuditRepository(sql);
+        audit = new ExecutionAuditServiceImpl(repository, manager, clock);
+    }
+
+    @AfterEach
+    void close() {
+        metrics.close();
+        sql.update("DELETE FROM audit_fixture_action");
+    }
+
+    @AfterAll
+    static void cleanup() {
+        if (pool != null) pool.close();
+        if (database != null) admin.execute("DROP DATABASE " + database);
+    }
+
+    @Test
+    void failedOutboxInsertRollsBackEvidenceAndTheActualBusinessWrite() {
+        Fact fact = fact(Operation.CORRECT_GRADE);
+        sql.update("INSERT INTO audit_fixture_rejection VALUES (UUID_TO_BIN(?))", fact.id().toString());
+        assertThatThrownBy(() -> transaction.executeWithoutResult(status -> {
+            sql.update("INSERT INTO audit_fixture_action VALUES (1, 80)");
+            assertThatThrownBy(() -> audit.record(fact))
+                    .isInstanceOfSatisfying(ExecutionAuditException.class, failure -> {
+                        assertThat(failure.reason()).isEqualTo(Reason.UNAVAILABLE);
+                        assertThat(failure).hasNoCause().hasMessageNotContaining("private-audit-canary");
+                    });
+        })).isInstanceOf(UnexpectedRollbackException.class);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM audit_fixture_action", Integer.class)).isZero();
+        assertThat(repository.evidence(fact.id())).isEmpty();
+        assertThat(countDelivery(fact.id())).isZero();
+
+        sql.update("DELETE FROM audit_fixture_rejection WHERE fact_id = UUID_TO_BIN(?)", fact.id().toString());
+        var receipt = transaction.execute(status -> {
+            sql.update("INSERT INTO audit_fixture_action VALUES (1, 80)");
+            return audit.record(fact);
+        });
+        clock.advance(Duration.ofSeconds(4));
+        assertThat(record(fact)).isEqualTo(receipt);
+        assertThat(sql.queryForObject("SELECT marker FROM audit_fixture_action WHERE id = 1", Integer.class)).isEqualTo(80);
+        assertThat(countDelivery(fact.id())).isOne();
+        var conflict = new Fact(fact.id(), scope, operator, fact.purpose(), fact.resource(), UUID.randomUUID(),
+                fact.operation(), fact.outcome(), fact.correlationId(), fact.policyVersion(), fact.retainedUntil());
+        assertReason(() -> record(conflict), Reason.CONFLICT);
+        assertThat(repository.evidence(fact.id())).contains(receipt);
+    }
+
+    @Test
+    void callerRollbackRemovesBothRowsAndIncompatibleTransactionsCannotRecord() {
+        Fact fact = fact(Operation.RELEASE_RESULT);
+        assertReason(() -> audit.record(fact), Reason.INCOMPATIBLE_TRANSACTION);
+        var repeatableRead = new TransactionTemplate(manager);
+        repeatableRead.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        assertReason(() -> repeatableRead.execute(status -> audit.record(fact)), Reason.INCOMPATIBLE_TRANSACTION);
+        transaction.executeWithoutResult(status -> {
+            assertThat(audit.record(fact).fact()).isEqualTo(fact);
+            assertThat(countDelivery(fact.id())).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(repository.evidence(fact.id())).isEmpty();
+        assertThat(countDelivery(fact.id())).isZero();
+    }
+
+    @Test
+    void consequentialEvidenceRequiresAnExplicitActorInTheDomainAndStorage() {
+        Fact fact = fact(Operation.REPAIR_EXECUTION);
+        assertThatNullPointerException().isThrownBy(() -> new Fact(fact.id(), scope, null, fact.purpose(),
+                fact.resource(), fact.resourceId(), fact.operation(), fact.outcome(), fact.correlationId(),
+                fact.policyVersion(), fact.retainedUntil()));
+        record(fact);
+        assertThatThrownBy(() -> sql.update("UPDATE execution_audit_fact SET actor_id = NULL WHERE fact_id = UUID_TO_BIN(?)",
+                fact.id().toString())).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(repository.evidence(fact.id()).orElseThrow().fact().actorId()).isEqualTo(operator);
+    }
+
+    @Test
+    void unrelatedFactCommitsWhileAnotherWriterHoldsItsTransaction() throws Exception {
+        Fact first = fact(Operation.RELEASE_RESULT);
+        Fact second = fact(Operation.CORRECT_GRADE);
+        var reached = new CountDownLatch(1);
+        var allowCommit = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var blocked = workers.submit(() -> transaction.execute(status -> {
+                audit.record(first);
+                reached.countDown();
+                await(allowCommit);
+                return null;
+            }));
+            await(reached);
+            assertThat(workers.submit(() -> record(second)).get(10, TimeUnit.SECONDS).fact()).isEqualTo(second);
+            assertThat(repository.evidence(first.id())).isEmpty();
+            assertThat(repository.evidence(second.id())).isPresent();
+            allowCommit.countDown();
+            blocked.get(10, TimeUnit.SECONDS);
+            assertThat(repository.evidence(first.id())).isPresent();
+        } finally {
+            allowCommit.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void exemptReadsStillSucceedWhenEvidenceCannotBeWrittenAndRequiredReadsReturnNoPayload() {
+        for (var operation : List.of(Operation.PERSONAL_RESULT_READ, Operation.REPORT_EXPORT, Operation.PROTECTED_INVESTIGATION)) {
+            Fact fact = fact(operation);
+            sql.update("INSERT INTO audit_fixture_rejection VALUES (UUID_TO_BIN(?))", fact.id().toString());
+            AtomicInteger read = new AtomicInteger();
+            assertReason(() -> audit.read(operation, read::incrementAndGet, () -> fact), Reason.UNAVAILABLE);
+            assertThat(read).hasValue(1);
+            assertThat(repository.evidence(fact.id())).isEmpty();
+        }
+        for (var operation : List.of(Operation.OWN_RESULT_READ, Operation.AGGREGATE_READ, Operation.PUBLIC_VERIFICATION)) {
+            assertThat(audit.read(operation, () -> "authorized view", () -> {
+                throw new AssertionError("An exempt view has no mandatory audit write");
+            })).isEqualTo("authorized view");
+        }
+    }
+
+    @Test
+    void temporaryFailureSurvivesRestartAndRetriesRespectExactScheduleAlertAndCutoff() {
+        Fact fact = fact(Operation.CORRECT_GRADE);
+        record(fact);
+        var calls = new AtomicInteger();
+        var sink = sink(evidence -> {
+            calls.incrementAndGet();
+            assertThat(evidence.fact()).isEqualTo(fact);
+            return TEMPORARY_FAILURE;
+        });
+        exporter(sink).poll();
+        assertStatus(sink, fact, PENDING, NOW.plusSeconds(60));
+        clock.set(NOW.plusSeconds(59));
+        exporter(sink).poll();
+        assertThat(calls).hasValue(1);
+        clock.set(NOW.plusSeconds(60));
+        exporter(sink).poll();
+        assertStatus(sink, fact, PENDING, NOW.plus(Duration.ofMinutes(6)));
+        clock.set(NOW.plus(Duration.ofMinutes(6)));
+        exporter(sink).poll();
+        assertStatus(sink, fact, PENDING, NOW.plus(Duration.ofMinutes(21)));
+        clock.set(NOW.plus(Duration.ofMinutes(15)).minusNanos(1_000));
+        exporter(sink).poll();
+        assertThat(incidents()).isZero();
+        clock.advance(Duration.ofNanos(1_000));
+        exporter(sink).poll();
+        exporter(sink).poll();
+        assertThat(incidents()).isEqualTo(1);
+        clock.set(NOW.plus(Duration.ofMinutes(21)));
+        exporter(sink).poll();
+        assertStatus(sink, fact, PENDING, NOW.plus(Duration.ofMinutes(81)));
+        clock.set(NOW.plus(Duration.ofMinutes(81)));
+        exporter(sink).poll();
+        assertStatus(sink, fact, PENDING, NOW.plus(Duration.ofMinutes(141)));
+        int beforeDeadline = calls.get();
+        clock.set(NOW.plus(Duration.ofDays(7)));
+        exporter(sink).poll();
+        assertStatus(sink, fact, EXHAUSTED, null);
+        assertThat(calls).hasValue(beforeDeadline);
+        assertThat(repository.evidence(fact.id())).isPresent();
+    }
+
+    @Test
+    void quarantinedAndCorruptFactsLeaveAVisibleGapWhileLaterFactsReachTheSink() {
+        Fact poison = fact(Operation.CORRECT_GRADE);
+        record(poison);
+        clock.advance(Duration.ofSeconds(1));
+        Fact corrupt = fact(Operation.RELEASE_RESULT);
+        record(corrupt);
+        sql.update("UPDATE execution_audit_fact SET purpose = 'UNKNOWN' WHERE fact_id = UUID_TO_BIN(?)",
+                corrupt.id().toString());
+        clock.advance(Duration.ofSeconds(1));
+        Fact next = fact(Operation.RELEASE_RESULT);
+        record(next);
+        var delivered = ConcurrentHashMap.<UUID>newKeySet();
+        var sink = sink(evidence -> {
+            if (evidence.fact().id().equals(poison.id())) return UNEXPORTABLE;
+            delivered.add(evidence.fact().id());
+            return ExportResult.DELIVERED;
+        });
+        exporter(sink).poll();
+        assertStatus(sink, poison, QUARANTINED, null);
+        assertStatus(sink, next, DeliveryState.DELIVERED, null);
+        assertStatus(sink, corrupt, QUARANTINED, null);
+        var wrongScope = new Scope(installation, UUID.randomUUID());
+        grant.set(wrongScope);
+        assertReason(() -> exporter(sink).status(corrupt.id(), wrongScope), Reason.DENIED);
+        assertReason(() -> exporter(sink).status(UUID.randomUUID(), wrongScope), Reason.DENIED);
+        assertThat(repository.evidence(poison.id())).isPresent();
+        assertThat(delivered).containsExactly(next.id());
+    }
+
+    @Test
+    void manualExportRequiresCurrentDedicatedScopeAndOnlyQueuesRetainedExhaustedEvidence() {
+        Fact fact = fact(Operation.CORRECT_GRADE);
+        record(fact);
+        var unavailable = sink(evidence -> TEMPORARY_FAILURE);
+        var command = new ManualExport(UUID.randomUUID(), fact.id(), scope);
+        assertReason(() -> exporter(unavailable).requestManualExport(command), Reason.DENIED);
+        exporter(unavailable).poll();
+        clock.set(NOW.plus(Duration.ofDays(7)));
+        exporter(unavailable).poll();
+
+        var wrongScope = new Scope(installation, UUID.randomUUID());
+        grant.set(wrongScope);
+        assertReason(() -> exporter(unavailable).requestManualExport(command), Reason.DENIED);
+        assertReason(() -> exporter(unavailable).requestManualExport(new ManualExport(command.commandId(),
+                fact.id(), wrongScope)), Reason.DENIED);
+        grant.set(scope);
+        var receipt = exporter(unavailable).requestManualExport(command);
+        assertThat(receipt.operatorId()).isEqualTo(operator);
+        assertThat(exporter(unavailable).requestManualExport(command)).isEqualTo(receipt);
+
+        exporter(unavailable).poll();
+        assertStatus(unavailable, fact, EXHAUSTED, null);
+        assertThat(exporter(unavailable).requestManualExport(command)).isEqualTo(receipt);
+        var newRequest = new ManualExport(UUID.randomUUID(), fact.id(), scope);
+        exporter(unavailable).requestManualExport(newRequest);
+        var available = sink(evidence -> {
+            assertThat(evidence.fact().id()).isEqualTo(fact.id());
+            return ExportResult.DELIVERED;
+        });
+        exporter(available).poll();
+        assertStatus(available, fact, DeliveryState.DELIVERED, null);
+        assertThat(sql.queryForList("SELECT delivery_outcome FROM execution_audit_manual_export "
+                + "WHERE fact_id = UUID_TO_BIN(?) ORDER BY delivery_outcome", String.class, fact.id().toString()))
+                .containsExactly("DELIVERED", "TEMPORARY_FAILURE");
+        assertThat(countDelivery(fact.id())).isOne();
+        clock.set(fact.retainedUntil());
+        assertReason(() -> exporter(available).requestManualExport(command), Reason.DENIED);
+    }
+
+    @Test
+    void aBusyDeliveryDoesNotBlockTheNextFactAndAnOldClaimCannotOverwriteItsReplacement() throws Exception {
+        Fact first = fact(Operation.RELEASE_RESULT);
+        record(first);
+        clock.advance(Duration.ofSeconds(1));
+        Fact second = fact(Operation.RELEASE_RESULT);
+        record(second);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var accepted = new ConcurrentHashMap<UUID, Integer>();
+        var sink = sink(evidence -> {
+            accepted.merge(evidence.fact().id(), 1, Integer::sum);
+            return ExportResult.DELIVERED;
+        });
+        var oldSink = sink(evidence -> {
+            assertThat(evidence.fact().id()).isEqualTo(first.id());
+            started.countDown();
+            await(release);
+            return TEMPORARY_FAILURE;
+        });
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var old = workers.submit(() -> exporter(oldSink).poll());
+            await(started);
+            workers.submit(() -> exporter(sink).poll()).get(10, TimeUnit.SECONDS);
+            assertStatus(sink, second, DeliveryState.DELIVERED, null);
+            assertThat(accepted).containsOnlyKeys(second.id());
+            clock.advance(Duration.ofMinutes(2));
+            workers.submit(() -> exporter(sink).poll()).get(10, TimeUnit.SECONDS);
+            assertStatus(sink, first, DeliveryState.DELIVERED, null);
+            release.countDown();
+            old.get(10, TimeUnit.SECONDS);
+            assertStatus(sink, first, DeliveryState.DELIVERED, null);
+            assertThat(accepted).isEqualTo(Map.of(first.id(), 1, second.id(), 1));
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void theSourceCutoffIsExclusiveEvenWhenAClaimIsAlreadyDue() {
+        Fact template = fact(Operation.CORRECT_GRADE);
+        var fact = new Fact(template.id(), scope, operator, template.purpose(), template.resource(),
+                template.resourceId(), template.operation(), template.outcome(), template.correlationId(),
+                template.policyVersion(), NOW.plusSeconds(30));
+        record(fact);
+        clock.set(fact.retainedUntil());
+        var sink = sink(evidence -> {
+            throw new AssertionError("Expired evidence must not reach the sink");
+        });
+        exporter(sink).poll();
+        assertThat(sql.queryForObject("SELECT state FROM execution_audit_delivery WHERE fact_id = UUID_TO_BIN(?)",
+                String.class, fact.id().toString())).isEqualTo("SOURCE_EXPIRED");
+        assertReason(() -> exporter(sink).status(fact.id(), scope), Reason.DENIED);
+        assertReason(() -> exporter(sink).requestManualExport(new ManualExport(UUID.randomUUID(), fact.id(), scope)),
+                Reason.DENIED);
+    }
+
+    @Test
+    void lostDeliveryAcknowledgementRetriesTheSameIdentityWithoutAnotherBusinessEffect() {
+        Fact fact = fact(Operation.CORRECT_GRADE);
+        transaction.executeWithoutResult(status -> {
+            sql.update("INSERT INTO audit_fixture_action VALUES (1, 80)");
+            audit.record(fact);
+        });
+        var attempts = new AtomicInteger();
+        var accepted = ConcurrentHashMap.<UUID>newKeySet();
+        var sink = sink(evidence -> {
+            assertThat(evidence.fact()).isEqualTo(fact);
+            accepted.add(evidence.fact().id());
+            if (attempts.incrementAndGet() == 1) throw new IllegalStateException("unconfirmed acknowledgement");
+            return ExportResult.DELIVERED;
+        });
+        exporter(sink).poll();
+        assertStatus(sink, fact, PENDING, NOW.plusSeconds(60));
+        clock.advance(Duration.ofMinutes(1));
+        exporter(sink).poll();
+        assertStatus(sink, fact, DeliveryState.DELIVERED, null);
+        assertThat(attempts).hasValue(2);
+        assertThat(accepted).containsExactly(fact.id());
+        assertThat(sql.queryForList("SELECT marker FROM audit_fixture_action", Integer.class)).containsExactly(80);
+    }
+
+    @Test
+    void actualRepositoryWritesAndReadsDoNotLogIdentifiersAtTrace() {
+        Fact fact = fact(Operation.PROTECTED_INVESTIGATION);
+        var jdbc = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core");
+        Level previous = jdbc.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        jdbc.addAppender(appender);
+        jdbc.setLevel(Level.TRACE);
+        try {
+            audit.read(fact.operation(), () -> "redacted result", () -> fact);
+        } finally {
+            jdbc.setLevel(previous);
+            jdbc.detachAppender(appender);
+            appender.stop();
+        }
+        var messages = appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        assertThat(messages).anyMatch(message -> message.contains("INSERT INTO execution_audit_fact"));
+        assertThat(messages).allSatisfy(message -> assertThat(message)
+                .doesNotContain(fact.id().toString(), fact.actorId().toString(), fact.resourceId().toString(),
+                        fact.correlationId().toString(), "redacted result"));
+    }
+
+    private Fact fact(Operation operation) {
+        return new Fact(UUID.randomUUID(), scope, operator, Purpose.DISPUTE, Resource.RESULT,
+                UUID.randomUUID(), operation, operation.isRead() ? Outcome.ACCESSED : Outcome.APPLIED,
+                UUID.randomUUID(), 1, NOW.plus(Duration.ofDays(90)));
+    }
+
+    private Evidence record(Fact fact) {
+        return transaction.execute(status -> audit.record(fact));
+    }
+
+    private int countDelivery(UUID id) {
+        return sql.queryForObject("SELECT COUNT(*) FROM execution_audit_delivery WHERE fact_id = UUID_TO_BIN(?)",
+                Integer.class, id.toString());
+    }
+
+    private ExecutionAuditExportServiceImpl exporter(ExecutionAuditSink sink) {
+        ExecutionAuditExportAuthority authority = requested -> Optional.ofNullable(grant.get())
+                .filter(requested::equals).map(ignored -> operator);
+        return new ExecutionAuditExportServiceImpl(repository, manager, clock, List.of(sink), List.of(authority), metrics);
+    }
+
+    private ExecutionAuditSink sink(Function<Evidence, ExportResult> action) {
+        return new ExecutionAuditSink() {
+            @Override public UUID installationId() { return installation; }
+            @Override public ExportResult deliver(Evidence evidence) {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                return action.apply(evidence);
+            }
+        };
+    }
+
+    private double incidents() {
+        var counter = metrics.find("attempt.audit.export").tag("outcome", "lag_incident").counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private void assertStatus(ExecutionAuditSink sink, Fact fact, DeliveryState state, Instant due) {
+        assertThat(exporter(sink).status(fact.id(), scope)).isEqualTo(new ExportStatus(state, due));
+    }
+
+    private static void assertReason(org.assertj.core.api.ThrowableAssert.ThrowingCallable operation, Reason reason) {
+        assertThatThrownBy(operation).isInstanceOfSatisfying(ExecutionAuditException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason));
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static final class AdjustableClock extends Clock {
+        private final AtomicReference<Instant> time = new AtomicReference<>(NOW);
+
+        void set(Instant at) { time.set(at); }
+        void advance(Duration duration) { time.updateAndGet(at -> at.plus(duration)); }
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+        @Override public Instant instant() { return time.get(); }
+    }
+}

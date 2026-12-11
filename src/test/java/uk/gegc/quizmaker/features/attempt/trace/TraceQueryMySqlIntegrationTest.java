@@ -35,6 +35,10 @@ import org.springframework.transaction.support.*;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
+import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.State;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.AnswerCollection;
@@ -321,6 +325,46 @@ class TraceQueryMySqlIntegrationTest {
         assertThat(checkpoint).hasValue(1); faults.reset();
         assertThat(read(scope, null, 100).events()).hasSize(2);
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_trace_event WHERE attempt_id=?", Integer.class, bytes(scope.attemptId()))).isEqualTo(2);
+        restoredPool();
+    }
+
+    @Test void authorizedTracePageIsReturnedOnlyWithCommittedMandatoryAuditEvidence() {
+        Scope scope = fixture();
+        append(scope, 2);
+        grant(scope, "operator", Purpose.DISPUTE, Availability.AVAILABLE);
+        var audit = new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager,
+                Clock.fixed(NOW, ZoneOffset.UTC));
+        var fact = new ExecutionAudit.Fact(UUID.randomUUID(), new ExecutionAudit.Scope(UUID.randomUUID(), null),
+                UUID.randomUUID(), ExecutionAudit.Purpose.DISPUTE, ExecutionAudit.Resource.ATTEMPT,
+                scope.attemptId(), ExecutionAudit.Operation.PROTECTED_INVESTIGATION, ExecutionAudit.Outcome.ACCESSED,
+                UUID.randomUUID(), 1, NOW.plus(Duration.ofDays(90)));
+        var page = new AtomicReference<Page>();
+        var failures = new AtomicInteger();
+        faults.beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO execution_audit_delivery")) {
+                failures.incrementAndGet();
+                throw new SQLTimeoutException("private-audit-canary", "HYT00");
+            }
+        };
+        assertThatThrownBy(() -> page.set(audit.read(fact.operation(), () -> read(scope, null, 1), () -> fact)))
+                .isInstanceOfSatisfying(ExecutionAuditException.class, failure -> {
+                    assertThat(failure.reason()).isEqualTo(ExecutionAuditException.Reason.UNAVAILABLE);
+                    assertThat(failure).hasNoCause().hasMessageNotContaining("private-audit-canary");
+                });
+        assertThat(failures).hasValue(1);
+        assertThat(page).hasValue(null);
+        faults.reset();
+        var repository = new JdbcExecutionAuditRepository(sql);
+        assertThat(repository.evidence(fact.id())).isEmpty();
+
+        login("another-operator");
+        denied(() -> audit.read(fact.operation(), () -> read(scope, null, 1), () -> fact), ACCESS_UNAVAILABLE);
+        assertThat(repository.evidence(fact.id())).isEmpty();
+        login("operator");
+        var result = audit.read(fact.operation(), () -> read(scope, null, 1), () -> fact);
+        assertThat(result.events()).hasSize(1);
+        assertThat(result.nextCursor()).isNotNull();
+        assertThat(repository.evidence(fact.id())).contains(new ExecutionAudit.Evidence(fact, NOW));
         restoredPool();
     }
 

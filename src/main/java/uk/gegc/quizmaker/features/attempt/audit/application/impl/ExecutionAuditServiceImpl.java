@@ -1,0 +1,50 @@
+package uk.gegc.quizmaker.features.attempt.audit.application.impl;
+
+import java.time.Clock;
+import java.time.temporal.ChronoUnit;
+import java.util.Objects;
+import java.util.function.Supplier;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.*;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditRepository;
+import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException.Reason.DENIED;
+
+@Service
+public class ExecutionAuditServiceImpl implements ExecutionAuditService {
+    private final ExecutionAuditRepository repository;
+    private final ExecutionAuditTransactions transactions;
+    private final Clock clock;
+
+    public ExecutionAuditServiceImpl(ExecutionAuditRepository repository, PlatformTransactionManager manager,
+                                     Clock clock) {
+        this.repository = repository;
+        this.transactions = new ExecutionAuditTransactions(manager);
+        this.clock = clock;
+    }
+
+    @Override
+    public Evidence record(Fact fact) {
+        transactions.requireActive(true);
+        return transactions.write(() -> append(Objects.requireNonNull(fact)));
+    }
+
+    @Override
+    public <T> T read(Operation operation, Supplier<T> authorizedRead, Supplier<Fact> resolvedEvidence) {
+        if (operation == null || !operation.isRead()) throw new ExecutionAuditException(DENIED);
+        if (!operation.requiresEvidence()) return authorizedRead.get();
+        return transactions.write(() -> {
+            T result = authorizedRead.get();
+            Fact fact = resolvedEvidence.get();
+            if (fact == null || fact.operation() != operation) throw new ExecutionAuditException(DENIED);
+            append(fact);
+            return result;
+        });
+    }
+
+    private Evidence append(Fact fact) {
+        return repository.append(fact, clock.instant().truncatedTo(ChronoUnit.MICROS));
+    }
+}

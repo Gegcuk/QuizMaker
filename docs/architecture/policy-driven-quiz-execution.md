@@ -8763,6 +8763,37 @@ An event should contain only the minimum evidence necessary:
 
 [Q34/Q35](./decision-register.md#preparation-batch-approved) define a distinct mandatory access-evidence contract: viewing another person's personal result, exporting a report and protected operator investigation require durable evidence. Own-result, privacy-safe aggregate and public-verification views do not require a mandatory event per view. Deny a sensitive consequential operation if required local evidence cannot be committed; do not block exempt views merely for that failure. All ordinary authorization/disclosure checks still apply. External audit-export outage does not undo the committed action. Preserve a non-exportable event and an explicit gap while letting later events export. [Q55](./decision-register.md#manual-audit-export-authority) restricts manual export retry to a platform operator with a dedicated scoped permission, including isolated-installation operators; organization administration, repair or email-retry permission alone does not grant it. Retry transfers existing evidence without replaying the original domain action. [Q58/Q59](./decision-register.md#audit-export-first-stage-configuration) select waits of 1, 5, 15 and 60 minutes after successive temporary failures, then hourly, for at most seven days from the first failure. Success ends retries; restarts do not reset the window. A delivery delay of 15 minutes alerts the operator at export-destination/incident scope, without an alert per event. After automatic exhaustion, authorized manual export remains possible while the source audit record is retained; failure does not extend retention or create an indefinite payload copy. Persist retry identity/state and validate bounded dispatch, deduplication and source-retention races; email and recovery-command budgets remain separate. These records prove access operations, not that a person read or understood the page.
 
+#### Internal execution audit evidence and export (#698)
+
+An authorized consumer classifies its action from trusted identity, resource ownership and policy.
+Required reads use the audit service's read boundary. It returns the authorized projection after
+the evidence and outbox are written in the same writable READ COMMITTED transaction. A result
+inside a joining transaction is provisional until the caller commits. Required mutations append
+in their existing writable transaction. Repeated fact IDs require the exact original typed fact.
+An audit-storage failure rolls back both the action and its evidence. The record contains typed
+IDs, purpose, action, outcome, resource and policy version, with no answer, credential or free-form
+metadata. The actor ID is required, including for actions initiated by a system service.
+The consumer supplies its source policy's retention cutoff. V177 adds the audit tables
+without backfilling past activity.
+
+The opt-in poller uses one configured destination per installation and a bounded queue claim.
+It releases database locks before handing the immutable fact to the sink. The sink must deduplicate
+by fact ID even when its acknowledgement was lost. A replaced lease cannot finalize new work.
+Unexportable evidence leaves a scoped, queryable gap and later work remains eligible. The durable
+lag incident closes when no retained pending item is delayed by 15 minutes. It is visible through
+the bounded `attempt.audit.export.lagging` gauge, including after the poller restarts.
+
+The internal status and manual-export operations use the configured authority port for the
+dedicated current grant and exact installation or organization. A manual request records its
+operator, identity and delivery outcome. It can queue retained evidence after automatic
+exhaustion and can replay its original receipt without creating another export. A manual
+attempt does not reopen the automatic window or extend retention. Every claim and manual
+request checks the retention cutoff. Physical retention and hold execution remain under #699.
+
+The scheduler defaults to disabled. This slice supplies no production sink, authority adapter,
+public HTTP operation or grant. Real command/reader integrations, destination paging/alerts
+and operator access need their respective activation evidence.
+
 Raw answers, correct answers, capability values, and sensitive personal information should not appear in the general execution trace.
 
 Detailed protected data remains in its owning aggregate and is retrieved only under explicit authorization.

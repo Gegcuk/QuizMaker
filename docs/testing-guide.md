@@ -2475,6 +2475,17 @@ thread and the current run did not. No unchanged source line lost branch coverag
 incidental executions are not deterministic regression evidence; all existing test cases and
 business/data/rollback/bounded-SQL assertions are retained. No coverage threshold was lowered.
 
+## Internal execution audit (#698)
+
+Run `./mvnw -o test -Dtest=ExecutionAuditMySqlIntegrationTest,TraceQueryMySqlIntegrationTest`
+with JDK 17, the offline test environment and a disposable MySQL instance. The audit fixture
+upgrades a populated V176 schema, uses the real JDBC writer and worker, and covers the reached
+outbox-write failure, caller rollback and independent commits. The trace suite exercises the
+real protected trace reader and verifies that an audit failure withholds its page. A scoped
+authority double and an idempotent sink exercise denial, replay, the retry window, a lost
+acknowledgement, lease replacement, quarantine and retained manual recovery. No external
+destination or public operator route is used. Finish with the standard four-worker clean verify.
+
 ## Choose The Smallest Correct Test
 
 | Concern | Preferred test | What it proves |
