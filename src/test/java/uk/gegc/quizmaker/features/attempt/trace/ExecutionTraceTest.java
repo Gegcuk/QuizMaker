@@ -42,7 +42,7 @@ class ExecutionTraceTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"private-answer-token", "answer_submitted", " ANSWER_SUBMITTED", "ANSWER_SUBMITTED ", "", "ATTEMPT_CANCELLED"})
+    @ValueSource(strings = {"private-answer-token", "answer_submitted", " ANSWER_SUBMITTED", "ANSWER_SUBMITTED ", "", "ATTEMPT_CANCELED"})
     void unknownTypeCannotSmuggleContentThroughAnEvent(String value) {
         rejected(() -> ExecutionTrace.parse(1, Type.class, value), UNKNOWN_VALUE);
     }

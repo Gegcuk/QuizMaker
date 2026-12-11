@@ -117,6 +117,18 @@ class AssignmentPublicationMySqlIntegrationTest {
                 """, existing)).containsEntry("owner_id", OWNER.toString()).containsEntry("row_version", 0L);
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM assignment_management_grants", Integer.class)).isZero();
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM assignment_management_receipts", Integer.class)).isZero();
+        migrate("182");
+        assertThat(sql.queryForMap("""
+                SELECT BIN_TO_UUID(owner_id) owner_id,row_version,revoked_at
+                FROM assignment_publication_heads WHERE assignment_id=UUID_TO_BIN(?)
+                """, existing)).containsEntry("owner_id", OWNER.toString()).containsEntry("row_version", 0L)
+                .containsEntry("revoked_at", null);
+        assertThat(sql.queryForList("SELECT role_id,permission_id FROM role_permissions ORDER BY role_id,permission_id"))
+                .isEqualTo(managementBaseline);
+        assertThat(sql.queryForList("""
+                SELECT permission_name FROM permissions
+                WHERE permission_name IN ('ASSIGNMENT_REVOKE','ATTEMPT_EMERGENCY_CANCEL')
+                """, String.class)).containsExactlyInAnyOrder("ASSIGNMENT_REVOKE", "ATTEMPT_EMERGENCY_CANCEL");
         sql.update("INSERT INTO roles(role_name,description,is_default) VALUES('assignment-fixture','Local test fixture',false)");
         fixtureRole=sql.queryForObject("SELECT role_id FROM roles WHERE role_name='assignment-fixture'",Long.class);
         for(UUID id:List.of(OWNER,OTHER)) sql.update("INSERT INTO user_roles(user_id,role_id) VALUES(UUID_TO_BIN(?),?)",id.toString(),fixtureRole);

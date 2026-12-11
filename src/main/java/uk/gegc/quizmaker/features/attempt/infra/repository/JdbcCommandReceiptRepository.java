@@ -74,7 +74,7 @@ public class JdbcCommandReceiptRepository implements CommandReceiptRepository {
                         AttemptLifecycle.parseValue(1, AttemptLifecycle.AnswerCollection.class, row.getString("answer_collection_state")));
                 var lifecycle = new LifecycleState(attemptId, row.getLong("row_version"), state,
                         time(row, "created_at"), time(row, "updated_at"), time(row, "started_at"), time(row, "submitted_at"));
-                return new Context(uuid(row, "user_id"), lifecycle.rowVersion(), lifecycle.submittedAt());
+                return new Context(uuid(row, "user_id"), lifecycle.rowVersion(), lifecycle.terminalAt());
             } catch (RuntimeException failure) { throw new ReceiptException(CORRUPT_RECEIPT); }
         });
         require(rows.size() == 1, CONTEXT_UNAVAILABLE);

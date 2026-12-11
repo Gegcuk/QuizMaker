@@ -180,6 +180,35 @@ through the internal synthetic S3 route. The collection itself only calls the lo
 Run `python3 -B postman/fixtures/hotspot_presentation.py cleanup` after each run, including
 failed runs. Repeat setup for the next run and keep the two private data files unshared.
 
+## Assignment availability (#798)
+
+Run **44 Assignment availability** against the verified backend JAR. The
+fixture temporarily runs that JAR on the dedicated localhost stack with a
+new MySQL catalog and exact synthetic assignment scope. Reserve the local
+stack for the run. The existing catalog and volumes stay in place.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-798-XXXXXX)
+python3 -B postman/fixtures/assignment_availability.py prepare "$run_dir"
+python3 -B postman/fixtures/assignment_availability.py seed "$run_dir"
+```
+
+Run all 12 requests once using `runner.private.json` from the scratch directory.
+Use the collection's localhost guard and the Runner privacy settings described
+above. The scenario discovers the `assignments` OpenAPI group, checks
+`revokeAssignmentAvailability`, exercises authenticated and foreign-scope
+access, verifies exact replay and changed-input conflict, and checks the
+separate permission required by `emergencyCancelAssignment`.
+
+```bash
+python3 -B postman/fixtures/assignment_availability.py check "$run_dir"
+python3 -B postman/fixtures/assignment_availability.py cleanup "$run_dir"
+```
+
+Run cleanup after a failed iteration as well. The helper restores the previous
+localhost application and removes the disposable catalog. Start the next run
+with a fresh catalog and command identity.
+
 ## Individual Live admission (#583)
 
 Use the verified local build with the `live` OpenAPI group enabled by the Docker

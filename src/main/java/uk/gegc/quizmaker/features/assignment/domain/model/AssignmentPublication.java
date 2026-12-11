@@ -29,7 +29,11 @@ public final class AssignmentPublication {
         @Override public String toString() { return "AssignmentResult[version=" + version + ", replayed=" + replayed + "]"; }
     }
     public record Head(UUID assignmentId, UUID ownerId, Scope scope, long version, UUID draftId,
-                       UUID publicationId, UUID publishedDraftId) {
+                       UUID publicationId, UUID publishedDraftId, boolean revoked) {
+        public Head(UUID assignmentId, UUID ownerId, Scope scope, long version, UUID draftId,
+                    UUID publicationId, UUID publishedDraftId) {
+            this(assignmentId, ownerId, scope, version, draftId, publicationId, publishedDraftId, false);
+        }
         @Override public String toString() { return "AssignmentHead[version=" + version + "]"; }
     }
     public record Receipt(Operation operation, String fingerprint, long version, UUID snapshotId) {

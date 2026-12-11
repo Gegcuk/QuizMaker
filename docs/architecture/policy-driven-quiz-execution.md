@@ -2793,6 +2793,49 @@ source integrations. Before enabling cross-origin browser clients, the CORS depl
 must allow `Idempotency-Key`, which the current default allowlist omits. Starting attempts from
 the published version remains #534.
 
+### Assignment revocation and emergency cancellation (#798)
+
+An ordinary revoke uses `ASSIGNMENT_REVOKE` on the exact assignment. It takes the
+assignment head exclusively and closes availability. New starts check this state
+under the existing shared head lock. A start that committed first keeps its
+captured publication and can finish. Its exact replay still requires current
+participant access. Existing publications and their pointers retain their meaning.
+
+Emergency cancellation of one bound attempt uses `ATTEMPT_EMERGENCY_CANCEL`.
+Whole-assignment cancellation requires that permission and `ASSIGNMENT_REVOKE`.
+Both require explicit confirmation and one of `INCORRECT_ASSIGNMENT` or
+`VERIFIED_TECHNICAL_FAILURE`. The canonical attempt lifecycle lock serializes
+cancellation with answer and submit commands. `CANCELLED` has its own terminal
+meaning and no submission timestamp. No grading intent or allowance adjustment
+is created. Previously submitted attempts and their results are preserved.
+
+The operator command identity is assignment, authenticated actor and command UUID.
+The canonical fingerprint binds operation, expected head version, attempt target,
+reason and confirmation. Recheck scoped authority before inspecting a receipt.
+An exact completed repeat returns the stored outcome. Changed input conflicts.
+An unconfirmed outcome requires the original key and body. The operator receipt
+uses the assignment's scope because the actor can differ from the attempt subject.
+The sequenced attempt trace and mandatory audit fact/outbox commit with each
+cancellation. An external export failure does not reverse the committed action.
+
+The whole-assignment command closes new starts first and retains progress across
+independent transactions. It walks exact committed bindings in primary-key order
+within the assignment. Each item commits its result and cursor together. Already
+terminal items have a skipped receipt. A bounded request can return `202` with
+committed counts. Resending the original command continues from the durable
+cursor. An item failure rolls back that item and leaves earlier progress intact.
+Revoke and single cancellation own or join writable READ_COMMITTED. Bulk
+execution owns its transactions and rejects a caller-owned transaction.
+
+The three operations belong to the `assignments` group and require both
+`quizmaker.assignments.drafts-enabled` and `quizmaker.assignments.stop-enabled`.
+The scoped authority port must be available for the installation and missing
+authority denies access. The local authenticated flat assignment path supplies
+start/submit integration evidence. Formal activation also requires the real
+formal-policy authority and the `ASSIGNMENT-03/05` conformance path. Apply V182
+before exposing the new commands. Retain V182 and use a forward fix after
+cancellations commit, because older readers lack the `CANCELLED` vocabulary.
+
 ### Internal authenticated assignment start (#534)
 
 `AttemptStartService.startAssignment` accepts the exact published assignment reference and

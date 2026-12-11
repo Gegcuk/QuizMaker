@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
@@ -70,7 +71,8 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
             return new Result(Outcome.REPLAYED,receipt.acknowledgement());
         }
         if(state.state().terminal()) {
-            check(repository.voluntaryTerminal(attempt,state.rowVersion(),state.submittedAt()),CORRUPT);
+            check(state.state().execution() == AttemptLifecycle.Execution.CANCELLED
+                    || repository.voluntaryTerminal(attempt,state.rowVersion(),state.submittedAt()),CORRUPT);
             repository.removeWork(attempt);
             return new Result(Outcome.ALREADY_TERMINAL,null);
         }

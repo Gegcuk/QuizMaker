@@ -50,7 +50,8 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
         var binding = Binding.of(snapshot, subject);
         var access = lockParticipantAccess(binding, snapshot.definition().quizRevisionId());
         require(access != null, UNAVAILABLE);
-        var publication = snapshot.id().equals(head.publicationId()) ? Publication.CURRENT : Publication.SUPERSEDED;
+        var publication = head.revoked() ? Publication.REVOKED
+                : snapshot.id().equals(head.publicationId()) ? Publication.CURRENT : Publication.SUPERSEDED;
         var facts = new Facts(AssignmentEligibility.VERSION, binding, publication,
                 access.resourceAccess(), access.visibility(), access.organizationMembership());
         var context = new Context(AssignmentEligibility.VERSION, snapshot, subject, facts);

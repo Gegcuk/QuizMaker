@@ -90,7 +90,7 @@ public final class LegacyCompatibility {
     /** Participant display only. A terminal state needs matching voluntary submission evidence. */
     public static Optional<AttemptStatus> projectStatus(Execution execution, boolean voluntarySubmission) {
         return switch (execution) {
-            case CREATED -> Optional.empty();
+            case CREATED, CANCELLED -> Optional.empty();
             case IN_PROGRESS -> Optional.of(AttemptStatus.IN_PROGRESS);
             case SUBMITTED -> voluntarySubmission ? Optional.of(AttemptStatus.COMPLETED) : Optional.empty();
         };

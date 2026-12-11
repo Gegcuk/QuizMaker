@@ -13,7 +13,7 @@ public final class AttemptLifecycle {
 
     private AttemptLifecycle() {}
 
-    public enum Execution { CREATED, IN_PROGRESS, SUBMITTED }
+    public enum Execution { CREATED, IN_PROGRESS, SUBMITTED, CANCELLED }
     /** COMPLETE means collection closed, even when the form contains unanswered items. */
     public enum AnswerCollection { NOT_STARTED, IN_PROGRESS, COMPLETE }
     public enum Event { START, RESPONSE_RECORDED, SUBMIT }
@@ -27,12 +27,12 @@ public final class AttemptLifecycle {
             boolean consistent = switch (execution) {
                 case CREATED -> answers == AnswerCollection.NOT_STARTED;
                 case IN_PROGRESS -> answers != AnswerCollection.COMPLETE;
-                case SUBMITTED -> answers == AnswerCollection.COMPLETE;
+                case SUBMITTED, CANCELLED -> answers == AnswerCollection.COMPLETE;
             };
             require(consistent, CONTRADICTORY_STATE);
         }
 
-        public boolean terminal() { return execution == Execution.SUBMITTED; }
+        public boolean terminal() { return execution == Execution.SUBMITTED || execution == Execution.CANCELLED; }
     }
 
     public record Context(CommandIdentity identity, CompletionFacts completion) {
@@ -81,7 +81,7 @@ public final class AttemptLifecycle {
         boolean effectReached = switch (event) {
             case START -> state.execution() != Execution.CREATED;
             case RESPONSE_RECORDED -> state.answers() != AnswerCollection.NOT_STARTED;
-            case SUBMIT -> state.terminal();
+            case SUBMIT -> state.execution() == Execution.SUBMITTED;
         };
         return effectReached ? new Replay(state) : new Denied(REPLAY_STATE_MISMATCH);
     }
@@ -95,6 +95,14 @@ public final class AttemptLifecycle {
         if (state == null) return new Denied(INVALID_INPUT);
         if (state.terminal()) return new Denied(TERMINAL_STATE);
         return complete(state, completion, true);
+    }
+
+    /** Used only after exact-assignment emergency authority and current binding have been verified. */
+    public static Decision cancel(State state) {
+        if (state == null) return new Denied(INVALID_INPUT);
+        if (state.terminal()) return new Denied(TERMINAL_STATE);
+        if (state.execution() != Execution.IN_PROGRESS) return new Denied(NOT_STARTED);
+        return advance(Execution.CANCELLED, AnswerCollection.COMPLETE, CompletionFacts.Plan.none());
     }
 
     private static Decision complete(State state, CompletionFacts completion, boolean expiry) {

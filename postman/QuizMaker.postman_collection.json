@@ -41664,6 +41664,485 @@
           ]
         }
       ]
+    },
+    {
+      "name": "44 Assignment availability",
+      "description": "Exercise revokeAssignmentAvailability against the live assignments contract on the dedicated loopback stack. The fixture has an authorized owner and a foreign author. Each run uses a fresh synthetic catalog and command identity.",
+      "item": [
+        {
+          "name": "Q798 01 Discover assignment operations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Assignment commands have a discoverable OpenAPI group', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(g => g.group === 'assignments');",
+                  "    pm.expect(group.specUrl).to.eql('/v3/api-docs/assignments');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 02 Read the assignments OpenAPI contract",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/assignments",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Revoke and emergency cancellation have distinct typed contracts', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const paths = pm.response.json().paths;",
+                  "    const resource = '/api/v1/assignments/{assignmentId}';",
+                  "    const revoke = paths[resource + '/revoke'].post;",
+                  "    const emergency = paths[resource + '/emergency-cancel'].post;",
+                  "    pm.expect(revoke.operationId).to.eql('revokeAssignmentAvailability');",
+                  "    pm.expect(emergency.operationId).to.eql('emergencyCancelAssignment');",
+                  "    pm.expect(revoke.parameters.some(p => p.name === 'Idempotency-Key' && p.required)).to.eql(true);",
+                  "    pm.expect(revoke.requestBody.content['application/json'].schema.$ref).to.include('AssignmentRevokeRequest');",
+                  "    pm.expect(revoke.responses['200'].content['application/json'].schema.$ref).to.include('AssignmentStopAcknowledgement');",
+                  "    pm.expect(revoke.responses['404'].content['application/problem+json'].schema.$ref).to.include('ProblemDetail');",
+                  "    pm.expect(emergency.description).to.include('ATTEMPT_EMERGENCY_CANCEL');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 03 Revoke without authentication",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Idempotency-Key",
+                "value": "{{stopCommandId}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/revoke",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedVersion\": 2}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Revoke requires authentication', () => { pm.response.to.have.status(401); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 04 Sign in as the foreign author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{wrongUsername}}\", \"password\": \"{{wrongPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The separately authenticated author receives a session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.variables.set('q798ForeignToken', pm.response.json().accessToken);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 05 Try to revoke outside the current scope",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q798ForeignToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{stopCommandId}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/revoke",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedVersion\": 2}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A foreign assignment returns a non-enumerating problem', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 06 Sign out the foreign author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q798ForeignToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The foreign session is closed', () => { pm.response.to.have.status(204); });",
+                  "pm.variables.unset('q798ForeignToken');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 07 Sign in as the assignment owner",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{ownerUsername}}\", \"password\": \"{{ownerPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The authorized fixture owner receives a session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.variables.set('q798OwnerToken', pm.response.json().accessToken);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 08 Revoke future starts",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q798OwnerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{stopCommandId}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/revoke",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedVersion\": 2}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The command closes starts without requesting cancellation', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const acknowledgement = pm.response.json();",
+                  "    pm.expect(acknowledgement).to.eql({version: 3, complete: true, cancelledCount: 0, skippedCount: 0});",
+                  "    pm.variables.set('q798OriginalAcknowledgement', JSON.stringify(acknowledgement));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 09 Replay the original revocation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q798OwnerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{stopCommandId}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/revoke",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedVersion\": 2}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Exact replay returns the original acknowledgement', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.eql(JSON.parse(pm.variables.get('q798OriginalAcknowledgement')));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 10 Change input under the original key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q798OwnerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{stopCommandId}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/revoke",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedVersion\": 3}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Changing the version with the original key conflicts', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 11 Try to cancel with revoke authority alone",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q798OwnerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{stopCommandId}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/emergency-cancel",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedVersion\": 3, \"confirmed\": true, \"reasonCode\": \"INCORRECT_ASSIGNMENT\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The owner still needs the dedicated emergency cancellation permission', () => {",
+                  "    pm.response.to.have.status(403);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q798 12 Sign out the assignment owner",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q798OwnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The owner session is closed', () => { pm.response.to.have.status(204); });",
+                  "pm.variables.unset('q798OwnerToken');",
+                  "pm.variables.unset('q798OriginalAcknowledgement');"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -22,7 +22,7 @@ public record LifecycleState(UUID attemptId, long rowVersion, State state, Insta
         if (submittedAt != null) submittedAt = time(submittedAt);
         require(!updatedAt.isBefore(createdAt), INVALID_INPUT);
         require((state.execution() == Execution.CREATED) == (startedAt == null), INVALID_INPUT);
-        require(state.terminal() == (submittedAt != null), INVALID_INPUT);
+        require((state.execution() == Execution.SUBMITTED) == (submittedAt != null), INVALID_INPUT);
         if (startedAt != null) require(!startedAt.isBefore(createdAt) && !startedAt.isAfter(updatedAt), INVALID_INPUT);
         if (submittedAt != null) require(!submittedAt.isBefore(startedAt) && !submittedAt.isAfter(updatedAt), INVALID_INPUT);
     }
@@ -45,18 +45,22 @@ public record LifecycleState(UUID attemptId, long rowVersion, State state, Insta
             require(next.execution() == Execution.IN_PROGRESS && next.answers() == AnswerCollection.NOT_STARTED,
                     INVALID_TRANSITION);
         } else {
-            require(next.execution() == Execution.SUBMITTED || next.execution() == Execution.IN_PROGRESS
+            require(next.terminal() || next.execution() == Execution.IN_PROGRESS
                     && next.answers() == AnswerCollection.IN_PROGRESS, INVALID_TRANSITION);
         }
         at = time(at);
         require(!at.isBefore(updatedAt), INVALID_INPUT);
         return new LifecycleState(attemptId, rowVersion + 1, next, createdAt, at,
-                startedAt == null ? at : startedAt, next.terminal() ? at : null);
+                startedAt == null ? at : startedAt, next.execution() == Execution.SUBMITTED ? at : null);
+    }
+
+    public Instant terminalAt() {
+        return state.execution() == Execution.CANCELLED ? updatedAt : submittedAt;
     }
 
     /** Effective terminal time is immutable; processing time remains monotonic after delayed work. */
     public LifecycleState expire(State next, Instant deadline, Instant processedAt) {
-        require(next != null && next.terminal() && state.execution() == Execution.IN_PROGRESS, INVALID_TRANSITION);
+        require(next != null && next.execution() == Execution.SUBMITTED && state.execution() == Execution.IN_PROGRESS, INVALID_TRANSITION);
         var advanced = advance(next, processedAt);
         deadline = time(deadline);
         require(!deadline.isBefore(startedAt) && !deadline.isAfter(advanced.updatedAt()), INVALID_INPUT);

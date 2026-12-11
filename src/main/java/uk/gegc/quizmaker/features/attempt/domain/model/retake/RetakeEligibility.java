@@ -75,6 +75,7 @@ public final class RetakeEligibility {
                 case CREATED -> Execution.NOT_STARTED;
                 case IN_PROGRESS -> Execution.ACTIVE;
                 case SUBMITTED -> Execution.COMPLETED;
+                case CANCELLED -> Execution.CANCELLED;
             };
             return new StartFact(state.version(), id, scope, Commit.COMMITTED, execution, startedAt, terminalAt, result);
         }

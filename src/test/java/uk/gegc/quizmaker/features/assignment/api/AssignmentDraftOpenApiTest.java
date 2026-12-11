@@ -24,6 +24,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.util.AntPathMatcher;
 import org.springframework.web.cors.CorsConfigurationSource;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentPublicationService;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStopService;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Snapshot;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Status;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Captured;
@@ -31,6 +32,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Result;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Save;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentStop;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionMetricsService;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.auth.infra.security.*;
@@ -55,11 +57,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController.PATH;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.*;
 
-@WebMvcTest(controllers = {AssignmentDraftController.class, AssignmentPublishController.class, ApiDiscoveryController.class})
+@WebMvcTest(controllers = {AssignmentDraftController.class, AssignmentPublishController.class, AssignmentStopController.class,
+        ApiDiscoveryController.class})
 @TestPropertySource(properties = {AssignmentDraftController.ENABLED_PROPERTY + "=true",
-        AssignmentPublishController.ENABLED_PROPERTY + "=true"})
+        AssignmentPublishController.ENABLED_PROPERTY + "=true", AssignmentStopController.ENABLED_PROPERTY + "=true"})
 @Import({SecurityConfig.class, AssignmentDraftErrorHandler.class, AssignmentPublishErrorHandler.class,
-        AssignmentDraftJsonConfig.class, AssignmentDraftOpenApi.class,
+        AssignmentStopErrorHandler.class, AssignmentDraftJsonConfig.class, AssignmentDraftOpenApi.class,
         OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class, SpringDocConfiguration.class,
         SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class, AssignmentDraftOpenApiTest.Docs.class})
 class AssignmentDraftOpenApiTest {
@@ -74,6 +77,7 @@ class AssignmentDraftOpenApiTest {
     @Autowired List<GroupedOpenApi> groups;
     @Autowired SimpleMeterRegistry assignmentMetrics;
     @MockitoBean AssignmentPublicationService assignments;
+    @MockitoBean AssignmentStopService stops;
     @MockitoBean AuthSessionService sessions;
     @MockitoBean AuthSessionMetricsService metrics;
     @MockitoBean(name = "corsConfigurationSource") CorsConfigurationSource cors;
@@ -92,6 +96,69 @@ class AssignmentDraftOpenApiTest {
     private static final String KEY = "Idempotency-Key";
     private static final String VALID_KEY = "55555555-5555-4555-8555-555555555555";
     private static final String PUBLISH_BODY = "{\"expectedVersion\":7}";
+
+    @Test
+    void assignmentStopRequiresAuthenticationBeforeTheService() throws Exception {
+        mvc.perform(post(PATH + "/" + ID + "/revoke").header(KEY, VALID_KEY)
+                .contentType("application/json").content(PUBLISH_BODY))
+                .andExpect(status().isUnauthorized()).andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        verifyNoInteractions(stops);
+    }
+
+    @Test @WithMockUser
+    void assignmentStopOperationsHaveNamedSchemasAndRunThePublishedExamples() throws Exception {
+        var grouped = specification("/v3/api-docs/assignments");
+        var full = specification("/v3/api-docs");
+        String resource = PATH + "/{assignmentId}";
+        var operations = Map.of(resource + "/revoke", "revokeAssignmentAvailability",
+                resource + "/attempts/{attemptId}/emergency-cancel", "emergencyCancelAssignmentAttempt",
+                resource + "/emergency-cancel", "emergencyCancelAssignment");
+        for (var route : operations.entrySet()) {
+            var operation = grouped.path("paths").path(route.getKey()).path("post");
+            assertThat(operation.path("operationId").asText()).isEqualTo(route.getValue());
+            assertThat(full.path("paths").path(route.getKey()).path("post").path("operationId").asText()).isEqualTo(route.getValue());
+            assertThat(operation.at("/security/0/bearerAuth").isArray()).isTrue();
+            assertThat(StreamSupport.stream(operation.path("parameters").spliterator(), false)
+                    .filter(p -> KEY.equals(p.path("name").asText())).toList()).singleElement()
+                    .satisfies(header -> assertThat(header.path("required").asBoolean()).isTrue());
+            var request = operation.at("/requestBody/content/application~1json/schema/$ref").asText();
+            assertThat(request).isEqualTo(route.getValue().equals("revokeAssignmentAvailability")
+                    ? "#/components/schemas/AssignmentRevokeRequest" : "#/components/schemas/AssignmentEmergencyCancellationRequest");
+            assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .isEqualTo("#/components/schemas/AssignmentStopAcknowledgement");
+            assertThat(operation.at("/responses/404/content/application~1problem+json/schema/$ref").asText()).endsWith("/ProblemDetail");
+        }
+        var bulk = grouped.path("paths").path(resource + "/emergency-cancel").path("post");
+        var body = example(bulk, "/requestBody/content/application~1json");
+        var command = new AssignmentStop.Command(ID, UUID.fromString(VALID_KEY), 7, AssignmentStop.Operation.CANCEL_ALL,
+                null, AssignmentStop.Reason.INCORRECT_ASSIGNMENT, true);
+        when(stops.execute(command)).thenReturn(new AssignmentStop.Outcome(8, false, 16, 0),
+                new AssignmentStop.Outcome(8, true, 17, 1));
+        for (int expected : List.of(202, 200)) {
+            mvc.perform(post(PATH + "/" + ID + "/emergency-cancel").header(KEY, VALID_KEY).contentType("application/json").content(body))
+                    .andExpect(status().is(expected)).andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(jsonPath("$.complete").value(expected == 200)).andExpect(jsonPath("$.version").value(8));
+        }
+        verify(stops, times(2)).execute(command);
+    }
+
+    @Test @WithMockUser
+    void assignmentStopRejectsUnconfirmedUnknownAmbiguousAndFreeTextInputBeforeDispatch() throws Exception {
+        String route = PATH + "/" + ID + "/emergency-cancel";
+        String valid = """
+                {"expectedVersion":7,"reasonCode":"INCORRECT_ASSIGNMENT","confirmed":true}
+                """;
+        for (String invalid : List.of(valid.replace("true", "false"), valid.replace("7", "7.5"),
+                valid.replace("\"INCORRECT_ASSIGNMENT\"", "1"), valid.replace("INCORRECT_ASSIGNMENT", "private-canary"),
+                valid.replace("\"confirmed\":true", "\"confirmed\":false,\"confirmed\":true"), valid + "{}")) {
+            mvc.perform(post(route).header(KEY, VALID_KEY).contentType("application/json").content(invalid))
+                    .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                    .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("private-canary"))));
+        }
+        mvc.perform(post(route).header(KEY, VALID_KEY, VALID_KEY).contentType("application/json").content(valid))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(stops);
+    }
 
     @Test
     void assignmentOperationsRequireAuthenticationBeforeTheService() throws Exception {
@@ -189,7 +256,7 @@ class AssignmentDraftOpenApiTest {
         var create = grouped.path("paths").path(CREATE).path("post");
         var replace = grouped.path("paths").path(draftPath).path("put");
         var read = grouped.path("paths").path(draftPath).path("get");
-        assertThat(grouped.path("paths").size()).isEqualTo(3);
+        assertThat(grouped.path("paths").size()).isEqualTo(6);
         for (String path : List.of(CREATE, draftPath, PUBLISH_PATH)) {
             assertThat(full.path("paths").path(path)).isEqualTo(grouped.path("paths").path(path));
             var matcher = new AntPathMatcher();
