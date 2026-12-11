@@ -3,10 +3,12 @@ package uk.gegc.quizmaker.features.attempt.audit;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.read.ListAppender;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -20,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -35,6 +38,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.UnexpectedRollbackException;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
@@ -60,6 +64,7 @@ class ExecutionAuditMySqlIntegrationTest {
     private static String database;
     private static DataSourceTransactionManager manager;
     private static TransactionTemplate transaction;
+    private static Evidence evidenceFromV177;
 
     private final UUID installation = UUID.randomUUID();
     private final Scope scope = new Scope(installation, UUID.randomUUID());
@@ -97,6 +102,13 @@ class ExecutionAuditMySqlIntegrationTest {
                 VALUES (UUID_TO_BIN(UUID()), 'audit-existing-user', 'audit-existing@example.invalid', 'unused',
                     TRUE, FALSE, FALSE, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), 0)
                 """);
+        Flyway.configure().dataSource(pool).locations("classpath:db/migration").target("177").load().migrate();
+        var oldWriter = new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager,
+                Clock.fixed(NOW, ZoneOffset.UTC));
+        var oldFact = new Fact(UUID.randomUUID(), new Scope(UUID.randomUUID(), null), UUID.randomUUID(),
+                Purpose.DISPUTE, Resource.RESULT, UUID.randomUUID(), Operation.CORRECT_GRADE, Outcome.APPLIED,
+                UUID.randomUUID(), 1, NOW.plus(Duration.ofDays(90)));
+        evidenceFromV177 = transaction.execute(status -> oldWriter.record(oldFact));
         Flyway.configure().dataSource(pool).locations("classpath:db/migration").load().migrate();
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM users WHERE username = 'audit-existing-user'",
                 Integer.class)).isOne();
@@ -180,14 +192,58 @@ class ExecutionAuditMySqlIntegrationTest {
     }
 
     @Test
+    void anIncompatibleCallerCannotCommitAfterCatchingTheMandatoryAuditFailure() {
+        Fact fact = fact(Operation.CORRECT_GRADE);
+        var repeatableRead = new TransactionTemplate(manager);
+        repeatableRead.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        var rollbackOnly = new AtomicBoolean();
+        Throwable completion = catchThrowable(() -> repeatableRead.executeWithoutResult(status -> {
+            sql.update("INSERT INTO audit_fixture_action VALUES (1, 80)");
+            assertReason(() -> audit.record(fact), Reason.INCOMPATIBLE_TRANSACTION);
+            rollbackOnly.set(status.isRollbackOnly());
+        }));
+        var committed = sql.queryForList("SELECT marker FROM audit_fixture_action", Integer.class);
+        org.assertj.core.api.SoftAssertions.assertSoftly(check -> {
+            check.assertThat(rollbackOnly.get()).isTrue();
+            check.assertThat(completion).isInstanceOf(UnexpectedRollbackException.class);
+            check.assertThat(committed).isEmpty();
+            check.assertThat(repository.evidence(fact.id())).isEmpty();
+            check.assertThat(countDelivery(fact.id())).isZero();
+        });
+    }
+
+    @Test
+    void theDatabaseRejectsEditsToCommittedFactsAndExactReplayKeepsTheOriginalEvidence() {
+        Fact fact = evidenceFromV177.fact();
+        assertThatThrownBy(() -> sql.update("""
+                UPDATE execution_audit_fact SET actor_id = UUID_TO_BIN(?), purpose = 'GOVERNANCE'
+                WHERE fact_id = UUID_TO_BIN(?)
+                """, UUID.randomUUID().toString(), fact.id().toString()))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThatThrownBy(() -> sql.update("""
+                UPDATE execution_audit_fact SET purpose = LOWER(purpose) WHERE fact_id = UUID_TO_BIN(?)
+                """, fact.id().toString())).isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThat(repository.evidence(fact.id())).contains(evidenceFromV177);
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(record(fact)).isEqualTo(evidenceFromV177);
+        assertThat(countDelivery(fact.id())).isOne();
+    }
+
+    @Test
     void consequentialEvidenceRequiresAnExplicitActorInTheDomainAndStorage() {
         Fact fact = fact(Operation.REPAIR_EXECUTION);
         assertThatNullPointerException().isThrownBy(() -> new Fact(fact.id(), scope, null, fact.purpose(),
                 fact.resource(), fact.resourceId(), fact.operation(), fact.outcome(), fact.correlationId(),
                 fact.policyVersion(), fact.retainedUntil()));
         record(fact);
-        assertThatThrownBy(() -> sql.update("UPDATE execution_audit_fact SET actor_id = NULL WHERE fact_id = UUID_TO_BIN(?)",
-                fact.id().toString())).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> sql.update("""
+                INSERT INTO execution_audit_fact
+                    (fact_id, installation_id, organization_id, actor_id, purpose, resource_type, resource_id,
+                     operation, outcome, correlation_id, policy_version, recorded_at, retained_until)
+                SELECT UUID_TO_BIN(UUID()), installation_id, organization_id, NULL, purpose, resource_type, resource_id,
+                       operation, outcome, correlation_id, policy_version, recorded_at, retained_until
+                FROM execution_audit_fact WHERE fact_id = UUID_TO_BIN(?)
+                """, fact.id().toString())).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
         assertThat(repository.evidence(fact.id()).orElseThrow().fact().actorId()).isEqualTo(operator);
     }
 
@@ -283,9 +339,18 @@ class ExecutionAuditMySqlIntegrationTest {
         record(poison);
         clock.advance(Duration.ofSeconds(1));
         Fact corrupt = fact(Operation.RELEASE_RESULT);
-        record(corrupt);
-        sql.update("UPDATE execution_audit_fact SET purpose = 'UNKNOWN' WHERE fact_id = UUID_TO_BIN(?)",
-                corrupt.id().toString());
+        sql.update("""
+                INSERT INTO execution_audit_fact
+                    (fact_id, installation_id, organization_id, actor_id, purpose, resource_type, resource_id,
+                     operation, outcome, correlation_id, policy_version, recorded_at, retained_until)
+                SELECT UUID_TO_BIN(?), installation_id, organization_id, actor_id, 'UNKNOWN', resource_type, resource_id,
+                       operation, outcome, correlation_id, policy_version, ?, retained_until
+                FROM execution_audit_fact WHERE fact_id = UUID_TO_BIN(?)
+                """, corrupt.id().toString(), Timestamp.from(clock.instant()), poison.id().toString());
+        sql.update("""
+                INSERT INTO execution_audit_delivery (fact_id, installation_id, queued_at, available_at)
+                SELECT fact_id, installation_id, recorded_at, recorded_at FROM execution_audit_fact WHERE fact_id = UUID_TO_BIN(?)
+                """, corrupt.id().toString());
         clock.advance(Duration.ofSeconds(1));
         Fact next = fact(Operation.RELEASE_RESULT);
         record(next);
@@ -345,6 +410,56 @@ class ExecutionAuditMySqlIntegrationTest {
         assertThat(countDelivery(fact.id())).isOne();
         clock.set(fact.retainedUntil());
         assertReason(() -> exporter(available).requestManualExport(command), Reason.DENIED);
+    }
+
+    @Test
+    void manualExportLagStartsAtTheRequestAndAlertsOnceWhileTheDeliveryIsBusy() throws Exception {
+        Fact fact = fact(Operation.CORRECT_GRADE);
+        record(fact);
+        var sink = sink(evidence -> TEMPORARY_FAILURE);
+        exporter(sink).poll();
+        clock.set(NOW.plus(Duration.ofDays(7)));
+        exporter(sink).poll();
+        assertStatus(sink, fact, EXHAUSTED, null);
+        exporter(sink).poll();
+        double previousIncidents = incidents();
+
+        var command = new ManualExport(UUID.randomUUID(), fact.id(), scope);
+        var receipt = exporter(sink).requestManualExport(command);
+        var locked = new CountDownLatch(1);
+        var unlock = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var busy = worker.submit(() -> transaction.executeWithoutResult(status -> {
+                assertThat(repository.lockDelivery(fact.id()).orElseThrow().state()).isEqualTo(MANUAL);
+                locked.countDown();
+                await(unlock);
+            }));
+            await(locked);
+            exporter(sink).poll();
+            assertThat(incidents()).isEqualTo(previousIncidents);
+            clock.set(receipt.requestedAt().plus(Duration.ofMinutes(15)).minusNanos(1_000));
+            exporter(sink).poll();
+            assertThat(incidents()).isEqualTo(previousIncidents);
+            clock.advance(Duration.ofNanos(1_000));
+            exporter(sink).poll();
+            exporter(sink).poll();
+            assertThat(incidents()).isEqualTo(previousIncidents + 1);
+            unlock.countDown();
+            busy.get(10, TimeUnit.SECONDS);
+        } finally {
+            unlock.countDown();
+            worker.shutdownNow();
+        }
+
+        var available = sink(evidence -> ExportResult.DELIVERED);
+        exporter(available).poll();
+        exporter(available).poll();
+        assertStatus(available, fact, DELIVERED, null);
+        assertThat(sql.queryForObject("""
+                SELECT opened_at IS NOT NULL FROM execution_audit_export_incident
+                WHERE installation_id = UUID_TO_BIN(?)
+                """, Boolean.class, installation.toString())).isFalse();
     }
 
     @Test
@@ -452,6 +567,47 @@ class ExecutionAuditMySqlIntegrationTest {
         assertThat(messages).allSatisfy(message -> assertThat(message)
                 .doesNotContain(fact.id().toString(), fact.actorId().toString(), fact.resourceId().toString(),
                         fact.correlationId().toString(), "redacted result"));
+    }
+
+    @Test
+    void bothProtectedReadCallbacksAreSanitizedBeforeSpringLogsTheRollback() {
+        Fact fact = fact(Operation.PROTECTED_INVESTIGATION);
+        String[] markers = {"private-read-message-canary", "private-read-cause-canary", "private-read-suppressed-canary"};
+        var failure = new IllegalStateException(markers[0], new IllegalArgumentException(markers[1]));
+        failure.addSuppressed(new IllegalArgumentException(markers[2]));
+        var logger = (Logger) LoggerFactory.getLogger(TransactionTemplate.class);
+        Level previous = logger.getLevel();
+        var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.DEBUG);
+        var reached = new AtomicInteger();
+        try {
+            var fromRead = catchThrowable(() -> audit.read(fact.operation(), () -> {
+                reached.incrementAndGet();
+                throw failure;
+            }, () -> fact));
+            var fromEvidence = catchThrowable(() -> audit.read(fact.operation(), () -> "protected view", () -> {
+                reached.incrementAndGet();
+                throw failure;
+            }));
+            assertThat(reached).hasValue(2);
+            var logged = appender.list.stream().filter(event -> event.getThrowableProxy() != null).toList();
+            assertThat(logged).hasSize(2).allSatisfy(event -> {
+                assertThat(event.getLoggerName()).isEqualTo(TransactionTemplate.class.getName());
+                assertThat(ThrowableProxyUtil.asString(event.getThrowableProxy())).doesNotContain(markers);
+            });
+            assertThat(List.of(fromRead, fromEvidence)).allSatisfy(error ->
+                    assertThat(error).isInstanceOfSatisfying(ExecutionAuditException.class, safe -> {
+                        assertThat(safe.reason()).isEqualTo(Reason.UNAVAILABLE);
+                        assertThat(safe).hasNoCause().hasNoSuppressedExceptions();
+                    }));
+            assertThat(repository.evidence(fact.id())).isEmpty();
+        } finally {
+            logger.setLevel(previous);
+            logger.detachAppender(appender);
+            appender.stop();
+        }
     }
 
     private Fact fact(Operation operation) {

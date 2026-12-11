@@ -150,7 +150,14 @@ public class JdbcExecutionAuditRepository implements ExecutionAuditRepository {
                     JOIN execution_audit_fact e ON e.fact_id = d.fact_id
                     WHERE d.installation_id = UUID_TO_BIN(?) AND d.state = 'PENDING' AND d.queued_at <= ?
                         AND e.retained_until > ?)
-                """, (row, ignored) -> row.getBoolean(1), installationId, laggedSince, now).orElseThrow();
+                OR EXISTS(
+                    SELECT 1 FROM execution_audit_delivery d FORCE INDEX (idx_execution_audit_lag)
+                    JOIN execution_audit_manual_export m ON m.command_id = d.manual_command_id AND m.fact_id = d.fact_id
+                    JOIN execution_audit_fact e ON e.fact_id = d.fact_id
+                    WHERE d.installation_id = UUID_TO_BIN(?) AND d.state = 'MANUAL' AND m.requested_at <= ?
+                        AND e.retained_until > ?)
+                """, (row, ignored) -> row.getBoolean(1),
+                installationId, laggedSince, now, installationId, laggedSince, now).orElseThrow();
         if (!lagged) {
             update("""
                     UPDATE execution_audit_export_incident SET opened_at = NULL

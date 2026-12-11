@@ -8770,18 +8770,24 @@ Required reads use the audit service's read boundary. It returns the authorized 
 the evidence and outbox are written in the same writable READ COMMITTED transaction. A result
 inside a joining transaction is provisional until the caller commits. Required mutations append
 in their existing writable transaction. Repeated fact IDs require the exact original typed fact.
+An incompatible participating transaction is marked rollback-only before the audit failure returns.
+The transaction callback replaces application exception diagnostics with bounded failure reasons
+before Spring logs a rollback.
 An audit-storage failure rolls back both the action and its evidence. The record contains typed
 IDs, purpose, action, outcome, resource and policy version, with no answer, credential or free-form
 metadata. The actor ID is required, including for actions initiated by a system service.
 The consumer supplies its source policy's retention cutoff. V177 adds the audit tables
-without backfilling past activity.
+without backfilling past activity. V178 rejects changes to stored facts at the database boundary
+and permits the published writer's no-op duplicate update for exact replay.
 
 The opt-in poller uses one configured destination per installation and a bounded queue claim.
 It releases database locks before handing the immutable fact to the sink. The sink must deduplicate
 by fact ID even when its acknowledgement was lost. A replaced lease cannot finalize new work.
 Unexportable evidence leaves a scoped, queryable gap and later work remains eligible. The durable
-lag incident closes when no retained pending item is delayed by 15 minutes. It is visible through
-the bounded `attempt.audit.export.lagging` gauge, including after the poller restarts.
+lag incident closes when no retained automatic or manual item is delayed by 15 minutes.
+Automatic age starts at initial queueing and manual age starts at the recorded manual request.
+The incident is visible through the bounded `attempt.audit.export.lagging` gauge, including after
+the poller restarts.
 
 The internal status and manual-export operations use the configured authority port for the
 dedicated current grant and exact installation or organization. A manual request records its
