@@ -2282,6 +2282,34 @@ The formal-release negative case remains a full-acceptance condition. The dedica
 runtime does not expose this command while the public activation gate is closed. Finish with
 the complete four-worker clean-verify gate.
 
+## Internal assignment delegation and transfer (#835)
+
+Start with `AssignmentPublicationSpringMySqlIntegrationTest`,
+`AssignmentPublicationMySqlIntegrationTest`, `AttemptStartMySqlIntegrationTest` and
+`ExecutionAuditMySqlIntegrationTest` on JDK 17 in the offline disposable MySQL environment.
+Use the real management, publication, start and audit writers. The test authority supplies
+current scoped permission and membership evidence. Production authority and public activation
+require their own evidence.
+
+Check that the receiving manager can read the original publication, an eligible participant can
+start and replay against that exact publication, and only explicitly retained or independently
+granted access survives for the previous owner. The same exact transfer is denied after loss
+of transfer authority. When current authority permits replay, the original receipt remains
+available, and changing the command inputs conflicts.
+
+Verify the losing writer reaches the head lock and an independent assignment in the same
+organization commits before the winner releases its transaction. Force audit outbox failure
+after the owner, grant and receipt writes, then observe rollback from a fresh transaction and
+retry with the original command ID. Access pages use scalar SQL and a single batch eligibility
+query per local page, with one-item and multiple-principal fixtures.
+
+The migration check upgrades a populated V180 catalog and compares the prior head and role
+grants. On lost commit acknowledgement, inspect durable ownership before replaying the original
+command. Both a committed transfer followed by authorization loss and a rolled-back transfer
+followed by successful retry converge on one management receipt, audit fact and outbox row.
+
+Finish with the complete four-worker clean-verify gate.
+
 ## Private assignment draft HTTP (#533)
 
 Run `AssignmentDraftActivationTest`, `AssignmentDraftOpenApiTest` and

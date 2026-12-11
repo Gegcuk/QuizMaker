@@ -48,6 +48,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.assignment.application.*;
+import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentAdministrationServiceImpl;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentEligibilityServiceImpl;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentPublicationServiceImpl;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentStartContextServiceImpl;
@@ -57,7 +58,12 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAdministration;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentAdministrationRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadController;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.*;
@@ -121,6 +127,7 @@ import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
 import uk.gegc.quizmaker.features.quiz.infra.repository.*;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
 import uk.gegc.quizmaker.features.user.domain.model.User;
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 import uk.gegc.quizmaker.shared.security.MembershipResolver;
@@ -162,6 +169,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class,
         AssignmentEligibilityServiceImpl.class, AssignmentStartContextServiceImpl.class,
         AssignmentPublicationServiceImpl.class, JdbcAssignmentPublicationRepository.class,
+        AssignmentAdministrationServiceImpl.class, JdbcAssignmentAdministrationRepository.class,
+        ExecutionAuditServiceImpl.class, JdbcExecutionAuditRepository.class,
         AttemptStartMySqlIntegrationTest.Config.class})
 class AttemptStartMySqlIntegrationTest {
     static final String SCHEMA = "attempt_start_" + UUID.randomUUID().toString().replace("-", "");
@@ -217,6 +226,30 @@ class AttemptStartMySqlIntegrationTest {
         }
         @Bean AssignmentManagementAuthority assignmentManagement(QuizPracticeSourceRepository authority) {
             return context -> authority.lockPermissions(context.actorId()).contains(context.action().permission().name());
+        }
+        @Bean AssignmentAdministrationAuthority assignmentAdministration(QuizPracticeSourceRepository authorities, JdbcTemplate sql, Clock clock) {
+            return new AssignmentAdministrationAuthority() {
+                @Override public boolean allows(AssignmentPublication.Head head, UUID actor, PermissionName permission) {
+                    return permission == PermissionName.ASSIGNMENT_TRANSFER && head.scope().kind() == ScopeKind.PERSONAL
+                            && head.ownerId().equals(actor) && authorities.lockPermissions(actor).contains(permission.name());
+                }
+                @Override public Set<UUID> lockEligibleUsers(AssignmentPublication.Head head, Set<UUID> candidates) {
+                    if (head.scope().kind() != ScopeKind.PERSONAL) return Set.of();
+                    var named = new NamedParameterJdbcTemplate(sql);
+                    return Set.copyOf(named.query("""
+                            SELECT BIN_TO_UUID(user_id) FROM users WHERE BIN_TO_UUID(user_id) IN (:ids)
+                              AND is_active=TRUE AND is_deleted=FALSE FOR SHARE
+                            """, Map.of("ids", candidates.stream().map(UUID::toString).toList()),
+                            (row, index) -> UUID.fromString(row.getString(1))));
+                }
+                @Override public List<AssignmentAdministration.AccessEntry> inheritedGrants(AssignmentPublication.Head head,
+                                                                                          UUID after, int limit) {
+                    return List.of();
+                }
+                @Override public AuditPolicy auditPolicy(AssignmentPublication.Head head) {
+                    return new AuditPolicy(head.assignmentId(), 1, clock.instant().plusSeconds(86_400));
+                }
+            };
         }
         @Bean AssignmentSourceVerifier assignmentSource(JdbcTemplate sql) {
             return (actor, scope, definition) -> {
@@ -294,6 +327,7 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired PlatformTransactionManager manager;
     @Autowired AttemptStartService starts;
     @Autowired AssignmentPublicationService assignments;
+    @Autowired AssignmentAdministrationService administration;
     @Autowired ObjectProvider<AssignmentStartContextService> assignmentStartContexts;
     @Autowired AttemptAllowanceService allowance;
     @Autowired AttemptTimingService timing;
@@ -502,6 +536,84 @@ class AttemptStartMySqlIntegrationTest {
             pool.shutdownNow();
             assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    @Test void assignmentStartRetainsItsPublicationBindingAfterManagementTransfer() {
+        var participant = assignmentParticipant();
+        var recipient = assignmentParticipant();
+        UUID revision = prepared();
+        var publication = publishAssignment(revision, participant.id(), personal(), new Availability(null, null), null);
+        var snapshot = publication.captured().snapshot();
+        grant(ownerId, "ASSIGNMENT_TRANSFER");
+        grant(recipient.id(), "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+
+        var moved = administration.transfer(new AssignmentAdministration.Command(snapshot.assignmentId(),
+                publication.version(), UUID.randomUUID()), recipient.id(), Set.of());
+        assertThat(moved.ownerId()).isEqualTo(recipient.id());
+        authenticate(recipient.name());
+        assertThat(assignments.current(snapshot.assignmentId()).orElseThrow().captured()).isEqualTo(publication.captured());
+
+        var command = assignmentCommand(publication, "published-before-management-transfer");
+        var started = withAssignmentParticipant(participant, command);
+        assertAssignmentBinding(started, publication, participant.id());
+        assertThat(withAssignmentParticipant(participant, command).attemptId()).isEqualTo(started.attemptId());
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void unconfirmedManagementCommitConvergesWithTheOriginalCommand(boolean committed) {
+        var participant = assignmentParticipant();
+        var recipient = assignmentParticipant();
+        var publication = publishAssignment(prepared(), participant.id(), personal(), new Availability(null, null), null);
+        var id = publication.captured().snapshot().assignmentId();
+        grant(ownerId, "ASSIGNMENT_TRANSFER");
+        grant(recipient.id(), "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var command = new AssignmentAdministration.Command(id, publication.version(), UUID.randomUUID());
+        var written = new AtomicBoolean();
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO execution_audit_delivery")) written.set(true);
+        };
+        if (committed) observer().afterCommit = connection -> {
+            if (written.get() && reached.compareAndSet(false, true)) {
+                throw new SQLException("Synthetic lost assignment management commit acknowledgement", "08006");
+            }
+        };
+        else observer().beforeCommit = connection -> {
+            if (written.get() && reached.compareAndSet(false, true)) {
+                connection.rollback();
+                throw new SQLException("Synthetic rejected assignment management commit", "08006");
+            }
+        };
+        try {
+            assertThatThrownBy(() -> administration.transfer(command, recipient.id(), Set.of()))
+                    .isInstanceOfSatisfying(AssignmentPublicationException.class, failure -> assertThat(failure.reason())
+                            .isEqualTo(AssignmentPublicationException.Reason.PERSISTENCE_UNAVAILABLE));
+        } finally {
+            observer().afterSql = null;
+            observer().beforeCommit = null;
+            observer().afterCommit = null;
+        }
+        assertThat(reached).isTrue();
+        assertThat(sql.queryForObject("""
+                SELECT BIN_TO_UUID(owner_id) FROM assignment_publication_heads WHERE assignment_id=UUID_TO_BIN(?)
+                """, String.class, id.toString())).isEqualTo((committed ? recipient.id() : ownerId).toString());
+        if (committed) {
+            assertThatThrownBy(() -> administration.transfer(command, recipient.id(), Set.of()))
+                    .isInstanceOfSatisfying(AssignmentPublicationException.class, failure -> assertThat(failure.reason())
+                            .isEqualTo(AssignmentPublicationException.Reason.UNAVAILABLE));
+        } else {
+            assertThat(administration.transfer(command, recipient.id(), Set.of()).ownerId()).isEqualTo(recipient.id());
+        }
+        authenticate(recipient.name());
+        assertThat(administration.access(id, null, 10).ownerId()).isEqualTo(recipient.id());
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM assignment_management_receipts r
+                    JOIN execution_audit_fact f ON f.fact_id=r.audit_id
+                    JOIN execution_audit_delivery d ON d.fact_id=f.fact_id
+                WHERE r.assignment_id=UUID_TO_BIN(?) AND r.command_id=UUID_TO_BIN(?)
+                """, Integer.class, id.toString(), command.commandId().toString())).isEqualTo(1);
     }
 
     @Test void assignmentStartWaitingForRepublishRejectsTheStaleVersionWithoutCommittingEvidence() throws Exception {

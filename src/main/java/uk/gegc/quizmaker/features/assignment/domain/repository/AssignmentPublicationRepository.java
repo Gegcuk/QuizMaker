@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.assignment.domain.repository;
 
 import java.time.Instant;
 import java.util.*;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAdministration.Participation;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
@@ -11,6 +12,8 @@ public interface AssignmentPublicationRepository {
     void create(UUID id, UUID ownerId, Scope scope, Instant now);
     Optional<Head> head(UUID id, boolean lock);
     Optional<Head> headForStart(UUID id);
+    boolean matchesCapturedOwner(Head head, UUID capturedOwner);
+    Participation publishedParticipation(Head head);
     Optional<Receipt> receipt(UUID assignmentId, UUID actorId, UUID commandId);
     Optional<Captured> snapshot(UUID assignmentId, UUID id, Status status);
     boolean revisionExists(UUID id, int schemaVersion);

@@ -7,6 +7,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.namedparam.*;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.*;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAdministration.Participation;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
@@ -58,6 +59,35 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                 rs.getLong("row_version"), uuid(rs,"draft_id"), uuid(rs,"publication_id"), uuid(rs,"published_draft_id")))
                 .stream().findFirst());
     }
+
+    @Override public boolean matchesCapturedOwner(Head head, UUID capturedOwner) {
+        return head.ownerId().equals(capturedOwner) || safe(() -> !sql.query("""
+                SELECT 1 FROM assignment_management_receipts
+                WHERE assignment_id=UUID_TO_BIN(:id) AND previous_owner_id=UUID_TO_BIN(:owner)
+                  AND result_version<=:version LIMIT 1
+                """, new MapSqlParameterSource("id", PrivateSqlText.of(head.assignmentId().toString()))
+                .addValue("owner", PrivateSqlText.of(capturedOwner.toString()))
+                .addValue("version", head.version()), (rs, row) -> 1).isEmpty());
+    }
+
+    @Override public Participation publishedParticipation(Head head) {
+        return safe(() -> {
+            var captured = sql.query("""
+                    SELECT owner_id,audience_kind,guest_access FROM assignment_versions
+                    WHERE assignment_id=UUID_TO_BIN(:assignment) AND id=UUID_TO_BIN(:id)
+                        AND scope_kind=:scope AND organization_id <=> UUID_TO_BIN(:organization) AND status='PUBLISHED'
+                    """, new MapSqlParameterSource("id", PrivateSqlText.of(head.publicationId().toString()))
+                    .addValue("assignment", PrivateSqlText.of(head.assignmentId().toString()))
+                    .addValue("scope", head.scope().kind().name()).addValue("organization", string(head.scope().organizationId())),
+                    (rs, row) -> new PublishedParticipation(uuid(rs, "owner_id"),
+                            new Participation(AudienceKind.valueOf(rs.getString("audience_kind")), rs.getBoolean("guest_access"))))
+                    .stream().findFirst().orElseThrow(() -> new AssignmentPublicationException(CORRUPT));
+            require(matchesCapturedOwner(head, captured.ownerId()), CORRUPT);
+            return captured.view();
+        });
+    }
+
+    private record PublishedParticipation(UUID ownerId, Participation view) { }
 
     @Override public boolean bindAttempt(Reference reference, UUID attemptId) {
         var params = ids(reference.snapshotId()).addValue("assignment", reference.assignmentId().toString())
