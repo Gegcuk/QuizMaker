@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -258,32 +260,83 @@ class QuestionServiceImplTest {
                 .isInstanceOf(ResourceNotFoundException.class);
     }
 
-    @Test
-    @DisplayName("updateQuestion: happy path should update and return DTO")
-    void updateQuestion_happyPath_updatesAndReturns() {
+    @ParameterizedTest(name = "clear quiz links: {0}, clear tags: {1}")
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void updateQuestion_distinguishesOmittedAssociationsFromEmptyLists(boolean clearQuizLinks, boolean clearTags) {
         UUID id = UUID.randomUUID();
-        Question existing = new Question();
-        existing.setId(id);
+        Question existing = workshopQuestion(id);
+        UUID inductionId = existing.getQuizId().get(0).getId();
+        UUID safetyTagId = existing.getTags().get(0).getId();
 
-        // Create a test quiz owned by the test user and associate it with the question
-        UUID quizId = UUID.randomUUID();
-        Quiz testQuiz = createTestQuiz(quizId, testUser);
-        existing.setQuizId(List.of(testQuiz));
-
-        UpdateQuestionRequest updateQuestionRequest = new UpdateQuestionRequest();
-        updateQuestionRequest.setType(QuestionType.TRUE_FALSE);
-        updateQuestionRequest.setDifficulty(Difficulty.EASY);
-        updateQuestionRequest.setQuestionText("Question?");
-        updateQuestionRequest.setContent(objectMapper.createObjectNode().put("answer", false));
+        UpdateQuestionRequest request = workshopQuestionUpdate();
+        if (clearQuizLinks) {
+            request.setQuizIds(List.of());
+        }
+        if (clearTags) {
+            request.setTagIds(List.of());
+        }
 
         when(questionRepository.findById(id)).thenReturn(Optional.of(existing));
-        when(questionRepository.saveAndFlush(any(Question.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(questionRepository.saveAndFlush(existing)).thenReturn(existing);
 
-        QuestionDto dto = questionService.updateQuestion(DUMMY_USER, id, updateQuestionRequest);
+        QuestionDto dto = questionService.updateQuestion(DUMMY_USER, id, request);
 
         assertThat(dto.getId()).isEqualTo(id);
-        verify(factory, atLeastOnce()).validateStoredContent(updateQuestionRequest.getType(), updateQuestionRequest.getContent());
+        assertThat(dto.getQuestionText()).isEqualTo(request.getQuestionText());
+        assertThat(dto.getContent()).isEqualTo(request.getContent());
+        assertThat(dto.getQuizIds()).isEqualTo(clearQuizLinks ? List.of() : List.of(inductionId));
+        assertThat(dto.getTagIds()).isEqualTo(clearTags ? List.of() : List.of(safetyTagId));
+        assertThat(existing.getQuizId()).extracting(Quiz::getId).containsExactlyElementsOf(dto.getQuizIds());
+        assertThat(existing.getTags()).extracting(Tag::getId).containsExactlyElementsOf(dto.getTagIds());
+        verify(factory, atLeastOnce()).validateStoredContent(request.getType(), request.getContent());
         verify(questionRepository).saveAndFlush(existing);
+    }
+
+    @Test
+    void updateQuestion_whenARequestedQuizIsMissing_preservesExistingQuestion() {
+        UUID id = UUID.randomUUID();
+        Question existing = workshopQuestion(id);
+        Quiz induction = existing.getQuizId().get(0);
+        Tag safety = existing.getTags().get(0);
+        String originalText = existing.getQuestionText();
+        String originalContent = existing.getContent();
+        Quiz refresher = createTestQuiz(UUID.randomUUID(), testUser);
+        UUID missingQuizId = UUID.randomUUID();
+        UpdateQuestionRequest request = workshopQuestionUpdate();
+        request.setQuizIds(List.of(refresher.getId(), missingQuizId));
+        when(questionRepository.findById(id)).thenReturn(Optional.of(existing));
+        when(quizRepository.findAllById(request.getQuizIds())).thenReturn(List.of(refresher));
+
+        assertThatThrownBy(() -> questionService.updateQuestion(DUMMY_USER, id, request))
+                .isInstanceOf(ResourceNotFoundException.class)
+                .hasMessageContaining("Quiz " + missingQuizId + " not found");
+
+        assertThat(existing.getQuestionText()).isEqualTo(originalText);
+        assertThat(existing.getContent()).isEqualTo(originalContent);
+        assertThat(existing.getQuizId()).containsExactly(induction);
+        assertThat(existing.getTags()).containsExactly(safety);
+        verify(questionRepository, never()).saveAndFlush(any());
+    }
+
+    private Question workshopQuestion(UUID id) {
+        var question = new Question();
+        question.setId(id);
+        question.setType(QuestionType.TRUE_FALSE);
+        question.setDifficulty(Difficulty.EASY);
+        question.setQuestionText("Eye protection is required in the workshop.");
+        question.setContent("{\"answer\":true}");
+        question.getQuizId().add(createTestQuiz(UUID.randomUUID(), testUser));
+        question.getTags().add(new Tag(UUID.randomUUID(), "Safety", null));
+        return question;
+    }
+
+    private UpdateQuestionRequest workshopQuestionUpdate() {
+        var request = new UpdateQuestionRequest();
+        request.setType(QuestionType.TRUE_FALSE);
+        request.setDifficulty(Difficulty.EASY);
+        request.setQuestionText("Ordinary prescription glasses replace protective eyewear.");
+        request.setContent(objectMapper.createObjectNode().put("answer", false));
+        return request;
     }
 
     @Test
@@ -428,10 +481,8 @@ class QuestionServiceImplTest {
     @DisplayName("getQuestion: falls back to attachmentUrl when resolution fails")
     void getQuestion_fallbacksToAttachmentUrl() {
         UUID id = UUID.randomUUID();
-        Question question = new Question();
-        question.setId(id);
+        Question question = workshopQuestion(id);
         question.setAttachmentUrl("https://example.com/legacy.png");
-        question.setQuizId(List.of(createTestQuiz(UUID.randomUUID(), testUser)));
 
         Quiz quiz = question.getQuizId().get(0);
         quiz.setVisibility(Visibility.PUBLIC);
@@ -442,6 +493,9 @@ class QuestionServiceImplTest {
 
         QuestionDto dto = questionService.getQuestion(id, mock(Authentication.class));
 
+        assertThat(dto.getId()).isEqualTo(id);
+        assertThat(dto.getContent()).isEqualTo(objectMapper.createObjectNode().put("answer", true));
+        assertThat(dto.getQuizIds()).containsExactly(quiz.getId());
         assertThat(dto.getAttachment()).isNotNull();
         assertThat(dto.getAttachment().cdnUrl()).isEqualTo("https://example.com/legacy.png");
     }

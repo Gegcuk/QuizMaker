@@ -6,14 +6,18 @@ import org.junit.jupiter.api.Test;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
+import uk.gegc.quizmaker.features.quiz.api.dto.CreateQuizRequest;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizDto;
+import uk.gegc.quizmaker.features.quiz.api.dto.UpdateQuizRequest;
 import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizStatus;
 import uk.gegc.quizmaker.features.quiz.domain.model.Visibility;
 import uk.gegc.quizmaker.features.tag.domain.model.Tag;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 
+import java.time.Instant;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -64,6 +68,70 @@ class QuizMapperTest {
         category = new Category();
         category.setId(UUID.randomUUID());
         category.setName("Test Category");
+    }
+
+    @Test
+    void toEntity_mapsAuthoringFieldsAndUsesDraftStatus() {
+        Tag safety = new Tag(UUID.randomUUID(), "Safety", null);
+        var request = new CreateQuizRequest("Workshop induction", "Workshop safety rules", Visibility.PUBLIC,
+                Difficulty.HARD, true, true, 20, 15, category.getId(), List.of(safety.getId()));
+
+        Quiz quiz = mapper.toEntity(request, creator, category, Set.of(safety));
+
+        assertThat(quiz.getCreator()).isSameAs(creator);
+        assertThat(quiz.getCategory()).isSameAs(category);
+        assertThat(quiz.getTitle()).isEqualTo(request.title());
+        assertThat(quiz.getDescription()).isEqualTo(request.description());
+        assertThat(quiz.getVisibility()).isEqualTo(Visibility.PUBLIC);
+        assertThat(quiz.getDifficulty()).isEqualTo(Difficulty.HARD);
+        assertThat(quiz.getStatus()).isEqualTo(QuizStatus.DRAFT);
+        assertThat(quiz.getEstimatedTime()).isEqualTo(20);
+        assertThat(quiz.getIsRepetitionEnabled()).isTrue();
+        assertThat(quiz.getIsTimerEnabled()).isTrue();
+        assertThat(quiz.getTimerDuration()).isEqualTo(15);
+        assertThat(quiz.getTags()).containsExactly(safety);
+    }
+
+    @Test
+    void updateEntity_changesSuppliedValuesAndKeepsOmittedFields() {
+        Quiz quiz = createQuiz();
+        Tag safety = new Tag(UUID.randomUUID(), "Safety", null);
+        quiz.setTags(Set.of(safety));
+        quiz.setDescription("Workshop safety rules");
+        quiz.setStatus(QuizStatus.PUBLISHED);
+        quiz.setIsTimerEnabled(true);
+        quiz.setTimerDuration(15);
+        var request = new UpdateQuizRequest("Workshop induction", null, null, null, null, false,
+                null, null, null, null);
+
+        mapper.updateEntity(quiz, request, null, null);
+
+        assertThat(quiz.getTitle()).isEqualTo("Workshop induction");
+        assertThat(quiz.getIsTimerEnabled()).isFalse();
+        assertThat(quiz.getTimerDuration()).isEqualTo(15);
+        assertThat(quiz.getDescription()).isEqualTo("Workshop safety rules");
+        assertThat(quiz.getVisibility()).isEqualTo(Visibility.PRIVATE);
+        assertThat(quiz.getStatus()).isEqualTo(QuizStatus.PUBLISHED);
+        assertThat(quiz.getCategory()).isSameAs(category);
+        assertThat(quiz.getTags()).containsExactly(safety);
+    }
+
+    @Test
+    void updateEntity_replacesCategoryAndTagsWithResolvedAssociations() {
+        Quiz quiz = createQuiz();
+        quiz.setTags(Set.of(new Tag(UUID.randomUUID(), "Safety", null)));
+        var workshopCategory = new Category();
+        workshopCategory.setId(UUID.randomUUID());
+        workshopCategory.setName("Workshop training");
+        Tag induction = new Tag(UUID.randomUUID(), "Induction", null);
+        Tag workshop = new Tag(UUID.randomUUID(), "Workshop", null);
+        var request = new UpdateQuizRequest(null, null, null, null, null, null, null, null,
+                workshopCategory.getId(), List.of(induction.getId(), workshop.getId()));
+
+        mapper.updateEntity(quiz, request, workshopCategory, Set.of(induction, workshop));
+
+        assertThat(quiz.getCategory()).isSameAs(workshopCategory);
+        assertThat(quiz.getTags()).containsExactlyInAnyOrder(induction, workshop);
     }
 
     @Test
@@ -150,6 +218,10 @@ class QuizMapperTest {
         quiz.setIsRepetitionEnabled(true);
         quiz.setIsTimerEnabled(true);
         quiz.setTimerDuration(45);
+        Instant createdAt = Instant.parse("2025-05-19T10:00:00Z");
+        Instant updatedAt = Instant.parse("2025-05-19T11:30:00Z");
+        quiz.setCreatedAt(createdAt);
+        quiz.setUpdatedAt(updatedAt);
         
         Tag tag1 = new Tag();
         tag1.setId(UUID.randomUUID());
@@ -175,9 +247,10 @@ class QuizMapperTest {
         assertThat(result.isRepetitionEnabled()).isTrue();
         assertThat(result.timerEnabled()).isTrue();
         assertThat(result.timerDuration()).isEqualTo(45);
-        assertThat(result.tagIds()).hasSize(2);
+        assertThat(result.tagIds()).containsExactlyInAnyOrder(tag1.getId(), tag2.getId());
         assertThat(result.questionCount()).isEqualTo(15);
-        // createdAt and updatedAt are null until entity is persisted (not tested here)
+        assertThat(result.createdAt()).isEqualTo(createdAt);
+        assertThat(result.updatedAt()).isEqualTo(updatedAt);
     }
 
     private Quiz createQuiz() {
