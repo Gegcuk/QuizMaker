@@ -93,10 +93,14 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
         var assignment = commands.assignment(command.submissionId()).orElseThrow(ManualResultReleaseServiceImpl::notFound);
         var installation = context.lockGrant(actor, assignment).orElseThrow(ManualResultReleaseServiceImpl::notFound);
 
-        var source = releases.lockSource(command.submissionId());
-        require(source.binding().quizRevisionId().equals(assignment.quizRevisionId()), CORRUPT);
         var recorded = commands.receipt(actor, command.commandId());
         if (recorded.isPresent()) return replay(command, assignment, recorded.get());
+
+        var source = releases.lockSource(command.submissionId());
+        require(source.binding().quizRevisionId().equals(assignment.quizRevisionId()), CORRUPT);
+        // A contender may have committed while this transaction waited for the submission lock.
+        var committedWhileWaiting = commands.receipt(actor, command.commandId());
+        if (committedWhileWaiting.isPresent()) return replay(command, assignment, committedWhileWaiting.get());
         require(source.resultId().equals(command.expectedResultId()), CONFLICT);
         require(releases.find(source.resultId()).isEmpty() && !releases.scheduled(source.resultId()), CONFLICT);
 

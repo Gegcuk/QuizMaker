@@ -5964,6 +5964,9 @@ selects a retry budget, schedules work or exposes a release endpoint. The retain
 intent serializes this command with finalization and other identical release requests.
 The command verifies the captured submission, form, revision, policy hash and result binding.
 Missing result facts remain `NOT_READY`; unsupported or inconsistent facts fail closed.
+The command requires an ordinary practice attempt. A retained assignment-start binding excludes
+the practice release before it can write or replay a publication, even when no release row exists.
+An assignment needs committed release evidence from its configured rule.
 
 This `REQUIRES_NEW` publication transaction explicitly uses `READ_COMMITTED`, as do the other
 v2 command/read owners after #905. Two different
@@ -6017,7 +6020,7 @@ start, accepted responses, terminal submission, grading, release and HTTP partic
 Only external image storage and the unused legacy fallback collaborator are test doubles.
 It checks concurrent successes, reached-write rollback, lost acknowledgement/recreation,
 read-versus-commit/rollback, authorization, include flags and bounded SQL through serialization.
-The three-parent fixture uses 102 queries for both 1 and 20 items per attempt. The local
+The three-parent fixture uses 117 queries for both 1 and 20 items per attempt. The local
 `PracticeReviewProjectorTest` separately composes #555's real decision table and the projector
 for category isolation; its decision fixtures do not prove a future runtime policy writer.
 
@@ -6094,14 +6097,16 @@ integration boundaries.
 The command owns or joins a writable READ COMMITTED transaction. The same finalization-intent and
 lifecycle locks used by other release commands serialize competing transitions. The release, trace,
 V180 receipt, and local `RELEASE_RESULT` audit evidence commit together. Exact replay rechecks current
-authority and reconstructs the same release from retained evidence. Changing the expected result or
-submission under the same actor and command ID conflicts. A failure before commit leaves the
-result hidden. A failure to deliver the committed audit record leaves it queued for audit export.
-The source policy supplies the audit retention cutoff.
+authority and reconstructs the same release from retained evidence. After authorization, reusing a
+committed command ID with changed inputs conflicts before checking grading readiness. A fresh
+command checks the receipt again after taking the submission lock to resolve a concurrent commit.
+A failure before commit leaves the result hidden. A failure to deliver the committed audit record
+leaves it queued for audit export. The source policy supplies the audit retention cutoff.
 
-The participant projection resolves the rule from the receipt before applying #555. The default
-formal rule permits `TOTAL_SCORE` and `PASS_FAIL`. Per-question review stays withheld pending its
-formal review-window integration. The current compatible HTTP DTO can render the total score.
+The participant projection resolves the rule from the receipt before applying #555. A practice
+release row without matching formal release evidence leaves an assignment result hidden.
+The default formal rule permits `TOTAL_SCORE` and `PASS_FAIL`. Per-question review stays withheld
+pending its formal review-window integration. The current compatible HTTP DTO can render the total score.
 The internal disclosure decision separately evaluates `PASS_FAIL`.
 
 Public activation requires a production source for the scoped grant and the rule captured by

@@ -12,6 +12,8 @@ public interface ResultReleaseRepository {
     /** Serializes first release with grading and other release commands under the intent/lifecycle locks. */
     Source lockSource(UUID submissionId);
     Optional<UUID> submission(UUID attemptId);
+    /** Retained assignment-start evidence is independent of readiness and release rows. */
+    boolean assignmentBound(UUID attemptId);
     Optional<ResultRelease> find(UUID resultId);
     /** Captured scheduled work excludes the immediate release adapter. */
     boolean scheduled(UUID resultId);

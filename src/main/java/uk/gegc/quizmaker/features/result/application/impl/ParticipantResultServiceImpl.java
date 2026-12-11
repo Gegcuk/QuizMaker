@@ -71,6 +71,8 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
             require(scheduled.isEmpty(), CORRUPT);
             formal = Optional.of(releases.manualRule(result.id()).orElseThrow(() -> new ResultReleaseException(CORRUPT)));
         }
+        // An older practice release row cannot authorize disclosure for an assignment.
+        if (formal.isEmpty() && releases.assignmentBound(result.attemptId())) return Optional.empty();
         var decisions = disclosure.evaluate(new Context(1,
                 new Audience(Access.VERIFIED, granted.attemptId(), subject.userId(), subject.userId()),
                 formal.map(rule -> new Policy(1,binding,rule.family(),rule.categories()))

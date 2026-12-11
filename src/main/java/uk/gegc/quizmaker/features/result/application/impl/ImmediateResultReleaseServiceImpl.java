@@ -69,9 +69,11 @@ public class ImmediateResultReleaseServiceImpl implements ImmediateResultRelease
         var facts = source.lock(submissionId);
         require(facts.snapshot().resolution().preset().equals(
                 uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset.REFERENCE), UNSUPPORTED);
+        var s = facts.submission();
+        // The assignment's captured rule has its own command, even before any release evidence exists.
+        require(!releases.assignmentBound(s.attemptId()), UNSUPPORTED);
         var result = results.find(submissionId).orElseThrow(() -> new ResultReleaseException(NOT_READY));
         require(!releases.scheduled(result.id()), UNSUPPORTED);
-        var s = facts.submission();
         require(result.attemptId().equals(s.attemptId()) && result.formId().equals(s.formId())
                 && result.policySnapshotId().equals(s.policySnapshotId()) && result.quizRevisionId().equals(s.quizRevisionId())
                 && result.policyHash().equals(facts.snapshot().resolution().hash())

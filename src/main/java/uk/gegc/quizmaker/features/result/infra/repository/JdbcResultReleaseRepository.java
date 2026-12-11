@@ -85,6 +85,16 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
             throw SafeDataAccess.sanitize(failure);
         }
     }
+    @Override public boolean assignmentBound(UUID attemptId) {
+        try {
+            return !jdbc.getJdbcTemplate().query(
+                    "SELECT 1 FROM attempt_assignment_start_binding WHERE attempt_id=UUID_TO_BIN(?)",
+                    ps -> ps.setString(1, attemptId.toString()), (row, n) -> true).isEmpty();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     @Override public Optional<ResultRelease> find(UUID resultId) {
         try {
             return jdbc.getJdbcTemplate().query("""
