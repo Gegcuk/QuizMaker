@@ -24,6 +24,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.StatementCreatorUtils;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
@@ -74,6 +76,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.*;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
@@ -178,6 +181,7 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
             };
         }
         @Bean AssignmentAdministrationAuthority administrationAuthority(JdbcTemplate sql, State state) {
+            var named = new NamedParameterJdbcTemplate(sql);
             return new AssignmentAdministrationAuthority() {
                 @Override public boolean allows(Head assignment, UUID actor, PermissionName permission) {
                     return !sql.query("""
@@ -190,7 +194,6 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
 
                 @Override public Set<UUID> lockEligibleUsers(Head assignment, Set<UUID> candidates) {
                     state.eligibilityReads.incrementAndGet();
-                    var named = new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(sql);
                     return new HashSet<>(named.query("""
                             SELECT BIN_TO_UUID(user_id) FROM users WHERE BIN_TO_UUID(user_id) IN (:candidates)
                                 AND is_active=TRUE AND is_deleted=FALSE FOR SHARE
@@ -201,15 +204,27 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
                 }
 
                 @Override public List<AccessEntry> independentGrants(Head assignment, UUID after, int limit) {
-                    var source = assignment.scope().kind() == ScopeKind.PERSONAL
-                            ? Source.INDEPENDENT_ASSIGNMENT : Source.INHERITED_ORGANIZATION;
-                    return sql.query("""
-                            SELECT BIN_TO_UUID(grant_id), BIN_TO_UUID(user_id), permission FROM fixture_assignment_administration
-                            WHERE assignment_id=UUID_TO_BIN(?) AND owner_only=FALSE
-                              AND grant_id>UUID_TO_BIN(?) ORDER BY grant_id LIMIT ? FOR SHARE
-                            """, (row, index) -> new AccessEntry(UUID.fromString(row.getString(1)), UUID.fromString(row.getString(2)),
-                            PrincipalKind.USER, Set.of(PermissionName.valueOf(row.getString(3))), source),
-                            assignment.assignmentId().toString(), after == null ? new UUID(0, 0).toString() : after.toString(), limit);
+                    boolean organization = assignment.scope().kind() == ScopeKind.ORGANIZATION;
+                    var source = organization ? Source.INHERITED_ORGANIZATION : Source.INDEPENDENT_ASSIGNMENT;
+                    var parameters = new MapSqlParameterSource("assignment", assignment.assignmentId().toString())
+                            .addValue("after", after == null ? new UUID(0, 0).toString() : after.toString())
+                            .addValue("limit", limit);
+                    if (organization) {
+                        var members = Stream.concat(Stream.of(OWNER), state.additionalMemberships.keySet().stream())
+                                .filter(user -> state.member(user, assignment.scope().organizationId()))
+                                .map(UUID::toString).distinct().toList();
+                        if (members.isEmpty()) return List.of();
+                        parameters.addValue("members", members);
+                    }
+                    return named.query("""
+                            SELECT BIN_TO_UUID(g.grant_id), BIN_TO_UUID(g.user_id), g.permission
+                            FROM fixture_assignment_administration g JOIN users u ON u.user_id=g.user_id
+                            WHERE g.assignment_id=UUID_TO_BIN(:assignment) AND g.owner_only=FALSE
+                              AND g.grant_id>UUID_TO_BIN(:after) AND u.is_active=TRUE AND u.is_deleted=FALSE
+                            """ + (organization ? " AND BIN_TO_UUID(g.user_id) IN (:members)" : "") + """
+                             ORDER BY g.grant_id LIMIT :limit FOR SHARE
+                            """, parameters, (row, index) -> new AccessEntry(UUID.fromString(row.getString(1)),
+                            UUID.fromString(row.getString(2)), PrincipalKind.USER, Set.of(PermissionName.valueOf(row.getString(3))), source));
                 }
 
                 @Override public AuditPolicy auditPolicy(Head assignment) {
@@ -557,6 +572,89 @@ class AssignmentPublicationSpringMySqlIntegrationTest {
         assertThat(currentOwner(otherId)).isEqualTo(OWNER);
         assertThat(managementAudits(id)).containsExactly("CHANGE_ASSIGNMENT_ACCESS", "CHANGE_ASSIGNMENT_ACCESS");
         assertThat(managementAudits(otherId)).isEmpty();
+    }
+
+    @Test void successiveTransferRetainsCurrentLocalEditingPermission() {
+        seedManagementUsers();
+        var draft = service.create(create(ORGANIZATION));
+        var id = draft.captured().snapshot().assignmentId();
+        adminGrant(id, OWNER, ASSIGNMENT_TRANSFER, true);
+        adminGrant(id, OWNER, ASSIGNMENT_DELEGATE, true);
+        var delegation = administration.delegate(command(id, draft.version()), MANAGER, ASSIGNMENT_CREATE);
+        var first = administration.transfer(command(id, delegation.version()), MANAGER, Set.of());
+        assertThat(first.ownerId()).isEqualTo(MANAGER);
+        adminGrant(id, MANAGER, ASSIGNMENT_TRANSFER, true);
+        adminGrant(id, MANAGER, ASSIGNMENT_DELEGATE, true);
+
+        login("management-manager");
+        var before = administration.access(id, null, 20);
+        assertThat(before.ownerPermissions()).contains(ASSIGNMENT_TRANSFER, ASSIGNMENT_DELEGATE, ASSIGNMENT_CREATE)
+                .doesNotContain(ASSIGNMENT_PUBLISH);
+        var saved = service.save(new Save(id, first.version(), UUID.randomUUID(), draft.captured().snapshot().scope(),
+                draftWithLaterOpening()));
+        var second = command(id, saved.version());
+        rejected(() -> administration.transfer(second, RECEIVER, Set.of(ASSIGNMENT_PUBLISH)), UNAVAILABLE);
+        assertThat(currentOwner(id)).isEqualTo(MANAGER);
+        assertThat(count(id, "assignment_management_receipts")).isEqualTo(2);
+        assertThat(managementAudits(id)).containsExactlyInAnyOrder("CHANGE_ASSIGNMENT_ACCESS", "TRANSFER_ASSIGNMENT");
+        var moved = administration.transfer(second, RECEIVER, Set.of(ASSIGNMENT_CREATE));
+        assertThat(currentOwner(id)).isEqualTo(RECEIVER);
+        rejected(() -> administration.transfer(second, RECEIVER, Set.of(ASSIGNMENT_CREATE)), UNAVAILABLE);
+        assertThat(count(id, "assignment_management_receipts")).isEqualTo(3);
+        assertThat(managementAudits(id)).containsExactlyInAnyOrder(
+                "CHANGE_ASSIGNMENT_ACCESS", "TRANSFER_ASSIGNMENT", "TRANSFER_ASSIGNMENT");
+
+        login("management-receiver");
+        assertThat(service.draft(id).captured()).isEqualTo(saved.captured());
+        var grants = administration.access(id, null, 20).entries();
+        assertThat(grants).anyMatch(e -> e.id().equals(delegation.grantId()) && e.principalId().equals(MANAGER)
+                && e.source() == Source.DELEGATED);
+        assertThat(grants).anyMatch(e -> e.principalId().equals(MANAGER) && e.source() == Source.RETAINED
+                && e.permissions().equals(Set.of(ASSIGNMENT_CREATE)));
+        adminGrant(id, RECEIVER, ASSIGNMENT_DELEGATE, true);
+        administration.revoke(command(id, moved.version()), delegation.grantId());
+        login("management-manager");
+        assertThat(service.draft(id).captured()).isEqualTo(saved.captured());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void independentAccessPageFiltersIneligibleAccountsBeforeApplyingTheLimit(boolean deactivate) {
+        seedManagementUsers();
+        var departing = UUID.randomUUID();
+        var username = "departing-" + departing.toString().substring(0, 12);
+        managementUser(departing, username, Set.of(ORGANIZATION, SCHOOL_B));
+        var draft = service.create(create(ORGANIZATION));
+        var id = draft.captured().snapshot().assignmentId();
+        adminGrant(id, OWNER, ASSIGNMENT_TRANSFER, true);
+        adminGrant(id, departing, ASSIGNMENT_CREATE, false);
+        adminGrant(id, FOREIGN_TEACHER, ASSIGNMENT_CREATE, false);
+        sql.update("""
+                UPDATE fixture_assignment_administration SET grant_id=UUID_TO_BIN(?)
+                WHERE assignment_id=UUID_TO_BIN(?) AND user_id=UUID_TO_BIN(?)
+                """, new UUID(0, 1).toString(), id.toString(), departing.toString());
+        sql.update("""
+                UPDATE fixture_assignment_administration SET grant_id=UUID_TO_BIN(?)
+                WHERE assignment_id=UUID_TO_BIN(?) AND user_id=UUID_TO_BIN(?)
+                """, new UUID(0, 2).toString(), id.toString(), FOREIGN_TEACHER.toString());
+        administration.transfer(command(id, draft.version()), RECEIVER, Set.of());
+
+        login("management-receiver");
+        var before = administration.access(id, null, 1);
+        assertThat(before.entries()).extracting(AccessEntry::principalId).containsExactly(departing);
+        assertThat(before.next()).isNotNull();
+        assertThat(administration.access(id, before.next(), 1).entries())
+                .extracting(AccessEntry::principalId).containsExactly(FOREIGN_TEACHER);
+        if (deactivate) {
+            assertThat(sql.update("UPDATE users SET is_active=FALSE WHERE user_id=UUID_TO_BIN(?)", departing.toString())).isEqualTo(1);
+        } else {
+            state.additionalMemberships.put(departing, Set.of(SCHOOL_B));
+        }
+        var after = administration.access(id, null, 1);
+        assertThat(after.entries()).extracting(AccessEntry::principalId).containsExactly(FOREIGN_TEACHER);
+        assertThat(after.next()).isNull();
+        login(username);
+        rejected(() -> service.draft(id), UNAVAILABLE);
     }
 
     private void seedManagementUsers() {

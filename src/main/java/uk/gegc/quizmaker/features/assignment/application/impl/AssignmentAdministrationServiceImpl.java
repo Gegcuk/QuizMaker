@@ -151,7 +151,8 @@ public class AssignmentAdministrationServiceImpl implements AssignmentAdministra
         if (retained.isEmpty()) return;
         require(authority.allows(head, actor, ASSIGNMENT_DELEGATE) && isEligible(authority, head, head.ownerId()), UNAVAILABLE);
         for (var permission : retained) {
-            require(manages(authority, head, actor, permission) && ownerAllows(head, head.ownerId(), permission), UNAVAILABLE);
+            require(manages(authority, head, head.ownerId(), permission)
+                    && (actor.equals(head.ownerId()) || manages(authority, head, actor, permission)), UNAVAILABLE);
             if (!repository.hasGrant(head.assignmentId(), head.ownerId(), permission, Source.RETAINED)) {
                 insert(head, actor, head.ownerId(), permission, Source.RETAINED, version);
             }

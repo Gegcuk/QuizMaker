@@ -2301,6 +2301,10 @@ For a personal assignment, page through independent grants both with and without
 Assert that every editor appears with the corresponding provenance. A current editor can
 receive ownership with either a local or an independent grant on this assignment. Revoked
 grants and grants on another assignment leave ownership and audit evidence unchanged.
+Transfer the assignment again from a new owner who edits through a local grant. Choose to
+retain that permission, verify both grant sources and revoke the original delegation to
+prove the explicit retained grant still authorizes editing. In independent access pages,
+verify membership loss and account deactivation before the page limit is applied.
 
 Verify the losing writer reaches the head lock and an independent assignment in the same
 organization commits before the winner releases its transaction. Force audit outbox failure

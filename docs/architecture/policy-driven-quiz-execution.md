@@ -2680,8 +2680,9 @@ revocation require `ASSIGNMENT_DELEGATE` and the right being administered. Local
 The publication writer still checks independent content and audience authority for each edit or
 publication. Transfer requires `ASSIGNMENT_TRANSFER` and an eligible recipient with current scoped
 draft authority, including an effective editing grant on the same assignment. The caller may
-explicitly retain eligible rights for the previous owner within the caller's delegable authority.
-Independent grants keep their own sources. Revocation addresses
+explicitly retain the previous owner's effective rights within the caller's delegable authority.
+An editing grant held by a previous owner is still effective for that check. The explicit
+retained grant and the original grant keep their own sources. Revocation addresses
 a local grant ID on the selected assignment; it cannot remove inherited authority.
 
 V181 adds versioned local grants and management receipts. The assignment head owns current
