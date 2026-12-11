@@ -117,6 +117,24 @@ class QuizMapperTest {
     }
 
     @Test
+    void updateEntity_replacesCategoryAndTagsWithResolvedAssociations() {
+        Quiz quiz = createQuiz();
+        quiz.setTags(Set.of(new Tag(UUID.randomUUID(), "Safety", null)));
+        var workshopCategory = new Category();
+        workshopCategory.setId(UUID.randomUUID());
+        workshopCategory.setName("Workshop training");
+        Tag induction = new Tag(UUID.randomUUID(), "Induction", null);
+        Tag workshop = new Tag(UUID.randomUUID(), "Workshop", null);
+        var request = new UpdateQuizRequest(null, null, null, null, null, null, null, null,
+                workshopCategory.getId(), List.of(induction.getId(), workshop.getId()));
+
+        mapper.updateEntity(quiz, request, workshopCategory, Set.of(induction, workshop));
+
+        assertThat(quiz.getCategory()).isSameAs(workshopCategory);
+        assertThat(quiz.getTags()).containsExactlyInAnyOrder(induction, workshop);
+    }
+
+    @Test
     @DisplayName("toDto(quiz, questionCount) includes provided question count")
     void toDto_withQuestionCount_includesCount() {
         // Given

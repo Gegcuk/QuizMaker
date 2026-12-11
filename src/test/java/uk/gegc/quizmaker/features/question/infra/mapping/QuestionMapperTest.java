@@ -96,10 +96,17 @@ class QuestionMapperTest {
         question.getTags().add(safety);
         var request = json.readValue("""
                 {
-                  "type": "TRUE_FALSE",
+                  "type": "MCQ_SINGLE",
                   "difficulty": "MEDIUM",
-                  "questionText": "Ordinary prescription glasses replace protective eyewear.",
-                  "content": {"answer": false},
+                  "questionText": "Which eyewear should you wear in the workshop?",
+                  "content": {
+                    "options": [
+                      {"id": "safety", "text": "Rated safety glasses", "correct": true},
+                      {"id": "prescription", "text": "Ordinary prescription glasses", "correct": false},
+                      {"id": "sun", "text": "Sunglasses", "correct": false},
+                      {"id": "none", "text": "No eyewear", "correct": false}
+                    ]
+                  },
                   "explanation": "Use safety glasses rated for the task."
                 }
                 """, UpdateQuestionRequest.class);
@@ -107,9 +114,12 @@ class QuestionMapperTest {
 
         QuestionMapper.updateEntity(question, request, List.of(refresher), null);
 
+        assertThat(question.getType()).isEqualTo(QuestionType.MCQ_SINGLE);
         assertThat(question.getDifficulty()).isEqualTo(Difficulty.MEDIUM);
         assertThat(question.getQuestionText()).isEqualTo(request.getQuestionText());
-        assertThat(json.readTree(question.getContent())).isEqualTo(request.getContent());
+        var dto = QuestionMapper.toDto(question);
+        assertThat(dto.getContentAvailability()).isEqualTo(QuestionContentAvailability.AVAILABLE);
+        assertThat(dto.getContent()).isEqualTo(request.getContent());
         assertThat(question.getExplanation()).isEqualTo(request.getExplanation());
         assertThat(question.getHint()).isEqualTo("Check the posted workshop rules.");
         assertThat(question.getAttachmentUrl()).isEqualTo("https://example.com/workshop-rules.png");

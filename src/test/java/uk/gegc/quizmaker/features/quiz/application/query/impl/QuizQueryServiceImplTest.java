@@ -581,9 +581,9 @@ class QuizQueryServiceImplTest {
             when(quizRepository.findPageIds(any(Specification.class), eq(request)))
                     .thenReturn(new PageImpl<>(ids, request, 5));
             when(quizRepository.findByIdIn(ids)).thenReturn(List.of(refresher, induction));
-            when(questionRepository.countQuestionsForQuizzes(anyList())).thenReturn(List.of(
+            when(questionRepository.countQuestionsForQuizzes(ids)).thenReturn(List.of(
                     new Object[]{refresher.getId(), 4L}, new Object[]{induction.getId(), 2L}));
-            when(freshnessService.findNewQuizIds(eq(testUser.getId()), anyList())).thenReturn(Set.of(induction.getId()));
+            when(freshnessService.findNewQuizIds(testUser.getId(), ids)).thenReturn(Set.of(induction.getId()));
             when(quizMapper.toDto(any(Quiz.class), anyInt(), anyBoolean())).thenAnswer(call ->
                     realMapper.toDto(call.getArgument(0), call.getArgument(1), call.getArgument(2)));
 
