@@ -630,6 +630,31 @@ class QuizCommandServiceImplTest {
             // Then
             verify(quizMapper).updateEntity(eq(quiz), eq(request), eq(customCategory), any());
         }
+
+        @Test
+        void updateQuiz_replacesExistingTagsWithBothRequestedTags() {
+            quiz.getTags().add(new Tag(UUID.randomUUID(), "Previous tag", null));
+            var request = new UpdateQuizRequest(null, null, null, null, null, null, null, null, null,
+                    List.of(tag1.getId(), tag2.getId()));
+            var service = new QuizCommandServiceImpl(userRepository, tagRepository, new QuizMapper(), accessPolicy,
+                    quizRepository, categoryRepository, quizDefaultsProperties, quizHashCalculator);
+            when(quizRepository.findByIdWithTags(quiz.getId())).thenReturn(Optional.of(quiz));
+            when(userRepository.findByUsername(regularUser.getUsername())).thenReturn(Optional.of(regularUser));
+            when(tagRepository.findById(tag1.getId())).thenReturn(Optional.of(tag1));
+            when(tagRepository.findById(tag2.getId())).thenReturn(Optional.of(tag2));
+            when(quizHashCalculator.calculateContentHash(any(QuizDto.class))).thenReturn("content-hash");
+            when(quizHashCalculator.calculatePresentationHash(any(QuizDto.class))).thenReturn("presentation-hash");
+            when(quizRepository.save(quiz)).thenAnswer(call -> {
+                Quiz savedQuiz = call.getArgument(0);
+                assertThat(savedQuiz.getTags()).containsExactlyInAnyOrder(tag1, tag2);
+                return savedQuiz;
+            });
+
+            QuizDto result = service.updateQuiz(regularUser.getUsername(), quiz.getId(), request);
+
+            assertThat(result.id()).isEqualTo(quiz.getId());
+            assertThat(result.tagIds()).containsExactlyInAnyOrder(tag1.getId(), tag2.getId());
+        }
         
         @Test
         @DisplayName("Update quiz with non-existent category throws exception")
