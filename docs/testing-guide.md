@@ -2479,14 +2479,16 @@ business/data/rollback/bounded-SQL assertions are retained. No coverage threshol
 
 Run `./mvnw -o test -Dtest=ExecutionAuditMySqlIntegrationTest,TraceQueryMySqlIntegrationTest`
 with JDK 17, the offline test environment and a disposable MySQL instance. The audit fixture
-upgrades populated V176 and V177 schemas, uses the real JDBC writer and worker, and covers the reached
-outbox-write failure, caught incompatible callers, independent commits and immutable stored facts.
+upgrades populated V176, V177 and V178 schemas, uses the real JDBC writer and worker, and covers the
+reached outbox-write failure, caught incompatible callers, independent commits and immutable stored
+facts with early deletion blocked and expired cleanup allowed.
 The Spring rollback logger is exercised for failures in both protected read callbacks. The trace
 suite exercises the real protected reader and verifies that an audit failure withholds its page. A scoped
 authority double and an idempotent sink exercise denial, replay, the retry window, a lost
 acknowledgement, lease replacement, quarantine, retained manual recovery and manual lag measured
-from the request. No external destination or public operator route is used. Finish with the
-standard four-worker clean verify.
+from the request. It also checks one incident for an overdue batch that drains in a single poll
+and a monitor running while a send is still blocked. No external destination or public operator
+route is used. Finish with the standard four-worker clean verify.
 
 ## Choose The Smallest Correct Test
 

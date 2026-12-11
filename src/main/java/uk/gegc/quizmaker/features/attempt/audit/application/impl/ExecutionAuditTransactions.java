@@ -12,6 +12,7 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.TraceQueryException;
+import uk.gegc.quizmaker.shared.exception.ForbiddenException;
 import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException.Reason.*;
 
 final class ExecutionAuditTransactions {
@@ -53,7 +54,9 @@ final class ExecutionAuditTransactions {
         if (failure instanceof ExecutionAuditException known) return new ExecutionAuditException(known.reason());
         if (failure instanceof TraceQueryException known) return new TraceQueryException(known.reason());
         if (failure instanceof AttemptTransactionException) return new ExecutionAuditException(INCOMPATIBLE_TRANSACTION);
-        if (failure instanceof AccessDeniedException) return new ExecutionAuditException(DENIED);
+        if (failure instanceof AccessDeniedException || failure instanceof ForbiddenException) {
+            return new ExecutionAuditException(DENIED);
+        }
         return new ExecutionAuditException(UNAVAILABLE);
     }
 }

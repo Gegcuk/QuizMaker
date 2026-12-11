@@ -19,6 +19,7 @@ import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.*;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditRepository;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditRepository.Delivery;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditRepository.Incident;
 import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.DeliveryState.*;
 import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException.Reason.*;
 
@@ -57,10 +58,7 @@ public class ExecutionAuditExportServiceImpl implements ExecutionAuditExportServ
         if (sinks.size() != 1) return;
         var sink = sinks.get(0);
         UUID destination = Objects.requireNonNull(sink.installationId());
-        Instant now = now();
-        var incident = transactions.write(() -> repository.refreshIncident(destination, now, now.minus(ALERT_LAG)));
-        lagging.set(incident.open() ? 1 : 0);
-        if (incident.opened()) increment("lag_incident");
+        refreshLag(destination);
         for (int index = 0; index < BATCH_SIZE; index++) {
             var claim = transactions.write(() -> claim(destination));
             if (claim == null) return;
@@ -70,9 +68,10 @@ public class ExecutionAuditExportServiceImpl implements ExecutionAuditExportServ
             }
             var started = System.nanoTime();
             ExportResult result = now().isBefore(claim.latestStart()) ? deliver(sink, claim.evidence()) : null;
-            var state = transactions.write(() -> complete(claim, result));
-            if (state != null) {
-                String outcome = state.name().toLowerCase(Locale.ROOT);
+            var completion = transactions.write(() -> complete(claim, result));
+            if (completion != null) {
+                if (completion.openedIncident()) increment("lag_incident");
+                String outcome = completion.state().name().toLowerCase(Locale.ROOT);
                 increment(outcome);
                 try {
                     metrics.timer(METRIC + ".duration", "outcome", outcome)
@@ -82,6 +81,23 @@ public class ExecutionAuditExportServiceImpl implements ExecutionAuditExportServ
                 }
             }
         }
+    }
+
+    @Override
+    public void monitorLag() {
+        transactions.requireActive(false);
+        if (sinks.size() != 1) return;
+        refreshLag(Objects.requireNonNull(sinks.get(0).installationId()));
+    }
+
+    private synchronized void refreshLag(UUID destination) {
+        var incident = transactions.write(() -> observeLag(destination, now()));
+        lagging.set(incident.open() ? 1 : 0);
+        if (incident.opened()) increment("lag_incident");
+    }
+
+    private Incident observeLag(UUID destination, Instant at) {
+        return repository.refreshIncident(destination, at, at.minus(ALERT_LAG));
     }
 
     @Override
@@ -129,14 +145,8 @@ public class ExecutionAuditExportServiceImpl implements ExecutionAuditExportServ
 
     private UUID authorize(Scope scope) {
         if (authorities.size() != 1) throw new ExecutionAuditException(DENIED);
-        try {
-            return authorities.get(0).authorizeManualExport(scope)
-                    .orElseThrow(() -> new ExecutionAuditException(DENIED));
-        } catch (ExecutionAuditException failure) {
-            throw failure;
-        } catch (RuntimeException failure) {
-            throw new ExecutionAuditException(UNAVAILABLE);
-        }
+        return authorities.get(0).authorizeManualExport(scope)
+                .orElseThrow(() -> new ExecutionAuditException(DENIED));
     }
 
     private Claim claim(UUID destination) {
@@ -181,7 +191,7 @@ public class ExecutionAuditExportServiceImpl implements ExecutionAuditExportServ
         }
     }
 
-    private DeliveryState complete(Claim claim, ExportResult result) {
+    private Completion complete(Claim claim, ExportResult result) {
         var locked = repository.lockDelivery(claim.factId());
         if (locked.isEmpty() || !claim.token().equals(locked.get().token())) return null;
         var delivery = locked.get();
@@ -210,9 +220,15 @@ public class ExecutionAuditExportServiceImpl implements ExecutionAuditExportServ
                 availableAt = earlier(earlier(at.plus(wait), windowEnd), claim.evidence().fact().retainedUntil());
             }
         }
+        // A send can cross the threshold and drain the only overdue item before the next observation.
+        // Check while it is still pending. For manual retries the query uses the manual request time.
+        var evidence = claim.evidence();
+        boolean openedIncident = state != PENDING && retained(evidence, at)
+                && !at.isBefore(evidence.recordedAt().plus(ALERT_LAG))
+                && observeLag(evidence.fact().scope().installationId(), at).opened();
         repository.finish(delivery, state, availableAt, firstFailure, failures,
                 state == SOURCE_EXPIRED || result == null ? state.name() : result.name());
-        return state;
+        return new Completion(state, openedIncident);
     }
 
     private static boolean expiredWindow(Instant firstFailure, Instant at) {
@@ -240,4 +256,5 @@ public class ExecutionAuditExportServiceImpl implements ExecutionAuditExportServ
     }
 
     private record Claim(UUID factId, UUID token, Evidence evidence, Instant latestStart, DeliveryState terminal) { }
+    private record Completion(DeliveryState state, boolean openedIncident) { }
 }

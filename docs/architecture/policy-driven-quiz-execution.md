@@ -8778,7 +8778,9 @@ IDs, purpose, action, outcome, resource and policy version, with no answer, cred
 metadata. The actor ID is required, including for actions initiated by a system service.
 The consumer supplies its source policy's retention cutoff. V177 adds the audit tables
 without backfilling past activity. V178 rejects changes to stored facts at the database boundary
-and permits the published writer's no-op duplicate update for exact replay.
+and permits the published writer's no-op duplicate update for exact replay. V179 protects the
+stored cutoff from early deletion using MySQL wall time in UTC, with the server's default
+`SYSDATE()` behavior. Authorized cleanup can delete expired facts under its own policy.
 
 The opt-in poller uses one configured destination per installation and a bounded queue claim.
 It releases database locks before handing the immutable fact to the sink. The sink must deduplicate
@@ -8786,8 +8788,11 @@ by fact ID even when its acknowledgement was lost. A replaced lease cannot final
 Unexportable evidence leaves a scoped, queryable gap and later work remains eligible. The durable
 lag incident closes when no retained automatic or manual item is delayed by 15 minutes.
 Automatic age starts at initial queueing and manual age starts at the recorded manual request.
-The incident is visible through the bounded `attempt.audit.export.lagging` gauge, including after
-the poller restarts.
+An independent scheduled check can open an incident while a delivery waits for the sink. Before
+acknowledging an overdue item the worker checks again, in the completion transaction, so a batch
+that drains the backlog cannot hide the delay. The active incident is visible through the bounded
+`attempt.audit.export.lagging` gauge, including after the poller restarts. The incident counter
+records observed openings even if the backlog drains between checks.
 
 The internal status and manual-export operations use the configured authority port for the
 dedicated current grant and exact installation or organization. A manual request records its

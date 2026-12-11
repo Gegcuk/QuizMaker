@@ -8,12 +8,15 @@ import ch.qos.logback.core.read.ListAppender;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -50,6 +53,7 @@ import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.*;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException.Reason;
 import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
+import uk.gegc.quizmaker.shared.exception.ForbiddenException;
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.DeliveryState.*;
 import static uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.ExportResult.TEMPORARY_FAILURE;
@@ -65,6 +69,7 @@ class ExecutionAuditMySqlIntegrationTest {
     private static DataSourceTransactionManager manager;
     private static TransactionTemplate transaction;
     private static Evidence evidenceFromV177;
+    private static Evidence retainedFromV178;
 
     private final UUID installation = UUID.randomUUID();
     private final Scope scope = new Scope(installation, UUID.randomUUID());
@@ -109,6 +114,14 @@ class ExecutionAuditMySqlIntegrationTest {
                 Purpose.DISPUTE, Resource.RESULT, UUID.randomUUID(), Operation.CORRECT_GRADE, Outcome.APPLIED,
                 UUID.randomUUID(), 1, NOW.plus(Duration.ofDays(90)));
         evidenceFromV177 = transaction.execute(status -> oldWriter.record(oldFact));
+        Flyway.configure().dataSource(pool).locations("classpath:db/migration").target("178").load().migrate();
+        Instant databaseNow = sql.queryForObject("SELECT UTC_TIMESTAMP(6)", LocalDateTime.class).toInstant(ZoneOffset.UTC);
+        var retainedFact = new Fact(UUID.randomUUID(), oldFact.scope(), oldFact.actorId(), Purpose.OPERATIONS,
+                oldFact.resource(), oldFact.resourceId(), oldFact.operation(), oldFact.outcome(), UUID.randomUUID(),
+                oldFact.policyVersion(), databaseNow.plus(Duration.ofDays(1)));
+        var previousWriter = new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager,
+                Clock.fixed(databaseNow.minus(Duration.ofDays(2)), ZoneOffset.UTC));
+        retainedFromV178 = transaction.execute(status -> previousWriter.record(retainedFact));
         Flyway.configure().dataSource(pool).locations("classpath:db/migration").load().migrate();
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM users WHERE username = 'audit-existing-user'",
                 Integer.class)).isOne();
@@ -230,6 +243,35 @@ class ExecutionAuditMySqlIntegrationTest {
     }
 
     @Test
+    void retainedEvidenceCannotBeDeletedAndExpiredEvidenceCanBeCleanedUp() throws SQLException {
+        Instant databaseNow = sql.queryForObject("SELECT UTC_TIMESTAMP(6)", LocalDateTime.class)
+                .toInstant(ZoneOffset.UTC);
+        clock.set(databaseNow.minus(Duration.ofDays(2)));
+        Fact retained = retainedFromV178.fact();
+        Fact expired = factRetainedUntil(databaseNow.minus(Duration.ofDays(1)));
+        record(expired);
+
+        assertThatThrownBy(() -> sql.update("DELETE FROM execution_audit_fact WHERE fact_id = UUID_TO_BIN(?)",
+                retained.id().toString())).isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasMessageContaining("Execution audit fact is still retained");
+        assertThatThrownBy(() -> sql.update("""
+                REPLACE INTO execution_audit_fact
+                SELECT fact_id, installation_id, organization_id, actor_id, 'GOVERNANCE', resource_type, resource_id,
+                       operation, outcome, correlation_id, policy_version, recorded_at, retained_until
+                FROM execution_audit_fact WHERE fact_id = UUID_TO_BIN(?)
+                """, retained.id().toString())).isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasMessageContaining("Execution audit fact is still retained");
+        assertRetainedInAnotherTimeZone(retained);
+        assertThat(repository.evidence(retained.id())).contains(retainedFromV178);
+        assertThat(countDelivery(retained.id())).isOne();
+
+        assertThat(sql.update("DELETE FROM execution_audit_fact WHERE fact_id = UUID_TO_BIN(?)",
+                expired.id().toString())).isOne();
+        assertThat(repository.evidence(expired.id())).isEmpty();
+        assertThat(countDelivery(expired.id())).isZero();
+    }
+
+    @Test
     void consequentialEvidenceRequiresAnExplicitActorInTheDomainAndStorage() {
         Fact fact = fact(Operation.REPAIR_EXECUTION);
         assertThatNullPointerException().isThrownBy(() -> new Fact(fact.id(), scope, null, fact.purpose(),
@@ -331,6 +373,73 @@ class ExecutionAuditMySqlIntegrationTest {
         assertStatus(sink, fact, EXHAUSTED, null);
         assertThat(calls).hasValue(beforeDeadline);
         assertThat(repository.evidence(fact.id())).isPresent();
+    }
+
+    @Test
+    void aBatchThatFinishesAllLateDeliveriesStillRecordsOneIncident() {
+        var queued = new ArrayList<Fact>();
+        for (int index = 0; index < 16; index++) {
+            Fact fact = fact(Operation.CORRECT_GRADE);
+            record(fact);
+            queued.add(fact);
+        }
+        var delivered = new ArrayList<UUID>();
+        var longestWait = new AtomicReference<>(Duration.ZERO);
+        var sink = sink(evidence -> {
+            delivered.add(evidence.fact().id());
+            longestWait.set(Duration.between(evidence.recordedAt(), clock.instant()));
+            clock.advance(Duration.ofSeconds(70));
+            return ExportResult.DELIVERED;
+        });
+        var worker = exporter(sink);
+        worker.poll();
+        worker.poll();
+
+        assertThat(delivered).containsExactlyInAnyOrderElementsOf(queued.stream().map(Fact::id).toList());
+        assertThat(longestWait.get()).isEqualTo(Duration.ofSeconds(1_050));
+        assertThat(queued).allSatisfy(fact -> assertStatus(sink, fact, DELIVERED, null));
+        assertThat(incidents()).isEqualTo(1);
+        assertThat(metrics.get("attempt.audit.export.lagging").gauge().value()).isZero();
+    }
+
+    @Test
+    void lagMonitoringCommitsAnIncidentWhileAWorkerIsStillWaitingOnTheSink() throws Exception {
+        Fact fact = fact(Operation.CORRECT_GRADE);
+        record(fact);
+        var enteredSink = new CountDownLatch(1);
+        var releaseSink = new CountDownLatch(1);
+        var worker = exporter(sink(evidence -> {
+            assertThat(evidence.fact()).isEqualTo(fact);
+            enteredSink.countDown();
+            await(releaseSink);
+            return ExportResult.DELIVERED;
+        }));
+        var thread = Executors.newSingleThreadExecutor();
+        try {
+            var sending = thread.submit(worker::poll);
+            await(enteredSink);
+            clock.set(NOW.plus(Duration.ofMinutes(15)).minusNanos(1_000));
+            worker.monitorLag();
+            assertThat(incidents()).isZero();
+            clock.advance(Duration.ofNanos(1_000));
+            worker.monitorLag();
+            worker.monitorLag();
+            assertThat(incidents()).isEqualTo(1);
+            assertThat(metrics.get("attempt.audit.export.lagging").gauge().value()).isEqualTo(1);
+            assertThat(sql.queryForObject("""
+                    SELECT opened_at FROM execution_audit_export_incident WHERE installation_id = UUID_TO_BIN(?)
+                    """, LocalDateTime.class, installation.toString()).toInstant(ZoneOffset.UTC)).isEqualTo(clock.instant());
+            assertThat(sending.isDone()).isFalse();
+            releaseSink.countDown();
+            sending.get(10, TimeUnit.SECONDS);
+            worker.monitorLag();
+            assertThat(worker.status(fact.id(), scope).state()).isEqualTo(DELIVERED);
+            assertThat(incidents()).isEqualTo(1);
+            assertThat(metrics.get("attempt.audit.export.lagging").gauge().value()).isZero();
+        } finally {
+            releaseSink.countDown();
+            thread.shutdownNow();
+        }
     }
 
     @Test
@@ -608,6 +717,72 @@ class ExecutionAuditMySqlIntegrationTest {
             logger.detachAppender(appender);
             appender.stop();
         }
+    }
+
+    @Test
+    void projectPermissionDenialsStayDeniedAtBothAuditBoundaries() {
+        Fact read = fact(Operation.PROTECTED_INVESTIGATION);
+        var forbidden = new ForbiddenException("private-auth-message", new IllegalStateException("private-auth-cause"));
+        forbidden.addSuppressed(new IllegalArgumentException("private-auth-suppressed"));
+        var evidenceResolved = new AtomicBoolean();
+        assertThatThrownBy(() -> audit.read(read.operation(), () -> { throw forbidden; }, () -> {
+            evidenceResolved.set(true);
+            return read;
+        })).isInstanceOfSatisfying(ExecutionAuditException.class, safe -> {
+            assertThat(safe.reason()).isEqualTo(Reason.DENIED);
+            assertThat(safe).hasMessageNotContaining("private-auth").hasNoCause().hasNoSuppressedExceptions();
+        });
+        assertThat(evidenceResolved.get()).isFalse();
+        assertThat(repository.evidence(read.id())).isEmpty();
+
+        Fact retained = fact(Operation.CORRECT_GRADE);
+        record(retained);
+        var permissionChecks = new AtomicInteger();
+        var worker = new ExecutionAuditExportServiceImpl(repository, manager, clock, List.of(),
+                List.of(requested -> {
+                    permissionChecks.incrementAndGet();
+                    throw forbidden;
+                }), metrics);
+        assertReason(() -> worker.status(retained.id(), scope), Reason.DENIED);
+        assertReason(() -> worker.requestManualExport(new ManualExport(UUID.randomUUID(), retained.id(), scope)),
+                Reason.DENIED);
+        assertThat(permissionChecks).hasValue(2);
+        assertThat(countDelivery(retained.id())).isOne();
+    }
+
+    private void assertRetainedInAnotherTimeZone(Fact retained) throws SQLException {
+        try (var connection = pool.getConnection();
+             var settings = connection.createStatement();
+             var zone = settings.executeQuery("SELECT @@session.time_zone")) {
+            assertThat(zone.next()).isTrue();
+            String originalZone = zone.getString(1);
+            try (var setZone = connection.prepareStatement("SET SESSION time_zone = ?");
+                 var setTime = connection.prepareStatement("SET timestamp = ?");
+                 var delete = connection.prepareStatement("DELETE FROM execution_audit_fact WHERE fact_id = UUID_TO_BIN(?)")) {
+                try {
+                    setZone.setString(1, "-08:00");
+                    setZone.execute();
+                    setTime.setLong(1, retained.retainedUntil().plusSeconds(1).getEpochSecond());
+                    setTime.execute();
+                    delete.setString(1, retained.id().toString());
+                    assertThatThrownBy(delete::executeUpdate).isInstanceOf(SQLException.class)
+                            .hasMessageContaining("Execution audit fact is still retained");
+                    try (var after = settings.executeQuery("SELECT @@session.time_zone")) {
+                        assertThat(after.next()).isTrue();
+                        assertThat(after.getString(1)).isEqualTo("-08:00");
+                    }
+                } finally {
+                    settings.execute("SET timestamp = DEFAULT");
+                    setZone.setString(1, originalZone);
+                    setZone.execute();
+                }
+            }
+        }
+    }
+
+    private Fact factRetainedUntil(Instant expiresAt) {
+        return new Fact(UUID.randomUUID(), scope, operator, Purpose.OPERATIONS, Resource.RESULT,
+                UUID.randomUUID(), Operation.CORRECT_GRADE, Outcome.APPLIED, UUID.randomUUID(), 1, expiresAt);
     }
 
     private Fact fact(Operation operation) {

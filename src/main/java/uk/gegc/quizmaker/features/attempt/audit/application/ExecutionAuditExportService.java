@@ -10,6 +10,9 @@ public interface ExecutionAuditExportService {
     /** Only the configured destination receives evidence. Each poll performs bounded work. */
     void poll();
 
+    /** Observe an overdue destination even when a sender is waiting on external I/O. */
+    void monitorLag();
+
     ExportStatus status(UUID factId, Scope scope);
 
     ManualReceipt requestManualExport(ManualExport request);

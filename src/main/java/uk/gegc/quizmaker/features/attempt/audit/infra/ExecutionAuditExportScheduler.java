@@ -18,12 +18,21 @@ public class ExecutionAuditExportScheduler {
         this.export = export;
     }
 
-    @Scheduled(fixedDelayString = "${quizmaker.execution-audit.export.poll-delay:1000}")
+    @Scheduled(fixedDelayString = "${quizmaker.execution-audit.export.poll-delay:1000}", scheduler = "executionAuditExecutor")
     public void poll() {
+        run(export::poll);
+    }
+
+    @Scheduled(fixedDelayString = "${quizmaker.execution-audit.export.poll-delay:1000}", scheduler = "executionAuditExecutor")
+    public void monitorLag() {
+        run(export::monitorLag);
+    }
+
+    private void run(Runnable operation) {
         try {
-            export.poll();
+            operation.run();
         } catch (ExecutionAuditException failure) {
-            log.warn("Execution audit export poll stopped: {}", failure.reason());
+            log.warn("Execution audit background task stopped: {}", failure.reason());
         }
     }
 }
