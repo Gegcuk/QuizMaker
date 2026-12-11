@@ -6080,6 +6080,37 @@ The success metric describes boundary execution; a participating return remains 
 until its caller commits. MySQL DDL is not an atomic multi-statement transaction: a failed V115
 stops startup and requires inspection of actual DDL/Flyway state before explicit recovery.
 
+### Internal manual result release (#633)
+
+The command accepts a submission ID, the expected immutable result ID, and an actor-scoped command
+ID. It resolves the active actor from authentication and the organization and assignment from the
+attempt's retained assignment-version binding. A configured context must resolve the current
+dedicated grant for that exact assignment and organization and protect the grant through commit.
+Absence of authority and an unknown target produce the same denial. A new release uses the exact
+captured MANUAL-only configuration through the bound #697 reader. The current authoring head
+cannot change its category allow-list. Scheduled-only and dual-trigger rules have their own
+integration boundaries.
+
+The command owns or joins a writable READ COMMITTED transaction. The same finalization-intent and
+lifecycle locks used by other release commands serialize competing transitions. The release, trace,
+V180 receipt, and local `RELEASE_RESULT` audit evidence commit together. Exact replay rechecks current
+authority and reconstructs the same release from retained evidence. Changing the expected result or
+submission under the same actor and command ID conflicts. A failure before commit leaves the
+result hidden. A failure to deliver the committed audit record leaves it queued for audit export.
+The source policy supplies the audit retention cutoff.
+
+The participant projection resolves the rule from the receipt before applying #555. The default
+formal rule permits `TOTAL_SCORE` and `PASS_FAIL`. Per-question review stays withheld pending its
+formal review-window integration. The current compatible HTTP DTO can render the total score.
+The internal disclosure decision separately evaluates `PASS_FAIL`.
+
+Public activation requires a production source for the scoped grant and the rule captured by
+formal assignment publication/start, plus end-to-end evidence for that path. Until those are
+available, the command fails closed. The MySQL composition uses fixture bindings for these two
+inputs and the actual grading, release, receipt, trace, disclosure and audit transactions. Retain
+V180 receipts on application rollback. Manual release evidence requires a forward fix after writes.
+
+
 ### Result visibility
 
 Candidate scopes:

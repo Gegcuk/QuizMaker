@@ -6,8 +6,12 @@ import java.util.UUID;
 import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.*;
 import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.Reason.*;
 
-/** Insert-only initial immediate release. The unique result binding is its durable receipt. */
-public record ResultRelease(UUID id, int version, UUID resultId, Instant releasedAt) {
+/** Insert-only initial result release. The unique result binding is its durable receipt. */
+public record ResultRelease(UUID id, int version, UUID resultId, Instant releasedAt, boolean manual) {
+    public ResultRelease(UUID id, int version, UUID resultId, Instant releasedAt) {
+        this(id, version, resultId, releasedAt, false);
+    }
+
     public ResultRelease {
         require(version == 1, UNSUPPORTED);
         require(id != null && resultId != null && releasedAt != null, CORRUPT);

@@ -82,6 +82,7 @@ public class ImmediateResultReleaseServiceImpl implements ImmediateResultRelease
                 && policy.permitted().contains(ResultDisclosure.Category.TOTAL_SCORE), UNSUPPORTED);
         var existing = releases.find(result.id());
         if (existing.isPresent()) {
+            require(!existing.get().manual(), UNSUPPORTED);
             require(!existing.get().releasedAt().isBefore(result.createdAt()), CORRUPT);
             return new Completed(new Acknowledgement(existing.get(), true), 0);
         }

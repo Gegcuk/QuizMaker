@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.result.infra.repository;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.*;
@@ -8,8 +10,10 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.*;
 import uk.gegc.quizmaker.features.result.domain.model.ResultRelease;
+import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
 import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
+import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure.Binding;
 import uk.gegc.quizmaker.features.result.infra.release.ReleaseConfigurationFormat;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultReleaseRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
@@ -23,6 +27,56 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
     private final ReleaseConfigurationFormat configurationFormat = new ReleaseConfigurationFormat();
     public JdbcResultReleaseRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
+    @Override public Source lockSource(UUID submissionId) {
+        try {
+            return jdbc.getJdbcTemplate().query("""
+                SELECT BIN_TO_UUID(r.id) result_id,BIN_TO_UUID(r.attempt_id) attempt_id,
+                    BIN_TO_UUID(r.form_id) form_id,BIN_TO_UUID(r.policy_snapshot_id) policy_id,
+                    BIN_TO_UUID(r.quiz_revision_id) revision_id,r.policy_hash,r.created_at,
+                    BIN_TO_UUID(q.quiz_id) quiz_id,BIN_TO_UUID(q.owner_id) owner_id,
+                    BIN_TO_UUID(u.user_id) user_id,
+                    r.schema_version=1 AND r.scoring_contract='binary-result/v1' AND s.schema_version=1
+                    AND i.schema_version=1 AND p.schema_version=1 AND p.resolver_version=1 AND p.canonical_version=1
+                    AND p.hash_algorithm='SHA-256' AND q.schema_version=1 AND f.schema_version=1
+                    AND t.schema_version=1 AND u.schema_version=1 AND u.subject_type='AUTHENTICATED_USER'
+                    AND l.lifecycle_version=1 AND l.execution_state='SUBMITTED' AND l.answer_collection_state='COMPLETE'
+                    AND l.row_version=s.state_version AND l.submitted_at=s.submitted_at
+                    AND r.created_at>=s.submitted_at AND r.attempt_id=s.attempt_id
+                    AND r.form_id=s.form_id AND r.policy_snapshot_id=s.policy_snapshot_id
+                    AND r.quiz_revision_id=s.quiz_revision_id AND r.policy_hash=p.policy_hash
+                    AND t.form_id=r.form_id AND t.policy_snapshot_id=r.policy_snapshot_id
+                    AND f.quiz_revision_id=r.quiz_revision_id AND p.quiz_revision_id=r.quiz_revision_id
+                    AND e.schema_version=1 AND e.created_at=r.created_at AND g.schema_version=1
+                    AND g.event_type='AUTOMATIC_GRADE_PRODUCED' AND g.actor_type='SYSTEM' AND g.reason_code='GRADED'
+                    AND g.attempt_id=r.attempt_id AND g.form_id=r.form_id AND g.command_id=s.command_id AS consistent
+                FROM attempt_finalization_intent i
+                JOIN attempt_submission s ON s.id=i.submission_id AND s.attempt_id=i.attempt_id
+                JOIN attempt_lifecycle_state l ON l.attempt_id=s.attempt_id
+                JOIN attempt_automatic_result r ON r.submission_id=s.id
+                JOIN attempt_policy_snapshot p ON p.id=r.policy_snapshot_id
+                JOIN quiz_revisions q ON q.id=r.quiz_revision_id
+                JOIN attempt_form f ON f.id=r.form_id
+                JOIN attempt_trace_stream t ON t.attempt_id=r.attempt_id
+                JOIN attempt_participant_subject u ON u.attempt_id=r.attempt_id
+                JOIN attempt_result_created e ON e.result_id=r.id
+                JOIN attempt_trace_event g ON g.event_id=r.id
+                WHERE i.submission_id=UUID_TO_BIN(?) FOR UPDATE OF i,l
+                """, ps -> ps.setString(1, submissionId.toString()), (r, n) -> {
+                require(r.getBoolean("consistent"), CORRUPT);
+                var binding = new Binding(uuid(r, "attempt_id"), uuid(r, "form_id"), uuid(r, "policy_id"),
+                        uuid(r, "revision_id"), r.getString("policy_hash"));
+                return new Source(submissionId, uuid(r, "result_id"), binding, uuid(r, "quiz_id"),
+                        uuid(r, "owner_id"), uuid(r, "user_id"),
+                        r.getObject("created_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
+            }).stream().findFirst().orElseThrow(() -> new ResultReleaseException(NOT_READY));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+    private static UUID uuid(ResultSet row, String column) throws SQLException {
+        return UUID.fromString(row.getString(column));
+    }
+
     @Override public Optional<UUID> submission(UUID attemptId) {
         try {
             return jdbc.query("SELECT BIN_TO_UUID(id) id FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(:id) FOR SHARE",
@@ -33,22 +87,29 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
     }
     @Override public Optional<ResultRelease> find(UUID resultId) {
         try {
-            return jdbc.query("""
+            return jdbc.getJdbcTemplate().query("""
                 SELECT BIN_TO_UUID(r.id) id,r.schema_version,r.released_at,t.event_type,t.actor_type,t.reason_code,
                     BIN_TO_UUID(t.command_id) command_id,t.item_id,t.from_execution,t.to_execution,
+                    BIN_TO_UUID(m.result_id) manual_result,
                     t2.policy_snapshot_id=a.policy_snapshot_id AND t.form_id=a.form_id
                     AND t.attempt_id=a.attempt_id AS binding_matches
                 FROM attempt_result_release r JOIN attempt_automatic_result a ON a.id=r.result_id
                 JOIN attempt_trace_event t ON t.event_id=r.id
                 JOIN attempt_trace_stream t2 ON t2.attempt_id=a.attempt_id
-                WHERE r.result_id=UUID_TO_BIN(:id) FOR SHARE
-                """, Map.of("id", resultId.toString()), (r, n) -> {
-            require("RESULT_RELEASED".equals(r.getString("event_type")) && "SYSTEM".equals(r.getString("actor_type"))
-                    && "RELEASED".equals(r.getString("reason_code")) && resultId.toString().equals(r.getString("command_id"))
-                    && r.getBytes("item_id") == null && r.getString("from_execution") == null
-                    && r.getString("to_execution") == null && r.getBoolean("binding_matches"), CORRUPT);
-            return new ResultRelease(UUID.fromString(r.getString("id")), r.getInt("schema_version"), resultId,
-                    r.getObject("released_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
+                LEFT JOIN attempt_manual_release_receipt m ON m.release_id=r.id
+                WHERE r.result_id=UUID_TO_BIN(?) FOR SHARE OF r,a,t,t2
+                """, ps -> ps.setString(1, resultId.toString()), (r, n) -> {
+                var id = uuid(r, "id");
+                var manualResult = r.getString("manual_result");
+                var expectedTraceReference = manualResult == null ? resultId : id;
+                require(manualResult == null || resultId.toString().equals(manualResult), CORRUPT);
+                require("RESULT_RELEASED".equals(r.getString("event_type")) && "SYSTEM".equals(r.getString("actor_type"))
+                        && "RELEASED".equals(r.getString("reason_code"))
+                        && expectedTraceReference.toString().equals(r.getString("command_id"))
+                        && r.getBytes("item_id") == null && r.getString("from_execution") == null
+                        && r.getString("to_execution") == null && r.getBoolean("binding_matches"), CORRUPT);
+                return new ResultRelease(id, r.getInt("schema_version"), resultId,
+                        r.getObject("released_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), manualResult != null);
             }).stream().findFirst();
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
@@ -56,8 +117,8 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
     }
     @Override public boolean scheduled(UUID resultId) {
         try {
-            return !jdbc.query("SELECT 1 FROM attempt_scheduled_release WHERE result_id=UUID_TO_BIN(:id)",
-                    Map.of("id",resultId.toString()), (r,n)->true).isEmpty();
+            return !jdbc.getJdbcTemplate().query("SELECT 1 FROM attempt_scheduled_release WHERE result_id=UUID_TO_BIN(?)",
+                    ps -> ps.setString(1, resultId.toString()), (row, n) -> true).isEmpty();
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
@@ -86,13 +147,48 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
             throw SafeDataAccess.sanitize(failure);
         }
     }
+    @Override public Optional<ReleaseConfiguration> manualRule(UUID resultId) {
+        try {
+            return jdbc.getJdbcTemplate().query("""
+                    SELECT c.canonical_configuration, m.configuration_hash,
+                           c.configuration_hash=m.configuration_hash AND c.revision_id=r.quiz_revision_id
+                           AND c.quiz_id=q.quiz_id AND p.result_id=r.id AND published.schema_version=1
+                           AND published.scope_kind='ORGANIZATION' AND published.organization_id IS NOT NULL
+                           AND published.quiz_revision_id=r.quiz_revision_id AS consistent
+                    FROM attempt_manual_release_receipt m
+                    JOIN result_release_configurations c ON c.id=m.configuration_id
+                    JOIN attempt_automatic_result r ON r.id=m.result_id
+                    JOIN quiz_revisions q ON q.id=r.quiz_revision_id
+                    JOIN attempt_result_release p ON p.id=m.release_id
+                    LEFT JOIN attempt_assignment_start_binding b
+                        ON b.attempt_id=r.attempt_id AND b.assignment_version_id=m.assignment_version_id
+                    LEFT JOIN assignment_versions published
+                        ON published.assignment_id=b.assignment_id AND published.id=b.assignment_version_id
+                    WHERE m.result_id=UUID_TO_BIN(?)
+                    """, ps -> ps.setString(1, resultId.toString()), (row, n) -> {
+                require(row.getBoolean("consistent"), CORRUPT);
+                var rule = configurationFormat.decode(row.getString("canonical_configuration"),
+                        row.getString("configuration_hash"));
+                require(rule.family() == ResultDisclosure.Family.FORMAL_ASSESSMENT
+                        && rule.triggers().equals(Set.of(ReleaseConfiguration.Trigger.MANUAL)), UNSUPPORTED);
+                return rule;
+            }).stream().findFirst();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     @Override public void insert(ResultRelease release) {
         try {
-            jdbc.update("""
+            jdbc.getJdbcTemplate().update("""
                 INSERT INTO attempt_result_release(id,schema_version,result_id,released_at)
-                VALUES(UUID_TO_BIN(:id),:version,UUID_TO_BIN(:result),:at)
-                """, Map.of("id", release.id().toString(), "version", release.version(), "result", release.resultId().toString(),
-                "at", LocalDateTime.ofInstant(release.releasedAt(), ZoneOffset.UTC)));
+                VALUES(UUID_TO_BIN(?),?,UUID_TO_BIN(?),?)
+                """, ps -> {
+                ps.setString(1, release.id().toString());
+                ps.setInt(2, release.version());
+                ps.setString(3, release.resultId().toString());
+                ps.setObject(4, LocalDateTime.ofInstant(release.releasedAt(), ZoneOffset.UTC));
+            });
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

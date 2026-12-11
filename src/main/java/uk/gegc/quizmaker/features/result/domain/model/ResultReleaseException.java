@@ -2,7 +2,7 @@ package uk.gegc.quizmaker.features.result.domain.model;
 
 /** No provider, database, content or identity diagnostics cross the release boundary. */
 public final class ResultReleaseException extends RuntimeException {
-    public enum Reason { INVALID_INPUT, NOT_FOUND, NOT_READY, UNSUPPORTED, CORRUPT, BUSY, RETRYABLE, UNAVAILABLE }
+    public enum Reason { INVALID_INPUT, NOT_FOUND, NOT_READY, CONFLICT, UNSUPPORTED, CORRUPT, BUSY, RETRYABLE, UNAVAILABLE }
     private final Reason reason;
     public ResultReleaseException(Reason reason) {
         super("Result release: " + reason, null, false, true);

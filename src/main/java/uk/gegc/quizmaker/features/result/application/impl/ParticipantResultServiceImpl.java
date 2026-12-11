@@ -66,12 +66,17 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
         var release = released.get();
         require(!release.releasedAt().isBefore(result.createdAt()), CORRUPT);
         if (scheduled.isPresent()) require(!release.releasedAt().isBefore(scheduled.get().schedule().instant()), CORRUPT);
+        var formal = scheduled;
+        if (release.manual()) {
+            require(scheduled.isEmpty(), CORRUPT);
+            formal = Optional.of(releases.manualRule(result.id()).orElseThrow(() -> new ResultReleaseException(CORRUPT)));
+        }
         var decisions = disclosure.evaluate(new Context(1,
                 new Audience(Access.VERIFIED, granted.attemptId(), subject.userId(), subject.userId()),
-                scheduled.map(rule -> new Policy(1,binding,rule.family(),rule.categories()))
+                formal.map(rule -> new Policy(1,binding,rule.family(),rule.categories()))
                         .orElseGet(() -> Policy.practice(binding, facts.policy())), new AttemptFacts(binding, granted.lifecycle().state()),
                 ResultFacts.finalized(result), new ReleaseFacts(release.version(), binding, result.id(), ReleaseState.RELEASED),
-                scheduled.isPresent() ? ReviewAccess.WITHHELD : ReviewAccess.AVAILABLE, EnumSet.allOf(Category.class)));
+                formal.isPresent() ? ReviewAccess.WITHHELD : ReviewAccess.AVAILABLE, EnumSet.allOf(Category.class)));
         boolean itemCategories = List.of(Category.QUESTION_SCORE, Category.CORRECTNESS, Category.CORRECT_ANSWER,
                 Category.EXPLANATION, Category.SUBMITTED_ANSWERS).stream().anyMatch(decisions::allows);
         var items = itemCategories ? PracticeReviewProjector.items(facts, result, responses.responses(granted.attemptId()), decisions) : null;

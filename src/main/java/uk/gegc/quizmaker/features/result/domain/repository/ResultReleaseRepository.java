@@ -1,17 +1,27 @@
 package uk.gegc.quizmaker.features.result.domain.repository;
 
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.result.domain.model.ResultRelease;
+import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure.Binding;
 import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
 
 /** Requires the caller transaction; reads use current committed, locked evidence. */
 public interface ResultReleaseRepository {
+    /** Serializes first release with grading and other release commands under the intent/lifecycle locks. */
+    Source lockSource(UUID submissionId);
     Optional<UUID> submission(UUID attemptId);
     Optional<ResultRelease> find(UUID resultId);
     /** Captured scheduled work excludes the immediate release adapter. */
     boolean scheduled(UUID resultId);
     /** Bounded immutable captured rule; absence means no scheduled binding, never a mutable head. */
     Optional<ReleaseConfiguration> scheduledRule(UUID resultId);
+    Optional<ReleaseConfiguration> manualRule(UUID resultId);
     void insert(ResultRelease release);
+
+    record Source(UUID submissionId, UUID resultId, Binding binding, UUID quizId, UUID ownerId,
+                  UUID subjectId, Instant createdAt) {
+        @Override public String toString() { return "FinalizedReleaseSource"; }
+    }
 }
