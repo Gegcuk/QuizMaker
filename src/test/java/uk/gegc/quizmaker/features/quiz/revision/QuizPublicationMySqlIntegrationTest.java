@@ -317,6 +317,8 @@ class QuizPublicationMySqlIntegrationTest {
         properties.add("spring.datasource.url", () -> base + SCHEMA + options);
         properties.add("spring.datasource.username", () -> user);
         properties.add("spring.datasource.password", () -> password);
+        // The Live migration fixtures explicitly rewind this schema version and replay its migrations.
+        properties.add("spring.flyway.target", () -> "176");
     }
     @AfterAll static void dropDatabase() { if (schemaCreated) admin.execute("DROP DATABASE " + SCHEMA); }
 
