@@ -13,6 +13,8 @@ public enum PermissionName {
     // Assignment administration always additionally requires exact ownership/scope.
     ASSIGNMENT_CREATE("assignment", "create", "Create and edit owned assignment drafts"),
     ASSIGNMENT_PUBLISH("assignment", "publish", "Publish owned assignment versions"),
+    ASSIGNMENT_DELEGATE("assignment", "delegate", "Delegate eligible assignment management rights"),
+    ASSIGNMENT_TRANSFER("assignment", "transfer", "Transfer assignment management"),
 
     // Question Permissions
     QUESTION_READ("question", "read", "View questions"),

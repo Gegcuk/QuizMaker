@@ -3,9 +3,6 @@ package uk.gegc.quizmaker.features.assignment.application.impl;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.security.access.prepost.PreAuthorize;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.*;
@@ -36,6 +33,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     private final AuthenticatedUserLookup users;
     private final List<AssignmentSourceVerifier> sources;
     private final List<AssignmentManagementAuthority> authorities;
+    private final List<AssignmentAdministrationService> administration;
     private final MembershipResolver memberships;
     private final Clock clock;
     private final MeterRegistry metrics;
@@ -44,10 +42,11 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
 
     public AssignmentPublicationServiceImpl(AssignmentPublicationRepository repository, AuthenticatedUserLookup users,
             List<AssignmentSourceVerifier> sources, List<AssignmentManagementAuthority> authorities,
-            MembershipResolver memberships, Clock clock, MeterRegistry metrics,
+            List<AssignmentAdministrationService> administration, MembershipResolver memberships, Clock clock, MeterRegistry metrics,
             ObjectMapper mapper, PlatformTransactionManager manager) {
         this.repository=repository; this.users=users; this.sources=List.copyOf(sources); this.memberships=memberships;
         this.authorities=List.copyOf(authorities);
+        this.administration=List.copyOf(administration);
         this.clock=clock; this.metrics=metrics; this.mapper=mapper;
         this.transaction=new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -58,7 +57,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         return run(operation.name().toLowerCase(Locale.ROOT), PERSISTENCE_UNAVAILABLE, ()-> {
             require(c!=null && c.assignmentId()!=null && c.commandId()!=null && c.scope()!=null && c.definition()!=null
                     && (operation==Operation.CREATE?c.expectedVersion()==0:c.expectedVersion()>0),INVALID_INPUT);
-            var actor=actor();
+            var actor=AssignmentActors.lockActor(users);
             var hash=hash(operation,c);
             var now=now();
             var action=operation==Operation.CREATE ? Action.CREATE_DRAFT : Action.SAVE_DRAFT;
@@ -72,9 +71,9 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                     repository.create(c.assignmentId(),actor,c.scope(),now);
                     head=owned(c.assignmentId(),actor,true);
                 }
-            } else head=owned(c.assignmentId(),actor,true);
+            } else head=managed(c.assignmentId(),actor,action,true);
             // Recheck the persisted scope, including a concurrent create winner and every replay.
-            requireAuthority(actor,action,head.assignmentId(),head.scope());
+            if (operation == Operation.CREATE) requireAuthority(actor,action,head.assignmentId(),head.scope());
             var replay=replay(head,actor,c.commandId(),operation,hash);
             if(replay.isPresent()) return replay.get();
             require(head.version()==c.expectedVersion(),STALE);
@@ -82,9 +81,9 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
             var designations=verify(actor,c.scope(),c.definition());
             int number=head.draftId()==null?1:Math.addExact(snapshot(head,head.draftId(),Status.DRAFT).snapshot().version(),1);
             var captured=new Captured(new Snapshot(UUID.randomUUID(),head.assignmentId(),number,1,Status.DRAFT,
-                    actor,head.scope(),c.definition(),now),designations);
+                    head.ownerId(),head.scope(),c.definition(),now),designations);
             repository.insert(captured);
-            var next=new Head(head.assignmentId(),actor,head.scope(),Math.addExact(head.version(),1),captured.snapshot().id(),
+            var next=new Head(head.assignmentId(),head.ownerId(),head.scope(),Math.addExact(head.version(),1),captured.snapshot().id(),
                     head.publicationId(),head.publishedDraftId());
             repository.point(head,next);
             repository.record(head.assignmentId(),actor,c.commandId(),new Receipt(operation,hash,next.version(),captured.snapshot().id()),now);
@@ -94,9 +93,8 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     @Override public Result publish(Publish c) {
         return run("publish", PERSISTENCE_UNAVAILABLE, ()-> {
             require(c!=null && c.assignmentId()!=null && c.commandId()!=null && c.expectedVersion()>0,INVALID_INPUT);
-            var actor=actor();
-            var head=owned(c.assignmentId(),actor,true);
-            requireAuthority(actor,Action.PUBLISH,head.assignmentId(),head.scope());
+            var actor=AssignmentActors.lockActor(users);
+            var head=managed(c.assignmentId(),actor,Action.PUBLISH,true);
             var hash=hash(Operation.PUBLISH,c);
             var replay=replay(head,actor,c.commandId(),Operation.PUBLISH,hash);
             if(replay.isPresent()) return replay.get();
@@ -114,9 +112,10 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
             } else {
                 int number=head.publicationId()==null?1:Math.addExact(snapshot(head,head.publicationId(),Status.PUBLISHED).snapshot().version(),1);
                 published=new Captured(new Snapshot(UUID.randomUUID(),head.assignmentId(),number,1,Status.PUBLISHED,
-                        actor,head.scope(),draft.snapshot().definition(),now),labels);
+                        head.ownerId(),head.scope(),draft.snapshot().definition(),now),labels);
                 repository.insert(published);
-                next=new Head(head.assignmentId(),actor,head.scope(),Math.addExact(head.version(),1),head.draftId(),published.snapshot().id(),head.draftId());
+                next=new Head(head.assignmentId(),head.ownerId(),head.scope(),Math.addExact(head.version(),1),head.draftId(),
+                        published.snapshot().id(),head.draftId());
                 repository.point(head,next);
             }
             repository.record(head.assignmentId(),actor,c.commandId(),new Receipt(Operation.PUBLISH,hash,next.version(),published.snapshot().id()),now);
@@ -124,28 +123,19 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         });
     }
     @Override public Result draft(UUID assignmentId) {
-        return run("draft", PERSISTENCE_UNAVAILABLE, ()-> { var actor=actor(); var h=owned(assignmentId,actor,false);
-            requireAuthority(actor,Action.READ_DRAFT,h.assignmentId(),h.scope());
+        return run("draft", PERSISTENCE_UNAVAILABLE, ()-> { var actor=AssignmentActors.lockActor(users);
+            var h=managed(assignmentId,actor,Action.READ_DRAFT,false);
             require(h.draftId()!=null,CORRUPT); return new Result(h.version(),snapshot(h,h.draftId(),Status.DRAFT),false); });
     }
     @Override public Optional<Result> current(UUID assignmentId) {
-        return run("current",()-> { var actor=actor(); var h=owned(assignmentId,actor,false);
-            requireAuthority(actor,Action.READ_CURRENT,h.assignmentId(),h.scope());
+        return run("current",()-> { var actor=AssignmentActors.lockActor(users);
+            var h=managed(assignmentId,actor,Action.READ_CURRENT,false);
             return h.publicationId()==null?Optional.empty():Optional.of(new Result(h.version(),snapshot(h,h.publicationId(),Status.PUBLISHED),false)); });
     }
     @Override public Result read(UUID assignmentId,UUID publicationId) {
-        return run("read",()-> { var actor=actor(); var h=owned(assignmentId,actor,false);
-            requireAuthority(actor,Action.READ_PUBLICATION,h.assignmentId(),h.scope());
+        return run("read",()-> { var actor=AssignmentActors.lockActor(users);
+            var h=managed(assignmentId,actor,Action.READ_PUBLICATION,false);
             require(publicationId!=null,INVALID_INPUT); return new Result(h.version(),snapshot(h,publicationId,Status.PUBLISHED),false); });
-    }
-    private UUID actor() {
-        var authentication=SecurityContextHolder.getContext().getAuthentication();
-        require(authentication instanceof UsernamePasswordAuthenticationToken && authentication.isAuthenticated()
-                && authentication.getPrincipal() instanceof UserDetails,UNAUTHENTICATED);
-        var p=(UserDetails)authentication.getPrincipal();
-        require(p.isEnabled() && p.isAccountNonLocked() && p.isAccountNonExpired() && p.isCredentialsNonExpired()
-                && p.getUsername()!=null && p.getUsername().equals(authentication.getName()),UNAUTHENTICATED);
-        return users.lockActiveUserId(p.getUsername()).orElseThrow(()->new AssignmentPublicationException(UNAVAILABLE));
     }
     private Head owned(UUID id,UUID actor,boolean lock) {
         require(id!=null,INVALID_INPUT);
@@ -165,6 +155,18 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         require(authorities.get(0).allows(new AssignmentManagementAuthority.Context(actor,action,assignment,scope)),
                 action == Action.PUBLISH ? FORBIDDEN : UNAVAILABLE);
     }
+
+    private Head managed(UUID id, UUID actor, Action action, boolean write) {
+        require(id != null, INVALID_INPUT);
+        var head = (write ? repository.head(id, true) : repository.headForStart(id))
+                .orElseThrow(() -> new AssignmentPublicationException(UNAVAILABLE));
+        requireMembership(actor, head.scope());
+        boolean owner = head.ownerId().equals(actor);
+        if (owner && authorities.size() == 1 && authorities.get(0).allows(
+                new AssignmentManagementAuthority.Context(actor, action, id, head.scope()))) return head;
+        if (administration.size() == 1 && administration.get(0).allowsManaging(head, actor, action.permission())) return head;
+        throw new AssignmentPublicationException(owner && authorities.size() == 1 && action == Action.PUBLISH ? FORBIDDEN : UNAVAILABLE);
+    }
     private Map<UUID,String> verify(UUID actor,Scope scope,Definition definition) {
         require(sources.size()==1,INVALID_REFERENCE);
         var labels=sources.get(0).verify(actor,scope,definition);
@@ -173,7 +175,8 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     }
     private Captured snapshot(Head h,UUID id,Status status) {
         var value=repository.snapshot(h.assignmentId(),id,status).orElseThrow(()->new AssignmentPublicationException(UNAVAILABLE));
-        require(value.snapshot().ownerId().equals(h.ownerId()) && value.snapshot().scope().equals(h.scope()),CORRUPT);
+        require(value.snapshot().scope().equals(h.scope())
+                && repository.matchesCapturedOwner(h, value.snapshot().ownerId()), CORRUPT);
         return value;
     }
     private Optional<Result> replay(Head h,UUID actor,UUID command,Operation operation,String hash) {

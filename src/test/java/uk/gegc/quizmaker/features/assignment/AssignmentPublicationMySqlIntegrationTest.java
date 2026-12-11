@@ -101,6 +101,22 @@ class AssignmentPublicationMySqlIntegrationTest {
             assertThat(historical).containsEntry("owner_id",OWNER.toString()).containsEntry("version",1).containsEntry("participant_designations",null);
             assertThat(historical.get("audience_members").toString()).contains(MEMBER.toString());
         }
+        migrate("180");
+        var existing = UUID.randomUUID().toString();
+        sql.update("INSERT INTO assignments(id,created_at) VALUES(UUID_TO_BIN(?),?)", existing, Timestamp.from(TIME));
+        sql.update("""
+                INSERT INTO assignment_publication_heads(assignment_id,owner_id,scope_kind,row_version)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),'PERSONAL',0)
+                """, existing, OWNER.toString());
+        var managementBaseline = sql.queryForList("SELECT role_id,permission_id FROM role_permissions ORDER BY role_id,permission_id");
+        migrate("181");
+        assertThat(sql.queryForList("SELECT role_id,permission_id FROM role_permissions ORDER BY role_id,permission_id"))
+                .isEqualTo(managementBaseline);
+        assertThat(sql.queryForMap("""
+                SELECT BIN_TO_UUID(owner_id) owner_id,row_version FROM assignment_publication_heads WHERE assignment_id=UUID_TO_BIN(?)
+                """, existing)).containsEntry("owner_id", OWNER.toString()).containsEntry("row_version", 0L);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM assignment_management_grants", Integer.class)).isZero();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM assignment_management_receipts", Integer.class)).isZero();
         sql.update("INSERT INTO roles(role_name,description,is_default) VALUES('assignment-fixture','Local test fixture',false)");
         fixtureRole=sql.queryForObject("SELECT role_id FROM roles WHERE role_name='assignment-fixture'",Long.class);
         for(UUID id:List.of(OWNER,OTHER)) sql.update("INSERT INTO user_roles(user_id,role_id) VALUES(UUID_TO_BIN(?),?)",id.toString(),fixtureRole);
@@ -142,7 +158,7 @@ class AssignmentPublicationMySqlIntegrationTest {
         when(users.lockActiveAuthenticatedUserId(anyString())).thenAnswer(invocation->sql.query(
                 "SELECT BIN_TO_UUID(user_id) FROM users WHERE username=? AND is_active=true AND is_deleted=false AND username<>'anonymous' FOR SHARE",
                 (rs,row)->UUID.fromString(rs.getString(1)),invocation.<String>getArgument(0)).stream().findFirst());
-        return new AssignmentPublicationServiceImpl(repo,new AuthenticatedUserLookupImpl(users),verifiers,authorities,new MembershipResolver() {
+        return new AssignmentPublicationServiceImpl(repo,new AuthenticatedUserLookupImpl(users),verifiers,authorities,List.of(),new MembershipResolver() {
             @Override public boolean isMemberOfOrganization(UUID actor,UUID org) { return organizations.contains(org); }
         },Clock.fixed(TIME,ZoneOffset.UTC),metrics,mapper,manager);
     }

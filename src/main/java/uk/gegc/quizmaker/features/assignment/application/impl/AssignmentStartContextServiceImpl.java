@@ -45,7 +45,7 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
                 .orElseThrow(() -> new AssignmentPublicationException(UNAVAILABLE));
         var snapshot = captured.snapshot();
         require(snapshot.version() == reference.assignmentVersion()
-                && snapshot.ownerId().equals(head.ownerId()) && snapshot.scope().equals(head.scope()), UNAVAILABLE);
+                && snapshot.scope().equals(head.scope()) && publications.matchesCapturedOwner(head, snapshot.ownerId()), UNAVAILABLE);
 
         var binding = Binding.of(snapshot, subject);
         var access = lockParticipantAccess(binding, snapshot.definition().quizRevisionId());
