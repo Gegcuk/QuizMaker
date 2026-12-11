@@ -44,7 +44,7 @@ class LifecyclePurityTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"", "submitted", " SUBMITTED", "SUBMITTED ", "2", "PAUSED", "EXPIRED",
-            "CANCELLED", "private-response-secret"})
+            "CANCELED", "private-response-secret"})
     void unknownExecutionNamesAreRejectedWithoutEchoingInput(String value) {
         rejected(() -> AttemptLifecycle.parseValue(1, Execution.class, value), UNKNOWN_VALUE);
     }

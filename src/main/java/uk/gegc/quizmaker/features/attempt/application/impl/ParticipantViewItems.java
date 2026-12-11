@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
+import static uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution.SUBMITTED;
+
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,7 +30,7 @@ final class ParticipantViewItems {
 
     static ParticipantForm visible(AttemptReadFactsService.Facts saved, ParticipantForm projected) {
         return new ParticipantForm(projected.id(), projected.schemaVersion(), projected.items().stream()
-                .filter(item -> saved.access().lifecycle().state().terminal() || saved.visible(item.id())).toList());
+                .filter(item -> saved.access().lifecycle().state().execution() == SUBMITTED || saved.visible(item.id())).toList());
     }
 
     static List<ParticipantAttemptView.Item> visible(UUID attemptId, AttemptReadFactsService.Facts saved,
@@ -53,6 +55,6 @@ final class ParticipantViewItems {
             AttemptReadFactsService.Facts saved, ParticipantForm projected, ParticipantViewMediaReader media, ParticipantForm permitted) {
         var visible = permitted.items().stream().map(ParticipantForm.Item::id).collect(Collectors.toSet());
         return ParticipantFormMedia.read(media, attemptId, saved.form(), saved.revision(), projected, visible,
-                saved.access().lifecycle().state().terminal());
+                saved.access().lifecycle().state().execution() == SUBMITTED);
     }
 }

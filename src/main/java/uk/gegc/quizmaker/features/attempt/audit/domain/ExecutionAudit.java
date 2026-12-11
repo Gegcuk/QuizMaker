@@ -13,7 +13,8 @@ public final class ExecutionAudit {
         PERSONAL_RESULT_READ(true), REPORT_EXPORT(true), PROTECTED_INVESTIGATION(true),
         RELEASE_RESULT(true), CORRECT_GRADE(true), CHANGE_ACCOMMODATION(true),
         CHANGE_PRESET(true), REPAIR_EXECUTION(true), ENFORCE_RETENTION(true),
-        RESTRICT_MATERIAL(true), CANCEL_ASSIGNMENT(true),
+        RESTRICT_MATERIAL(true), REVOKE_ASSIGNMENT(true), CANCEL_ASSIGNMENT(true),
+        RESUME_ASSIGNMENT_CANCELLATION(true), CANCEL_ATTEMPT(true),
         CHANGE_ASSIGNMENT_ACCESS(true), TRANSFER_ASSIGNMENT(true);
 
         private final boolean required;

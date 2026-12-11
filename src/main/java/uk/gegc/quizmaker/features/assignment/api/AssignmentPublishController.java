@@ -93,12 +93,12 @@ public class AssignmentPublishController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(View.from(assignments.publish(command)));
     }
 
-    private static UUID commandId(String[] values) {
+    static UUID commandId(String[] values) {
         if (values == null || values.length != 1) throw new AssignmentPublicationException(INVALID_INPUT);
         return canonicalUuid(values[0]);
     }
 
-    private static UUID canonicalUuid(String value) {
+    static UUID canonicalUuid(String value) {
         try {
             var id = UUID.fromString(value);
             if (id.toString().equalsIgnoreCase(value)) return id;

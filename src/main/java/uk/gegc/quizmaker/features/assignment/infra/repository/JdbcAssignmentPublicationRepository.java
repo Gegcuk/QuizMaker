@@ -56,7 +56,8 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         return safe(() -> sql.query("SELECT * FROM assignment_publication_heads WHERE assignment_id=UUID_TO_BIN(:id)"
                 + lock, ids(id), (rs, row) -> new Head(id, uuid(rs,"owner_id"),
                 new Scope(ScopeKind.valueOf(rs.getString("scope_kind")), uuid(rs,"organization_id")),
-                rs.getLong("row_version"), uuid(rs,"draft_id"), uuid(rs,"publication_id"), uuid(rs,"published_draft_id")))
+                rs.getLong("row_version"), uuid(rs,"draft_id"), uuid(rs,"publication_id"), uuid(rs,"published_draft_id"),
+                rs.getTimestamp("revoked_at") != null))
                 .stream().findFirst());
     }
 

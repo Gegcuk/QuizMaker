@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.assignment.api;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentPublicationService;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStopService;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.OpenApiGroupConfig;
 
@@ -26,6 +27,21 @@ class AssignmentDraftActivationTest {
                             AssignmentPublishController.ENABLED_PROPERTY + "=" + value)
                     .run(app -> assertAvailability(app, true, value.equals("true")));
         }
+    }
+
+    @Test
+    void stopRoutesRequireTheirOwnOptInAndTheAssignmentsGroup() {
+        var context = new ApplicationContextRunner()
+                .withUserConfiguration(AssignmentStopController.class, OpenApiGroupConfig.class, ApiDocumentationService.class)
+                .withBean(AssignmentStopService.class, () -> mock(AssignmentStopService.class));
+        String drafts = AssignmentDraftController.ENABLED_PROPERTY + "=true";
+        String stops = AssignmentStopController.ENABLED_PROPERTY + "=true";
+        context.withPropertyValues(drafts).run(app -> assertThat(app).doesNotHaveBean(AssignmentStopController.class));
+        context.withPropertyValues(stops).run(app -> assertThat(app).doesNotHaveBean(AssignmentStopController.class));
+        context.withPropertyValues(drafts, stops).run(app -> {
+            assertThat(app).hasSingleBean(AssignmentStopController.class);
+            assertThat(app).hasBean("assignmentsGroup");
+        });
     }
 
     private void assertAvailability(org.springframework.context.ApplicationContext app, boolean drafts, boolean publication) {

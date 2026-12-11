@@ -15,6 +15,7 @@ public enum PermissionName {
     ASSIGNMENT_PUBLISH("assignment", "publish", "Publish owned assignment versions"),
     ASSIGNMENT_DELEGATE("assignment", "delegate", "Delegate eligible assignment management rights"),
     ASSIGNMENT_TRANSFER("assignment", "transfer", "Transfer assignment management"),
+    ASSIGNMENT_REVOKE("assignment", "revoke", "Stop new starts for an assignment"),
 
     // Question Permissions
     QUESTION_READ("question", "read", "View questions"),
@@ -64,6 +65,7 @@ public enum PermissionName {
     ATTEMPT_READ("attempt", "read", "View own attempts"),
     ATTEMPT_READ_ALL("attempt", "read_all", "View all attempts"),
     ATTEMPT_DELETE("attempt", "delete", "Delete attempts"),
+    ATTEMPT_EMERGENCY_CANCEL("attempt", "emergency_cancel", "Emergency-cancel assignment attempts"),
 
     // Social Permissions
     BOOKMARK_CREATE("bookmark", "create", "Create bookmarks"),

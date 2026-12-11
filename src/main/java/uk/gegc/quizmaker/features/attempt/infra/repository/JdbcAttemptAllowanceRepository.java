@@ -102,7 +102,8 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                     AttemptLifecycle.parseValue(1, AttemptLifecycle.Execution.class, r.getString("execution_state")),
                     AttemptLifecycle.parseValue(1, AttemptLifecycle.AnswerCollection.class, r.getString("answer_collection_state")));
             // Consumption is independent of grading/release; project only start/lifecycle authority.
-            return StartFact.of(id, scope, time(r, "started_at"), time(r, "submitted_at"), state,
+            var terminalAt = time(r, state.execution() == AttemptLifecycle.Execution.CANCELLED ? "updated_at" : "submitted_at");
+            return StartFact.of(id, scope, time(r, "started_at"), terminalAt, state,
                     new ResultFact(1, null, ResultState.NONE));
         }));
         }

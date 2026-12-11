@@ -92,7 +92,7 @@ public final class ManualGradingLifecycle {
                 || !context.submission().attemptId().equals(context.attempt().attemptId())) {
             return new Denied(Reason.WRONG_SUBMISSION);
         }
-        if (!context.attempt().state().terminal()) {
+        if (context.attempt().state().execution() != AttemptLifecycle.Execution.SUBMITTED) {
             return new Denied(Reason.SUBMISSION_REQUIRED);
         }
         if (context.work() == Work.AUTOMATIC_ONLY) {
