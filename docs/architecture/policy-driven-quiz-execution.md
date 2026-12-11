@@ -2824,6 +2824,14 @@ within the assignment. Each item commits its result and cursor together. Already
 terminal items have a skipped receipt. A bounded request can return `202` with
 committed counts. Resending the original command continues from the durable
 cursor. An item failure rolls back that item and leaves earlier progress intact.
+After authority changes, a currently authorized operator can confirm continuation
+with both required permissions, the current assignment version, a fresh key and
+an approved reason code. V183 links that immutable confirmation to the original
+operation. Its cursor, counts and per-attempt receipts stay on the original
+operation. A continuation has its own acknowledgement version and audit fact.
+New cancellation facts identify the operator who executed the item and the
+command that recorded their reason. The original confirmation retains its
+recorded reason. A fresh command cannot restart a completed operation.
 Revoke and single cancellation own or join writable READ_COMMITTED. Bulk
 execution owns its transactions and rejects a caller-owned transaction.
 
@@ -2833,7 +2841,7 @@ The scoped authority port must be available for the installation and missing
 authority denies access. The local authenticated flat assignment path supplies
 start/submit integration evidence. Formal activation also requires the real
 formal-policy authority and the `ASSIGNMENT-03/05` conformance path. Apply V182
-before exposing the new commands. Retain V182 and use a forward fix after
+and V183 before exposing the commands. Retain both migrations and use a forward fix after
 cancellations commit, because older readers lack the `CANCELLED` vocabulary.
 
 ### Internal authenticated assignment start (#534)

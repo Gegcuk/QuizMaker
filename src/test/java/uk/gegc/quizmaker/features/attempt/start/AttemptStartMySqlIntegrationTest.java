@@ -1219,6 +1219,156 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
+    void currentOwnerContinuesTheSameBulkOperationWhileTheLastParticipantSubmits(boolean cancelFirst) throws Exception {
+        var roster = List.of(assignmentParticipantWithPracticeSourceAccess(), assignmentParticipantWithPracticeSourceAccess());
+        var publication = publishAssignmentForAudience(prepared(), roster.stream().map(AssignmentParticipant::id).toList(),
+                personal(), new Availability(null, null), null);
+        grant(ownerId, "ASSIGNMENT_REVOKE", "ATTEMPT_EMERGENCY_CANCEL", "ASSIGNMENT_TRANSFER");
+        var started = roster.stream().map(participant -> withAssignmentParticipant(participant,
+                assignmentCommand(publication, "handoff-start"))).toList();
+        var ordered = started.stream().sorted(Comparator.comparing(result -> result.attemptId().toString())).toList();
+        UUID first = ordered.get(0).attemptId();
+        var last = ordered.get(1);
+        var pupil = roster.get(started.indexOf(last));
+        var original = stopCommand(publication, AssignmentStop.Operation.CANCEL_ALL, null);
+        var attempts = new AtomicInteger();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO assignment_stop_attempts") && attempts.incrementAndGet() == 2)
+                throw new SQLException("Restart the bulk command after the first cancellation commits");
+        };
+        try {
+            assertStopFailure(() -> asAssignmentOperator(original), AssignmentPublicationException.Reason.PERSISTENCE_UNAVAILABLE);
+        } finally { observer().afterSql = null; }
+        assertThat(attempts).hasValue(2);
+        assertThat(attemptExecution(first)).isEqualTo("CANCELLED");
+        assertThat(attemptExecution(last.attemptId())).isEqualTo("IN_PROGRESS");
+        var firstReceipt = stopAttemptReceipt(first);
+        assertThat(stopAttemptActors(first)).containsExactly(ownerId.toString());
+
+        var replacement = assignmentParticipant();
+        grant(replacement.id(), "ASSIGNMENT_CREATE", "ASSIGNMENT_REVOKE");
+        authenticate(username);
+        var transfer = administration.transfer(new AssignmentAdministration.Command(
+                original.assignmentId(), publication.version() + 1, UUID.randomUUID()), replacement.id(), Set.of());
+        assertStopFailure(() -> asAssignmentOperator(original), AssignmentPublicationException.Reason.UNAVAILABLE);
+        var continuation = new AssignmentStop.Command(original.assignmentId(), UUID.randomUUID(), transfer.version(),
+                original.operation(), null, AssignmentStop.Reason.VERIFIED_TECHNICAL_FAILURE, true);
+        var restarted = applicationContext.getAutowireCapableBeanFactory().createBean(AssignmentStopServiceImpl.class);
+        assertStopFailure(() -> asOperator(restarted, replacement.name(), continuation), AssignmentPublicationException.Reason.FORBIDDEN);
+        grant(replacement.id(), "ATTEMPT_EMERGENCY_CANCEL");
+        assertThat(count("assignment_stop_commands")).isEqualTo(1);
+
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var firstWorker = new AtomicReference<Thread>();
+        var resumer = new AtomicReference<Thread>();
+        var progressWrites = new AtomicInteger();
+        var acknowledgementLost = new AtomicBoolean();
+        String checkpoint = cancelFirst ? "INSERT INTO assignment_stop_attempts" : "INSERT INTO attempt_submission";
+        observer().afterSql = (statement, connection) -> {
+            if (Thread.currentThread() == resumer.get() && statement.contains("UPDATE assignment_stop_commands SET last_attempt_id"))
+                progressWrites.incrementAndGet();
+            if (Thread.currentThread() == firstWorker.get() && statement.contains(checkpoint)) {
+                reached.countDown();
+                awaitAssignmentGate(release);
+            }
+        };
+        observer().afterCommit = connection -> {
+            if (Thread.currentThread() == resumer.get() && progressWrites.get() == 2
+                    && acknowledgementLost.compareAndSet(false, true))
+                throw new SQLException("Lost acknowledgement after completing the resumed bulk operation", "08006");
+        };
+        Runnable resume = () -> {
+            resumer.set(Thread.currentThread());
+            assertStopFailure(() -> asOperator(restarted, replacement.name(), continuation),
+                    AssignmentPublicationException.Reason.PERSISTENCE_UNAVAILABLE);
+        };
+        var command = submission(last);
+        Runnable submit = () -> {
+            if (cancelFirst) {
+                assertThatThrownBy(() -> submitAssignment(pupil, command))
+                        .isInstanceOfSatisfying(AttemptSubmissionException.class, failure ->
+                                assertThat(failure.reason()).isEqualTo(AttemptSubmissionException.Reason.INACTIVE));
+            } else {
+                submitAssignment(pupil, command);
+            }
+        };
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var winner = pool.submit(() -> {
+                firstWorker.set(Thread.currentThread());
+                (cancelFirst ? resume : submit).run();
+            });
+            assertThat(reached.await(20, TimeUnit.SECONDS)).isTrue();
+            var waiter = pool.submit(cancelFirst ? submit : resume);
+            awaitAssignmentLock("attempt_lifecycle_state", waiter);
+            assertThat(attemptExecution(last.attemptId())).isEqualTo("IN_PROGRESS");
+            release.countDown();
+            winner.get(20, TimeUnit.SECONDS);
+            waiter.get(20, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            observer().reset();
+        }
+        assertThat(acknowledgementLost).isTrue();
+        var outcome = new AssignmentStop.Outcome(transfer.version() + 1, true, cancelFirst ? 2 : 1, cancelFirst ? 0 : 1);
+        assertThat(asOperator(restarted, replacement.name(), continuation)).isEqualTo(outcome);
+        assertThat(asOperator(restarted, replacement.name(), continuation)).isEqualTo(outcome);
+        var changedReason = new AssignmentStop.Command(original.assignmentId(), continuation.commandId(), transfer.version(),
+                original.operation(), null, original.reason(), true);
+        assertStopFailure(() -> asOperator(restarted, replacement.name(), changedReason), AssignmentPublicationException.Reason.CONFLICT);
+        assertThat(count("assignment_stop_commands")).isEqualTo(2);
+        assertThat(count("assignment_stop_attempts")).isEqualTo(2);
+        assertThat(stopAttemptReceipt(first)).isEqualTo(firstReceipt);
+        assertThat(stopAttemptReceipt(last.attemptId())).containsEntry("root_id", firstReceipt.get("root_id"))
+                .containsEntry("cancelled", cancelFirst);
+        assertThat(stopAttemptActors(first)).containsExactly(ownerId.toString());
+        assertThat(stopAttemptActors(last.attemptId()))
+                .containsExactlyElementsOf(cancelFirst ? List.of(replacement.id().toString()) : List.of());
+        assertThat(stopAttemptReasons(first)).containsExactly(original.reason().name());
+        assertThat(stopAttemptReasons(last.attemptId()))
+                .containsExactlyElementsOf(cancelFirst ? List.of(continuation.reason().name()) : List.of());
+        assertThat(attemptExecution(last.attemptId())).isEqualTo(cancelFirst ? "CANCELLED" : "SUBMITTED");
+        assertThat(cancellationTraces(last.attemptId())).isEqualTo(cancelFirst ? 1 : 0);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, last.attemptId().toString())).isEqualTo(cancelFirst ? 0 : 1);
+        assertThat(stopAudits(original.assignmentId(), "CANCEL_ASSIGNMENT")).isEqualTo(1);
+        assertThat(stopAudits(original.assignmentId(), "RESUME_ASSIGNMENT_CANCELLATION")).isEqualTo(1);
+        var afterCompletion = new AssignmentStop.Command(original.assignmentId(), UUID.randomUUID(),
+                outcome.version(), original.operation(), null, original.reason(), true);
+        assertStopFailure(() -> asOperator(restarted, replacement.name(), afterCompletion), AssignmentPublicationException.Reason.CONFLICT);
+    }
+
+    private static void assertStopFailure(Runnable action, AssignmentPublicationException.Reason expected) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(AssignmentPublicationException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(expected));
+    }
+
+    private Map<String, Object> stopAttemptReceipt(UUID attempt) {
+        return sql.queryForMap("""
+                SELECT BIN_TO_UUID(stop_id) root_id,cancelled,state_version,BIN_TO_UUID(audit_id) audit_id
+                FROM assignment_stop_attempts WHERE attempt_id=UUID_TO_BIN(?)
+                """, attempt.toString());
+    }
+
+    private List<String> stopAttemptActors(UUID attempt) {
+        return sql.queryForList("""
+                SELECT BIN_TO_UUID(actor_id) FROM execution_audit_fact
+                WHERE resource_id=UUID_TO_BIN(?) AND operation='CANCEL_ATTEMPT'
+                """, String.class, attempt.toString());
+    }
+
+    private List<String> stopAttemptReasons(UUID attempt) {
+        return sql.queryForList("""
+                SELECT c.reason_code FROM assignment_stop_attempts a
+                JOIN execution_audit_fact f ON f.fact_id=a.audit_id
+                JOIN assignment_stop_commands c ON c.id=f.correlation_id
+                WHERE a.attempt_id=UUID_TO_BIN(?)
+                """, String.class, attempt.toString());
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
     void cancellationReconcilesTheSameCommandAfterAnUnknownCommit(boolean committed) {
         var anna = assignmentParticipant();
         var publication = publishAssignment(prepared(), anna.id(), personal(), new Availability(null, null), null);
@@ -1290,7 +1440,11 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private AssignmentStop.Outcome asAssignmentOperator(AssignmentStopService service, AssignmentStop.Command command) {
-        authenticate(username);
+        return asOperator(service, username, command);
+    }
+
+    private AssignmentStop.Outcome asOperator(AssignmentStopService service, String operator, AssignmentStop.Command command) {
+        authenticate(operator);
         try { return service.execute(command); }
         finally { SecurityContextHolder.clearContext(); }
     }

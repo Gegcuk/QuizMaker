@@ -129,6 +129,7 @@ class AssignmentDraftOpenApiTest {
             assertThat(operation.at("/responses/404/content/application~1problem+json/schema/$ref").asText()).endsWith("/ProblemDetail");
         }
         var bulk = grouped.path("paths").path(resource + "/emergency-cancel").path("post");
+        assertThat(bulk.path("description").asText()).contains("a fresh key", "assignment version", "a reason code");
         var body = example(bulk, "/requestBody/content/application~1json");
         var command = new AssignmentStop.Command(ID, UUID.fromString(VALID_KEY), 7, AssignmentStop.Operation.CANCEL_ALL,
                 null, AssignmentStop.Reason.INCORRECT_ASSIGNMENT, true);

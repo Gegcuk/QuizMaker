@@ -26,12 +26,13 @@ public final class AssignmentStop {
 
     public record Outcome(long version, boolean complete, long cancelledCount, long skippedCount) { }
 
-    public record Receipt(UUID id, String fingerprint, UUID lastAttemptId, Outcome outcome) {
+    public record Receipt(UUID id, String fingerprint, UUID publicationId, UUID resumesId,
+                          UUID lastAttemptId, Outcome outcome) {
         @Override public String toString() { return "AssignmentStopReceipt[redacted]"; }
     }
 
     public record Reservation(UUID id, UUID actor, Command command, UUID publicationId, String fingerprint,
-                              long resultVersion, Instant recordedAt) {
+                              long resultVersion, Instant recordedAt, UUID resumesId) {
         @Override public String toString() { return "AssignmentStopReservation[redacted]"; }
     }
 

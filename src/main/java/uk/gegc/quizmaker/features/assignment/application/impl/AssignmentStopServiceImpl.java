@@ -99,14 +99,26 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
 
         require(head.version() == command.expectedVersion(), STALE);
         require(command.operation() != Operation.REVOKE || !head.revoked(), CONFLICT);
+        var pending = command.operation() == Operation.CANCEL_ALL ? stops.lockBulk(head.assignmentId()).orElse(null) : null;
+        if (pending != null) {
+            require(head.revoked(), CORRUPT);
+            require(!pending.outcome().complete(), CONFLICT);
+        }
         long version = command.operation() == Operation.CANCEL_ONE ? head.version() : Math.addExact(head.version(), 1);
         UUID id = UUID.randomUUID();
         Instant now = now();
-        var reserved = stops.reserve(new Reservation(id, access.actor(), command, head.publicationId(),
-                fingerprint, version, now));
+        var reserved = stops.reserve(new Reservation(id, access.actor(), command,
+                pending == null ? head.publicationId() : pending.publicationId(), fingerprint, version, now,
+                pending == null ? null : pending.id()));
         if (!id.equals(reserved.id())) return replay(reserved, fingerprint, head);
 
         var policy = auditPolicy(access, now);
+        if (pending != null) {
+            stops.revoke(head.assignmentId(), head.version(), now);
+            audit(id, pending.id(), access, policy, ExecutionAudit.Resource.ASSIGNMENT, head.assignmentId(),
+                    ExecutionAudit.Operation.RESUME_ASSIGNMENT_CANCELLATION);
+            return acknowledgement(reserved, pending.outcome());
+        }
         Outcome outcome;
         switch (command.operation()) {
             case REVOKE, CANCEL_ALL -> {
@@ -119,7 +131,7 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
             case CANCEL_ONE -> {
                 var attempt = stops.attempt(head.assignmentId(), command.attemptId())
                         .orElseThrow(() -> new AssignmentPublicationException(UNAVAILABLE));
-                require(cancel(access, policy, id, attempt, false), CONFLICT);
+                require(cancel(access, policy, id, id, attempt, false), CONFLICT);
                 outcome = new Outcome(version, true, 1, 0);
             }
             default -> throw new AssignmentPublicationException(CORRUPT);
@@ -132,26 +144,28 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
         var access = authorize(command, false);
         var head = access.head();
         var receipt = stops.lock(command, access.actor()).orElseThrow(() -> new AssignmentPublicationException(CORRUPT));
-        var current = replay(receipt, fingerprint, head);
+        verifyReplay(receipt, fingerprint, head);
+        var root = lockProgress(receipt, head);
+        var current = root.outcome();
         require(head.revoked(), CORRUPT);
-        if (current.complete()) return current;
+        if (current.complete()) return acknowledgement(receipt, current);
 
         // Closing the assignment serialized with all previous starts. No new ID can appear behind this cursor.
-        var attempt = stops.nextAttempt(head.assignmentId(), receipt.lastAttemptId());
+        var attempt = stops.nextAttempt(head.assignmentId(), root.lastAttemptId());
         if (attempt.isEmpty()) {
             var completed = new Outcome(current.version(), true, current.cancelledCount(), current.skippedCount());
-            stops.saveProgress(receipt.id(), receipt.lastAttemptId(), completed);
-            return completed;
+            stops.saveProgress(root.id(), root.lastAttemptId(), completed);
+            return acknowledgement(receipt, completed);
         }
         var selected = attempt.get();
-        boolean cancelled = cancel(access, auditPolicy(access, now()), receipt.id(), selected, true);
+        boolean cancelled = cancel(access, auditPolicy(access, now()), root.id(), receipt.id(), selected, true);
         var result = new Outcome(current.version(), false,
                 current.cancelledCount() + (cancelled ? 1 : 0), current.skippedCount() + (cancelled ? 0 : 1));
-        stops.saveProgress(receipt.id(), selected.attemptId(), result);
-        return result;
+        stops.saveProgress(root.id(), selected.attemptId(), result);
+        return acknowledgement(receipt, result);
     }
 
-    private boolean cancel(Access access, AuditPolicy policy, UUID stopId, BoundAttempt attempt, boolean bulk) {
+    private boolean cancel(Access access, AuditPolicy policy, UUID stopId, UUID executionId, BoundAttempt attempt, boolean bulk) {
         var current = lifecycle.lock(attempt.attemptId());
         var decision = AttemptLifecycle.cancel(current.state());
         if (!(decision instanceof AttemptLifecycle.Advance allowed)) {
@@ -163,10 +177,10 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
         var next = lifecycle.save(attempt.attemptId(), current.rowVersion(), allowed.state());
         UUID auditId = UUID.randomUUID();
         trace.append(scope, new ExecutionTrace.Event(ExecutionTrace.VERSION, auditId, ExecutionTrace.Type.ATTEMPT_CANCELLED,
-                ExecutionTrace.Actor.OPERATOR, new ExecutionTrace.Data(stopId, null, current.state(), next.state(),
+                ExecutionTrace.Actor.OPERATOR, new ExecutionTrace.Data(executionId, null, current.state(), next.state(),
                 ExecutionTrace.ReasonCode.CANCELLED)));
         stops.recordAttempt(stopId, access.head().assignmentId(), attempt, next.rowVersion(), auditId);
-        audit(auditId, stopId, access, policy, ExecutionAudit.Resource.ATTEMPT, attempt.attemptId(),
+        audit(auditId, executionId, access, policy, ExecutionAudit.Resource.ATTEMPT, attempt.attemptId(),
                 ExecutionAudit.Operation.CANCEL_ATTEMPT);
         return true;
     }
@@ -186,10 +200,26 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
         return new Access(actor, head, authority);
     }
 
-    private static Outcome replay(Receipt receipt, String fingerprint, Head head) {
+    private Outcome replay(Receipt receipt, String fingerprint, Head head) {
+        verifyReplay(receipt, fingerprint, head);
+        return acknowledgement(receipt, lockProgress(receipt, head).outcome());
+    }
+
+    private static void verifyReplay(Receipt receipt, String fingerprint, Head head) {
         require(receipt.fingerprint().equals(fingerprint), CONFLICT);
         require(receipt.outcome().version() <= head.version(), CORRUPT);
-        return receipt.outcome();
+    }
+
+    private Receipt lockProgress(Receipt receipt, Head head) {
+        if (receipt.resumesId() == null) return receipt;
+        var root = stops.lockBulk(head.assignmentId()).orElseThrow(() -> new AssignmentPublicationException(CORRUPT));
+        require(receipt.resumesId().equals(root.id()) && receipt.publicationId().equals(root.publicationId())
+                && root.outcome().version() < receipt.outcome().version(), CORRUPT);
+        return root;
+    }
+
+    private static Outcome acknowledgement(Receipt receipt, Outcome progress) {
+        return new Outcome(receipt.outcome().version(), progress.complete(), progress.cancelledCount(), progress.skippedCount());
     }
 
     private static AuditPolicy auditPolicy(Access access, Instant now) {

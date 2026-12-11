@@ -2340,6 +2340,12 @@ and command receipts from a fresh transaction. An identical retry commits once.
 For bulk cancellation, fail at a later per-attempt receipt, keep the earlier
 committed progress and run the original request again. Check the final counts,
 each terminal lifecycle, the pre-existing submission, and the audit facts.
+After the first committed cancellation, transfer the assignment and confirm
+continuation with the new owner's own command. Observe the MySQL lock wait
+against a real submission for the remaining attempt in both commit orders.
+Lose the acknowledgement after the shared cursor and counts commit, then retry
+the original continuation input. The first receipt remains intact, and the
+last receipt and audit reflect the actual winner and operator.
 Check named schemas, permission requirements, confirmation and failure mapping
 using the grouped and full OpenAPI contracts. Production authority and formal
 activation retain their own evidence gates.

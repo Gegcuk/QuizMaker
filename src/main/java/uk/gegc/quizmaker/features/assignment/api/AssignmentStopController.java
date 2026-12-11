@@ -102,6 +102,8 @@ public class AssignmentStopController {
     @Operation(operationId = "emergencyCancelAssignment", summary = "Close an assignment and cancel its active attempts",
             description = "Requires both current ASSIGNMENT_REVOKE and ATTEMPT_EMERGENCY_CANCEL for the exact assignment and scope. "
                     + "Stops new starts first. Each attempt commits independently. Resend the original key and body until complete. "
+                    + "A currently authorized operator can confirm an unfinished operation using a fresh key, the current "
+                    + "assignment version and a reason code for the new confirmation. The acknowledgement includes progress from both commands. "
                     + "Terminal attempts are skipped and existing results, certificates and consumed allowances are retained. Online only.")
     @ApiResponse(responseCode = "202", description = "Durable bulk progress. Repeat the original key and body to continue.",
             content = @Content(schema = @Schema(implementation = StopAcknowledgement.class),

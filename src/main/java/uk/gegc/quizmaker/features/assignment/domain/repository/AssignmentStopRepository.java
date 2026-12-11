@@ -9,6 +9,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 public interface AssignmentStopRepository {
     Receipt reserve(Reservation reservation);
     Optional<Receipt> lock(Command command, UUID actor);
+    Optional<Receipt> lockBulk(UUID assignmentId);
     void revoke(UUID assignmentId, long version, Instant at);
     Optional<BoundAttempt> attempt(UUID assignmentId, UUID attemptId);
     Optional<BoundAttempt> nextAttempt(UUID assignmentId, UUID after);
