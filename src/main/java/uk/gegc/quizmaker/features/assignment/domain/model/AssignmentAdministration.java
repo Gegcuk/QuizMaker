@@ -11,9 +11,9 @@ public final class AssignmentAdministration {
     private AssignmentAdministration() { }
 
     public enum Operation { DELEGATE, REVOKE, TRANSFER }
-    public enum Source { DELEGATED, RETAINED, INHERITED_ORGANIZATION }
+    public enum Source { DELEGATED, RETAINED, INDEPENDENT_ASSIGNMENT, INHERITED_ORGANIZATION }
     public enum PrincipalKind { USER, GROUP, ROLE }
-    public enum PageSource { LOCAL, INHERITED }
+    public enum PageSource { LOCAL, INDEPENDENT }
 
     public record Command(UUID assignmentId, long expectedVersion, UUID commandId) {
         @Override public String toString() { return "AssignmentManagementCommand[redacted]"; }

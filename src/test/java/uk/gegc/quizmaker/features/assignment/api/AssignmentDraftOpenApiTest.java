@@ -200,8 +200,11 @@ class AssignmentDraftOpenApiTest {
         assertThat(ref(create, "/requestBody/content/application~1json")).endsWith("/CreateAssignmentDraftRequest");
         assertThat(ref(replace, "/requestBody/content/application~1json")).endsWith("/ReplaceAssignmentDraftRequest");
         assertThat(ref(create, "/responses/201/content/application~1json")).endsWith("/AssignmentDraft");
+        assertThat(create.path("description").asText()).contains("replay of creation requires current ownership")
+                .doesNotContain("assignment-scoped management grant");
         for (JsonNode operation : List.of(replace, read)) {
             assertThat(ref(operation, "/responses/200/content/application~1json")).endsWith("/AssignmentDraft");
+            assertThat(operation.path("description").asText()).contains("scoped ownership authority", "assignment-scoped management grant");
         }
         for (JsonNode operation : List.of(create, replace, read)) {
             assertThat(operation.at("/security/0").has("bearerAuth")).isTrue();
@@ -248,7 +251,7 @@ class AssignmentDraftOpenApiTest {
         var operation = grouped.path("paths").path(PUBLISH_PATH).path("post");
         assertThat(operation.path("operationId").asText()).isEqualTo("publishAssignmentDraft");
         assertThat(operation.at("/security/0").has("bearerAuth")).isTrue();
-        assertThat(operation.path("description").asText()).contains("ASSIGNMENT_PUBLISH", "exact replay");
+        assertThat(operation.path("description").asText()).contains("ASSIGNMENT_PUBLISH", "exact replay", "assignment-scoped management grant");
         assertThat(StreamSupport.stream(operation.path("parameters").spliterator(), false)
                 .filter(parameter -> parameter.path("name").asText().equals("assignmentId")).toList())
                 .singleElement().satisfies(parameter -> {

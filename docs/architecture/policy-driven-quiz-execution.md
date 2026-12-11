@@ -2679,8 +2679,9 @@ revocation require `ASSIGNMENT_DELEGATE` and the right being administered. Local
 `ASSIGNMENT_CREATE` (draft administration) and `ASSIGNMENT_PUBLISH` (publication administration).
 The publication writer still checks independent content and audience authority for each edit or
 publication. Transfer requires `ASSIGNMENT_TRANSFER` and an eligible recipient with current scoped
-draft authority. The caller may explicitly retain eligible rights for the previous owner within
-the caller's delegable authority. Independent grants keep their own sources. Revocation addresses
+draft authority, including an effective editing grant on the same assignment. The caller may
+explicitly retain eligible rights for the previous owner within the caller's delegable authority.
+Independent grants keep their own sources. Revocation addresses
 a local grant ID on the selected assignment; it cannot remove inherited authority.
 
 V181 adds versioned local grants and management receipts. The assignment head owns current
@@ -2702,16 +2703,18 @@ the head version. State, receipt, audit fact and audit outbox commit together. O
 commit, retry the original command ID and body subject to current authorization. Use the
 installation's existing audit retention policy via the trusted authority port.
 
-The access reader returns current owner and scope, local grants and independent organization
-entries with provenance, plus the current publication's audience kind and guest rule where
-present. Cursors are bound to the assignment and head version. Each page revalidates access;
+The access reader returns current owner and scope, local grants and independent assignment
+grants in both personal and organization scopes. Organization scope can also show inherited
+organization rights with their own provenance. The page includes the current publication's
+audience kind and guest rule where present. Cursors are bound to the assignment and head version.
+Each page revalidates access;
 a page can be sparse when principals lose eligibility. Current local grants use an indexed
 cursor and a batched eligibility check. The participation query reads scalar metadata, with
 no roster or designation materialization. Credential values and contact information are
 outside this projection.
 
 Commands and access reads are internal. A deployed authority must provide exact scoped grants,
-active membership, inherited access and audit policy before an authoring integration exposes
+active membership, independent access and audit policy before an authoring integration exposes
 these actions. Missing or ambiguous authority denies the new management boundary. V181 adds
 permission names without adding grants to roles. Emergency cancellation remains #798, and
 manual result release uses its independent #633 authority.
@@ -2732,8 +2735,11 @@ immutable roster/group source readers. The only delivered policy reference remai
   a fresh command UUID and `expectedVersion` from the current draft. A stale version or reuse
   of the same command identity with changed inputs returns `409`.
 
-All three operations require a current authenticated owner and `ASSIGNMENT_CREATE` in the
-assignment scope. The stored scope governs existing drafts and cannot be reassigned. The writer
+Creation requires an active authenticated account and `ASSIGNMENT_CREATE` in the requested
+scope. The creator becomes the owner. Replaying creation requires current ownership and
+scoped authority. Reading and replacing drafts require current `ASSIGNMENT_CREATE` on the exact
+assignment through scoped ownership authority or an active assignment-scoped management grant.
+The stored scope governs existing drafts and cannot be reassigned. The writer
 checks the requested content, policy and audience against their exact trusted references inside
 its transaction. Responses are private and non-cacheable. Missing and inaccessible drafts return
 the same `404` problem. A temporary dependency or storage failure returns `503`. After an uncertain
@@ -2754,9 +2760,10 @@ failures return `422`.
 `POST /api/v1/assignments/{assignmentId}/publish` requires both
 `quizmaker.assignments.drafts-enabled=true` and `quizmaker.assignments.publication-enabled=true`.
 Both are off by default. When enabled, the operation is documented in the existing `assignments`
-group, discoverable through `/api/v1/api-summary`. It requires an active authenticated owner,
-current membership for an organization scope, and `ASSIGNMENT_PUBLISH` for the stored assignment
-scope. A known in-scope owner explicitly denied publication receives `403`. Missing, foreign, and
+group, discoverable through `/api/v1/api-summary`. It requires an active authenticated account,
+current membership for an organization scope, and `ASSIGNMENT_PUBLISH` for this assignment through
+scoped ownership authority or an active assignment-scoped management grant.
+A known in-scope owner explicitly denied publication receives `403`. Missing, foreign, and
 otherwise inaccessible assignments return the same `404` problem. Quiz ownership does not confer
 assignment authority.
 

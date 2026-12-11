@@ -52,7 +52,8 @@ public class AssignmentPublishController {
 
     @PostMapping(value = "/{assignmentId}/publish", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "publishAssignmentDraft", summary = "Publish a private assignment draft",
-            description = "Requires an active authenticated owner and current scoped ASSIGNMENT_PUBLISH. "
+            description = "Requires an active authenticated account with current ASSIGNMENT_PUBLISH for this assignment "
+                    + "through scoped ownership authority or an active assignment-scoped management grant. "
                     + "The expected version refers to the assignment, independently of the publication number. "
                     + "Publishing the same draft with a fresh key and current version reuses its publication. "
                     + "After an uncertain write, retry with the original assignment ID, Idempotency-Key and body. "

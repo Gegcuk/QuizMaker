@@ -16,8 +16,12 @@ public interface AssignmentAdministrationAuthority {
     /** Batched current active-account and applicable membership checks, protected through commit. */
     Set<UUID> lockEligibleUsers(Head assignment, Set<UUID> candidates);
 
-    /** Effective independent grants, ordered by stable ID (unsigned UUID order), strictly after the cursor. */
-    List<AccessEntry> inheritedGrants(Head assignment, UUID after, int limit);
+    /**
+     * Effective independent grants for the exact assignment, including personal assignments.
+     * Preserve the source of exact-assignment and inherited organization rights.
+     * Order by stable ID (unsigned UUID order), strictly after the cursor.
+     */
+    List<AccessEntry> independentGrants(Head assignment, UUID after, int limit);
 
     AuditPolicy auditPolicy(Head assignment);
 

@@ -242,8 +242,8 @@ class AttemptStartMySqlIntegrationTest {
                             """, Map.of("ids", candidates.stream().map(UUID::toString).toList()),
                             (row, index) -> UUID.fromString(row.getString(1))));
                 }
-                @Override public List<AssignmentAdministration.AccessEntry> inheritedGrants(AssignmentPublication.Head head,
-                                                                                          UUID after, int limit) {
+                @Override public List<AssignmentAdministration.AccessEntry> independentGrants(AssignmentPublication.Head head,
+                                                                                             UUID after, int limit) {
                     return List.of();
                 }
                 @Override public AuditPolicy auditPolicy(AssignmentPublication.Head head) {

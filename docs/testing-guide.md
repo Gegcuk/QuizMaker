@@ -2297,6 +2297,11 @@ granted access survives for the previous owner. The same exact transfer is denie
 of transfer authority. When current authority permits replay, the original receipt remains
 available, and changing the command inputs conflicts.
 
+For a personal assignment, page through independent grants both with and without local grants.
+Assert that every editor appears with the corresponding provenance. A current editor can
+receive ownership with either a local or an independent grant on this assignment. Revoked
+grants and grants on another assignment leave ownership and audit evidence unchanged.
+
 Verify the losing writer reaches the head lock and an independent assignment in the same
 organization commits before the winner releases its transaction. Force audit outbox failure
 after the owner, grant and receipt writes, then observe rollback from a fresh transaction and

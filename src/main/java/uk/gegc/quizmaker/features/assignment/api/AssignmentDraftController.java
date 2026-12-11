@@ -64,7 +64,8 @@ public class AssignmentDraftController {
              "draftId": "77777777-7777-4777-8777-777777777777", "version": 1, "draftNumber": 1,
              "recordedAt": "2026-12-01T10:00:00Z", "configuration":
             """ + CONFIGURATION_EXAMPLE + "}";
-    private static final String AUTHORITY = "Requires an active authenticated owner and current scoped ASSIGNMENT_CREATE. ";
+    private static final String DRAFT_AUTHORITY = "Requires an active authenticated account with current ASSIGNMENT_CREATE "
+            + "for this assignment through scoped ownership authority or an active assignment-scoped management grant. ";
     private static final String RETRY = "Retry an uncertain outcome with the same command ID and identical input. "
             + "An authorized exact replay returns the original draft and assignment version. ";
 
@@ -76,8 +77,10 @@ public class AssignmentDraftController {
 
     @PostMapping(value = "/drafts", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(summary = "Create a private assignment draft",
-            description = AUTHORITY + "The client supplies a new assignment ID. The server verifies the scope, exact "
-                    + "content, policy and audience. The draft cannot be used to start an attempt. " + RETRY)
+            description = "Requires an active authenticated account with current ASSIGNMENT_CREATE in the requested scope. "
+                    + "The client supplies a new assignment ID, and the creator becomes its owner. "
+                    + "The server verifies the scope, exact content, policy and audience. The draft cannot be used to start "
+                    + "an attempt. A replay of creation requires current ownership and scoped authority. " + RETRY)
     @ApiResponse(responseCode = "201", description = "Original draft acknowledgement with its Location.",
             headers = @io.swagger.v3.oas.annotations.headers.Header(name = "Location",
                     schema = @Schema(type = "string", format = "uri-reference")),
@@ -99,7 +102,7 @@ public class AssignmentDraftController {
 
     @PutMapping(value = DRAFT, consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(summary = "Replace the private assignment draft",
-            description = AUTHORITY + "Send the complete configuration and current assignment version. "
+            description = DRAFT_AUTHORITY + "Send the complete configuration and current assignment version. "
                     + "The persisted scope governs authorization and cannot be replaced here. Published versions remain immutable. "
                     + RETRY)
     @ApiResponse(responseCode = "200", description = "Original draft acknowledgement.",
@@ -119,7 +122,7 @@ public class AssignmentDraftController {
 
     @GetMapping(DRAFT)
     @Operation(summary = "Read the current private assignment draft",
-            description = AUTHORITY + "Returns the draft and the version needed to replace it. Online access only.")
+            description = DRAFT_AUTHORITY + "Returns the draft and the version needed to replace it. Online access only.")
     @ApiResponse(responseCode = "200", description = "Current draft.", content = @Content(
             schema = @Schema(implementation = View.class),
             examples = @ExampleObject(name = "Current private draft", value = VIEW_EXAMPLE)))

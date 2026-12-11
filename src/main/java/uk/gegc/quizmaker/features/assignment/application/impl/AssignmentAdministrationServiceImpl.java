@@ -146,7 +146,8 @@ public class AssignmentAdministrationServiceImpl implements AssignmentAdministra
     private void retainAndCheckRecipient(AssignmentAdministrationAuthority authority, Head head, UUID actor, UUID recipient,
                                          Set<PermissionName> retained, long version) {
         require(!head.ownerId().equals(recipient) && isEligible(authority, head, recipient)
-                && ownerAllows(head, recipient, ASSIGNMENT_CREATE), UNAVAILABLE);
+                && (ownerAllows(head, recipient, ASSIGNMENT_CREATE)
+                    || independentlyManages(authority, head, recipient, ASSIGNMENT_CREATE)), UNAVAILABLE);
         if (retained.isEmpty()) return;
         require(authority.allows(head, actor, ASSIGNMENT_DELEGATE) && isEligible(authority, head, head.ownerId()), UNAVAILABLE);
         for (var permission : retained) {
@@ -171,8 +172,7 @@ public class AssignmentAdministrationServiceImpl implements AssignmentAdministra
             var authority = authority();
             require(head.ownerId().equals(actor) && isEligible(authority, head, actor), UNAVAILABLE);
             if (cursor != null) {
-                require(assignmentId.equals(cursor.assignmentId()) && cursor.source() != null
-                        && (cursor.source() != PageSource.INHERITED || head.scope().kind() == ScopeKind.ORGANIZATION), INVALID_INPUT);
+                require(assignmentId.equals(cursor.assignmentId()) && cursor.source() != null, INVALID_INPUT);
                 require(cursor.version() == head.version(), STALE);
             }
             var ownerPermissions = DELEGABLE.stream().filter(p -> manages(authority, head, actor, p)).collect(Collectors.toSet());
@@ -187,28 +187,26 @@ public class AssignmentAdministrationServiceImpl implements AssignmentAdministra
                     var principals = window.stream().map(Grant::userId).collect(Collectors.toSet());
                     var eligible = authority.lockEligibleUsers(head, principals);
                     var entries = window.stream().filter(grant -> eligible.contains(grant.userId())).map(Grant::entry).toList();
-                    Cursor next = null;
-                    if (grants.size() > limit) next = cursor(head, PageSource.LOCAL, window.get(window.size() - 1).id());
-                    else if (head.scope().kind() == ScopeKind.ORGANIZATION) next = cursor(head, PageSource.INHERITED, null);
+                    var next = grants.size() > limit ? cursor(head, PageSource.LOCAL, window.get(window.size() - 1).id())
+                            : cursor(head, PageSource.INDEPENDENT, null);
                     return new AccessPage(actor, head.scope(), head.version(), ownerPermissions, participation, entries, next);
                 }
                 after = null;
             }
-            if (head.scope().kind() != ScopeKind.ORGANIZATION) {
-                return new AccessPage(actor, head.scope(), head.version(), ownerPermissions, participation, List.of(), null);
-            }
-            var inherited = List.copyOf(authority.inheritedGrants(head, after, limit + 1));
-            verifyInherited(inherited, after, limit + 1);
-            var next = inherited.size() > limit ? cursor(head, PageSource.INHERITED, inherited.get(limit - 1).id()) : null;
+            var independent = List.copyOf(authority.independentGrants(head, after, limit + 1));
+            verifyIndependent(independent, after, limit + 1, head.scope().kind());
+            var next = independent.size() > limit ? cursor(head, PageSource.INDEPENDENT, independent.get(limit - 1).id()) : null;
             return new AccessPage(actor, head.scope(), head.version(), ownerPermissions, participation,
-                    inherited.stream().limit(limit).toList(), next);
+                    independent.stream().limit(limit).toList(), next);
         });
     }
 
-    private static void verifyInherited(List<AccessEntry> entries, UUID after, int max) {
+    private static void verifyIndependent(List<AccessEntry> entries, UUID after, int max, ScopeKind scope) {
         require(entries.size() <= max, CORRUPT);
         for (var entry : entries) {
-            require(entry.source() == Source.INHERITED_ORGANIZATION && entry.id() != null && entry.principalId() != null
+            boolean validSource = entry.source() == Source.INDEPENDENT_ASSIGNMENT
+                    || entry.source() == Source.INHERITED_ORGANIZATION && scope == ScopeKind.ORGANIZATION;
+            require(validSource && entry.id() != null && entry.principalId() != null
                     && entry.kind() != null && !entry.permissions().isEmpty()
                     && (after == null || after.toString().compareTo(entry.id().toString()) < 0), CORRUPT);
             after = entry.id();
