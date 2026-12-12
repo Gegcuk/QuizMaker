@@ -38,6 +38,7 @@ import uk.gegc.quizmaker.features.conversion.application.impl.DefaultMediaTransc
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -74,10 +75,13 @@ import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionCon
 
 class OpenAiTranscriptionAdapterTest {
     private static final Instant DEADLINE = Instant.parse("2026-12-12T12:10:00Z");
+    private static final Clock AT_1200 = Clock.fixed(DEADLINE.minus(Duration.ofMinutes(10)), ZoneOffset.UTC);
     private static final Clock AT_1209 = Clock.fixed(DEADLINE.minusSeconds(60), ZoneOffset.UTC);
     private static final String PATH = "/v1/audio/transcriptions";
     private static final String SUCCESS = "{\"text\":\"A synthetic lecture about the Moon.\"}";
+    private static final String INCOMPLETE_TRANSCRIPT = "{\"text\":\"unfinished";
     private static final String RATE_LIMIT = "{\"error\":{\"code\":\"rate_limit_exceeded\"}}";
+    private static final String INSUFFICIENT_QUOTA = "{\"error\":{\"code\":\"insufficient_quota\"}}";
     private static final byte[] AUDIO = wave(8_000);
     private final UUID recording = UUID.randomUUID();
     private final UUID stage = UUID.randomUUID();
@@ -209,12 +213,15 @@ class OpenAiTranscriptionAdapterTest {
         Request second = request(2);
         Request exhausted = new Request(invocation(), second.chunk(), CONFIGURATION, DEADLINE);
         var budget = new RecordingBudget();
-        var adapter = adapter(AT_1209, source, budget);
+        var initial = adapter(AT_1200, source, budget);
 
-        Result rejected = adapter.transcribe(first);
+        Result rejected = initial.transcribe(first);
         assertThat(rejected).isEqualTo(new Result(first.invocation(), DISPATCHED, Failure.TEMPORARY_FAILURE));
         assertThat(calls).hasValue(1);
         budget.record(first, rejected);
+        var adapter = adapter(AT_1209, source, budget);
+        assertThat(adapter.transcribe(first)).isEqualTo(rejected);
+        assertThat(calls).hasValue(1);
         Result success = adapter.transcribe(retry);
         assertThat(success).isEqualTo(new Result(retry.invocation(), DISPATCHED,
                 new ProviderTranscript("A synthetic lecture about the Moon.")));
@@ -227,6 +234,7 @@ class OpenAiTranscriptionAdapterTest {
         var recreated = adapter(AT_1209, source, budget);
         Result secondRejection = recreated.transcribe(second);
         assertThat(secondRejection).isEqualTo(new Result(second.invocation(), DISPATCHED, Failure.TEMPORARY_FAILURE));
+        assertThat(calls).hasValue(3);
         budget.record(second, secondRejection);
         assertThat(recreated.transcribe(exhausted)).isEqualTo(
                 new Result(exhausted.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
@@ -235,23 +243,70 @@ class OpenAiTranscriptionAdapterTest {
     }
 
     @Test
-    void connectionClosedAfterFullUploadDoesNotCauseASecondPhysicalPost() throws IOException {
-        var received = new AtomicInteger();
+    void permanentRejectionReplaysButCannotSpendTheRecordingRetry() throws IOException {
         start(exchange -> {
-            received.set(exchange.getRequestBody().readAllBytes().length);
-            // Drop the connection before sending any response headers.
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, 429, INSUFFICIENT_QUOTA);
         });
-        Request request = request(1);
-        Result result = adapter(AT_1209, source, grant).transcribe(request);
-        assertThat(received.get()).isGreaterThan(AUDIO.length);
-        assertThat(result).isEqualTo(new Result(request.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
+        var budget = new RecordingBudget();
+        Request first = request(1);
+        Result rejected = adapter(AT_1209, source, budget).transcribe(first);
+        assertThat(rejected).isEqualTo(new Result(first.invocation(), DISPATCHED, Failure.PERMANENT_FAILURE));
+        assertThat(calls).hasValue(1);
+        budget.record(first, rejected);
+
+        var restarted = adapter(AT_1209, source, budget);
+        assertThat(restarted.transcribe(first)).isEqualTo(rejected);
+        Request retry = new Request(invocation(), first.chunk(), CONFIGURATION, DEADLINE);
+        assertThat(restarted.transcribe(retry)).isEqualTo(
+                new Result(retry.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+        assertThat(budget.claims).containsExactly(first, retry);
+        assertThat(budget.permitted).containsExactly(first);
         assertThat(calls).hasValue(1);
     }
 
     @Test
-    void lostAcknowledgementReplaysAtAndAfterDeadlineWithoutOpeningAudioOrClaimingAgain() throws IOException {
+    void connectionClosedAfterFullUploadDoesNotCauseASecondPhysicalPost() throws IOException {
         var received = new AtomicInteger();
-        start(exchange -> received.set(exchange.getRequestBody().readAllBytes().length));
+        var expected = new AtomicInteger();
+        start(exchange -> {
+            expected.set(Integer.parseInt(exchange.getRequestHeaders().getFirst("Content-Length")));
+            received.set(exchange.getRequestBody().readAllBytes().length);
+            // Drop the connection before sending any response headers.
+        });
+        var budget = new RecordingBudget();
+        Request request = request(1);
+        Result result = adapter(AT_1209, source, budget).transcribe(request);
+        assertThat(received.get()).isGreaterThan(AUDIO.length).isEqualTo(expected.get());
+        assertUnacknowledgedUpload(request, result);
+        assertThat(calls).hasValue(1);
+        budget.record(request, result);
+
+        var restarted = adapter(AT_1209, source, budget);
+        assertThat(restarted.transcribe(request)).isEqualTo(result);
+        Request next = request(2);
+        assertThat(restarted.transcribe(next)).isEqualTo(
+                new Result(next.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+        assertReplayAtAndAfterDeadline(request, result, budget);
+        assertThat(budget.claims).containsExactly(request, next);
+        assertThat(budget.permitted).containsExactly(request);
+        assertThat(calls).hasValue(1);
+    }
+
+    private static void assertUnacknowledgedUpload(Request request, Result result) {
+        // Without headers the server can finish reading before the asynchronous writer reports handoff.
+        assertThat(result).isIn(
+                new Result(request.invocation(), UNKNOWN, UnknownAcceptance.INSTANCE),
+                new Result(request.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
+    }
+
+    @Test
+    void unreadableResponseReplaysAtAndAfterDeadlineWithoutOpeningAudioOrClaimingAgain() throws IOException {
+        var received = new AtomicInteger();
+        start(exchange -> {
+            received.set(exchange.getRequestBody().readAllBytes().length);
+            respond(exchange, 200, INCOMPLETE_TRANSCRIPT);
+        });
         var budget = new RecordingBudget();
         Request first = request(1);
         Result original = adapter(AT_1209, source, budget).transcribe(first);
@@ -259,14 +314,20 @@ class OpenAiTranscriptionAdapterTest {
         assertThat(original).isEqualTo(new Result(first.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
         budget.record(first, original);
 
-        for (Instant now : List.of(DEADLINE, DEADLINE.plusSeconds(1))) {
-            var restarted = adapter(Clock.fixed(now, ZoneOffset.UTC), source, budget);
-            assertThat(restarted.transcribe(first)).isEqualTo(original);
-        }
+        assertReplayAtAndAfterDeadline(first, original, budget);
         assertThat(opened).hasValue(1);
         assertThat(budget.permitted).containsExactly(first);
         assertThat(budget.claims).containsExactly(first);
         assertThat(calls).hasValue(1);
+    }
+
+    private void assertReplayAtAndAfterDeadline(Request request, Result original, RecordingBudget budget) {
+        int opens = opened.get();
+        for (Instant now : List.of(DEADLINE, DEADLINE.plusSeconds(1))) {
+            var restarted = adapter(Clock.fixed(now, ZoneOffset.UTC), source, budget);
+            assertThat(restarted.transcribe(request)).isEqualTo(original);
+        }
+        assertThat(opened).hasValue(opens);
     }
 
     @ParameterizedTest
@@ -382,9 +443,8 @@ class OpenAiTranscriptionAdapterTest {
         var received = new AtomicInteger();
         start(exchange -> {
             received.set(exchange.getRequestBody().readAllBytes().length);
-            if (exit != PreparationExit.IO_FAILURE) {
-                respond(exchange, 200, SUCCESS);
-            }
+            // Response headers prove dispatch even when the winner cannot recover a transcript.
+            respond(exchange, 200, exit == PreparationExit.IO_FAILURE ? INCOMPLETE_TRANSCRIPT : SUCCESS);
         });
         var budget = new RecordingBudget();
         Request first = request(1);
@@ -451,9 +511,7 @@ class OpenAiTranscriptionAdapterTest {
     void unresolvedUploadBlocksEveryChunkOfTheRecordingUntilReconciled(boolean resultSaved) throws IOException {
         start(exchange -> {
             exchange.getRequestBody().readAllBytes();
-            if (calls.get() > 1) {
-                respond(exchange, 200, SUCCESS);
-            }
+            respond(exchange, 200, calls.get() == 1 ? INCOMPLETE_TRANSCRIPT : SUCCESS);
         });
         var budget = new RecordingBudget();
         var adapter = adapter(AT_1209, source, budget);
@@ -556,12 +614,12 @@ class OpenAiTranscriptionAdapterTest {
                         new ProviderTranscript("lecture", new ProviderProvenance("actual", null))),
                 Arguments.of(200, "{\"text\":1}", UnknownAcceptance.INSTANCE),
                 Arguments.of(200, "{\"text\":\"x\",\"text\":\"y\"}", UnknownAcceptance.INSTANCE),
-                Arguments.of(200, "{\"text\":\"unfinished", UnknownAcceptance.INSTANCE),
+                Arguments.of(200, INCOMPLETE_TRANSCRIPT, UnknownAcceptance.INSTANCE),
                 Arguments.of(307, "", Failure.PERMANENT_FAILURE),
                 Arguments.of(400, "private-provider-diagnostic", Failure.INVALID_INPUT),
                 Arguments.of(401, "private-provider-diagnostic", Failure.PERMANENT_FAILURE),
                 Arguments.of(408, "private-provider-diagnostic", UnknownAcceptance.INSTANCE),
-                Arguments.of(429, "{\"error\":{\"code\":\"insufficient_quota\"}}", Failure.PERMANENT_FAILURE),
+                Arguments.of(429, INSUFFICIENT_QUOTA, Failure.PERMANENT_FAILURE),
                 Arguments.of(429, "{\"error\":{\"code\":\"slow_down\"}}", Failure.TEMPORARY_FAILURE),
                 Arguments.of(503, "{\"error\":{\"code\":\"server_is_overloaded\"}}", Failure.TEMPORARY_FAILURE),
                 Arguments.of(502, "private-provider-diagnostic", UnknownAcceptance.INSTANCE));
@@ -581,6 +639,21 @@ class OpenAiTranscriptionAdapterTest {
         assertThat(opened).hasValue(0);
         assertThat(claims).isEmpty();
         assertThat(calls).hasValue(0);
+    }
+
+    @Test
+    void refusedConnectionBeforeUploadIsATemporaryFailureWithNoDispatch() throws IOException {
+        // Reserve the port without listening so another process cannot take it between bind and connect.
+        try (var reserved = new Socket()) {
+            reserved.bind(new InetSocketAddress("127.0.0.1", 0));
+            endpoint = URI.create("http://127.0.0.1:" + reserved.getLocalPort() + PATH);
+            Request request = request(1);
+            Result result = adapter(AT_1209, source, grant).transcribe(request);
+
+            assertThat(result).isEqualTo(new Result(request.invocation(), NOT_DISPATCHED, Failure.TEMPORARY_FAILURE));
+            assertThat(opened).hasValue(1);
+            assertThat(claims).containsExactly(request);
+        }
     }
 
     @Test
@@ -643,7 +716,11 @@ class OpenAiTranscriptionAdapterTest {
             var result = executor.submit(() -> adapter.transcribe(request));
             assertThat(reached.await(4, TimeUnit.SECONDS)).isTrue();
             Result uncertain = result.get(4, TimeUnit.SECONDS);
-            assertThat(uncertain).isEqualTo(new Result(request.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
+            if (headersSent) {
+                assertThat(uncertain).isEqualTo(new Result(request.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
+            } else {
+                assertUnacknowledgedUpload(request, uncertain);
+            }
             budget.record(request, uncertain);
             assertThat(adapter.transcribe(request)).isEqualTo(uncertain);
             Request next = new Request(invocation(), request.chunk(), CONFIGURATION, DEADLINE);

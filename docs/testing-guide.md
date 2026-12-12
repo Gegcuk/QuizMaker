@@ -119,11 +119,27 @@ synthetic WAV data and exercises the actual HTTP transport.
 ./mvnw -o test -Dtest=OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,ContextTestManifestTest -DfailIfNoTests=true
 ```
 
-Check the exact file bound, changed revision or byte count, shared retry budget,
-replay after expiry or storage failure, conflicting input, revoked access, lost
-acknowledgement, stalled headers and body, and deadline expiry during preparation
-and permit acquisition. The four-worker clean verification
-includes this suite in the context pool. Before user activation, #846 still needs
+### Offline retry and timeout scenarios (#285)
+
+- **ADAPTER-RETRY-TEST** counts physical POSTs at the loopback server. Two chunks
+  with confirmed temporary rejections share one extra call across adapter instances.
+  A permanent rejection or unresolved outcome cannot authorize a retry. Exact
+  replay preserves the original dispatch ID and result without another POST.
+- **ADAPTER-TIME-TEST** reuses the 12:10 deadline at 12:09 and checks expiry
+  before dispatch, during preparation and during permit acquisition. It covers
+  the exact file bound and one extra byte, connection refusal before upload
+  (`NOT_DISPATCHED / TEMPORARY_FAILURE`) and stalls before headers and mid-body.
+
+When the server closes before sending headers, it can receive the whole upload
+before the client records handoff. In either order the outcome must be
+`UnknownAcceptance` and further chunks must wait for reconciliation.
+For a confirmed dispatch with an unreadable result, the server returns HTTP 200
+with incomplete JSON. The headers establish `DISPATCHED` independently of the
+upload thread. The tests also cover changed revisions and byte counts, conflicting
+requests, revoked access and replay after storage failure.
+
+The four-worker clean verification includes this suite in the context pool.
+Before user activation, #846 still needs
 durable restart and reconciliation evidence and representative capacity checks
 for 120 minutes and 250,000,000 bytes.
 
