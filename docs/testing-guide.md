@@ -1,5 +1,42 @@
 # QuizMaker Testing Guide
 
+## Internal media transcription contract (#277)
+
+`MediaTranscriptionService` accepts one prepared audio chunk with its immutable
+revision, encoded size, duration and order in the original recording. The caller
+supplies the selected adapter configuration revision, stage identity, an ID for
+one authorized physical dispatch, and the original absolute deadline for the
+stage. Any separately authorized dispatch gets a new ID under the same stage
+and deadline. Provider idempotency requires independent evidence.
+
+For a 30-minute MP4 lecture, a lost acknowledgement for a submitted audio chunk
+preserves the dispatch ID and unknown acceptance. The stage owner resolves that
+outcome before another paid dispatch. A confirmed rejection carries a typed
+failure instead. Cancellation before dispatch records that no call was sent.
+Local cancellation after handoff can leave remote acceptance unknown. Successful
+provider output carries text and any model identifier or request ID returned by
+the provider. For example, the model identifier returned for a request sent with
+an alias is preserved verbatim. If the provider omits provenance, it stays absent.
+Delivery requires a committed, owner-readable transcript. #278 owns real adapter
+deadline and dispatch checks, #279 owns media preparation, #846 owns stage
+orchestration and delivery, and #308 owns settlement.
+The contract is available to Java consumers. HTTP uploads and transcription
+remain governed by their existing integration and activation boundaries.
+
+Run the focused contract test offline with JDK 17.
+
+```sh
+./mvnw -o test -Dtest=MediaTranscriptionServiceContractTest -DfailIfNoTests=true
+```
+
+Two provider fakes verify request and result identity, deadline propagation,
+known failure categories, both forms of uncertain dispatch evidence,
+cancellation, and redacted diagnostic rendering. The test serializes and restores
+the internal JSON result for all three outcome types. The `outcome` object has one
+named member, `TRANSCRIPT`, `FAILURE`, or `UNKNOWN_ACCEPTANCE`. The round-trip
+checks preserve invocation identity, dispatch state, and optional provenance.
+The serialized result carries the transcript itself and is internal data.
+
 ## Bulk question deletion (#89)
 
 With JDK 17 and the disposable offline MySQL environment, run:
