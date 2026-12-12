@@ -1,5 +1,69 @@
 # QuizMaker Testing Guide
 
+## Recording MIME configuration (#282)
+
+Inject `RecordingMimeProperties` to check a recording format and its bare MIME
+type together. The default list covers the [Q77 source families](architecture/decision-register.md#source-input-and-invitation-refinements).
+
+| Source format | Accepted MIME types by default |
+| --- | --- |
+| MP3 | `audio/mpeg` |
+| M4A | `audio/mp4` |
+| WAV | `audio/wav` |
+| MP4 | `video/mp4`, `audio/mp4` |
+| WebM | `video/webm`, `audio/webm` |
+
+An explicit list replaces the defaults. For example, this configuration selects
+two MIME types for the internal check.
+
+```properties
+quizmaker.ingestion.recording.mime.allowed-types=audio/wav,video/mp4
+```
+
+For an environment override, use the exact name below. This example allows
+only WAV and excludes the MP4 lecture.
+
+```sh
+export QUIZMAKER_INGESTION_RECORDING_MIME_ALLOWEDTYPES=audio/wav
+```
+
+Under `QUIZMAKER_INGESTION_RECORDING_MIME_`, choose one way to supply the list.
+
+- Prefer one comma-separated variable. The supported suffixes are
+  `ALLOWEDTYPES`, `ALLOWEDTYPES_` and `ALLOWED_TYPES`. Set only one.
+- Alternatively, use consecutive indices starting at zero. Use one spelling
+  per index, such as `ALLOWEDTYPES_0`, `ALLOWEDTYPES_0_` or `ALLOWED_TYPES_0`.
+  Different indices may use different spellings.
+
+Unknown keys, missing indices, multiple names for the same list or index,
+and mixing a whole list with indexed entries stop startup. This applies even
+when the values agree. For example, to switch from MP4 to WAV, replace the
+old value or remove the old variable before setting its alias. Keep only the
+intended override and restart. The name check is scoped to this prefix.
+
+With the two-type properties example, `allows(Format.MP4, "video/mp4")` succeeds for the declared
+pair on `lecture.mp4`. The same check rejects `Format.M4A` with `video/mp4`.
+Case and surrounding whitespace are normalized. Repeated MIME values within
+a single list collapse to one entry.
+An empty list, empty entry, wildcard, parameterized value or unsupported type
+fails startup. Correct the property or remove the override to restore the defaults.
+
+This check grants no upload or transcription access. Both document staging
+and the asset library keep their own rules. Actual format and audio-track
+inspection (#294), size and duration checks (#297), the upload response (#317)
+and confirmed processing and delivery (#846) remain separate.
+
+Run with JDK 17 and the offline test environment.
+
+```sh
+./mvnw -o test -Dtest=RecordingMimePropertiesTest,DocumentProcessingLimitsTest,LocalDocumentUploadStagingServiceTest,MimeTypeDetectorTest,DocumentProcessControllerTest,MediaAssetServiceImplTest,ContextTestManifestTest -DfailIfNoTests=true
+```
+
+The binding tests exercise the production registration, ordinary properties,
+`SystemEnvironmentPropertySource` overrides, invalid startup,
+immutable lookups, document staging with synthetic file headers and the absence
+of audio preparation or transport calls. They do not decode media or test codecs.
+
 ## Internal OpenAI transcription adapter (#278)
 
 Inject `MediaTranscriptionService` and call `transcribe(request)` outside a transaction.
