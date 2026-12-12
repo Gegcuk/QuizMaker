@@ -68,6 +68,7 @@ import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.CONTRACT_VERSION;
 import static uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.DispatchState.DISPATCHED;
 import static uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.DispatchState.NOT_DISPATCHED;
+import static uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.DispatchState.UNKNOWN;
 import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionConfiguration.CONFIGURATION;
 import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionConfiguration.MAX_FILE_BYTES;
 
@@ -464,14 +465,34 @@ class OpenAiTranscriptionAdapterTest {
         } else {
             // The worker stopped after sending the body but before recording any outcome.
             assertThat(budget.outcomes).doesNotContainKey(first);
-            assertThat(adapter.transcribe(first).dispatchState()).isEqualTo(NOT_DISPATCHED);
         }
+
+        var restarted = adapter(AT_1209, source, budget);
+        Request replay = new Request(first.invocation(), first.chunk(), first.configuration(), first.deadline());
+        Request conflict = new Request(first.invocation(), request(1).chunk(), CONFIGURATION, DEADLINE);
+        var refused = new Result(first.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
+        assertThat(restarted.transcribe(conflict)).isEqualTo(refused);
+        budget.authorized = false;
+        assertThat(restarted.transcribe(replay)).isEqualTo(refused);
+        budget.authorized = true;
+        Result recovered = restarted.transcribe(replay);
+        assertThat(opened).hasValue(1);
+        assertThat(budget.claims).containsExactly(first);
 
         Request sameChunk = new Request(invocation(), first.chunk(), CONFIGURATION, DEADLINE);
         Request second = request(2);
-        assertThat(adapter.transcribe(sameChunk).dispatchState()).isEqualTo(NOT_DISPATCHED);
-        assertThat(adapter.transcribe(second).dispatchState()).isEqualTo(NOT_DISPATCHED);
+        assertThat(restarted.transcribe(sameChunk).dispatchState()).isEqualTo(NOT_DISPATCHED);
+        assertThat(restarted.transcribe(second).dispatchState()).isEqualTo(NOT_DISPATCHED);
         assertThat(calls).hasValue(1);
+
+        // Persisting the replay must preserve uncertainty until reconciliation.
+        budget.record(replay, recovered);
+        Result stillBlocked = restarted.transcribe(second);
+        assertThat(calls).hasValue(1);
+        assertThat(stillBlocked.dispatchState()).isEqualTo(NOT_DISPATCHED);
+        assertThat(recovered).isEqualTo(new Result(first.invocation(),
+                resultSaved ? DISPATCHED : UNKNOWN, UnknownAcceptance.INSTANCE));
+        assertThat(restarted.transcribe(first)).isEqualTo(recovered);
         assertThat(budget.permitted).containsExactly(first);
 
         AudioChunk otherAudio = new AudioChunk(UUID.randomUUID(), 1, UUID.randomUUID(), AUDIO.length, Duration.ofSeconds(1));
@@ -480,7 +501,9 @@ class OpenAiTranscriptionAdapterTest {
         assertThat(adapter.transcribe(independent).outcome()).isInstanceOf(ProviderTranscript.class);
         assertThat(calls).hasValue(2);
 
-        budget.record(first, new Result(first.invocation(), DISPATCHED, new ProviderTranscript("Reconciled text")));
+        var reconciled = new Result(first.invocation(), DISPATCHED, new ProviderTranscript("Reconciled text"));
+        budget.record(first, reconciled);
+        assertThat(restarted.transcribe(replay)).isEqualTo(reconciled);
         Request resumed = new Request(invocation(), second.chunk(), CONFIGURATION, DEADLINE);
         assertThat(adapter.transcribe(resumed)).isEqualTo(new Result(resumed.invocation(), DISPATCHED,
                 new ProviderTranscript("A synthetic lecture about the Moon.")));
@@ -736,6 +759,11 @@ class OpenAiTranscriptionAdapterTest {
             }
             if (outcomes.containsKey(request)) {
                 return Optional.of(new Withheld(request, outcomes.get(request)));
+            }
+            if (permitted.contains(request)) {
+                // The permit survived the worker, but there is no evidence of whether it sent the audio.
+                var unresolved = new Result(request.invocation(), UNKNOWN, UnknownAcceptance.INSTANCE);
+                return Optional.of(new Withheld(request, unresolved));
             }
             if (permitted.stream().anyMatch(prior -> prior.invocation().equals(request.invocation()))) {
                 return Optional.of(refuse(request));
