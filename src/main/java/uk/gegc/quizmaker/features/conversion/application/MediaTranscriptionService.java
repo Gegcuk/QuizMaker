@@ -1,5 +1,9 @@
 package uk.gegc.quizmaker.features.conversion.application;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
+
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
@@ -75,12 +79,42 @@ public interface MediaTranscriptionService {
     /** Physical dispatch evidence. DISPATCHED alone establishes neither provider acceptance nor a charge. */
     enum DispatchState { NOT_DISPATCHED, DISPATCHED, UNKNOWN }
 
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.WRAPPER_OBJECT)
+    @JsonSubTypes({
+            @JsonSubTypes.Type(value = ProviderTranscript.class, name = "TRANSCRIPT"),
+            @JsonSubTypes.Type(value = Failure.class, name = "FAILURE"),
+            @JsonSubTypes.Type(value = UnknownAcceptance.class, name = "UNKNOWN_ACCEPTANCE")
+    })
     sealed interface Outcome permits ProviderTranscript, Failure, UnknownAcceptance { }
 
+    /**
+     * Model identity and request ID reported by the provider for this dispatch. The adapter preserves
+     * returned values verbatim and leaves omitted values absent.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record ProviderProvenance(String reportedModel, String providerRequestId) {
+        public ProviderProvenance {
+            if (reportedModel == null && providerRequestId == null) {
+                throw new IllegalArgumentException("Provider provenance requires a reported model or request ID");
+            }
+            if ((reportedModel != null && reportedModel.isBlank())
+                    || (providerRequestId != null && providerRequestId.isBlank())) {
+                throw new IllegalArgumentException("Provider provenance values must be nonblank when present");
+            }
+        }
+
+        @Override public String toString() { return "ProviderProvenance[redacted]"; }
+    }
+
     /** Provider output only. Delivery requires separately committed, owner-readable text. */
-    record ProviderTranscript(String text) implements Outcome {
+    record ProviderTranscript(String text,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) ProviderProvenance provenance) implements Outcome {
         public ProviderTranscript {
             Objects.requireNonNull(text, "text");
+        }
+
+        public ProviderTranscript(String text) {
+            this(text, null);
         }
 
         @Override public String toString() { return "ProviderTranscript[redacted]"; }
