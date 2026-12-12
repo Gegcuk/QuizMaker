@@ -9,6 +9,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -370,8 +371,83 @@ class OpenAiTranscriptionAdapterTest {
         assertThat(calls).hasValue(1);
     }
 
-    @Test
-    void unresolvedUploadBlocksEveryChunkOfTheRecordingUntilReconciled() throws IOException {
+    private enum PreparationExit {
+        MISSING, IO_FAILURE, WRONG_REVISION, TRUNCATED, INVALID_SOURCE, EXPIRED, INTERRUPTED, REVOKED
+    }
+
+    @ParameterizedTest
+    @EnumSource(PreparationExit.class)
+    void failedPreparationRechecksTheOtherWorkersResultWithoutClaiming(PreparationExit exit) throws Exception {
+        var received = new AtomicInteger();
+        start(exchange -> {
+            received.set(exchange.getRequestBody().readAllBytes().length);
+            if (exit != PreparationExit.IO_FAILURE) {
+                respond(exchange, 200, SUCCESS);
+            }
+        });
+        var budget = new RecordingBudget();
+        Request first = request(1);
+        var reading = new CountDownLatch(1);
+        var saved = new CountDownLatch(1);
+        var current = new AtomicReference<>(AT_1209.instant());
+        var clock = org.mockito.Mockito.mock(Clock.class);
+        org.mockito.Mockito.when(clock.instant()).thenAnswer(ignored -> current.get());
+        PreparedAudioSource delayed = input -> {
+            reading.countDown();
+            try {
+                assertThat(saved.await(10, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+            return switch (exit) {
+                case MISSING, REVOKED -> Optional.empty();
+                case IO_FAILURE -> throw new IOException("Temporary storage unavailable");
+                case WRONG_REVISION -> prepared(request(1).chunk(), AUDIO);
+                case TRUNCATED -> prepared(input.chunk(), new byte[1]);
+                case INVALID_SOURCE -> throw new IllegalStateException("Invalid prepared audio");
+                case EXPIRED -> source.open(input);
+                case INTERRUPTED -> {
+                    Thread.currentThread().interrupt();
+                    yield source.open(input);
+                }
+            };
+        };
+        var worker = adapter(clock, delayed, budget);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var pending = executor.submit(() -> worker.transcribe(first));
+            assertThat(reading.await(4, TimeUnit.SECONDS)).isTrue();
+            Result winner = adapter(AT_1209, source, budget).transcribe(first);
+            assertThat(received.get()).isGreaterThan(AUDIO.length);
+            assertThat(winner).isEqualTo(new Result(first.invocation(), DISPATCHED,
+                    exit == PreparationExit.IO_FAILURE ? UnknownAcceptance.INSTANCE
+                            : new ProviderTranscript("A synthetic lecture about the Moon.")));
+            budget.record(first, winner);
+            if (exit == PreparationExit.EXPIRED) {
+                current.set(DEADLINE);
+            }
+            if (exit == PreparationExit.REVOKED) {
+                budget.authorized = false;
+            }
+            saved.countDown();
+
+            Result expected = exit == PreparationExit.REVOKED
+                    ? new Result(first.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE) : winner;
+            assertThat(pending.get(4, TimeUnit.SECONDS)).isEqualTo(expected);
+            assertThat(budget.claims).containsExactly(first);
+            assertThat(budget.permitted).containsExactly(first);
+            assertThat(calls).hasValue(1);
+        } finally {
+            saved.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void unresolvedUploadBlocksEveryChunkOfTheRecordingUntilReconciled(boolean resultSaved) throws IOException {
         start(exchange -> {
             exchange.getRequestBody().readAllBytes();
             if (calls.get() > 1) {
@@ -383,7 +459,13 @@ class OpenAiTranscriptionAdapterTest {
         Request first = request(1);
         Result uncertain = adapter.transcribe(first);
         assertThat(uncertain).isEqualTo(new Result(first.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
-        budget.record(first, uncertain);
+        if (resultSaved) {
+            budget.record(first, uncertain);
+        } else {
+            // The worker stopped after sending the body but before recording any outcome.
+            assertThat(budget.outcomes).doesNotContainKey(first);
+            assertThat(adapter.transcribe(first).dispatchState()).isEqualTo(NOT_DISPATCHED);
+        }
 
         Request sameChunk = new Request(invocation(), first.chunk(), CONFIGURATION, DEADLINE);
         Request second = request(2);
@@ -669,9 +751,8 @@ class OpenAiTranscriptionAdapterTest {
                 return known.get();
             }
             UUID recording = request.chunk().recordingId();
-            if (outcomes.entrySet().stream().anyMatch(entry ->
-                    entry.getKey().chunk().recordingId().equals(recording)
-                            && entry.getValue().outcome() == UnknownAcceptance.INSTANCE)) {
+            if (permitted.stream().anyMatch(call ->
+                    call.chunk().recordingId().equals(recording) && unresolved(call))) {
                 return refuse(request);
             }
             var prior = permitted.stream().filter(call -> call.chunk().equals(request.chunk())).findFirst();
@@ -684,6 +765,11 @@ class OpenAiTranscriptionAdapterTest {
             }
             permitted.add(request);
             return Permit.GRANTED;
+        }
+
+        private boolean unresolved(Request call) {
+            Result result = outcomes.get(call);
+            return result == null || result.outcome() == UnknownAcceptance.INSTANCE;
         }
 
         private Withheld refuse(Request request) {

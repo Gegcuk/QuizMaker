@@ -11,8 +11,9 @@ public interface TranscriptionDispatchAuthority {
     /**
      * Check current access and look up the original dispatch without reserving a call.
      * Return the saved request and result only for an authorized exact replay. Withhold
-     * denied or conflicting requests without revealing the original evidence. Empty
-     * allows preparation only, even when no previous dispatch was found.
+     * denied or conflicting requests without revealing the original evidence. The
+     * adapter repeats this check on preparation failure to observe concurrent results.
+     * Empty never grants a dispatch permit.
      */
     Optional<Withheld> lookup(Request request);
 
@@ -22,6 +23,7 @@ public interface TranscriptionDispatchAuthority {
      * stage owner may authorize a new dispatch ID following a confirmed temporary rejection.
      * Withhold the permit for cancellation, exhaustion, conflicting inputs or any
      * unresolved dispatch on this recording, including one for a different chunk.
+     * A granted permit with no recorded outcome remains unresolved until reconciled.
      * An exact replay can return the original evidence without contacting the provider again.
      */
     Decision claim(Request request);

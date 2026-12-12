@@ -15,6 +15,10 @@ OpenAI credential. Missing required collaborators or credentials yield
 `NOT_DISPATCHED / PERMANENT_FAILURE`. After audio preparation, `claim` atomically
 rechecks authority, prior results and the shared budget. If another worker
 completed that dispatch during preparation, return its result without another POST.
+If preparation fails or the deadline expires, the adapter repeats the authorized
+lookup without claiming a permit. A result saved by another worker before this
+check takes precedence over the local failure. If the lookup finds no result
+or refusal, the adapter returns the original preparation failure.
 
 For a 30-minute MP4 lecture started at 12:00, supply the original stage ID,
 the exact prepared audio revision, `OpenAiTranscriptionConfiguration.CONFIGURATION`
@@ -35,8 +39,9 @@ At 12:10 a new dispatch returns `NOT_DISPATCHED / DEADLINE_BEFORE_DISPATCH`.
   The stage owner accounts for that allowance and withholds unauthorized requests.
 - If the full body was handed off and acknowledgement was lost, expect
   `DISPATCHED / UnknownAcceptance`. Uncertain handoff uses `UNKNOWN`. Reconcile
-  both before sending any further chunk of the same recording. An independent
-  recording can proceed during reconciliation.
+  both before sending any further chunk of the same recording. A worker may
+  also stop after receiving a permit but before saving the result. Treat that
+  permit as unresolved until reconciliation. Independent recordings can proceed.
 - The returned transcript and optional provider provenance remain private.
   `quizmaker.transcription.invocation` times service invocations, including replays,
   with bounded version, outcome and dispatch tags. Physical request counts come

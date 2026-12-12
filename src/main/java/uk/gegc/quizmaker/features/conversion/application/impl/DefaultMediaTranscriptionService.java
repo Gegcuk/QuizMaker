@@ -6,6 +6,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.PreparedAudio;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Withheld;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionTransport;
@@ -55,60 +56,73 @@ public final class DefaultMediaTranscriptionService implements MediaTranscriptio
     }
 
     private Result execute(Request request) {
-        Invocation invocation = request.invocation();
         if (authority.isEmpty()) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
+            return new Result(request.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
         }
         // A completed dispatch can outlive both the stage deadline and the prepared audio.
-        try {
-            Optional<Withheld> known = authority.get().lookup(request);
-            if (known.isPresent()) {
-                return checkedEvidence(request, known.get());
-            }
-        } catch (RuntimeException unavailable) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.TEMPORARY_FAILURE);
+        var known = lookup(request);
+        if (known.isPresent()) {
+            return known.get();
         }
         if (!clock.instant().isBefore(request.deadline())) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.DEADLINE_BEFORE_DISPATCH);
+            return preparationFailed(request, Failure.DEADLINE_BEFORE_DISPATCH);
         }
         if (!transport.supports(request)) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.INVALID_INPUT);
+            return preparationFailed(request, Failure.INVALID_INPUT);
         }
         if (source.isEmpty() || !transport.configured()) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
+            return preparationFailed(request, Failure.PERMANENT_FAILURE);
         }
 
-        byte[] bytes;
+        Optional<byte[]> bytes;
         Format format;
         try {
             var prepared = source.get().open(request);
             if (prepared.isEmpty()) {
-                return new Result(invocation, NOT_DISPATCHED, Failure.INVALID_INPUT);
+                return preparationFailed(request, Failure.INVALID_INPUT);
             }
             try (var audio = prepared.get()) {
-                if (!audio.chunk().equals(request.chunk())) {
-                    return new Result(invocation, NOT_DISPATCHED, Failure.INVALID_INPUT);
-                }
                 format = audio.format();
-                bytes = new byte[Math.toIntExact(request.chunk().encodedBytes())];
-                int count = audio.stream().readNBytes(bytes, 0, bytes.length);
-                if (count != bytes.length || audio.stream().read() != -1) {
-                    return new Result(invocation, NOT_DISPATCHED, Failure.INVALID_INPUT);
-                }
+                bytes = readBytes(request.chunk(), audio);
             }
         } catch (IOException unavailable) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.TEMPORARY_FAILURE);
+            return preparationFailed(request, Failure.TEMPORARY_FAILURE);
         } catch (RuntimeException invalid) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
+            return preparationFailed(request, Failure.PERMANENT_FAILURE);
         }
 
+        if (bytes.isEmpty()) {
+            return preparationFailed(request, Failure.INVALID_INPUT);
+        }
         if (!clock.instant().isBefore(request.deadline())) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.DEADLINE_BEFORE_DISPATCH);
+            return preparationFailed(request, Failure.DEADLINE_BEFORE_DISPATCH);
         }
         if (Thread.currentThread().isInterrupted()) {
-            return new Result(invocation, NOT_DISPATCHED, Failure.CANCELLED_BEFORE_DISPATCH);
+            return preparationFailed(request, Failure.CANCELLED_BEFORE_DISPATCH);
         }
-        return dispatch(request, format, bytes);
+        return dispatch(request, format, bytes.get());
+    }
+
+    private static Optional<byte[]> readBytes(AudioChunk expected, PreparedAudio audio) throws IOException {
+        if (!audio.chunk().equals(expected)) {
+            return Optional.empty();
+        }
+        byte[] bytes = new byte[Math.toIntExact(expected.encodedBytes())];
+        int count = audio.stream().readNBytes(bytes, 0, bytes.length);
+        return count == bytes.length && audio.stream().read() == -1 ? Optional.of(bytes) : Optional.empty();
+    }
+
+    private Optional<Result> lookup(Request request) {
+        try {
+            return authority.get().lookup(request).map(known -> checkedEvidence(request, known));
+        } catch (RuntimeException unavailable) {
+            return Optional.of(new Result(request.invocation(), NOT_DISPATCHED, Failure.TEMPORARY_FAILURE));
+        }
+    }
+
+    private Result preparationFailed(Request request, Failure failure) {
+        // Another worker may have completed this dispatch while we were reading or closing the audio.
+        return lookup(request).orElseGet(() -> new Result(request.invocation(), NOT_DISPATCHED, failure));
     }
 
     private Result dispatch(Request request, Format format, byte[] bytes) {
