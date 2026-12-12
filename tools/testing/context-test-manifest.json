@@ -143,6 +143,7 @@
     "uk.gegc.quizmaker.features.bugreport.api.BugReportAdminControllerTest",
     "uk.gegc.quizmaker.features.bugreport.api.BugReportControllerTest",
     "uk.gegc.quizmaker.features.bugreport.api.BugReportOpenApiContractTest",
+    "uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionAdapterTest",
     "uk.gegc.quizmaker.features.document.api.DocumentOpenApiContractTest",
     "uk.gegc.quizmaker.features.document.application.DocumentDeletionMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.document.application.DocumentProcessingLimitsTest",
