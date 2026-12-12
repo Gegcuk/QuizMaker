@@ -4,14 +4,24 @@ import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionServi
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.Result;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /** The recording stage owns one shared dispatch budget across all chunks, workers and retries. */
-@FunctionalInterface
 public interface TranscriptionDispatchAuthority {
     /**
-     * Atomically claim this exact request once, returning after the decision commits. Only the
+     * Check current access and look up the original dispatch without reserving a call.
+     * Return the saved request and result only for an authorized exact replay. Withhold
+     * denied or conflicting requests without revealing the original evidence. Empty
+     * allows preparation only, even when no previous dispatch was found.
+     */
+    Optional<Withheld> lookup(Request request);
+
+    /**
+     * Recheck access, request identity and recording state atomically after preparation.
+     * Claim this exact request once, returning after the decision commits. Only the
      * stage owner may authorize a new dispatch ID following a confirmed temporary rejection.
-     * Withhold the permit for cancellation, exhaustion, conflicting inputs or unresolved work.
+     * Withhold the permit for cancellation, exhaustion, conflicting inputs or any
+     * unresolved dispatch on this recording, including one for a different chunk.
      * An exact replay can return the original evidence without contacting the provider again.
      */
     Decision claim(Request request);
@@ -20,8 +30,9 @@ public interface TranscriptionDispatchAuthority {
 
     enum Permit implements Decision { GRANTED }
 
-    record Withheld(Result evidence) implements Decision {
+    record Withheld(Request request, Result evidence) implements Decision {
         public Withheld {
+            Objects.requireNonNull(request, "request");
             Objects.requireNonNull(evidence, "evidence");
         }
     }

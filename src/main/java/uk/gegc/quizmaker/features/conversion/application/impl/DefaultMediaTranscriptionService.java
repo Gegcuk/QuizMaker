@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionServi
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority;
+import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Withheld;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionTransport;
 
 import java.io.IOException;
@@ -55,14 +56,25 @@ public final class DefaultMediaTranscriptionService implements MediaTranscriptio
 
     private Result execute(Request request) {
         Invocation invocation = request.invocation();
+        if (authority.isEmpty()) {
+            return new Result(invocation, NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
+        }
+        // A completed dispatch can outlive both the stage deadline and the prepared audio.
+        try {
+            Optional<Withheld> known = authority.get().lookup(request);
+            if (known.isPresent()) {
+                return checkedEvidence(request, known.get());
+            }
+        } catch (RuntimeException unavailable) {
+            return new Result(invocation, NOT_DISPATCHED, Failure.TEMPORARY_FAILURE);
+        }
         if (!clock.instant().isBefore(request.deadline())) {
             return new Result(invocation, NOT_DISPATCHED, Failure.DEADLINE_BEFORE_DISPATCH);
         }
         if (!transport.supports(request)) {
             return new Result(invocation, NOT_DISPATCHED, Failure.INVALID_INPUT);
         }
-        // The preparation and stage owners can be installed independently. Never synthesize a permit.
-        if (source.isEmpty() || authority.isEmpty() || !transport.configured()) {
+        if (source.isEmpty() || !transport.configured()) {
             return new Result(invocation, NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
         }
 
@@ -107,13 +119,19 @@ public final class DefaultMediaTranscriptionService implements MediaTranscriptio
         } catch (RuntimeException unavailable) {
             return new Result(invocation, NOT_DISPATCHED, Failure.TEMPORARY_FAILURE);
         }
-        if (decision instanceof TranscriptionDispatchAuthority.Withheld stopped
-                && stopped.evidence().invocation().equals(invocation)) {
-            return stopped.evidence();
+        if (decision instanceof Withheld stopped) {
+            return checkedEvidence(request, stopped);
         }
         if (decision != TranscriptionDispatchAuthority.Permit.GRANTED) {
             return new Result(invocation, NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
         }
         return transport.send(request, format, bytes);
+    }
+
+    private static Result checkedEvidence(Request request, Withheld stopped) {
+        if (!request.equals(stopped.request()) || !request.invocation().equals(stopped.evidence().invocation())) {
+            return new Result(request.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
+        }
+        return stopped.evidence();
     }
 }

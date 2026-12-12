@@ -28,6 +28,7 @@ import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.PreparedAudio;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority;
+import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Decision;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Permit;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Withheld;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionTransport;
@@ -45,15 +46,18 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
@@ -83,10 +87,10 @@ class OpenAiTranscriptionAdapterTest {
         opened.incrementAndGet();
         return prepared(request.chunk(), AUDIO);
     };
-    private final TranscriptionDispatchAuthority grant = request -> {
+    private final TranscriptionDispatchAuthority grant = fresh(request -> {
         claims.add(request);
         return Permit.GRANTED;
-    };
+    });
     private HttpServer server;
     private URI endpoint;
 
@@ -243,18 +247,179 @@ class OpenAiTranscriptionAdapterTest {
     }
 
     @Test
+    void lostAcknowledgementReplaysAtAndAfterDeadlineWithoutOpeningAudioOrClaimingAgain() throws IOException {
+        var received = new AtomicInteger();
+        start(exchange -> received.set(exchange.getRequestBody().readAllBytes().length));
+        var budget = new RecordingBudget();
+        Request first = request(1);
+        Result original = adapter(AT_1209, source, budget).transcribe(first);
+        assertThat(received.get()).isGreaterThan(AUDIO.length);
+        assertThat(original).isEqualTo(new Result(first.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
+        budget.record(first, original);
+
+        for (Instant now : List.of(DEADLINE, DEADLINE.plusSeconds(1))) {
+            var restarted = adapter(Clock.fixed(now, ZoneOffset.UTC), source, budget);
+            assertThat(restarted.transcribe(first)).isEqualTo(original);
+        }
+        assertThat(opened).hasValue(1);
+        assertThat(budget.permitted).containsExactly(first);
+        assertThat(budget.claims).containsExactly(first);
+        assertThat(calls).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void completedDispatchReplaysWhenTemporaryAudioIsMissingOrUnavailable(boolean offline) throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("x-request-id", "saved-reference");
+            respond(exchange, 200, SUCCESS);
+        });
+        Request first = request(1);
+        var budget = new RecordingBudget();
+        Result original = adapter(AT_1209, source, budget).transcribe(first);
+        assertThat(original).isEqualTo(new Result(first.invocation(), DISPATCHED,
+                new ProviderTranscript("A synthetic lecture about the Moon.", new ProviderProvenance(null, "saved-reference"))));
+        budget.record(first, original);
+        PreparedAudioSource removed = ignored -> {
+            opened.incrementAndGet();
+            if (offline) {
+                throw new IOException("Temporary storage unavailable");
+            }
+            return Optional.empty();
+        };
+
+        var replay = new Request(first.invocation(), first.chunk(), first.configuration(), first.deadline());
+        assertThat(adapter(AT_1209, removed, budget).transcribe(replay)).isEqualTo(original);
+        assertThat(opened).hasValue(1);
+        assertThat(budget.permitted).containsExactly(first);
+        assertThat(budget.claims).containsExactly(first);
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void replayRequiresCurrentAuthorityAndTheCompleteOriginalRequest() throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, 200, SUCCESS);
+        });
+        var budget = new RecordingBudget();
+        var adapter = adapter(AT_1209, source, budget);
+        Request first = request(1);
+        Result success = adapter.transcribe(first);
+        assertThat(success.outcome()).isInstanceOf(ProviderTranscript.class);
+        budget.record(first, success);
+        var refused = new Result(first.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE);
+        for (Request conflict : List.of(
+                new Request(first.invocation(), request(1).chunk(), CONFIGURATION, DEADLINE),
+                new Request(first.invocation(), first.chunk(), new ConfigurationRef(CONFIGURATION.id(), 2), DEADLINE),
+                new Request(first.invocation(), first.chunk(), CONFIGURATION, DEADLINE.plusSeconds(1)))) {
+            assertThat(adapter.transcribe(conflict)).isEqualTo(refused);
+        }
+        budget.authorized = false;
+        assertThat(adapter.transcribe(first)).isEqualTo(refused);
+        assertThat(opened).hasValue(1);
+        assertThat(budget.claims).containsExactly(first);
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void lookupFailureOrAnIdOnlyMatchCannotDiscloseSavedTextOrAuthorizeAnotherDispatch() throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, 200, SUCCESS);
+        });
+        Request first = request(1);
+        Result success = adapter(AT_1209, source, grant).transcribe(first);
+        assertThat(success.outcome()).isInstanceOf(ProviderTranscript.class);
+
+        var byIdOnly = authority(ignored -> Optional.of(new Withheld(first, success)), grant::claim);
+        var changed = new Request(first.invocation(), request(1).chunk(), CONFIGURATION, DEADLINE);
+        assertThat(adapter(AT_1209, source, byIdOnly).transcribe(changed))
+                .isEqualTo(new Result(first.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+        var unavailable = authority(ignored -> {
+            throw new IllegalStateException("private stage details");
+        }, grant::claim);
+        assertThat(adapter(AT_1209, source, unavailable).transcribe(first))
+                .isEqualTo(new Result(first.invocation(), NOT_DISPATCHED, Failure.TEMPORARY_FAILURE));
+        assertThat(opened).hasValue(1);
+        assertThat(claims).containsExactly(first);
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void claimRechecksForCompletionBetweenLookupAndDispatch() throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, 200, SUCCESS);
+        });
+        var budget = new RecordingBudget();
+        var winner = adapter(AT_1209, source, budget);
+        Request request = request(1);
+        PreparedAudioSource delayed = input -> {
+            Result success = winner.transcribe(input);
+            assertThat(success.outcome()).isInstanceOf(ProviderTranscript.class);
+            budget.record(input, success);
+            return source.open(input);
+        };
+
+        Result observed = adapter(AT_1209, delayed, budget).transcribe(request);
+        assertThat(observed).isEqualTo(budget.outcomes.get(request));
+        assertThat(budget.claims).containsExactly(request, request);
+        assertThat(budget.permitted).containsExactly(request);
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void unresolvedUploadBlocksEveryChunkOfTheRecordingUntilReconciled() throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            if (calls.get() > 1) {
+                respond(exchange, 200, SUCCESS);
+            }
+        });
+        var budget = new RecordingBudget();
+        var adapter = adapter(AT_1209, source, budget);
+        Request first = request(1);
+        Result uncertain = adapter.transcribe(first);
+        assertThat(uncertain).isEqualTo(new Result(first.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE));
+        budget.record(first, uncertain);
+
+        Request sameChunk = new Request(invocation(), first.chunk(), CONFIGURATION, DEADLINE);
+        Request second = request(2);
+        assertThat(adapter.transcribe(sameChunk).dispatchState()).isEqualTo(NOT_DISPATCHED);
+        assertThat(adapter.transcribe(second).dispatchState()).isEqualTo(NOT_DISPATCHED);
+        assertThat(calls).hasValue(1);
+        assertThat(budget.permitted).containsExactly(first);
+
+        AudioChunk otherAudio = new AudioChunk(UUID.randomUUID(), 1, UUID.randomUUID(), AUDIO.length, Duration.ofSeconds(1));
+        Request independent = new Request(new Invocation(CONTRACT_VERSION, UUID.randomUUID(), UUID.randomUUID()),
+                otherAudio, CONFIGURATION, DEADLINE);
+        assertThat(adapter.transcribe(independent).outcome()).isInstanceOf(ProviderTranscript.class);
+        assertThat(calls).hasValue(2);
+
+        budget.record(first, new Result(first.invocation(), DISPATCHED, new ProviderTranscript("Reconciled text")));
+        Request resumed = new Request(invocation(), second.chunk(), CONFIGURATION, DEADLINE);
+        assertThat(adapter.transcribe(resumed)).isEqualTo(new Result(resumed.invocation(), DISPATCHED,
+                new ProviderTranscript("A synthetic lecture about the Moon.")));
+        assertThat(budget.permitted).containsExactly(first, independent, resumed);
+        assertThat(calls).hasValue(3);
+    }
+
+    @Test
     void refusedOrUnavailableStageCannotSendAudioOrReturnEvidenceForAnotherInvocation() throws IOException {
         start(exchange -> respond(exchange, 200, SUCCESS));
         Request request = request(1);
         var cancelled = new Result(request.invocation(), NOT_DISPATCHED, Failure.CANCELLED_BEFORE_DISPATCH);
-        assertThat(adapter(AT_1209, source, ignored -> new Withheld(cancelled)).transcribe(request)).isEqualTo(cancelled);
+        assertThat(adapter(AT_1209, source, fresh(input -> new Withheld(input, cancelled))).transcribe(request))
+                .isEqualTo(cancelled);
         var foreign = new Result(invocation(), DISPATCHED, new ProviderTranscript("Another recording"));
-        assertThat(adapter(AT_1209, source, ignored -> new Withheld(foreign)).transcribe(request))
+        assertThat(adapter(AT_1209, source, fresh(input -> new Withheld(input, foreign))).transcribe(request))
                 .isEqualTo(new Result(request.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
         var unavailable = new Result(request.invocation(), NOT_DISPATCHED, Failure.TEMPORARY_FAILURE);
-        assertThat(adapter(AT_1209, source, ignored -> {
+        assertThat(adapter(AT_1209, source, fresh(ignored -> {
             throw new IllegalStateException("private stage details");
-        }).transcribe(request)).isEqualTo(unavailable);
+        })).transcribe(request)).isEqualTo(unavailable);
         assertThat(adapter(AT_1209, ignored -> {
             throw new IOException("private storage details");
         }, grant).transcribe(request)).isEqualTo(unavailable);
@@ -336,10 +501,10 @@ class OpenAiTranscriptionAdapterTest {
         }, grant).transcribe(next)).isEqualTo(expired);
         assertThat(claims).containsExactly(first);
         current.set(AT_1209.instant());
-        assertThat(adapter(clock, source, request -> {
+        assertThat(adapter(clock, source, fresh(request -> {
             current.set(DEADLINE);
             return grant.claim(request);
-        }).transcribe(next)).isEqualTo(expired);
+        })).transcribe(next)).isEqualTo(expired);
         assertThat(claims).containsExactly(first, next);
         assertThat(calls).hasValue(1);
     }
@@ -455,34 +620,74 @@ class OpenAiTranscriptionAdapterTest {
         return buffer.array();
     }
 
+    private static TranscriptionDispatchAuthority fresh(Function<Request, Decision> claim) {
+        return authority(ignored -> Optional.empty(), claim);
+    }
+
+    private static TranscriptionDispatchAuthority authority(Function<Request, Optional<Withheld>> lookup,
+                                                            Function<Request, Decision> claim) {
+        return new TranscriptionDispatchAuthority() {
+            @Override
+            public Optional<Withheld> lookup(Request request) {
+                return lookup.apply(request);
+            }
+
+            @Override
+            public Decision claim(Request request) {
+                return claim.apply(request);
+            }
+        };
+    }
+
     /** The test stage observes real results before deciding whether to grant another physical call. */
     private static final class RecordingBudget implements TranscriptionDispatchAuthority {
+        private final List<Request> claims = new ArrayList<>();
         private final List<Request> permitted = new ArrayList<>();
         private final Map<Request, Result> outcomes = new HashMap<>();
-        private boolean extraUsed;
+        private final Set<UUID> extraUsed = new HashSet<>();
+        private boolean authorized = true;
+
+        @Override
+        public Optional<Withheld> lookup(Request request) {
+            if (!authorized) {
+                return Optional.of(refuse(request));
+            }
+            if (outcomes.containsKey(request)) {
+                return Optional.of(new Withheld(request, outcomes.get(request)));
+            }
+            if (permitted.stream().anyMatch(prior -> prior.invocation().equals(request.invocation()))) {
+                return Optional.of(refuse(request));
+            }
+            return Optional.empty();
+        }
 
         @Override
         public Decision claim(Request request) {
-            if (outcomes.containsKey(request)) {
-                return new Withheld(outcomes.get(request));
+            claims.add(request);
+            var known = lookup(request);
+            if (known.isPresent()) {
+                return known.get();
             }
-            if (permitted.stream().anyMatch(prior -> prior.invocation().equals(request.invocation()))) {
+            UUID recording = request.chunk().recordingId();
+            if (outcomes.entrySet().stream().anyMatch(entry ->
+                    entry.getKey().chunk().recordingId().equals(recording)
+                            && entry.getValue().outcome() == UnknownAcceptance.INSTANCE)) {
                 return refuse(request);
             }
             var prior = permitted.stream().filter(call -> call.chunk().equals(request.chunk())).findFirst();
             if (prior.isPresent()) {
                 Result original = outcomes.get(prior.get());
-                if (extraUsed || original == null || original.outcome() != Failure.TEMPORARY_FAILURE) {
+                if (original == null || original.outcome() != Failure.TEMPORARY_FAILURE || extraUsed.contains(recording)) {
                     return refuse(request);
                 }
-                extraUsed = true;
+                extraUsed.add(recording);
             }
             permitted.add(request);
             return Permit.GRANTED;
         }
 
         private Withheld refuse(Request request) {
-            return new Withheld(new Result(request.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+            return new Withheld(request, new Result(request.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
         }
 
         void record(Request request, Result result) {
