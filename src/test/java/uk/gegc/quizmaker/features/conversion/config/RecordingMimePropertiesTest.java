@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.conversion.config;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.core.env.StandardEnvironment;
@@ -133,15 +134,51 @@ class RecordingMimePropertiesTest {
                 });
     }
 
-    @Test
-    void consecutiveEnvironmentEntriesPreserveBothRestrictions() {
-        withEnvironment(Map.of(ENV_PREFIX + "ALLOWEDTYPES_0", "audio/wav",
-                        ENV_PREFIX + "ALLOWEDTYPES_1", "audio/mpeg"))
+    @ParameterizedTest
+    @CsvSource({
+            "ALLOWEDTYPES_0, ALLOWEDTYPES_1",
+            "ALLOWEDTYPES_0, ALLOWED_TYPES_1",
+            "ALLOWED_TYPES_0, ALLOWEDTYPES_1_"
+    })
+    void consecutiveEnvironmentEntriesPreserveBothRestrictions(String first, String second) {
+        withEnvironment(Map.of(ENV_PREFIX + first, "audio/wav", ENV_PREFIX + second, "audio/mpeg"))
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context.getBean(RecordingMimeProperties.class).allowedTypes())
                             .containsExactlyInAnyOrder("audio/wav", "audio/mpeg");
                 });
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "ALLOWEDTYPES, ALLOWED_TYPES, audio/wav",
+            "ALLOWEDTYPES, ALLOWEDTYPES_, video/mp4",
+            "ALLOWED_TYPES, ALLOWEDTYPES_, audio/wav",
+            "ALLOWEDTYPES, ALLOWEDTYPES_0, audio/wav",
+            "ALLOWEDTYPES, ALLOWEDTYPES_0, video/*",
+            "ALLOWED_TYPES, ALLOWEDTYPES_0_, video/mp4",
+            "ALLOWEDTYPES_, ALLOWED_TYPES_0, audio/wav",
+            "ALLOWEDTYPES_0, ALLOWED_TYPES_0, audio/wav",
+            "ALLOWEDTYPES_0, ALLOWEDTYPES_0_, audio/wav",
+            "ALLOWED_TYPES_0, ALLOWEDTYPES_0_, video/mp4"
+    })
+    void ambiguousEnvironmentNamesFailEvenWhenValuesAgree(String first, String second, String otherValue) {
+        assertEnvironmentConflict(Map.of(ENV_PREFIX + first, "video/mp4", ENV_PREFIX + second, otherValue));
+    }
+
+    @Test
+    void aValidFirstIndexCannotHideDuplicateNamesForALaterIndex() {
+        assertEnvironmentConflict(Map.of(ENV_PREFIX + "ALLOWEDTYPES_0", "audio/mpeg",
+                ENV_PREFIX + "ALLOWED_TYPES_1", "audio/wav", ENV_PREFIX + "ALLOWEDTYPES_1_", "video/mp4"));
+    }
+
+    private void assertEnvironmentConflict(Map<String, Object> variables) {
+        withEnvironment(variables).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(getStackTrace(context.getStartupFailure()))
+                    .contains("Conflicting recording MIME environment keys", ENV_PREFIX + "ALLOWEDTYPES")
+                    .doesNotContain("video/mp4", "audio/wav", "video/*", "audio/mpeg");
+        });
     }
 
     @ParameterizedTest

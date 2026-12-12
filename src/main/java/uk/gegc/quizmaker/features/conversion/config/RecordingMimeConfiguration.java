@@ -13,6 +13,7 @@ import java.util.Set;
 @EnableConfigurationProperties(RecordingMimeProperties.class)
 class RecordingMimeConfiguration {
     private static final String ENV_PREFIX = "QUIZMAKER_INGESTION_RECORDING_MIME_";
+    private static final Set<String> WHOLE_LIST_NAMES = Set.of("ALLOWEDTYPES", "ALLOWEDTYPES_", "ALLOWED_TYPES");
 
     RecordingMimeConfiguration(ConfigurableEnvironment environment) {
         // Spring Boot excludes systemEnvironment from its unknown-property check.
@@ -31,20 +32,33 @@ class RecordingMimeConfiguration {
             }
         }
 
-        // Keep Spring's compact and legacy spellings. Only the compact form
-        // binds with a trailing underscore. The binder still owns all values.
-        remaining.remove("ALLOWEDTYPES");
-        remaining.remove("ALLOWEDTYPES_");
-        remaining.remove("ALLOWED_TYPES");
+        // Spring can silently prefer one alias or the whole list over indexed entries.
+        if (remaining.stream().anyMatch(WHOLE_LIST_NAMES::contains)) {
+            if (remaining.size() > 1) {
+                throw conflictingKeys();
+            }
+            return;
+        }
+
+        // Each consecutive index may use exactly one supported spelling.
         for (int index = 0; !remaining.isEmpty(); index++) {
             int before = remaining.size();
             remaining.remove("ALLOWEDTYPES_" + index);
             remaining.remove("ALLOWEDTYPES_" + index + "_");
             remaining.remove("ALLOWED_TYPES_" + index);
-            if (remaining.size() == before) {
+            int matches = before - remaining.size();
+            if (matches > 1) {
+                throw conflictingKeys();
+            }
+            if (matches == 0) {
                 throw new IllegalArgumentException("Unknown recording MIME environment key or missing list index. "
                         + "Use " + ENV_PREFIX + "ALLOWEDTYPES or consecutive indices starting at zero.");
             }
         }
+    }
+
+    private static IllegalArgumentException conflictingKeys() {
+        return new IllegalArgumentException("Conflicting recording MIME environment keys. "
+                + "Set " + ENV_PREFIX + "ALLOWEDTYPES alone or use one name per index starting at zero.");
     }
 }

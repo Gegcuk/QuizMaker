@@ -27,16 +27,24 @@ only WAV and excludes the MP4 lecture.
 export QUIZMAKER_INGESTION_RECORDING_MIME_ALLOWEDTYPES=audio/wav
 ```
 
-Spring Boot also binds `ALLOWED_TYPES` under the same prefix. Indexed entries
-must start at zero and be consecutive, for example `ALLOWEDTYPES_0` and
-`ALLOWEDTYPES_1`. Prefer the single comma-separated variable. An unknown key
-under `QUIZMAKER_INGESTION_RECORDING_MIME_` such as `ALLOWEDTYPS` stops startup
-even when a valid entry is present. Remove the misspelled key before restarting.
-This check only inspects names under that prefix.
+Under `QUIZMAKER_INGESTION_RECORDING_MIME_`, choose one way to supply the list.
+
+- Prefer one comma-separated variable. The supported suffixes are
+  `ALLOWEDTYPES`, `ALLOWEDTYPES_` and `ALLOWED_TYPES`. Set only one.
+- Alternatively, use consecutive indices starting at zero. Use one spelling
+  per index, such as `ALLOWEDTYPES_0`, `ALLOWEDTYPES_0_` or `ALLOWED_TYPES_0`.
+  Different indices may use different spellings.
+
+Unknown keys, missing indices, multiple names for the same list or index,
+and mixing a whole list with indexed entries stop startup. This applies even
+when the values agree. For example, to switch from MP4 to WAV, replace the
+old value or remove the old variable before setting its alias. Keep only the
+intended override and restart. The name check is scoped to this prefix.
 
 With the two-type properties example, `allows(Format.MP4, "video/mp4")` succeeds for the declared
 pair on `lecture.mp4`. The same check rejects `Format.M4A` with `video/mp4`.
-Case and surrounding whitespace are normalized and duplicate entries collapse.
+Case and surrounding whitespace are normalized. Repeated MIME values within
+a single list collapse to one entry.
 An empty list, empty entry, wildcard, parameterized value or unsupported type
 fails startup. Correct the property or remove the override to restore the defaults.
 
