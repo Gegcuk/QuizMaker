@@ -1,5 +1,68 @@
 # QuizMaker Testing Guide
 
+## Internal OpenAI transcription adapter (#278)
+
+Inject `MediaTranscriptionService` and call `transcribe(request)` outside a transaction.
+The recording-wide `TranscriptionDispatchAuthority` (#846) first checks current
+access and looks up the dispatch without reserving a call. An authorized exact
+replay returns the original result even after the deadline or removal of the
+temporary audio. The saved request must match the invocation, complete chunk
+metadata, configuration revision and deadline. Deny conflicting reuse or lost
+access before disclosing the transcript.
+
+New dispatches also need a trusted `PreparedAudioSource` (#279) and the existing
+OpenAI credential. Missing required collaborators or credentials yield
+`NOT_DISPATCHED / PERMANENT_FAILURE`. After audio preparation, `claim` atomically
+rechecks authority, prior results and the shared budget. If another worker
+completed that dispatch during preparation, return its result without another POST.
+If preparation fails or the deadline expires, the adapter repeats the authorized
+lookup without claiming a permit. A result saved by another worker before this
+check takes precedence over the local failure. If the lookup finds no result
+or refusal, the adapter returns the original preparation failure.
+
+For a 30-minute MP4 lecture started at 12:00, supply the original stage ID,
+the exact prepared audio revision, `OpenAiTranscriptionConfiguration.CONFIGURATION`
+and the 12:10 deadline. The adapter verifies chunk identity, order, duration and
+actual encoded size against the supplied metadata before claiming a permit.
+The [file transcription limit](https://developers.openai.com/api/docs/guides/speech-to-text)
+is 25,000,000 bytes of audio per request. Multipart framing is additional.
+The preparation owner supplies validated audio, including for MP4 and WebM.
+
+Each permit allows one multipart POST of the audio and `gpt-transcribe` to
+`/v1/audio/transcriptions`. Preserve the request alongside its result to correlate
+recording, chunk, configuration, stage and dispatch across reconciliation.
+At 12:09 the exchange has at most one minute left, including reading the response.
+At 12:10 a new dispatch returns `NOT_DISPATCHED / DEADLINE_BEFORE_DISPATCH`.
+
+- A confirmed temporary rejection can lead to one separately authorized extra
+  call across the whole recording, with a new dispatch ID and the same deadline.
+  The stage owner accounts for that allowance and withholds unauthorized requests.
+- If the full body was handed off and acknowledgement was lost, expect
+  `DISPATCHED / UnknownAcceptance`. Uncertain handoff uses `UNKNOWN`. Reconcile
+  both before sending any further chunk of the same recording. A worker may
+  also stop after receiving a permit but before saving the result. Treat that
+  permit as unresolved until reconciliation. Independent recordings can proceed.
+- The returned transcript and optional provider provenance remain private.
+  `quizmaker.transcription.invocation` times service invocations, including replays,
+  with bounded version, outcome and dispatch tags. Physical request counts come
+  from the receiving test server. Delivery, cancellation and settlement require
+  the real stage and billing owners (#846 and #308).
+
+Run with JDK 17 and the offline test environment. The loopback server receives
+synthetic WAV data and exercises the actual HTTP transport.
+
+```sh
+./mvnw -o test -Dtest=OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,ContextTestManifestTest -DfailIfNoTests=true
+```
+
+Check the exact file bound, changed revision or byte count, shared retry budget,
+replay after expiry or storage failure, conflicting input, revoked access, lost
+acknowledgement, stalled headers and body, and deadline expiry during preparation
+and permit acquisition. The four-worker clean verification
+includes this suite in the context pool. Before user activation, #846 still needs
+durable restart and reconciliation evidence and representative capacity checks
+for 120 minutes and 250,000,000 bytes.
+
 ## Internal media transcription contract (#277)
 
 `MediaTranscriptionService` accepts one prepared audio chunk with its immutable
