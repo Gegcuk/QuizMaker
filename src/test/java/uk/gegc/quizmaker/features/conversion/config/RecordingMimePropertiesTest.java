@@ -5,6 +5,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.mock.web.MockMultipartFile;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource;
@@ -20,17 +22,20 @@ import uk.gegc.quizmaker.shared.exception.DocumentTypeMismatchException;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.util.Throwables.getStackTrace;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 class RecordingMimePropertiesTest {
     private static final String PROPERTY = "quizmaker.ingestion.recording.mime.allowed-types";
+    private static final String ENV_PREFIX = "QUIZMAKER_INGESTION_RECORDING_MIME_";
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withUserConfiguration(RecordingMimeConfiguration.class);
 
@@ -100,6 +105,73 @@ class RecordingMimePropertiesTest {
                     assertThat(context).hasFailed();
                     assertThat(context.getStartupFailure()).hasStackTraceContaining("allowed-typs");
                 });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ALLOWEDTYPES", "ALLOWEDTYPES_", "ALLOWED_TYPES",
+            "ALLOWEDTYPES_0", "ALLOWED_TYPES_0", "ALLOWEDTYPES_0_"})
+    void environmentOverrideRestrictsTheListToWav(String suffix) {
+        withEnvironment(Map.of(ENV_PREFIX + suffix, "audio/wav",
+                        "QUIZMAKER_INGESTION_RECORDING_OTHER", "unrelated"))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    RecordingMimeProperties types = context.getBean(RecordingMimeProperties.class);
+                    assertThat(types.allowedTypes()).containsExactly("audio/wav");
+                    assertThat(types.allows(Format.WAV, "audio/wav")).isTrue();
+                    assertThat(types.allows(Format.MP4, "video/mp4")).isFalse();
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ALLOWEDTYPS", "ALLOWED_TYPS", "ALLOWEDTYPES_EXTRA",
+            "ALLOWED_TYPES_", "ALLOWED_TYPES_0_", "ALLOWED_TYPES_1"})
+    void unknownRecordingEnvironmentKeyCannotRestoreDefaults(String suffix) {
+        withEnvironment(Map.of(ENV_PREFIX + suffix, "audio/wav"))
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining(ENV_PREFIX + "ALLOWEDTYPES");
+                });
+    }
+
+    @Test
+    void consecutiveEnvironmentEntriesPreserveBothRestrictions() {
+        withEnvironment(Map.of(ENV_PREFIX + "ALLOWEDTYPES_0", "audio/wav",
+                        ENV_PREFIX + "ALLOWEDTYPES_1", "audio/mpeg"))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(RecordingMimeProperties.class).allowedTypes())
+                            .containsExactlyInAnyOrder("audio/wav", "audio/mpeg");
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ALLOWEDTYPS", "ALLOWED_TYPES_2"})
+    void aValidEntryDoesNotHideAnUnknownKeyOrSkippedIndex(String suffix) {
+        withEnvironment(Map.of(ENV_PREFIX + "ALLOWED_TYPES_0", "audio/wav",
+                        ENV_PREFIX + suffix, "synthetic-value-to-redact"))
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(getStackTrace(context.getStartupFailure()))
+                            .contains(ENV_PREFIX + "ALLOWEDTYPES")
+                            .doesNotContain("synthetic-value-to-redact");
+                });
+    }
+
+    @Test
+    void correctEnvironmentKeyStillValidatesItsValue() {
+        withEnvironment(Map.of(ENV_PREFIX + "ALLOWEDTYPES", "video/*"))
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining(PROPERTY);
+                });
+    }
+
+    private ApplicationContextRunner withEnvironment(Map<String, Object> variables) {
+        return runner.withInitializer(context -> {
+            String name = StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME;
+            context.getEnvironment().getPropertySources()
+                    .replace(name, new SystemEnvironmentPropertySource(name, variables));
+        });
     }
 
     @Test

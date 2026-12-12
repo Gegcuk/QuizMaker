@@ -20,7 +20,21 @@ two MIME types for the internal check.
 quizmaker.ingestion.recording.mime.allowed-types=audio/wav,video/mp4
 ```
 
-With this list, `allows(Format.MP4, "video/mp4")` succeeds for the declared
+For an environment override, use the exact name below. This example allows
+only WAV and excludes the MP4 lecture.
+
+```sh
+export QUIZMAKER_INGESTION_RECORDING_MIME_ALLOWEDTYPES=audio/wav
+```
+
+Spring Boot also binds `ALLOWED_TYPES` under the same prefix. Indexed entries
+must start at zero and be consecutive, for example `ALLOWEDTYPES_0` and
+`ALLOWEDTYPES_1`. Prefer the single comma-separated variable. An unknown key
+under `QUIZMAKER_INGESTION_RECORDING_MIME_` such as `ALLOWEDTYPS` stops startup
+even when a valid entry is present. Remove the misspelled key before restarting.
+This check only inspects names under that prefix.
+
+With the two-type properties example, `allows(Format.MP4, "video/mp4")` succeeds for the declared
 pair on `lecture.mp4`. The same check rejects `Format.M4A` with `video/mp4`.
 Case and surrounding whitespace are normalized and duplicate entries collapse.
 An empty list, empty entry, wildcard, parameterized value or unsupported type
@@ -37,7 +51,8 @@ Run with JDK 17 and the offline test environment.
 ./mvnw -o test -Dtest=RecordingMimePropertiesTest,DocumentProcessingLimitsTest,LocalDocumentUploadStagingServiceTest,MimeTypeDetectorTest,DocumentProcessControllerTest,MediaAssetServiceImplTest,ContextTestManifestTest -DfailIfNoTests=true
 ```
 
-The binding tests exercise the production registration, invalid startup,
+The binding tests exercise the production registration, ordinary properties,
+`SystemEnvironmentPropertySource` overrides, invalid startup,
 immutable lookups, document staging with synthetic file headers and the absence
 of audio preparation or transport calls. They do not decode media or test codecs.
 
