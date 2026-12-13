@@ -1,5 +1,58 @@
 # QuizMaker Testing Guide
 
+## Recording and link limits (#281)
+
+Inject `RecordingLimitsProperties` for the [Q78 recording limits](architecture/decision-register.md#initial-recording-input-limits)
+and the [Q80 stage budget](architecture/decision-register.md#audio-only-transcription-commercial-contract).
+Omitting the keys below gives the same values as setting them explicitly.
+Startup rejects any different value, including a smaller cap.
+
+```properties
+quizmaker.ingestion.recording.limits.max-duration-minutes=120
+quizmaker.ingestion.recording.limits.max-bytes=250000000
+quizmaker.ingestion.recording.limits.stage-budget-minutes=10
+```
+
+A 110-minute MP4 lecture of 240,000,000 bytes fits both recording limits.
+The ordinary document upload limit and the adapter's 25,000,000-byte limit per
+prepared audio request remain separate. Check both measured limits before paid
+work (#297). Capture the deadline once from first execution (#846). If the
+stage starts at 12:00 and resumes at 12:09, use the original 12:10 deadline
+for every remaining chunk. Reading `stageBudget()` never starts a timer.
+
+`LinkLimitsProperties` exposes three independent optional settings. The following
+values illustrate binding in tests. There are no numeric defaults. A missing
+setting stays empty. Supplying any or all of them does not enable URL fetching.
+
+```properties
+quizmaker.ingestion.link.limits.connect-timeout-ms=1234
+quizmaker.ingestion.link.limits.read-timeout-ms=5678
+quizmaker.ingestion.link.limits.max-redirects=2
+```
+
+Use positive decimal integers (up to ten digits, at most 2147483647) in the
+units shown. Blank values, unit suffixes, overflow and unknown keys under
+these two prefixes fail startup. For environment variables, use the uppercase
+prefix with dots replaced by underscores. Remove hyphens from the final name
+or replace them all with underscores. For example, set only one of
+`QUIZMAKER_INGESTION_LINK_LIMITS_READTIMEOUTMS` and
+`QUIZMAKER_INGESTION_LINK_LIMITS_READ_TIMEOUT_MS`. Both spellings together
+fail even when equal. The same rule applies to aliases in a single properties
+source. An override in a higher-priority source takes precedence as usual.
+Correct the named setting or remove the override.
+
+Run with JDK 17 and the offline environment.
+
+```sh
+./mvnw -o test -Dtest=IngestionLimitsPropertiesTest,RecordingMimePropertiesTest,DocumentProcessingLimitsTest,OpenAiTranscriptionAdapterTest,ContextTestManifestTest -DfailIfNoTests=true
+```
+
+The binding suite checks startup, units, isolation from MIME and document
+settings, and a reconstructed test consumer with a supplied deadline. It
+verifies zero audio, transport and billing interactions. The adapter suite
+checks the actual dispatch boundary. Upload validation, durable recovery and
+maximum recording capacity still require #294, #297 and #846.
+
 ## Recording MIME configuration (#282)
 
 Inject `RecordingMimeProperties` to check a recording format and its bare MIME
