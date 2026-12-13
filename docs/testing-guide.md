@@ -26,11 +26,13 @@ decoded audio, nine contiguous requests each fit the 25,000,000-byte file
 limit including headers. Offsets start at the selected audio's first sample.
 No video frames or slides are sent. Temporary files are removed on return.
 
-For MP3 with a Xing or Info header, compare the declared frame and byte counts
-when present with the encoded stream before resolving the first dispatch.
-Truncation returns `INVALID_SOURCE` even if the decoder reports success.
-An unindexed MP3 still goes through full decoding. Its estimated duration
-cannot establish whether a complete trailing frame was lost.
+For MP3, check every Layer III frame against its own declared length, including
+padding, before resolving the first dispatch. This works for constant and
+variable bitrates. Trailing ID3v1 and APEv2 tags are excluded from the audio
+length and removed only from the private decoder copy. An incomplete frame
+returns `INVALID_SOURCE` even if FFmpeg could decode it. Xing or Info counts,
+when present, also detect missing whole frames. Without those counts, a file
+ending exactly between frames is indistinguishable from a shorter recording.
 
 The stage plan rechecks authorization and resolves each segment to a retained
 `Part` or a new `Dispatch`. The latter still needs the adapter's real dispatch

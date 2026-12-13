@@ -34,6 +34,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -287,6 +288,90 @@ class AudioVideoTranscribingConverterTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"CBR,MIDDLE", "VBR,MIDDLE", "CBR,LAST_BYTE", "VBR,LAST_BYTE"})
+    void rejectsIncompleteUnindexedFramesBeforeDispatch(String encoding, String cut) throws Exception {
+        Path file = unindexedMp3(encoding);
+        var offsets = packetOffsets(file);
+        int middle = offsets.size() / 2;
+        int end = cut.equals("MIDDLE") ? (offsets.get(middle) + offsets.get(middle + 1)) / 2
+                : Math.toIntExact(Files.size(file) - 1);
+        Files.write(file, Arrays.copyOf(Files.readAllBytes(file), end));
+        assertInvalid(converter(this::recordSuccess), file, stage(Format.MP3, "audio/mpeg"));
+        assertThat(calls).isEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CBR,ID3", "VBR,ID3", "CBR,APE", "VBR,APE_ID3"})
+    void separatesTrailingTagsFromUnindexedFrames(String encoding, String tags) throws Exception {
+        Path file = unindexedMp3(encoding);
+        byte[] complete = Files.readAllBytes(file);
+        var converter = converter(this::recordSuccess);
+        var stage = stage(Format.MP3, "audio/mpeg");
+        try (var input = Files.newInputStream(file)) {
+            assertThat(converter.convert(stage, input, NEW).status()).isEqualTo(Status.COMPLETE);
+        }
+        assertThat(calls).hasSize(1);
+        var original = calls.get(0).chunk();
+        byte[] trailer = trailingTags(tags);
+        Files.write(file, trailer, StandardOpenOption.APPEND);
+        try (var input = Files.newInputStream(file)) {
+            assertThat(converter.convert(stage, input, NEW).status()).isEqualTo(Status.COMPLETE);
+        }
+        assertThat(calls).hasSize(2);
+        assertThat(calls.get(1).chunk().duration()).isEqualTo(original.duration());
+        assertThat(calls.get(1).chunk().encodedBytes()).isEqualTo(original.encodedBytes());
+        assertThat(Files.size(file)).isEqualTo(complete.length + trailer.length);
+
+        // A complete tag must not supply a missing byte of the final audio frame.
+        Files.write(file, Arrays.copyOf(complete, complete.length - 1));
+        Files.write(file, trailer, StandardOpenOption.APPEND);
+        assertInvalid(converter, file, stage);
+        assertThat(calls).hasSize(2);
+    }
+
+    @Test
+    void refusesAnApeFooterThatWouldRemoveCompleteAudioFrames() throws Exception {
+        Path file = unindexedMp3("CBR");
+        var offsets = packetOffsets(file);
+        int middle = offsets.get(offsets.size() / 2);
+        byte[] trailer = trailingTags("APE");
+        int claimedSize = Math.toIntExact(Files.size(file) - middle + trailer.length);
+        ByteBuffer.wrap(trailer).order(ByteOrder.LITTLE_ENDIAN).putInt(trailer.length - 32 + 12, claimedSize);
+        Files.write(file, trailer, StandardOpenOption.APPEND);
+        assertInvalid(converter(this::recordSuccess), file, stage(Format.MP3, "audio/mpeg"));
+        assertThat(calls).isEmpty();
+    }
+
+    private Path unindexedMp3(String encoding) throws Exception {
+        Path file = root.resolve("unindexed.mp3");
+        boolean variable = encoding.equals("VBR");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=5:sample_rate=44100", variable ? "-q:a" : "-b:a", variable ? "4" : "128k",
+                "-write_xing", "0"));
+        assertThat(new String(Files.readAllBytes(file), 0, 160, US_ASCII)).doesNotContain("Xing", "Info");
+        return file;
+    }
+
+    private static byte[] trailingTags(String tags) {
+        ByteBuffer bytes = ByteBuffer.allocate(256).order(ByteOrder.LITTLE_ENDIAN);
+        if (tags.startsWith("APE")) {
+            byte[] item = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(4).putInt(0).put("Title\0Test".getBytes(US_ASCII)).array();
+            boolean header = tags.equals("APE_ID3");
+            if (header) {
+                bytes.put("APETAGEX".getBytes(US_ASCII)).putInt(2000).putInt(32 + item.length)
+                        .putInt(1).putInt(0xa0000000).putLong(0);
+            }
+            bytes.put(item).put("APETAGEX".getBytes(US_ASCII)).putInt(2000).putInt(32 + item.length)
+                    .putInt(1).putInt(header ? 0x80000000 : 0).putLong(0);
+        }
+        if (tags.endsWith("ID3")) {
+            bytes.put("TAGDemo".getBytes(US_ASCII)).put(new byte[121]);
+        }
+        return Arrays.copyOf(bytes.array(), bytes.position());
+    }
+
+    @ParameterizedTest
     @CsvSource({"Info,BOUNDARY", "Info,PARTIAL", "Info,LAST", "Xing,BOUNDARY", "Xing,PARTIAL", "Xing,LAST"})
     void refusesAnIndexedMp3MissingSourceFramesBeforeResolvingAnyDispatch(String tag, String cut) throws Exception {
         boolean variable = tag.equals("Xing");
@@ -304,15 +389,7 @@ class AudioVideoTranscribingConverterTest {
         }
         assertThat(calls).hasSize(1);
 
-        // Ask FFprobe where actual packets start, independently of our index and frame validation.
-        Path positions = root.resolve("positions");
-        var builder = new ProcessBuilder("ffprobe", "-v", "error", "-show_entries", "packet=pos",
-                "-of", "compact", file.getFileName().toString()).directory(root.toFile())
-                .redirectOutput(positions.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
-        runFixtureProcess(builder, file);
-        var offsets = Files.readAllLines(positions).stream().filter(line -> line.startsWith("packet|pos="))
-                .map(line -> Integer.parseInt(line.substring("packet|pos=".length()).split("\\|")[0])).toList();
-        assertThat(offsets).hasSizeGreaterThan(100);
+        var offsets = packetOffsets(file);
         int middle = offsets.size() / 2;
         int end = switch (cut) {
             case "BOUNDARY" -> offsets.get(middle);
@@ -323,6 +400,19 @@ class AudioVideoTranscribingConverterTest {
         Files.write(file, Arrays.copyOf(original, end));
         assertInvalid(converter, file, stage);
         assertThat(calls).hasSize(1);
+    }
+
+    // Ask FFprobe where actual packets start, independently of our index and frame validation.
+    private List<Integer> packetOffsets(Path file) throws Exception {
+        Path positions = root.resolve("positions");
+        var builder = new ProcessBuilder("ffprobe", "-v", "error", "-show_entries", "packet=pos",
+                "-of", "compact", file.getFileName().toString()).directory(root.toFile())
+                .redirectOutput(positions.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+        runFixtureProcess(builder, file);
+        var offsets = Files.readAllLines(positions).stream().filter(line -> line.startsWith("packet|pos="))
+                .map(line -> Integer.parseInt(line.substring("packet|pos=".length()).split("\\|")[0])).toList();
+        assertThat(offsets).hasSizeGreaterThan(100);
+        return offsets;
     }
 
     @ParameterizedTest
@@ -343,7 +433,7 @@ class AudioVideoTranscribingConverterTest {
             index.putInt(marker + 8, index.getInt(marker + 12));
         }
         Files.write(file, data);
-        assertThat(Mp3FrameIndex.matchesStream(file)).isTrue();
+        assertThat(Mp3FrameIndex.validatedAudioEnd(file)).isEqualTo(data.length);
         Files.write(file, Arrays.copyOf(data, data.length - 1));
         assertInvalid(converter(this::recordSuccess), file, stage(Format.MP3, "audio/mpeg"));
         assertThat(calls).isEmpty();

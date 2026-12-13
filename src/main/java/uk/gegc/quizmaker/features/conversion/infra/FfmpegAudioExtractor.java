@@ -14,6 +14,7 @@ import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.time.Duration;
@@ -127,8 +128,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         String header = new String(prefix, ISO_8859_1);
         boolean supported = switch (stage.format()) {
             case WAV -> fields.contains("format|format_name=wav");
-            case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|")
-                    && Mp3FrameIndex.matchesStream(input);
+            case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|");
             case M4A -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftypM4A ", 4);
             case MP4 -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftyp", 4)
                     && header.length() >= 12 && header.substring(8, 12).matches("isom|iso[0-9]|mp4[12]|avc1|dash|M4V ");
@@ -136,6 +136,18 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         };
         if (!supported) {
             throw new Stopped(INVALID_SOURCE);
+        }
+        if (stage.format() == Format.MP3) {
+            long end = Mp3FrameIndex.validatedAudioEnd(input);
+            if (end < 0) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            // Some decoders treat trailing tags as audio packets. Trim only the private staged copy.
+            if (end < Files.size(input)) {
+                try (var copy = Files.newByteChannel(input, StandardOpenOption.WRITE)) {
+                    copy.truncate(end);
+                }
+            }
         }
         if (fields.contains("format|format_name=" + MOV) && selected.contains("|codec_name=aac|")
                 && !selected.contains("|duration=N/A")) {
