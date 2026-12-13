@@ -45,6 +45,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -274,6 +275,114 @@ class AudioVideoTranscribingConverterTest {
     }
 
     @Test
+    void acceptsUnindexedMp3WithAnEstimatedDuration() throws Exception {
+        Path file = root.resolve("unindexed.mp3");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=1:sample_rate=16000", "-write_xing", "0"));
+        try (var input = Files.newInputStream(file)) {
+            var result = converter(this::recordSuccess).convert(stage(Format.MP3, "audio/mpeg"), input, NEW);
+            assertThat(result.status()).isEqualTo(Status.COMPLETE);
+            assertThat(calls).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"Info,BOUNDARY", "Info,PARTIAL", "Info,LAST", "Xing,BOUNDARY", "Xing,PARTIAL", "Xing,LAST"})
+    void refusesAnIndexedMp3MissingSourceFramesBeforeResolvingAnyDispatch(String tag, String cut) throws Exception {
+        boolean variable = tag.equals("Xing");
+        Path file = root.resolve("indexed.mp3");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=5:sample_rate=44100", "-ar", variable ? "22050" : "44100",
+                "-ac", variable ? "2" : "1", variable ? "-q:a" : "-b:a", variable ? "4" : "128k",
+                "-write_xing", "1"));
+        byte[] original = Files.readAllBytes(file);
+        assertThat(new String(original, 0, 160, US_ASCII)).contains(tag);
+        var converter = converter(this::recordSuccess);
+        var stage = stage(Format.MP3, "audio/mpeg");
+        try (var input = Files.newInputStream(file)) {
+            assertThat(converter.convert(stage, input, NEW).status()).isEqualTo(Status.COMPLETE);
+        }
+        assertThat(calls).hasSize(1);
+
+        // Ask FFprobe where actual packets start, independently of our index and frame validation.
+        Path positions = root.resolve("positions");
+        var builder = new ProcessBuilder("ffprobe", "-v", "error", "-show_entries", "packet=pos",
+                "-of", "compact", file.getFileName().toString()).directory(root.toFile())
+                .redirectOutput(positions.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+        runFixtureProcess(builder, file);
+        var offsets = Files.readAllLines(positions).stream().filter(line -> line.startsWith("packet|pos="))
+                .map(line -> Integer.parseInt(line.substring("packet|pos=".length()).split("\\|")[0])).toList();
+        assertThat(offsets).hasSizeGreaterThan(100);
+        int middle = offsets.size() / 2;
+        int end = switch (cut) {
+            case "BOUNDARY" -> offsets.get(middle);
+            case "PARTIAL" -> (offsets.get(middle) + offsets.get(middle + 1)) / 2;
+            case "LAST" -> offsets.get(offsets.size() - 1);
+            default -> throw new AssertionError(cut);
+        };
+        Files.write(file, Arrays.copyOf(original, end));
+        assertInvalid(converter, file, stage);
+        assertThat(calls).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void checksEitherIndexCountAfterALargeId3Tag(int flag) throws Exception {
+        Path file = root.resolve("single-count.mp3");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=1:sample_rate=11025", "-b:a", "32k", "-metadata", "comment=" + "x".repeat(5000),
+                "-write_xing", "1"));
+        byte[] data = Files.readAllBytes(file);
+        int marker = new String(data, US_ASCII).indexOf("Info");
+        assertThat(marker).isGreaterThan(4096);
+        ByteBuffer index = ByteBuffer.wrap(data);
+        assertThat(index.getInt(marker + 4) & 3).isEqualTo(3);
+        // Keep just the frame count (flag 1) or byte count (flag 2) in the first optional field.
+        index.putInt(marker + 4, flag);
+        if (flag == 2) {
+            index.putInt(marker + 8, index.getInt(marker + 12));
+        }
+        Files.write(file, data);
+        assertThat(Mp3FrameIndex.matchesStream(file)).isTrue();
+        Files.write(file, Arrays.copyOf(data, data.length - 1));
+        assertInvalid(converter(this::recordSuccess), file, stage(Format.MP3, "audio/mpeg"));
+        assertThat(calls).isEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1,COMPLETE", "0,DEADLINE", "1,DEADLINE"})
+    void checksDeadlineAfterReadingLastRetainedPartAndKeepsItsReceipt(long nanos, Status expected) throws Exception {
+        var converter = converter(this::recordSuccess);
+        Path file = wave(16000);
+        Part saved = run(converter, file, NEW).parts().get(0);
+        var read = new AtomicBoolean();
+        var result = run(converter, file, segment -> {
+            assertThat(segment).isEqualTo(saved.segment());
+            read.set(true);
+            when(clock.instant()).thenReturn(DEADLINE.plusNanos(nanos));
+            return saved;
+        });
+        assertThat(read).isTrue();
+        assertThat(result.parts()).containsExactly(saved);
+        assertThat(calls).containsExactly(saved.request());
+        assertThat(result.status()).isEqualTo(expected);
+        if (expected == Status.DEADLINE) {
+            assertThatThrownBy(result::text).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void retainsTheFinalProviderReceiptWhenTheCallUsesUpTheDeadline() throws Exception {
+        var result = run(converter(request -> {
+            when(clock.instant()).thenReturn(DEADLINE);
+            return recordSuccess(request);
+        }), wave(16000), NEW);
+        assertThat(calls).hasSize(1);
+        assertThat(result.parts()).extracting(Part::result).containsExactly(success(calls.get(0)));
+        assertThat(result.status()).isEqualTo(Status.DEADLINE);
+    }
+
+    @Test
     void rejectsDuplicateDispatchIdAcrossChunks() throws Exception {
         UUID duplicate = UUID.randomUUID();
         Conversion result = run(converter(this::recordSuccess), wave(FRAME_CAPACITY + 1),
@@ -476,6 +585,10 @@ class AudioVideoTranscribingConverterTest {
         command.add(file.getFileName().toString());
         var builder = new ProcessBuilder(command).directory(root.toFile())
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD);
+        runFixtureProcess(builder, file);
+    }
+
+    private static void runFixtureProcess(ProcessBuilder builder, Path file) throws Exception {
         builder.environment().clear();
         Process process = builder.start();
         try {

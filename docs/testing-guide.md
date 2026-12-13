@@ -26,13 +26,21 @@ decoded audio, nine contiguous requests each fit the 25,000,000-byte file
 limit including headers. Offsets start at the selected audio's first sample.
 No video frames or slides are sent. Temporary files are removed on return.
 
+For MP3 with a Xing or Info header, compare the declared frame and byte counts
+when present with the encoded stream before resolving the first dispatch.
+Truncation returns `INVALID_SOURCE` even if the decoder reports success.
+An unindexed MP3 still goes through full decoding. Its estimated duration
+cannot establish whether a complete trailing frame was lost.
+
 The stage plan rechecks authorization and resolves each segment to a retained
 `Part` or a new `Dispatch`. The latter still needs the adapter's real dispatch
 permit. An exact saved success retains its original request, provider evidence
 and text. A different revision, offset, duration or configuration cannot reuse
 it. Only `COMPLETE` has combined text. After an interruption, inspect the ordered
 parts and their original typed outcomes. Reconcile `UNKNOWN_ACCEPTANCE` before
-any further paid work. Conversion never retries, publishes or charges.
+any further paid work. A final successful receipt read or returned at or after
+the original deadline stays in `parts`. The conversion returns `DEADLINE`
+without combined text. Conversion never retries, publishes or charges.
 
 Run with JDK 17, the offline test environment, a POSIX temporary directory
 and `ffprobe` and `ffmpeg` on the trusted system PATH. CI provisions the
@@ -223,11 +231,31 @@ synthetic WAV data and exercises the actual HTTP transport.
 ./mvnw -o test -Dtest=OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,ContextTestManifestTest -DfailIfNoTests=true
 ```
 
-Check the exact file bound, changed revision or byte count, shared retry budget,
-replay after expiry or storage failure, conflicting input, revoked access, lost
-acknowledgement, stalled headers and body, and deadline expiry during preparation
-and permit acquisition. The four-worker clean verification
-includes this suite in the context pool. Before user activation, #846 still needs
+### Offline retry and timeout scenarios (#285)
+
+- **ADAPTER-RETRY-TEST** counts physical POSTs at the loopback server. Two chunks
+  with confirmed temporary rejections share one extra call across adapter instances.
+  Repeating conversion gives prepared audio a fresh revision. The test authority
+  still recognizes the same recording, stage and segment ordinal. The first
+  rejection, its successful retry and the second rejection total three POSTs.
+  A permanent rejection or unresolved outcome cannot authorize a retry. Exact
+  replay requires the entire original request, including its audio revision,
+  and returns the original result without another POST.
+- **ADAPTER-TIME-TEST** reuses the 12:10 deadline at 12:09 and checks expiry
+  before dispatch, during preparation and during permit acquisition. It covers
+  the exact file bound and one extra byte, connection refusal before upload
+  (`NOT_DISPATCHED / TEMPORARY_FAILURE`) and stalls before headers and mid-body.
+
+When the server closes before sending headers, it can receive the whole upload
+before the client records handoff. In either order the outcome must be
+`UnknownAcceptance` and further chunks must wait for reconciliation.
+For a confirmed dispatch with an unreadable result, the server returns HTTP 200
+with incomplete JSON. The headers establish `DISPATCHED` independently of the
+upload thread. The tests also cover changed revisions and byte counts, conflicting
+requests, revoked access and replay after storage failure.
+
+The four-worker clean verification includes this suite in the context pool.
+Before user activation, #846 still needs
 durable restart and reconciliation evidence and representative capacity checks
 for 120 minutes and 250,000,000 bytes.
 

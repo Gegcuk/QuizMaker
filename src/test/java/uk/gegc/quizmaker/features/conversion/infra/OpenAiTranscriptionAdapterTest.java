@@ -7,6 +7,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -28,19 +29,24 @@ import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionServi
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.PreparedAudio;
+import uk.gegc.quizmaker.features.conversion.application.RecordingConverter;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Decision;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Permit;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority.Withheld;
 import uk.gegc.quizmaker.features.conversion.application.TranscriptionTransport;
 import uk.gegc.quizmaker.features.conversion.application.impl.DefaultMediaTranscriptionService;
+import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
+import uk.gegc.quizmaker.features.conversion.config.RecordingMimeProperties;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -74,11 +80,13 @@ import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionCon
 
 class OpenAiTranscriptionAdapterTest {
     private static final Instant DEADLINE = Instant.parse("2026-12-12T12:10:00Z");
+    private static final Clock AT_1200 = Clock.fixed(DEADLINE.minus(Duration.ofMinutes(10)), ZoneOffset.UTC);
     private static final Clock AT_1209 = Clock.fixed(DEADLINE.minusSeconds(60), ZoneOffset.UTC);
     private static final String PATH = "/v1/audio/transcriptions";
     private static final String SUCCESS = "{\"text\":\"A synthetic lecture about the Moon.\"}";
     private static final String INCOMPLETE_TRANSCRIPT = "{\"text\":\"unfinished";
     private static final String RATE_LIMIT = "{\"error\":{\"code\":\"rate_limit_exceeded\"}}";
+    private static final String INSUFFICIENT_QUOTA = "{\"error\":{\"code\":\"insufficient_quota\"}}";
     private static final byte[] AUDIO = wave(8_000);
     private final UUID recording = UUID.randomUUID();
     private final UUID stage = UUID.randomUUID();
@@ -210,12 +218,15 @@ class OpenAiTranscriptionAdapterTest {
         Request second = request(2);
         Request exhausted = new Request(invocation(), second.chunk(), CONFIGURATION, DEADLINE);
         var budget = new RecordingBudget();
-        var adapter = adapter(AT_1209, source, budget);
+        var initial = adapter(AT_1200, source, budget);
 
-        Result rejected = adapter.transcribe(first);
+        Result rejected = initial.transcribe(first);
         assertThat(rejected).isEqualTo(new Result(first.invocation(), DISPATCHED, Failure.TEMPORARY_FAILURE));
         assertThat(calls).hasValue(1);
         budget.record(first, rejected);
+        var adapter = adapter(AT_1209, source, budget);
+        assertThat(adapter.transcribe(first)).isEqualTo(rejected);
+        assertThat(calls).hasValue(1);
         Result success = adapter.transcribe(retry);
         assertThat(success).isEqualTo(new Result(retry.invocation(), DISPATCHED,
                 new ProviderTranscript("A synthetic lecture about the Moon.")));
@@ -228,11 +239,131 @@ class OpenAiTranscriptionAdapterTest {
         var recreated = adapter(AT_1209, source, budget);
         Result secondRejection = recreated.transcribe(second);
         assertThat(secondRejection).isEqualTo(new Result(second.invocation(), DISPATCHED, Failure.TEMPORARY_FAILURE));
+        assertThat(calls).hasValue(3);
         budget.record(second, secondRejection);
         assertThat(recreated.transcribe(exhausted)).isEqualTo(
                 new Result(exhausted.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
         assertThat(budget.permitted).containsExactly(first, retry, second);
         assertThat(calls).hasValue(3);
+    }
+
+    @Test
+    void rePreparingTwoSegmentsCannotSpendASecondRecordingRetry(@TempDir Path root) throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().transferTo(java.io.OutputStream.nullOutputStream());
+            if (calls.get() == 2) {
+                respond(exchange, 200, SUCCESS);
+            } else {
+                respond(exchange, 429, RATE_LIMIT);
+            }
+        });
+        var budget = new RecordingBudget();
+        var context = new RecordingConverter.Stage(recording, UUID.randomUUID(), Format.WAV, "audio/wav",
+                0, stage, CONFIGURATION, DEADLINE);
+        // 8 kHz 8-bit mono becomes 25,000,000 PCM bytes plus a header, requiring two requests.
+        byte[] file = wave(6_250_000);
+        RecordingConverter.StagePlan fresh = segment -> new RecordingConverter.Dispatch(UUID.randomUUID());
+        var first = convert(root, context, file, budget, fresh);
+        assertThat(first.parts()).hasSize(1);
+        var rejected = first.parts().get(0);
+        assertThat(rejected.result().outcome()).isEqualTo(Failure.TEMPORARY_FAILURE);
+        assertThat(calls).hasValue(1);
+
+        var second = convert(root, context, file, budget, fresh);
+        assertThat(second.parts()).hasSize(2);
+        var success = second.parts().get(0);
+        var next = second.parts().get(1);
+        assertThat(success.result().outcome()).isInstanceOf(ProviderTranscript.class);
+        assertThat(success.segment()).isEqualTo(rejected.segment());
+        assertThat(success.request().chunk().audioRevisionId()).isNotEqualTo(rejected.request().chunk().audioRevisionId());
+        assertThat(next.result().outcome()).isEqualTo(Failure.TEMPORARY_FAILURE);
+        assertThat(next.segment().ordinal()).isEqualTo(2);
+        assertThat(calls).hasValue(3);
+
+        var last = convert(root, context, file, budget,
+                segment -> segment.ordinal() == 1 ? success : fresh.resolve(segment));
+        assertThat(last.parts()).hasSize(2);
+        assertThat(last.parts().get(0)).isEqualTo(success);
+        var exhausted = last.parts().get(1);
+        assertThat(exhausted.segment()).isEqualTo(next.segment());
+        assertThat(exhausted.request().chunk().audioRevisionId()).isNotEqualTo(next.request().chunk().audioRevisionId());
+        assertThat(budget.claims).containsExactly(rejected.request(), success.request(), next.request(), exhausted.request());
+        assertThat(calls).hasValue(3);
+        assertThat(budget.extraUsed).containsExactly(recording);
+        assertThat(budget.permitted).containsExactly(rejected.request(), success.request(), next.request());
+        assertThat(exhausted.result()).isEqualTo(new Result(exhausted.request().invocation(),
+                NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+
+        // Replaying the full receipt after cleanup is distinct from authorizing a fresh attempt.
+        var replay = adapter(AT_1209, new PreparedWaveSource(), budget);
+        assertThat(replay.transcribe(success.request())).isEqualTo(success.result());
+        var conflict = new Request(success.request().invocation(), rejected.request().chunk(), CONFIGURATION, DEADLINE);
+        assertThat(replay.transcribe(conflict)).isEqualTo(
+                new Result(conflict.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+        assertThat(calls).hasValue(3);
+        assertThat(root).isEmptyDirectory();
+    }
+
+    @Test
+    void rePreparingAPermanentlyRejectedSegmentCannotAuthorizeAnotherPost(@TempDir Path root) throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().transferTo(java.io.OutputStream.nullOutputStream());
+            respond(exchange, 429, INSUFFICIENT_QUOTA);
+        });
+        var budget = new RecordingBudget();
+        var context = new RecordingConverter.Stage(recording, UUID.randomUUID(), Format.WAV, "audio/wav",
+                0, stage, CONFIGURATION, DEADLINE);
+        RecordingConverter.StagePlan fresh = segment -> new RecordingConverter.Dispatch(UUID.randomUUID());
+        var original = convert(root, context, AUDIO, budget, fresh).parts().get(0);
+        assertThat(original.result()).isEqualTo(new Result(original.request().invocation(),
+                DISPATCHED, Failure.PERMANENT_FAILURE));
+        var repeated = convert(root, context, AUDIO, budget, fresh).parts().get(0);
+        assertThat(repeated.segment()).isEqualTo(original.segment());
+        assertThat(repeated.request().chunk().audioRevisionId()).isNotEqualTo(original.request().chunk().audioRevisionId());
+        assertThat(budget.claims).containsExactly(original.request(), repeated.request());
+        assertThat(calls).hasValue(1);
+        assertThat(repeated.result()).isEqualTo(new Result(repeated.request().invocation(),
+                NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+        assertThat(budget.extraUsed).isEmpty();
+        assertThat(root).isEmptyDirectory();
+    }
+
+    private RecordingConverter.Conversion convert(Path root, RecordingConverter.Stage context, byte[] input,
+                                                  RecordingBudget budget, RecordingConverter.StagePlan plan) {
+        var prepared = new PreparedWaveSource();
+        var service = adapter(AT_1209, prepared, budget);
+        var converter = new AudioVideoTranscribingConverter(new RecordingMimeProperties(null),
+                new RecordingLimitsProperties(null, null, null), AT_1209, root, prepared, request -> {
+                    Result result = service.transcribe(request);
+                    if (budget.permitted.contains(request)) {
+                        budget.record(request, result);
+                    }
+                    return result;
+                });
+        return converter.convert(context, new ByteArrayInputStream(input), plan);
+    }
+
+    @Test
+    void permanentRejectionReplaysButCannotSpendTheRecordingRetry() throws IOException {
+        start(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, 429, INSUFFICIENT_QUOTA);
+        });
+        var budget = new RecordingBudget();
+        Request first = request(1);
+        Result rejected = adapter(AT_1209, source, budget).transcribe(first);
+        assertThat(rejected).isEqualTo(new Result(first.invocation(), DISPATCHED, Failure.PERMANENT_FAILURE));
+        assertThat(calls).hasValue(1);
+        budget.record(first, rejected);
+
+        var restarted = adapter(AT_1209, source, budget);
+        assertThat(restarted.transcribe(first)).isEqualTo(rejected);
+        Request retry = new Request(invocation(), first.chunk(), CONFIGURATION, DEADLINE);
+        assertThat(restarted.transcribe(retry)).isEqualTo(
+                new Result(retry.invocation(), NOT_DISPATCHED, Failure.PERMANENT_FAILURE));
+        assertThat(budget.claims).containsExactly(first, retry);
+        assertThat(budget.permitted).containsExactly(first);
+        assertThat(calls).hasValue(1);
     }
 
     @Test
@@ -589,7 +720,7 @@ class OpenAiTranscriptionAdapterTest {
                 Arguments.of(400, "private-provider-diagnostic", Failure.INVALID_INPUT),
                 Arguments.of(401, "private-provider-diagnostic", Failure.PERMANENT_FAILURE),
                 Arguments.of(408, "private-provider-diagnostic", UnknownAcceptance.INSTANCE),
-                Arguments.of(429, "{\"error\":{\"code\":\"insufficient_quota\"}}", Failure.PERMANENT_FAILURE),
+                Arguments.of(429, INSUFFICIENT_QUOTA, Failure.PERMANENT_FAILURE),
                 Arguments.of(429, "{\"error\":{\"code\":\"slow_down\"}}", Failure.TEMPORARY_FAILURE),
                 Arguments.of(503, "{\"error\":{\"code\":\"server_is_overloaded\"}}", Failure.TEMPORARY_FAILURE),
                 Arguments.of(502, "private-provider-diagnostic", UnknownAcceptance.INSTANCE));
@@ -609,6 +740,21 @@ class OpenAiTranscriptionAdapterTest {
         assertThat(opened).hasValue(0);
         assertThat(claims).isEmpty();
         assertThat(calls).hasValue(0);
+    }
+
+    @Test
+    void refusedConnectionBeforeUploadIsATemporaryFailureWithNoDispatch() throws IOException {
+        // Reserve the port without listening so another process cannot take it between bind and connect.
+        try (var reserved = new Socket()) {
+            reserved.bind(new InetSocketAddress("127.0.0.1", 0));
+            endpoint = URI.create("http://127.0.0.1:" + reserved.getLocalPort() + PATH);
+            Request request = request(1);
+            Result result = adapter(AT_1209, source, grant).transcribe(request);
+
+            assertThat(result).isEqualTo(new Result(request.invocation(), NOT_DISPATCHED, Failure.TEMPORARY_FAILURE));
+            assertThat(opened).hasValue(1);
+            assertThat(claims).containsExactly(request);
+        }
     }
 
     @Test
@@ -815,7 +961,7 @@ class OpenAiTranscriptionAdapterTest {
                     call.chunk().recordingId().equals(recording) && unresolved(call))) {
                 return refuse(request);
             }
-            var prior = permitted.stream().filter(call -> call.chunk().equals(request.chunk())).findFirst();
+            var prior = permitted.stream().filter(call -> sameSegment(call, request)).findFirst();
             if (prior.isPresent()) {
                 Result original = outcomes.get(prior.get());
                 if (original == null || original.outcome() != Failure.TEMPORARY_FAILURE || extraUsed.contains(recording)) {
@@ -825,6 +971,12 @@ class OpenAiTranscriptionAdapterTest {
             }
             permitted.add(request);
             return Permit.GRANTED;
+        }
+
+        private static boolean sameSegment(Request first, Request next) {
+            return first.chunk().recordingId().equals(next.chunk().recordingId())
+                    && first.invocation().stageId().equals(next.invocation().stageId())
+                    && first.chunk().ordinal() == next.chunk().ordinal();
         }
 
         private boolean unresolved(Request call) {

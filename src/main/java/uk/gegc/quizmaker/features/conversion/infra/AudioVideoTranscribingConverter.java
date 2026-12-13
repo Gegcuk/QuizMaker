@@ -111,6 +111,7 @@ public final class AudioVideoTranscribingConverter implements RecordingConverter
                 }
                 start = end;
             }
+            extraction.checkBudget();
             return new Conversion(Status.COMPLETE, parts);
         } catch (Stopped stopped) {
             return new Conversion(stopped.status, parts);

@@ -127,7 +127,8 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         String header = new String(prefix, ISO_8859_1);
         boolean supported = switch (stage.format()) {
             case WAV -> fields.contains("format|format_name=wav");
-            case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|");
+            case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|")
+                    && Mp3FrameIndex.matchesStream(input);
             case M4A -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftypM4A ", 4);
             case MP4 -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftyp", 4)
                     && header.length() >= 12 && header.substring(8, 12).matches("isom|iso[0-9]|mp4[12]|avc1|dash|M4V ");
