@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.conversion.infra;
 
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.AudioChunk;
@@ -30,7 +32,8 @@ import static uk.gegc.quizmaker.features.conversion.infra.PreparedWaveSource.FRA
 import static uk.gegc.quizmaker.features.conversion.infra.PreparedWaveSource.HEADER_BYTES;
 import static uk.gegc.quizmaker.features.conversion.infra.PreparedWaveSource.duration;
 
-/** Explicit internal entry point. Automatic document routing needs a stage-aware caller (#280). */
+/** Internal recording strategy. DocumentConversionService only selects it for an explicit stage. */
+@Component
 public final class AudioVideoTranscribingConverter implements RecordingConverter {
     private final RecordingMimeProperties mime;
     private final RecordingLimitsProperties limits;
@@ -40,7 +43,8 @@ public final class AudioVideoTranscribingConverter implements RecordingConverter
     private final MediaTranscriptionService service;
 
     public AudioVideoTranscribingConverter(RecordingMimeProperties mime, RecordingLimitsProperties limits,
-                                           Clock clock, Path workingRoot, PreparedWaveSource audio,
+                                           Clock clock, @Value("${java.io.tmpdir}") Path workingRoot,
+                                           PreparedWaveSource audio,
                                            MediaTranscriptionService service) {
         this.mime = Objects.requireNonNull(mime);
         this.limits = Objects.requireNonNull(limits);

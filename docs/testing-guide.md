@@ -1,5 +1,47 @@
 # QuizMaker Testing Guide
 
+## Internal recording routing (#280)
+
+Use `features.conversion.application.DocumentConversionService` (Spring bean
+`documentProcessConversionService`) outside a transaction. For a 30-minute MP4
+lecture started at 12:00, the stage owner supplies the authorized source revision,
+inspected MP4 format, `video/mp4`, selected audio track, original stage ID,
+configuration and 12:10 deadline. At 12:09 the same deadline still applies.
+
+```java
+try (InputStream input = Files.newInputStream(authorizedLocalRevision)) {
+    RecordingConverter.Conversion result = conversionService.convertRecording(stage, input, plan);
+    // Keep the ordered parts and their original requests, including on failure.
+    return result;
+}
+```
+
+The service passes the stream directly to the first matching recording converter.
+The converter checks the format/MIME pair and the actual audio track. No matching
+type yields `INVALID_SOURCE`. An absent recording converter yields `UNAVAILABLE`.
+The caller owns the stream. Spring uses `java.io.tmpdir` as the parent for the
+converter's private per-operation directory. Provision a writable POSIX directory
+with room for input and decoded audio before enabling recording workloads.
+
+Only `COMPLETE` permits `text()`. Inspect `parts()` for the original dispatch
+state, failure category and provider provenance. Repeated reads of these values
+do not repeat conversion. Resolve `UNKNOWN_ACCEPTANCE` before any new dispatch.
+The router grants no permits, tries no alternative after selection, and never
+publishes a document, charges the author or starts quiz generation. The ordinary
+`isSupported` and `convert(name, bytes)` methods remain document-only.
+
+Run with the offline environment and FFmpeg prerequisites below.
+
+```sh
+./mvnw -o test -Dtest=RecordingConversionRoutingTest,DocumentConversionServiceTest,NormalizedDocumentConversionServiceTest,AudioVideoTranscribingConverterTest,OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,RecordingMimePropertiesTest,ContextTestManifestTest -DfailIfNoTests=true
+```
+
+`PIPELINE-ROUTING` checks selection and stage identity with converter doubles
+and exercises Spring wiring with a synthetic WAV. `PIPELINE-OUTCOME` checks
+ordered results, successful reuse, confirmed failure and uncertain acceptance.
+The tests use an in-memory receipt. Upload routing (#295), durable delivery and
+separate confirmations (#846), and billing (#308) remain independent.
+
 ## Internal recording conversion (#279)
 
 For a 110-minute MP4 lecture of 240,000,000 bytes, the caller supplies a
@@ -9,11 +51,11 @@ inspected format, MIME type, zero-based audio stream index, stage ID,
 `OpenAiTranscriptionConfiguration.CONFIGURATION` and original absolute deadline.
 If execution started at 12:00, pass 12:10 even when resuming at 12:09.
 
-Construct `AudioVideoTranscribingConverter` outside a transaction with the
-recording settings, clock, existing private working root, the same
+Spring constructs `AudioVideoTranscribingConverter` with the
+recording settings, clock, temporary working root, the same
 `PreparedWaveSource` used by the adapter and `MediaTranscriptionService`.
-Call `convert(stage, input, plan)`. The byte-only method rejects a missing stage.
-The converter is intentionally outside automatic document routing (#280).
+The internal route calls `convert(stage, input, plan)` outside a transaction.
+The converter rejects direct byte-only calls.
 
 The converter uses local FFprobe and FFmpeg processes with cleared environments
 and fixed private filenames. It checks the selected stream and decodes only audio
