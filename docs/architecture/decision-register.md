@@ -1584,7 +1584,7 @@ Translation completeness must be verified for the content the configured formal 
 
 ### Approved invitation settings and remaining recovery planning
 
-[Q86–Q90](#invitation-and-personal-source-lifecycle) settle the invitation parameters, existing-member case and durable personal-source lifecycle. The discussed Q74/Q77/Q79/Q80/Q81/Q83/Q84/Q85 outcomes above also remain settled. [Q91–Q93](#fsrs-transcription-implementation-selection) subsequently select the FSRS manifest, transcription adapter and two-stage confirmation flow. [Recovery preparation](#deployment-separation-readiness) is approved; [remaining questions](open-questions.md#remaining-owner-decisions) distinguish the approved configurable token-per-minute rule, remaining billing precision, deferred operations and technical evidence.
+[Q86–Q90](#invitation-and-personal-source-lifecycle) settle the invitation parameters, existing-member case and durable personal-source lifecycle. The discussed Q74/Q77/Q79/Q80/Q81/Q83/Q84/Q85 outcomes above also remain settled. [Q91–Q93](#fsrs-transcription-implementation-selection) subsequently select the FSRS manifest, transcription adapter and two-stage confirmation flow. [Recovery preparation](#deployment-separation-readiness) is approved; [remaining questions](open-questions.md#remaining-owner-decisions) distinguish the approved configurable token-per-minute rule, [approved token rounding](#recording-intake-contract), deferred operations and technical evidence.
 
 Q75 describes an operational recovery objective, which may inform infrastructure, recovery automation, staffing and a future service promise. It is not a universal blocker for quiz-domain development, and no four-hour or 24-hour target is selected. Prepare a concrete failure scenario, infrastructure/cost alternatives and a restore exercise before asking for such a commitment. Q74's data-durability choice remains distinct, as do Q61's operator-review policy and Q65/Q71's erasure deadlines.
 
@@ -1638,7 +1638,42 @@ The selected scheduler's elapsed-day arithmetic uses full 24-hour intervals betw
 
 For an exactly 30-minute recording the transcription quote is `30 × N` internal billing tokens. This is source duration, not worker elapsed time, provider token usage or the sum of overlapping/retried chunks. Q80's platform-funded retry must not increase the confirmed user price. Under Q93, show the exact token quote and obtain confirmation before transcription; later configuration changes must not silently alter that confirmed price. Generation retains its separate existing quote and confirmation.
 
-Define treatment of partial minutes and final rounding to the supported billing-token precision explicitly in the affected billing acceptance criteria before implementing charges. This refinement does not select rounding up every started minute, a minimum fee or a numerical N. That bounded calculation detail does not require pack-price research and does not block synchronization of the approved issues.
+The [13 December 2026 refinement](#recording-intake-contract) settles partial minutes,
+final token rounding and the validity of an offered price. The numerical rate remains configurable.
+
+<a id="recording-intake-contract"></a>
+## Recording upload and transcription — approved 13 December 2026
+
+The owner selected the following twelve options for [#846](https://github.com/Gegcuk/QuizMaker/issues/846).
+They refine [Q77–Q80](#audio-only-transcription-commercial-contract), [Q90](#personal-source-retention)
+and [Q92–Q93](#fsrs-transcription-implementation-selection). The choice numbers refer to this discussion.
+
+| Choice | Approved behavior |
+| --- | --- |
+| 1A | Use a separate recording API. Keep both document upload routes and quiz generation from upload compatible with their existing document clients. |
+| 2A | Return a recording ID after admission. Check the contents asynchronously. The owner can leave, sign back in and read progress without submitting the file again. |
+| 3C | Require `TRANSCRIPTION_CREATE` independently of `QUIZ_CREATE`. Check the authenticated owner and applicable scope separately. |
+| 4B | Select a sole audio track automatically. For multiple tracks, require an explicit owner choice before quoting or transcribing. Reject sources without audio. |
+| 5B | Keep an unconfirmed original for **24 hours from the original upload**. Display that fixed deadline. |
+| 6A | Delete the original after durable, owner-readable transcript delivery once recovery no longer needs it. The paid personal transcript remains reusable under Q90. |
+| 7B | Charge `ceil(durationSeconds × N / 60)` internal tokens. Use the measured source duration including fractions of a second and round the final total up once. No started-minute, chunk or intermediate rounding and no separate minimum fee. |
+| 8A | Honor the offered transcription price until the original upload expires, including after tariff changes. Preserve the price after confirmation. |
+| 9A | Allow authorized upload, inspection and quoting with insufficient funds. Check balance at confirmation. Without funds, allow a top-up and confirmation while the offer remains valid. No reservation or dispatch on refusal. |
+| 10A | Grant `TRANSCRIPTION_CREATE` by default to all registered users, existing and new. This grants no quiz creation rights. |
+| 11A | Initially allow at most **three simultaneous unconfirmed recordings per user**, configurable. Keep both Q78 limits per recording. |
+| 12B | On definitive technical failure, charge nothing and retain the original only for the remainder of the original 24 hours. A new operation requires fresh explicit confirmation. Do not extend expiry, expand automatic retries or treat an uncertain outcome as a definitive failure. |
+
+For a lecture uploaded Monday at 14:00 UTC, a 30 minute 20 second track at an illustrative
+`N = 10` costs **304 tokens**. A one-second track costs one token under that same formula.
+A user with 100 tokens can see the quote and add funds. An offer issued at 14:15 still
+expires Tuesday at 14:00. A definitive failure Monday at 18:00 leaves 20 hours to start
+a separately confirmed operation. A pending provider or publication outcome requires
+reconciliation before any new paid attempt. The upload deadline does not cancel a
+confirmed running stage or expire the transcript.
+
+The [recording workflow](policy-driven-quiz-execution.md#recording-intake-workflow) and
+[remaining work](open-questions.md#recording-intake-readiness) distinguish these decisions
+from wire design, numerical tariff configuration and activation evidence.
 
 <a id="deployment-separation-readiness"></a>
 ## Deployment sequencing — current VPS, separable components
