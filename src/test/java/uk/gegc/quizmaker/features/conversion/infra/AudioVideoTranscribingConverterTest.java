@@ -1,0 +1,490 @@
+package uk.gegc.quizmaker.features.conversion.infra;
+
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import uk.gegc.quizmaker.features.conversion.application.DocumentConversionService;
+import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
+import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.*;
+import uk.gegc.quizmaker.features.conversion.application.MimeTypeDetector;
+import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingConverter;
+import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.*;
+import uk.gegc.quizmaker.features.conversion.application.TranscriptionDispatchAuthority;
+import uk.gegc.quizmaker.features.conversion.application.TranscriptionTransport;
+import uk.gegc.quizmaker.features.conversion.application.impl.DefaultMediaTranscriptionService;
+import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
+import uk.gegc.quizmaker.features.conversion.config.RecordingMimeProperties;
+import uk.gegc.quizmaker.features.conversion.domain.ConversionException;
+import uk.gegc.quizmaker.features.conversion.domain.DocumentConverter;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.DispatchState.*;
+import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionConfiguration.*;
+
+class AudioVideoTranscribingConverterTest {
+    private static final Instant DEADLINE = Instant.parse("2026-12-13T12:10:00Z");
+    private static final String PRIVATE_TEXT = "A synthetic lecture about plate tectonics";
+    private static final int FRAME_CAPACITY = (25_000_000 - 44) / 2;
+    private static final StagePlan NEW = segment -> new Dispatch(UUID.randomUUID());
+
+    @TempDir Path root;
+    private Path working;
+    private final PreparedWaveSource source = new PreparedWaveSource();
+    private final Clock clock = mock(Clock.class);
+    private final UUID recording = UUID.randomUUID();
+    private final UUID revision = UUID.randomUUID();
+    private final UUID stageId = UUID.randomUUID();
+    private final List<Request> calls = new ArrayList<>();
+    private final RecordingLimitsProperties limits = new RecordingLimitsProperties(null, null, null);
+    private final RecordingMimeProperties mime = new RecordingMimeProperties(null);
+
+    @BeforeEach
+    void setUp() throws IOException {
+        working = Files.createDirectory(root.resolve("work"));
+        when(clock.instant()).thenReturn(DEADLINE.minusSeconds(600));
+    }
+
+    @AfterEach
+    void releasesAllLocalResources() throws IOException {
+        assertThat(working).isEmptyDirectory();
+        for (Request request : calls) {
+            assertThat(source.open(request)).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MP3,audio/mpeg", "M4A,audio/mp4", "WAV,audio/wav", "MP4,video/mp4", "WEBM,video/webm",
+            "MP4,audio/mp4", "WEBM,audio/webm"})
+    void preparesOnlySelectedAudioAndPassesItThroughTheRealAdapter(Format format, String type) throws Exception {
+        boolean video = type.startsWith("video");
+        Path file = fixture(format, video, true);
+        var stage = stage(format, type);
+        List<Request> permits = new ArrayList<>();
+        TranscriptionDispatchAuthority authority = new TranscriptionDispatchAuthority() {
+            public Optional<Withheld> lookup(Request request) { return Optional.empty(); }
+            public Decision claim(Request request) {
+                permits.add(request);
+                return Permit.GRANTED;
+            }
+        };
+        TranscriptionTransport transport = new TranscriptionTransport() {
+            public boolean configured() { return true; }
+            public boolean supports(Request request) {
+                return request.configuration().equals(CONFIGURATION) && request.chunk().encodedBytes() <= MAX_FILE_BYTES;
+            }
+            public Result send(Request request, Format prepared, byte[] bytes) {
+                calls.add(request);
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                assertThat(prepared).isEqualTo(Format.WAV);
+                assertThat(bytes.length).isEqualTo(request.chunk().encodedBytes());
+                assertWave(bytes, bytes.length);
+                assertThat(request.chunk().duration()).isEqualTo(Duration.ofNanos((bytes.length - 44L) / 2 * 62500));
+                assertThat(Arrays.copyOfRange(bytes, 44, bytes.length)).isNotEqualTo(new byte[bytes.length - 44]);
+                return success(request);
+            }
+        };
+        var metrics = new SimpleMeterRegistry();
+        try (var input = Files.newInputStream(file)) {
+            var adapter = new DefaultMediaTranscriptionService(Optional.of(source), Optional.of(authority),
+                    transport, clock, metrics);
+            RecordingConverter converter = converter(adapter);
+            assertThat(converter.supports(type)).isTrue();
+            assertThat(converter.supports(file.getFileName().toString().toUpperCase(Locale.ROOT))).isTrue();
+            var result = converter.convert(stage, input, NEW);
+            assertThat(result.status()).isEqualTo(Status.COMPLETE);
+            assertThat(result.text()).isEqualTo(PRIVATE_TEXT + " 1");
+            assertThat(result.parts()).hasSize(1);
+            Part part = result.parts().get(0);
+            assertThat(calls).containsExactly(part.request());
+            assertThat(permits).containsExactlyElementsOf(calls);
+            assertThat(part.segment().stage()).isEqualTo(stage);
+            assertThat(part.segment().offset()).isZero();
+            if (format == Format.MP4 || format == Format.M4A) {
+                assertThat(part.segment().duration()).isEqualTo(Duration.ofMillis(500));
+            }
+            assertThat(part.request().chunk().recordingId()).isEqualTo(recording);
+            assertThat(part.request().deadline()).isEqualTo(DEADLINE);
+            assertThat(part.request().invocation().stageId()).isEqualTo(stageId);
+            assertThat(part.result()).isEqualTo(success(part.request()));
+            assertThat(result + " " + part + " " + stage).doesNotContain(PRIVATE_TEXT, "private-provenance",
+                    recording.toString(), stageId.toString(), revision.toString(), file.toString());
+        } finally {
+            metrics.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void includesWaveHeaderInLimitAndConservesEverySampleAcrossBoundary(int extraFrame) throws Exception {
+        int frames = FRAME_CAPACITY + extraFrame;
+        Path file = wave(frames);
+        long[] next = {0};
+        RecordingConverter converter = converter(request -> {
+            calls.add(request);
+            int bytes = Math.toIntExact(request.chunk().encodedBytes());
+            assertThat(bytes).isLessThanOrEqualTo(25_000_000);
+            var different = new Request(new Invocation(1, stageId, UUID.randomUUID()), request.chunk(),
+                    request.configuration(), request.deadline());
+            try (var audio = source.open(request).orElseThrow(); var expected = Files.newInputStream(file)) {
+                assertThat(source.open(different)).isEmpty();
+                assertWave(audio.stream().readNBytes(44), bytes);
+                expected.skipNBytes(44 + next[0]);
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = audio.stream().read(buffer)) != -1) {
+                    assertThat(Arrays.equals(buffer, 0, read, expected.readNBytes(read), 0, read)).isTrue();
+                    next[0] += read;
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return success(request);
+        });
+        Conversion result = run(converter, file, NEW);
+        assertThat(result.status()).isEqualTo(Status.COMPLETE);
+        assertThat(next[0]).isEqualTo(2L * frames);
+        assertThat(calls).hasSize(1 + extraFrame);
+        assertThat(calls).extracting(r -> r.chunk().audioRevisionId()).doesNotHaveDuplicates();
+        assertThat(calls).extracting(r -> r.invocation().dispatchId()).doesNotHaveDuplicates();
+        Duration end = Duration.ZERO;
+        int ordinal = 1;
+        for (Part part : result.parts()) {
+            assertThat(part.segment().ordinal()).isEqualTo(ordinal++);
+            assertThat(part.segment().offset()).isEqualTo(end);
+            assertThat(part.request().deadline()).isEqualTo(DEADLINE);
+            end = end.plus(part.segment().duration());
+        }
+        assertThat(end).isEqualTo(Duration.ofNanos(frames * 62500L));
+        if (extraFrame == 0) {
+            assertThat(calls.get(0).chunk().encodedBytes()).isEqualTo(25_000_000);
+        } else {
+            assertThat(result.text()).isEqualTo(PRIVATE_TEXT + " 1\n" + PRIVATE_TEXT + " 2");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Fault.class)
+    void stopsAtSecondChunkAndPreservesEvidenceWithoutRetries(Fault fault) throws Exception {
+        Path file = wave(2 * FRAME_CAPACITY + 1);
+        var converter = converter(request -> {
+            calls.add(request);
+            if (request.chunk().ordinal() == 1) {
+                return success(request);
+            }
+            return switch (fault) {
+                case TEMPORARY -> new Result(request.invocation(), DISPATCHED, Failure.TEMPORARY_FAILURE);
+                case UNKNOWN_REMOTE -> new Result(request.invocation(), DISPATCHED, UnknownAcceptance.INSTANCE);
+                case LOST_RECEIPT -> throw new IllegalStateException("private-provenance");
+                case UNRELATED -> new Result(new Invocation(1, stageId, UUID.randomUUID()), DISPATCHED,
+                        new ProviderTranscript("wrong request"));
+                case EXPIRED -> throw new AssertionError("Deadline already reached");
+            };
+        });
+        var result = run(converter, file, segment -> {
+            if (fault == Fault.EXPIRED && segment.ordinal() == 2) {
+                when(clock.instant()).thenReturn(DEADLINE);
+            }
+            return NEW.resolve(segment);
+        });
+        assertThat(result.status()).isEqualTo(switch (fault) {
+            case TEMPORARY -> Status.FAILED;
+            case EXPIRED -> Status.DEADLINE;
+            default -> Status.UNKNOWN_ACCEPTANCE;
+        });
+        assertThat(calls).hasSize(fault == Fault.EXPIRED ? 1 : 2);
+        assertThat(result.parts()).extracting(Part::request).containsExactlyElementsOf(calls);
+        assertThat(result.parts().get(0).result()).isEqualTo(success(calls.get(0)));
+        assertThatThrownBy(result::text).isInstanceOf(IllegalStateException.class);
+        if (fault != Fault.EXPIRED) {
+            Result last = result.parts().get(1).result();
+            assertThat(last.invocation()).isEqualTo(calls.get(1).invocation());
+            assertThat(last.outcome()).isEqualTo(fault == Fault.TEMPORARY
+                    ? Failure.TEMPORARY_FAILURE : UnknownAcceptance.INSTANCE);
+            assertThat(last.dispatchState()).isEqualTo(fault == Fault.LOST_RECEIPT || fault == Fault.UNRELATED
+                    ? UNKNOWN : DISPATCHED);
+        }
+        // Resolve the original request/evidence without issuing a fresh ID on an unresolved handoff.
+        if (result.status() == Status.UNKNOWN_ACCEPTANCE) {
+            var replay = run(converter, file, segment -> result.parts().get(segment.ordinal() - 1));
+            assertThat(replay).isEqualTo(result);
+            assertThat(calls).hasSize(2);
+        }
+    }
+
+    private enum Fault { TEMPORARY, UNKNOWN_REMOTE, LOST_RECEIPT, UNRELATED, EXPIRED }
+
+    @Test
+    void reusesOnlyMatchingCompletedEvidenceAndRejectsChangedSourceRevision() throws Exception {
+        Path file = wave(FRAME_CAPACITY + 1);
+        var converter = converter(this::recordSuccess);
+        var original = run(converter, file, segment -> {
+            if (segment.ordinal() == 2) {
+                throw new IllegalStateException("Stage reader unavailable");
+            }
+            return NEW.resolve(segment);
+        });
+        assertThat(original.status()).isEqualTo(Status.UNAVAILABLE);
+        assertThat(calls).hasSize(1);
+        Part saved = original.parts().get(0);
+        var resumed = run(converter, file, segment -> segment.ordinal() == 1 ? saved : NEW.resolve(segment));
+        assertThat(resumed.text()).isEqualTo(PRIVATE_TEXT + " 1\n" + PRIVATE_TEXT + " 2");
+        assertThat(resumed.parts().get(0)).isEqualTo(saved);
+        assertThat(calls).extracting(r -> r.chunk().ordinal()).containsExactly(1, 2);
+        Stage changed = new Stage(recording, UUID.randomUUID(), Format.WAV, "audio/wav", 0,
+                stageId, CONFIGURATION, DEADLINE);
+        try (var input = Files.newInputStream(file)) {
+            var conflict = converter.convert(changed, input, segment -> saved);
+            assertThat(conflict.status()).isEqualTo(Status.INVALID_EVIDENCE);
+            assertThat(conflict.parts()).isEmpty();
+            assertThat(calls).hasSize(2);
+        }
+    }
+
+    @Test
+    void rejectsDuplicateDispatchIdAcrossChunks() throws Exception {
+        UUID duplicate = UUID.randomUUID();
+        Conversion result = run(converter(this::recordSuccess), wave(FRAME_CAPACITY + 1),
+                segment -> new Dispatch(duplicate));
+        assertThat(result.status()).isEqualTo(Status.INVALID_EVIDENCE);
+        assertThat(result.parts()).hasSize(1);
+        assertThat(calls).extracting(r -> r.invocation().dispatchId()).containsExactly(duplicate);
+    }
+
+    @Test
+    void keepsTheSelectedTrackAndExactPresentationDurationOfALongLecture() throws Exception {
+        Path file = root.resolve("lecture.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=s=32x32:r=1:d=6600",
+                "-f", "lavfi", "-i", "sine=duration=0.5:sample_rate=16000",
+                "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=6600",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "mpeg4", "-threads", "1", "-c:a", "aac"));
+        Stage stage = new Stage(recording, revision, Format.MP4, "video/mp4", 1, stageId, CONFIGURATION, DEADLINE);
+        try (var input = Files.newInputStream(file)) {
+            var result = converter(this::recordSuccess).convert(stage, input, NEW);
+            assertThat(result.status()).isEqualTo(Status.COMPLETE);
+            assertThat(calls).hasSize(9);
+            assertThat(calls).allSatisfy(request -> {
+                assertThat(request.chunk().encodedBytes()).isLessThanOrEqualTo(MAX_FILE_BYTES);
+                assertThat(request.deadline()).isEqualTo(DEADLINE);
+            });
+            var last = result.parts().get(8).segment();
+            assertThat(last.offset().plus(last.duration())).isEqualTo(Duration.ofMinutes(110));
+        }
+    }
+
+    @Test
+    void rejectsMissingAudioCorruptTailDisallowedAndMislabeledSourcesBeforeDispatch() throws Exception {
+        var converter = converter(this::recordSuccess);
+        Path silentVideo = fixture(Format.MP4, true, false);
+        Path audio = wave(16_000);
+        try (var file = new RandomAccessFile(audio.toFile(), "rw")) {
+            file.setLength(10_000);
+        }
+        assertInvalid(converter, silentVideo, stage(Format.MP4, "video/mp4"));
+        assertInvalid(converter, audio, stage(Format.WAV, "audio/wav"));
+        assertInvalid(converter, silentVideo, stage(Format.WAV, "audio/wav"));
+        Path video = fixture(Format.WEBM, true, true);
+        assertInvalid(converter, video, stage(Format.WEBM, "audio/webm"));
+        assertInvalid(converter, video, stage(Format.MP4, "video/mp4"));
+        assertInvalid(converter, video, stage(Format.WEBM, "video/mp4"));
+        var restricted = new AudioVideoTranscribingConverter(new RecordingMimeProperties(Set.of("audio/wav")),
+                limits, clock, working, source, this::recordSuccess);
+        assertInvalid(restricted, video, stage(Format.WEBM, "video/webm"));
+        assertThat(restricted.supports("lecture.webm")).isFalse();
+        assertThat(restricted.supports("audio/webm")).isFalse();
+        assertThat(restricted.supports("audio/wav")).isTrue();
+        try (var file = new RandomAccessFile(video.toFile(), "rw")) {
+            file.setLength(file.length() - 200);
+        }
+        assertInvalid(converter, video, stage(Format.WEBM, "video/webm"));
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
+    void keepsTheByteOnlyPathIneligibleAndExistingTextOutputUnchanged() throws Exception {
+        DocumentConverter recordingConverter = converter(this::recordSuccess);
+        assertThat(recordingConverter.supports(null)).isFalse();
+        for (String filename : List.of("lecture.pdf", "notes.txt", "notes.epub", "notes.srt", "video.avi")) {
+            assertThat(recordingConverter.supports(filename)).isFalse();
+        }
+        byte[] notes = "Private notes".getBytes(US_ASCII);
+        assertThatThrownBy(() -> recordingConverter.convert(notes)).isInstanceOf(ConversionException.class);
+        var existing = new DocumentConversionService(List.of(recordingConverter, new TxtPassthroughConverter()),
+                new MimeTypeDetector());
+        assertThat(existing.convert("notes.txt", notes).text()).isEqualTo("Private notes");
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
+    void refusesUnknownConfigurationActiveTransactionsAndExpiredStagesBeforeReading() {
+        RecordingConverter converter = converter(this::recordSuccess);
+        var input = new InputStream() {
+            public int read() { throw new AssertionError("Unexpected source read"); }
+        };
+        var stage = stage(Format.WAV, "audio/wav");
+        var future = new Stage(recording, revision, Format.WAV, "audio/wav", 0, stageId,
+                new ConfigurationRef(CONFIGURATION.id(), CONFIGURATION.version() + 1), DEADLINE);
+        assertThat(converter.convert(future, input, NEW).status()).isEqualTo(Status.INVALID_EVIDENCE);
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertThatThrownBy(() -> converter.convert(stage, input, NEW)).isInstanceOf(IllegalStateException.class);
+        } finally {
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+        when(clock.instant()).thenReturn(DEADLINE, DEADLINE.plusNanos(1));
+        assertThat(converter.convert(stage, input, NEW).status()).isEqualTo(Status.DEADLINE);
+        assertThat(converter.convert(stage, input, NEW).status()).isEqualTo(Status.DEADLINE);
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
+    void keepsInputFailureSeparateFromInvalidMediaAndDoesNotRevealExceptionDetails() {
+        var converter = converter(this::recordSuccess);
+        var stage = stage(Format.MP3, "audio/mpeg");
+        var unreadable = new InputStream() {
+            public int read() throws IOException { throw new IOException(PRIVATE_TEXT); }
+        };
+        var failed = converter.convert(stage, unreadable, NEW);
+        assertThat(failed.status()).isEqualTo(Status.UNAVAILABLE);
+        assertThat(failed.toString()).doesNotContain(PRIVATE_TEXT);
+        for (byte[] invalid : List.of(new byte[0], "not audio".getBytes(US_ASCII))) {
+            assertThat(converter.convert(stage, new ByteArrayInputStream(invalid), NEW).status())
+                    .isEqualTo(Status.INVALID_SOURCE);
+        }
+        assertThat(calls).isEmpty();
+    }
+
+    private void assertInvalid(RecordingConverter converter, Path file, Stage stage) throws IOException {
+        try (var input = Files.newInputStream(file)) {
+            var result = converter.convert(stage, input, segment -> {
+                throw new AssertionError("Invalid input reached the dispatch plan");
+            });
+            assertThat(result.status()).isEqualTo(Status.INVALID_SOURCE);
+            assertThat(result.parts()).isEmpty();
+            assertThat(working).isEmptyDirectory();
+        }
+    }
+
+    private Stage stage(Format format, String type) {
+        return new Stage(recording, revision, format, type, 0, stageId, CONFIGURATION, DEADLINE);
+    }
+
+    private RecordingConverter converter(MediaTranscriptionService service) {
+        return new AudioVideoTranscribingConverter(mime, limits, clock, working, source, service);
+    }
+
+    private Conversion run(RecordingConverter converter, Path file, StagePlan plan) throws IOException {
+        try (var input = Files.newInputStream(file)) {
+            return converter.convert(stage(Format.WAV, "audio/wav"), input, plan);
+        }
+    }
+
+    private Result recordSuccess(Request request) {
+        calls.add(request);
+        return success(request);
+    }
+
+    private static Result success(Request request) {
+        return new Result(request.invocation(), DISPATCHED, new ProviderTranscript(
+                PRIVATE_TEXT + " " + request.chunk().ordinal(), new ProviderProvenance("model", "private-provenance")));
+    }
+
+    private static void assertWave(byte[] bytes, int length) {
+        var buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        assertThat(new String(bytes, 0, 4, US_ASCII)).isEqualTo("RIFF");
+        assertThat(buffer.getInt(4)).isEqualTo(length - 8);
+        assertThat(new String(bytes, 8, 8, US_ASCII)).isEqualTo("WAVEfmt ");
+        assertThat(buffer.getShort(20)).isEqualTo((short) 1);
+        assertThat(buffer.getShort(22)).isEqualTo((short) 1);
+        assertThat(buffer.getInt(24)).isEqualTo(16_000);
+        assertThat(buffer.getShort(34)).isEqualTo((short) 16);
+        assertThat(new String(bytes, 36, 4, US_ASCII)).isEqualTo("data");
+        assertThat(buffer.getInt(40)).isEqualTo(length - 44);
+    }
+
+    // A sparse mono source with changing markers, including both sides of the exact frame boundary.
+    private Path wave(int frames) throws IOException {
+        Path file = root.resolve("synthetic.wav");
+        try (var out = new RandomAccessFile(file.toFile(), "rw")) {
+            var header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+            header.put("RIFF".getBytes(US_ASCII)).putInt(36 + frames * 2).put("WAVEfmt ".getBytes(US_ASCII))
+                    .putInt(16).putShort((short) 1).putShort((short) 1).putInt(16_000).putInt(32_000)
+                    .putShort((short) 2).putShort((short) 16).put("data".getBytes(US_ASCII)).putInt(frames * 2);
+            out.write(header.array());
+            out.setLength(44L + frames * 2L);
+            for (int i = 0; i < frames; i += 8191) {
+                out.seek(44L + i * 2L);
+                out.writeShort(i);
+            }
+            out.seek(44L + (frames / 2 - 1) * 2L);
+            out.writeInt(0x1234abcd);
+        }
+        return file;
+    }
+
+    private Path fixture(Format format, boolean video, boolean audio) throws Exception {
+        Path file = root.resolve("lecture." + format.name().toLowerCase(Locale.ROOT));
+        var command = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-v", "error"));
+        if (video) {
+            command.addAll(List.of("-f", "lavfi", "-i", "color=s=32x32:d=0.5"));
+        }
+        if (audio) {
+            command.addAll(List.of("-f", "lavfi", "-i", "sine=duration=0.5:sample_rate=16000"));
+        }
+        if (video) {
+            command.addAll(List.of("-c:v", format == Format.WEBM ? "libvpx-vp9" : "mpeg4", "-threads", "1"));
+        }
+        generate(file, command);
+        return file;
+    }
+
+    private void generate(Path file, List<String> arguments) throws Exception {
+        var command = new ArrayList<>(arguments);
+        command.add(file.getFileName().toString());
+        var builder = new ProcessBuilder(command).directory(root.toFile())
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD);
+        builder.environment().clear();
+        Process process = builder.start();
+        try {
+            assertThat(process.waitFor(90, TimeUnit.SECONDS)).isTrue();
+            assertThat(process.exitValue()).as("Generated synthetic %s", file.getFileName()).isZero();
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly().onExit().join();
+            }
+        }
+    }
+}

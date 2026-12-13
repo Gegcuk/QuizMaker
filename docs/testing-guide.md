@@ -1,5 +1,56 @@
 # QuizMaker Testing Guide
 
+## Internal recording conversion (#279)
+
+For a 110-minute MP4 lecture of 240,000,000 bytes, the caller supplies a
+private local input stream for the exact authorized source revision. The caller
+closes the stream. `RecordingConverter.Stage` carries the recording, revision,
+inspected format, MIME type, zero-based audio stream index, stage ID,
+`OpenAiTranscriptionConfiguration.CONFIGURATION` and original absolute deadline.
+If execution started at 12:00, pass 12:10 even when resuming at 12:09.
+
+Construct `AudioVideoTranscribingConverter` outside a transaction with the
+recording settings, clock, existing private working root, the same
+`PreparedWaveSource` used by the adapter and `MediaTranscriptionService`.
+Call `convert(stage, input, plan)`. The byte-only method rejects a missing stage.
+The converter is intentionally outside automatic document routing (#280).
+
+The converter uses local FFprobe and FFmpeg processes with cleared environments
+and fixed private filenames. It checks the selected stream and decodes only audio
+from MP3, M4A, WAV, MP4 or WebM before requesting any dispatch. It stages at
+most 250,000,000 input bytes and checks the decoded mono 16 kHz, 16-bit PCM
+against 120 minutes (230,400,000 bytes). Allow disk space for both files,
+probe output and decoder write granularity per active conversion. Each
+request reads a bounded range with a WAV header. For exactly 110 minutes of
+decoded audio, nine contiguous requests each fit the 25,000,000-byte file
+limit including headers. Offsets start at the selected audio's first sample.
+No video frames or slides are sent. Temporary files are removed on return.
+
+The stage plan rechecks authorization and resolves each segment to a retained
+`Part` or a new `Dispatch`. The latter still needs the adapter's real dispatch
+permit. An exact saved success retains its original request, provider evidence
+and text. A different revision, offset, duration or configuration cannot reuse
+it. Only `COMPLETE` has combined text. After an interruption, inspect the ordered
+parts and their original typed outcomes. Reconcile `UNKNOWN_ACCEPTANCE` before
+any further paid work. Conversion never retries, publishes or charges.
+
+Run with JDK 17, the offline test environment, a POSIX temporary directory
+and `ffprobe` and `ffmpeg` on the trusted system PATH. CI provisions the
+FFmpeg package before entering the offline namespace. Synthetic fixture
+generation needs the MP3, AAC, MPEG-4, VP9 and Opus encoders.
+
+```sh
+./mvnw -o test -Dtest=AudioVideoTranscribingConverterTest,OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,RecordingMimePropertiesTest,NormalizedDocumentConversionServiceTest -DfailIfNoTests=true
+```
+
+The tests exercise real extraction with a local transport double or a recording
+port fake. They compare every PCM byte across the adapter boundary, check
+saved evidence and failure stops and assert cleanup. Deployment still needs
+the binaries, isolated worker capacity and representative codec, quality,
+timing and maximum-input evidence. Upload validation (#294/#297), durable
+checkpoints, cancellation, separate confirmations and delivery (#846), and
+settlement (#308) remain independent requirements before activation.
+
 ## Recording and link limits (#281)
 
 Inject `RecordingLimitsProperties` for the [Q78 recording limits](architecture/decision-register.md#initial-recording-input-limits)
