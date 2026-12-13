@@ -18,6 +18,7 @@ import uk.gegc.quizmaker.features.document.application.DocumentProcessingLimits;
 import uk.gegc.quizmaker.features.document.application.DocumentValidationService;
 
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -34,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static uk.gegc.quizmaker.features.document.application.DocumentIngestionMetrics.Outcome.*;
 import static uk.gegc.quizmaker.features.document.application.DocumentIngestionMetrics.Reason.*;
@@ -161,6 +163,39 @@ class RecordingUploadValidationTest {
         assertThat(attempted).isTrue();
         verify(metrics).recordEvent(VALIDATION, FAILED, PROCESSING);
         verify(metrics).recordEvent(VALIDATION, ACCEPTED, NONE);
+    }
+
+    @Test
+    void distinguishesLocalDecoderOutputFailureFromInvalidWave() throws Exception {
+        byte[] content = recording(Format.WAV, false, 1);
+        var valid = new MockMultipartFile("file", "lecture.wav", "audio/wav", content);
+        var expected = new Verified(Format.WAV, "audio/wav", 0);
+        assertThat(validation.validateRecordingUpload(valid, 0, DEADLINE)).isEqualTo(expected);
+        var blocked = new AtomicBoolean();
+        var noOutput = new MockMultipartFile("file", "lecture.wav", "audio/wav", content) {
+            @Override public InputStream getInputStream() {
+                return new FilterInputStream(new ByteArrayInputStream(content)) {
+                    @Override public int read(byte[] b, int off, int len) throws IOException {
+                        if (!blocked.get()) {
+                            // Input and probe are writable. Only the decoder output has a missing parent.
+                            try (var paths = Files.list(work)) {
+                                var directory = paths.findFirst().orElseThrow();
+                                Files.createSymbolicLink(directory.resolve("audio.pcm"), Path.of("missing/audio.pcm"));
+                            }
+                            blocked.set(true);
+                        }
+                        return super.read(b, off, len);
+                    }
+                };
+            }
+        };
+        var result = validation.validateRecordingUpload(noOutput, 0, DEADLINE);
+        assertThat(blocked).isTrue();
+        assertThat(result).isEqualTo(Failure.UNAVAILABLE);
+        assertThat(work).isEmptyDirectory();
+        verify(metrics).recordEvent(VALIDATION, FAILED, PROCESSING);
+        verify(metrics, never()).recordEvent(VALIDATION, REJECTED, TYPE_MISMATCH);
+        assertThat(validation.validateRecordingUpload(valid, 0, DEADLINE)).isEqualTo(expected);
     }
 
     @Test

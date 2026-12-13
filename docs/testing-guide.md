@@ -46,7 +46,7 @@ Use JDK 17 and the offline FFmpeg prerequisites below. The second command
 also requires disposable MySQL.
 
 ```sh
-./mvnw -o test -Dtest=RecordingUploadValidationTest,DocumentValidationServiceImplTest,AudioVideoTranscribingConverterTest,RecordingConversionRoutingTest,RecordingMimePropertiesTest,LocalDocumentUploadStagingServiceTest -DfailIfNoTests=true
+./mvnw -o test -Dtest=RecordingUploadValidationTest,DocumentValidationServiceImplTest,AudioVideoTranscribingConverterTest,FfmpegDiagnosticsTest,RecordingConversionRoutingTest,RecordingMimePropertiesTest,LocalDocumentUploadStagingServiceTest -DfailIfNoTests=true
 ./mvnw -o test -Dtest=RecordingUploadMvcTest,QuizControllerGenerateFromUploadValidationTest,DocumentProcessControllerTest,DocumentControllerFileTypeTest,DocumentOpenApiContractTest,ContextTestManifestTest -DfailIfNoTests=true
 ```
 
@@ -126,6 +126,19 @@ returns `INVALID_SOURCE` even if FFmpeg could decode it. Xing or Info counts,
 when present, also detect missing whole frames. Without those counts, a file
 ending exactly between frames is indistinguishable from a shorter recording.
 
+For MP4 and M4A, both validation and conversion check top-level box boundaries
+against the staged file length before decoding. A declared box extending past
+EOF returns `INVALID_SOURCE` even when the selected audio ends cleanly. The
+check supports extended sizes, final boxes extending to EOF and fragmented
+MP4. For AAC and ALAC, the decoder also checks the selected track's presentation
+duration when available. These checks cannot detect a missing final fragment
+when the remaining file is self-consistent and declares no longer duration.
+
+Decoder output failures such as a full disk and unrecognized process failures
+return `UNAVAILABLE`. Validation records `FAILED/PROCESSING` in that case.
+Confirmed corruption returns `INVALID_SOURCE` and records `REJECTED/TYPE_MISMATCH`.
+Neither failure reaches the dispatch plan. Raw diagnostics are discarded.
+
 The stage plan rechecks authorization and resolves each segment to a retained
 `Part` or a new `Dispatch`. The latter still needs the adapter's real dispatch
 permit. An exact saved success retains its original request, provider evidence
@@ -139,7 +152,7 @@ without combined text. Conversion never retries, publishes or charges.
 Run with JDK 17, the offline test environment, a POSIX temporary directory
 and `ffprobe` and `ffmpeg` on the trusted system PATH. CI provisions the
 FFmpeg package before entering the offline namespace. Synthetic fixture
-generation needs the MP3, AAC, MPEG-4, VP9 and Opus encoders.
+generation needs the MP3, AAC, ALAC, MPEG-4, VP9 and Opus encoders.
 
 ```sh
 ./mvnw -o test -Dtest=AudioVideoTranscribingConverterTest,OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,RecordingMimePropertiesTest,NormalizedDocumentConversionServiceTest -DfailIfNoTests=true

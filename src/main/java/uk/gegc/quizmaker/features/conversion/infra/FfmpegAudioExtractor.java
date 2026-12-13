@@ -6,9 +6,10 @@ import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Stat
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Request;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
 
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
@@ -89,13 +90,15 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         }
         long frames = bytes / FRAME_BYTES;
         if (info.presentationFrames() > 0) {
-            // MP4 AAC can decode to the end of the last codec frame, beyond the presentation edit.
-            // Only remove that bounded tail. A truncated or inconsistent source must fail as a whole.
+            // A resampled length can differ from the rounded presentation by one frame.
             long expected = info.presentationFrames();
-            if (expected > maxFrames || frames < expected - 1 || frames > expected + info.paddingFrames()) {
+            if (expected > maxFrames || frames < expected - 1 || frames > expected + Math.max(1, info.paddingFrames())) {
                 throw new Stopped(INVALID_SOURCE);
             }
-            frames = Math.min(frames, expected);
+            // Only AAC can have a padded final access unit beyond the presentation edit.
+            if (info.paddingFrames() > 0) {
+                frames = Math.min(frames, expected);
+            }
         }
         if (frames > maxFrames) {
             throw new Stopped(INVALID_SOURCE);
@@ -106,6 +109,10 @@ final class FfmpegAudioExtractor implements AutoCloseable {
     private record StreamInfo(long presentationFrames, long paddingFrames) { }
 
     private StreamInfo inspect(Path input) throws IOException, Stopped {
+        boolean isoMedia = request.format() == Format.MP4 || request.format() == Format.M4A;
+        if (isoMedia && !validMediaBoxes(input)) {
+            throw new Stopped(INVALID_SOURCE);
+        }
         Path report = directory.resolve("streams");
         // Select structural fields only. Never pass source names, provider settings or user metadata to the command.
         run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
@@ -121,18 +128,15 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             throw new Stopped(INVALID_SOURCE);
         }
         // FFmpeg shares demuxers across related containers. Verify the source family as well.
-        byte[] prefix;
-        try (InputStream stream = Files.newInputStream(input)) {
-            prefix = stream.readNBytes(4096);
-        }
-        String header = new String(prefix, ISO_8859_1);
         boolean supported = switch (request.format()) {
             case WAV -> fields.contains("format|format_name=wav");
             case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|");
-            case M4A -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftypM4A ", 4);
-            case MP4 -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftyp", 4)
-                    && header.length() >= 12 && header.substring(8, 12).matches("isom|iso[0-9]|mp4[12]|avc1|dash|M4V ");
-            case WEBM -> fields.contains("format|format_name=" + WEBM) && webm(prefix, Files.size(input));
+            case M4A, MP4 -> fields.contains("format|format_name=" + MOV);
+            case WEBM -> {
+                try (InputStream stream = Files.newInputStream(input)) {
+                    yield fields.contains("format|format_name=" + WEBM) && webm(stream.readNBytes(4096), Files.size(input));
+                }
+            }
         };
         if (!supported) {
             throw new Stopped(INVALID_SOURCE);
@@ -149,8 +153,8 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 }
             }
         }
-        if (fields.contains("format|format_name=" + MOV) && selected.contains("|codec_name=aac|")
-                && !selected.contains("|duration=N/A")) {
+        boolean alac = selected.contains("|codec_name=alac|");
+        if (isoMedia && (alac || selected.contains("|codec_name=aac|")) && !selected.contains("|duration=N/A")) {
             try {
                 long frames = new BigDecimal(field(selected, "duration")).multiply(BigDecimal.valueOf(SAMPLE_RATE))
                         .setScale(0, RoundingMode.HALF_UP).longValueExact();
@@ -159,12 +163,64 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                     throw new Stopped(INVALID_SOURCE);
                 }
                 // HE-AAC can emit up to 2048 output samples per access unit.
-                return new StreamInfo(frames, (2048L * SAMPLE_RATE + rate - 1) / rate);
+                return new StreamInfo(frames, alac ? 0 : (2048L * SAMPLE_RATE + rate - 1) / rate);
             } catch (ArithmeticException | NumberFormatException invalid) {
                 throw new Stopped(INVALID_SOURCE);
             }
         }
         return new StreamInfo(0, 0);
+    }
+
+    // A clean decoder exit does not prove that the container arrived in full. Walk only top-level
+    // headers, skipping payloads and allowing any number of moof/mdat pairs in fragmented MP4.
+    private boolean validMediaBoxes(Path file) throws IOException, Stopped {
+        long left = Files.size(file);
+        boolean first = true;
+        boolean media = false;
+        try (var input = new DataInputStream(new BufferedInputStream(Files.newInputStream(file)))) {
+            while (left > 0) {
+                remaining();
+                if (left < 8) {
+                    return false;
+                }
+                long size = Integer.toUnsignedLong(input.readInt());
+                int type = input.readInt();
+                int header = 8;
+                if (size == 1) {
+                    if (left < 16) {
+                        return false;
+                    }
+                    size = input.readLong();
+                    header = 16;
+                } else if (size == 0) {
+                    size = left; // Last box extends to EOF.
+                }
+                // A uuid box also contains a 16-byte user type. An unsigned largesize with
+                // the high bit set is negative here and necessarily exceeds the staged file.
+                int minimum = type == 0x75756964 ? header + 16 : header;
+                if (size < minimum || size > left) {
+                    return false;
+                }
+                long payload = size - header;
+                if (first) {
+                    if (type != 0x66747970 || payload < 8) { // ftyp, major brand and minor version
+                        return false;
+                    }
+                    String brand = new String(input.readNBytes(4), ISO_8859_1);
+                    boolean matches = request.format() == Format.M4A ? brand.equals("M4A ")
+                            : brand.matches("isom|iso[0-9]|mp4[12]|avc1|dash|M4V ");
+                    if (!matches) {
+                        return false;
+                    }
+                    payload -= 4;
+                    first = false;
+                }
+                media |= type == 0x6d646174; // mdat
+                input.skipNBytes(payload);
+                left -= size;
+            }
+        }
+        return media;
     }
 
     private static String field(String line, String key) throws Stopped {
@@ -235,12 +291,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         builder.directory(directory.toFile());
         builder.environment().clear();
         Process process = builder.start();
-        // A demuxer can report corruption and exit zero. Drain diagnostics without logging or retaining them.
-        var errors = new FutureTask<>(() -> {
-            try (var diagnostics = process.getErrorStream()) {
-                return diagnostics.transferTo(OutputStream.nullOutputStream()) > 0;
-            }
-        });
+        var errors = new FutureTask<>(() -> FfmpegDiagnostics.read(process.getErrorStream()));
         Thread reader = new Thread(errors, "recording-diagnostics");
         reader.setDaemon(true);
         try {
@@ -249,8 +300,14 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             if (!process.waitFor(remaining().toNanos(), TimeUnit.NANOSECONDS)) {
                 throw new Stopped(DEADLINE);
             }
-            if (errors.get(remaining().toNanos(), TimeUnit.NANOSECONDS) || process.exitValue() != 0) {
+            // A demuxer can report corruption and exit zero. An unexplained failure, on
+            // the other hand, is insufficient evidence to blame the uploaded recording.
+            var diagnostics = errors.get(remaining().toNanos(), TimeUnit.NANOSECONDS);
+            if (diagnostics == FfmpegDiagnostics.INVALID_INPUT) {
                 throw new Stopped(INVALID_SOURCE);
+            }
+            if (diagnostics != FfmpegDiagnostics.NONE || process.exitValue() != 0) {
+                throw new Stopped(UNAVAILABLE);
             }
         } catch (TimeoutException expired) {
             throw new Stopped(DEADLINE);
