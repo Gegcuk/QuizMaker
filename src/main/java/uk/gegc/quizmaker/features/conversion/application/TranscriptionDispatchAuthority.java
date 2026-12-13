@@ -21,6 +21,8 @@ public interface TranscriptionDispatchAuthority {
      * Recheck access, request identity and recording state atomically after preparation.
      * Claim this exact request once, returning after the decision commits. Only the
      * stage owner may authorize a new dispatch ID following a confirmed temporary rejection.
+     * Identify a segment by recording ID, stage ID and ordinal across preparations.
+     * A new audio revision changes the exact request but cannot reset the recording budget.
      * Withhold the permit for cancellation, exhaustion, conflicting inputs or any
      * unresolved dispatch on this recording, including one for a different chunk.
      * A granted permit with no recorded outcome remains unresolved until reconciled.

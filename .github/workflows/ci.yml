@@ -150,15 +150,18 @@ jobs:
           # This pure contract test uses no Spring context, database, or external provider client.
           ./mvnw -B -DskipTests=false -Dtest=MavenVerificationContractTest test
 
-      - name: Ensure network namespace tools are available
+      - name: Ensure network namespace and recording conversion tools are available
         run: |
-          if ! command -v ip >/dev/null 2>&1 || ! command -v socat >/dev/null 2>&1; then
+          if ! command -v ip >/dev/null 2>&1 || ! command -v socat >/dev/null 2>&1 || \
+             ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install --yes iproute2 socat
+            sudo apt-get install --yes iproute2 socat ffmpeg
           fi
           command -v ip
           command -v runuser
           command -v socat
+          ffmpeg -version
+          ffprobe -version
 
       - name: Check MySQL container status
         run: |

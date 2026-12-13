@@ -1,0 +1,306 @@
+package uk.gegc.quizmaker.features.conversion.infra;
+
+import lombok.extern.slf4j.Slf4j;
+import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Stage;
+import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Status;
+import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Status.*;
+import static uk.gegc.quizmaker.features.conversion.infra.PreparedWaveSource.FRAME_BYTES;
+import static uk.gegc.quizmaker.features.conversion.infra.PreparedWaveSource.SAMPLE_RATE;
+
+/** One private, seekable working directory per conversion. Decode completely before the first dispatch. */
+@Slf4j
+final class FfmpegAudioExtractor implements AutoCloseable {
+    private static final String MOV = "mov,mp4,m4a,3gp,3g2,mj2";
+    private static final String WEBM = "matroska,webm";
+    private static final String FORMATS = "mp3,wav," + MOV + "," + WEBM;
+
+    private final Path directory;
+    private final Stage stage;
+    private final Clock clock;
+    private final RecordingLimitsProperties limits;
+
+    FfmpegAudioExtractor(Path root, Stage stage, Clock clock, RecordingLimitsProperties limits) throws IOException {
+        this.stage = stage;
+        this.clock = clock;
+        this.limits = limits;
+        directory = Files.createTempDirectory(root, "recording-",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+    }
+
+    Path pcm() {
+        return directory.resolve("audio.pcm");
+    }
+
+    long extract(InputStream source) throws IOException, Stopped {
+        Path input = directory.resolve("input");
+        try (var output = Files.newOutputStream(input)) {
+            byte[] buffer = new byte[32 * 1024];
+            long bytes = 0;
+            int read;
+            while ((read = source.read(buffer)) != -1) {
+                remaining();
+                bytes += read;
+                if (bytes > limits.maxBytes()) {
+                    throw new Stopped(INVALID_SOURCE);
+                }
+                output.write(buffer, 0, read);
+            }
+            if (bytes == 0) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+        }
+
+        StreamInfo info = inspect(input);
+        long maxFrames = limits.maxDuration().toSeconds() * SAMPLE_RATE;
+        long maxBytes = (maxFrames + info.paddingFrames()) * FRAME_BYTES;
+        // Leave room for an excess frame. A truncated output must never be mistaken for an exact-limit input.
+        run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+                "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", "input",
+                "-map", "0:a:" + stage.audioStream(), "-vn", "-sn", "-dn", "-map_metadata", "-1",
+                "-ac", "1", "-ar", Integer.toString(SAMPLE_RATE), "-c:a", "pcm_s16le",
+                "-f", "s16le", "-fs", Long.toString(maxBytes + FRAME_BYTES), "audio.pcm")
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD));
+        long bytes = Files.size(pcm());
+        if (bytes == 0 || bytes > maxBytes || bytes % FRAME_BYTES != 0) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+        long frames = bytes / FRAME_BYTES;
+        if (info.presentationFrames() > 0) {
+            // MP4 AAC can decode to the end of the last codec frame, beyond the presentation edit.
+            // Only remove that bounded tail. A truncated or inconsistent source must fail as a whole.
+            long expected = info.presentationFrames();
+            if (expected > maxFrames || frames < expected - 1 || frames > expected + info.paddingFrames()) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            frames = Math.min(frames, expected);
+        }
+        if (frames > maxFrames) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+        return frames;
+    }
+
+    private record StreamInfo(long presentationFrames, long paddingFrames) { }
+
+    private StreamInfo inspect(Path input) throws IOException, Stopped {
+        Path report = directory.resolve("streams");
+        // Select structural fields only. Never pass source names, provider settings or user metadata to the command.
+        run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                "-format_whitelist", FORMATS, "-show_entries",
+                "stream=codec_type,codec_name,duration,sample_rate:stream_disposition=attached_pic:format=format_name",
+                "-of", "compact", "input").redirectOutput(report.toFile()));
+        List<String> fields = Files.readAllLines(report);
+        String selected = fields.stream().filter(line -> line.startsWith("stream|") && line.contains("|codec_type=audio"))
+                .skip(stage.audioStream()).findFirst().orElseThrow(() -> new Stopped(INVALID_SOURCE));
+        boolean video = fields.stream().anyMatch(line -> line.startsWith("stream|") && line.contains("|codec_type=video")
+                && !line.contains("|disposition:attached_pic=1"));
+        if (video && stage.mime().strip().regionMatches(true, 0, "audio/", 0, 6)) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+        // FFmpeg shares demuxers across related containers. Verify the source family as well.
+        byte[] prefix;
+        try (InputStream stream = Files.newInputStream(input)) {
+            prefix = stream.readNBytes(4096);
+        }
+        String header = new String(prefix, ISO_8859_1);
+        boolean supported = switch (stage.format()) {
+            case WAV -> fields.contains("format|format_name=wav");
+            case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|");
+            case M4A -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftypM4A ", 4);
+            case MP4 -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftyp", 4)
+                    && header.length() >= 12 && header.substring(8, 12).matches("isom|iso[0-9]|mp4[12]|avc1|dash|M4V ");
+            case WEBM -> fields.contains("format|format_name=" + WEBM) && webm(prefix, Files.size(input));
+        };
+        if (!supported) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+        if (stage.format() == Format.MP3) {
+            long end = Mp3FrameIndex.validatedAudioEnd(input);
+            if (end < 0) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            // Some decoders treat trailing tags as audio packets. Trim only the private staged copy.
+            if (end < Files.size(input)) {
+                try (var copy = Files.newByteChannel(input, StandardOpenOption.WRITE)) {
+                    copy.truncate(end);
+                }
+            }
+        }
+        if (fields.contains("format|format_name=" + MOV) && selected.contains("|codec_name=aac|")
+                && !selected.contains("|duration=N/A")) {
+            try {
+                long frames = new BigDecimal(field(selected, "duration")).multiply(BigDecimal.valueOf(SAMPLE_RATE))
+                        .setScale(0, RoundingMode.HALF_UP).longValueExact();
+                int rate = Integer.parseInt(field(selected, "sample_rate"));
+                if (frames <= 0 || rate <= 0) {
+                    throw new Stopped(INVALID_SOURCE);
+                }
+                // HE-AAC can emit up to 2048 output samples per access unit.
+                return new StreamInfo(frames, (2048L * SAMPLE_RATE + rate - 1) / rate);
+            } catch (ArithmeticException | NumberFormatException invalid) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+        }
+        return new StreamInfo(0, 0);
+    }
+
+    private static String field(String line, String key) throws Stopped {
+        return Arrays.stream(line.split("\\|")).filter(value -> value.startsWith(key + "="))
+                .map(value -> value.substring(key.length() + 1)).findFirst().orElseThrow(() -> new Stopped(INVALID_SOURCE));
+    }
+
+    // Parse the EBML header, not an arbitrary "webm" string in a Matroska payload.
+    private static boolean webm(byte[] prefix, long size) throws Stopped {
+        ByteBuffer input = ByteBuffer.wrap(prefix);
+        if (input.remaining() < 4 || input.getInt() != 0x1a45dfa3) {
+            return false;
+        }
+        long headerSize = elementSize(input);
+        if (headerSize < 0 || headerSize > input.remaining() - 5) {
+            return false;
+        }
+        int end = input.position() + (int) headerSize;
+        boolean found = false;
+        while (input.position() < end) {
+            if (end - input.position() < 3) {
+                return false;
+            }
+            int id = Short.toUnsignedInt(input.getShort());
+            long length = elementSize(input);
+            if (length < 0 || length > end - input.position()) {
+                return false;
+            }
+            if (id == 0x4282) {
+                if (found || length != 4 || input.getInt() != 0x7765626d) {
+                    return false;
+                }
+                found = true;
+            } else {
+                input.position(input.position() + (int) length);
+            }
+        }
+        if (!found || input.getInt() != 0x18538067) {
+            return false;
+        }
+        long segment = elementSize(input);
+        return segment == -1 || segment == size - input.position();
+    }
+
+    private static long elementSize(ByteBuffer input) throws Stopped {
+        if (!input.hasRemaining()) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+        int first = Byte.toUnsignedInt(input.get());
+        int following = Integer.numberOfLeadingZeros(first) - 24;
+        if (following > 7 || following > input.remaining()) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+        long size = first & (0x7f >> following);
+        for (int i = 0; i < following; i++) {
+            size = (size << 8) | Byte.toUnsignedInt(input.get());
+        }
+        return size == (1L << (7 * (following + 1))) - 1 ? -1 : size;
+    }
+
+    private void run(ProcessBuilder builder) throws IOException, Stopped {
+        remaining();
+        // WebM already contains packet boundaries. Re-parsing padded Opus packets causes false
+        // decoder diagnostics on FFmpeg 8. Keep timestamp filling and all demuxer/decoder checks.
+        if (stage.format() == Format.WEBM) {
+            builder.command().addAll(1, List.of("-fflags", "+noparse"));
+        }
+        builder.directory(directory.toFile());
+        builder.environment().clear();
+        Process process = builder.start();
+        // A demuxer can report corruption and exit zero. Drain diagnostics without logging or retaining them.
+        var errors = new FutureTask<>(() -> {
+            try (var diagnostics = process.getErrorStream()) {
+                return diagnostics.transferTo(OutputStream.nullOutputStream()) > 0;
+            }
+        });
+        Thread reader = new Thread(errors, "recording-diagnostics");
+        reader.setDaemon(true);
+        try {
+            reader.start();
+            process.getOutputStream().close();
+            if (!process.waitFor(remaining().toNanos(), TimeUnit.NANOSECONDS)) {
+                throw new Stopped(DEADLINE);
+            }
+            if (errors.get(remaining().toNanos(), TimeUnit.NANOSECONDS) || process.exitValue() != 0) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+        } catch (TimeoutException expired) {
+            throw new Stopped(DEADLINE);
+        } catch (ExecutionException unreadable) {
+            throw new Stopped(UNAVAILABLE);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new Stopped(CANCELLED);
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly().onExit().join();
+            }
+        }
+    }
+
+    void checkBudget() throws Stopped {
+        remaining();
+    }
+
+    private Duration remaining() throws Stopped {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new Stopped(CANCELLED);
+        }
+        Duration left = Duration.between(clock.instant(), stage.deadline());
+        if (left.isNegative() || left.isZero()) {
+            throw new Stopped(DEADLINE);
+        }
+        if (left.compareTo(limits.stageBudget()) > 0) {
+            throw new Stopped(INVALID_EVIDENCE);
+        }
+        return left;
+    }
+
+    @Override
+    public void close() {
+        // Cleanup failure must not mask a provider receipt or manufacture a reason to retry.
+        for (Path path : List.of(pcm(), directory.resolve("streams"), directory.resolve("input"), directory)) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException | SecurityException failure) {
+                log.warn("Unable to remove a private recording conversion resource");
+            }
+        }
+    }
+
+    static final class Stopped extends Exception {
+        final Status status;
+
+        Stopped(Status status) {
+            this.status = status;
+        }
+    }
+}
