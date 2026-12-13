@@ -309,6 +309,8 @@ uk/gegc/quizmaker/features/bugreport/api/BugReportControllerTest.java
 uk/gegc/quizmaker/features/bugreport/api/BugReportControllerTest$*.java
 uk/gegc/quizmaker/features/bugreport/api/BugReportOpenApiContractTest.java
 uk/gegc/quizmaker/features/bugreport/api/BugReportOpenApiContractTest$*.java
+uk/gegc/quizmaker/features/conversion/config/IngestionLimitsPropertiesTest.java
+uk/gegc/quizmaker/features/conversion/config/IngestionLimitsPropertiesTest$*.java
 uk/gegc/quizmaker/features/conversion/config/RecordingMimePropertiesTest.java
 uk/gegc/quizmaker/features/conversion/config/RecordingMimePropertiesTest$*.java
 uk/gegc/quizmaker/features/conversion/infra/OpenAiTranscriptionAdapterTest.java
