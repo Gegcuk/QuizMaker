@@ -2,8 +2,8 @@ package uk.gegc.quizmaker.features.conversion.infra;
 
 import lombok.extern.slf4j.Slf4j;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
-import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Stage;
 import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Status;
+import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Request;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
 
 import java.io.IOException;
@@ -38,12 +38,12 @@ final class FfmpegAudioExtractor implements AutoCloseable {
     private static final String FORMATS = "mp3,wav," + MOV + "," + WEBM;
 
     private final Path directory;
-    private final Stage stage;
+    private final Request request;
     private final Clock clock;
     private final RecordingLimitsProperties limits;
 
-    FfmpegAudioExtractor(Path root, Stage stage, Clock clock, RecordingLimitsProperties limits) throws IOException {
-        this.stage = stage;
+    FfmpegAudioExtractor(Path root, Request request, Clock clock, RecordingLimitsProperties limits) throws IOException {
+        this.request = request;
         this.clock = clock;
         this.limits = limits;
         directory = Files.createTempDirectory(root, "recording-",
@@ -79,7 +79,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         // Leave room for an excess frame. A truncated output must never be mistaken for an exact-limit input.
         run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
                 "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", "input",
-                "-map", "0:a:" + stage.audioStream(), "-vn", "-sn", "-dn", "-map_metadata", "-1",
+                "-map", "0:a:" + request.audioStream(), "-vn", "-sn", "-dn", "-map_metadata", "-1",
                 "-ac", "1", "-ar", Integer.toString(SAMPLE_RATE), "-c:a", "pcm_s16le",
                 "-f", "s16le", "-fs", Long.toString(maxBytes + FRAME_BYTES), "audio.pcm")
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD));
@@ -114,10 +114,10 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 "-of", "compact", "input").redirectOutput(report.toFile()));
         List<String> fields = Files.readAllLines(report);
         String selected = fields.stream().filter(line -> line.startsWith("stream|") && line.contains("|codec_type=audio"))
-                .skip(stage.audioStream()).findFirst().orElseThrow(() -> new Stopped(INVALID_SOURCE));
+                .skip(request.audioStream()).findFirst().orElseThrow(() -> new Stopped(INVALID_SOURCE));
         boolean video = fields.stream().anyMatch(line -> line.startsWith("stream|") && line.contains("|codec_type=video")
                 && !line.contains("|disposition:attached_pic=1"));
-        if (video && stage.mime().strip().regionMatches(true, 0, "audio/", 0, 6)) {
+        if (video && request.mime().strip().regionMatches(true, 0, "audio/", 0, 6)) {
             throw new Stopped(INVALID_SOURCE);
         }
         // FFmpeg shares demuxers across related containers. Verify the source family as well.
@@ -126,7 +126,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             prefix = stream.readNBytes(4096);
         }
         String header = new String(prefix, ISO_8859_1);
-        boolean supported = switch (stage.format()) {
+        boolean supported = switch (request.format()) {
             case WAV -> fields.contains("format|format_name=wav");
             case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|");
             case M4A -> fields.contains("format|format_name=" + MOV) && header.startsWith("ftypM4A ", 4);
@@ -137,7 +137,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         if (!supported) {
             throw new Stopped(INVALID_SOURCE);
         }
-        if (stage.format() == Format.MP3) {
+        if (request.format() == Format.MP3) {
             long end = Mp3FrameIndex.validatedAudioEnd(input);
             if (end < 0) {
                 throw new Stopped(INVALID_SOURCE);
@@ -229,7 +229,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         remaining();
         // WebM already contains packet boundaries. Re-parsing padded Opus packets causes false
         // decoder diagnostics on FFmpeg 8. Keep timestamp filling and all demuxer/decoder checks.
-        if (stage.format() == Format.WEBM) {
+        if (request.format() == Format.WEBM) {
             builder.command().addAll(1, List.of("-fflags", "+noparse"));
         }
         builder.directory(directory.toFile());
@@ -274,7 +274,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         if (Thread.currentThread().isInterrupted()) {
             throw new Stopped(CANCELLED);
         }
-        Duration left = Duration.between(clock.instant(), stage.deadline());
+        Duration left = Duration.between(clock.instant(), request.deadline());
         if (left.isNegative() || left.isZero()) {
             throw new Stopped(DEADLINE);
         }

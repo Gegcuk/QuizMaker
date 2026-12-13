@@ -1,5 +1,55 @@
 # QuizMaker Testing Guide
 
+## Internal recording upload validation (#294)
+
+An authorized ingestion service can check a multipart recording through
+`DocumentValidationService` before requesting conversion. For a 30-minute
+`lecture.mp4` declared as `video/mp4`, pass the selected zero-based audio
+track and an absolute inspection deadline from the caller, outside a database
+transaction. The upload must still be available to that caller.
+
+```java
+RecordingInspector.Result result = validation.validateRecordingUpload(file, audioStream, deadline);
+```
+
+For this lecture, expect `Verified(MP4, "video/mp4", 0)` when the first audio
+track is selected. Only use that result with the exact inspected input.
+The filename extension and bare MIME must agree with the configured
+[recording types](#recording-mime-configuration-282). The check streams the
+input to private temporary storage and uses the [local decoder](#internal-recording-conversion-279)
+to check the container and selected audio through the end of the track.
+It does not interpret slides. Allow space for the bounded input and decoded
+audio during validation. The service closes its stream and cleans up the
+working files on return. Validation does not retain the recording or start
+the transcription clock. The caller supplies an inspection deadline within
+the existing decoder budget. No failure triggers an automatic retry.
+
+| Result | Meaning |
+| --- | --- |
+| `Verified` | The recording matched its declaration and the selected audio decoded. |
+| `INVALID_UPLOAD` | The multipart file was absent or empty. |
+| `UNSUPPORTED_TYPE` | The extension or declared MIME was missing, unsupported or inconsistent. |
+| `INVALID_SOURCE` | The content failed inspection, for example a renamed PDF or MP4 without audio. |
+| `INVALID_CONTEXT` | The track index, transaction or deadline was invalid. |
+| `DEADLINE`, `CANCELLED`, `UNAVAILABLE` | Inspection timed out, was interrupted or could not complete locally. |
+
+The two document uploads and `/api/v1/quizzes/generate-from-upload` retain
+their document-only contracts. A verified recording grants no dispatch,
+publication, billing or generation authority. Conversion rechecks the source
+and decodes the selected track again. Budget for both passes when measuring
+the integrated workflow. Upload cap enforcement (#297),
+media HTTP handling (#317), authorized routing (#295) and confirmed processing
+and delivery (#846) remain separate. Before activation, verify the deployment
+has the decoder binaries, isolated capacity and end-to-end input limits.
+
+Use JDK 17 and the offline FFmpeg prerequisites below. The second command
+also requires disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=RecordingUploadValidationTest,DocumentValidationServiceImplTest,AudioVideoTranscribingConverterTest,RecordingConversionRoutingTest,RecordingMimePropertiesTest,LocalDocumentUploadStagingServiceTest -DfailIfNoTests=true
+./mvnw -o test -Dtest=RecordingUploadMvcTest,QuizControllerGenerateFromUploadValidationTest,DocumentProcessControllerTest,DocumentControllerFileTypeTest,DocumentOpenApiContractTest,ContextTestManifestTest -DfailIfNoTests=true
+```
+
 ## Internal recording routing (#280)
 
 Use `features.conversion.application.DocumentConversionService` (Spring bean
@@ -99,7 +149,7 @@ The tests exercise real extraction with a local transport double or a recording
 port fake. They compare every PCM byte across the adapter boundary, check
 saved evidence and failure stops and assert cleanup. Deployment still needs
 the binaries, isolated worker capacity and representative codec, quality,
-timing and maximum-input evidence. Upload validation (#294/#297), durable
+timing and maximum-input evidence. Upload cap enforcement (#297), durable
 checkpoints, cancellation, separate confirmations and delivery (#846), and
 settlement (#308) remain independent requirements before activation.
 
@@ -153,8 +203,8 @@ Run with JDK 17 and the offline environment.
 The binding suite checks startup, units, isolation from MIME and document
 settings, and a reconstructed test consumer with a supplied deadline. It
 verifies zero audio, transport and billing interactions. The adapter suite
-checks the actual dispatch boundary. Upload validation, durable recovery and
-maximum recording capacity still require #294, #297 and #846.
+checks the actual dispatch boundary. Upload cap enforcement, durable recovery
+and maximum recording capacity still require #297 and #846.
 
 ## Recording MIME configuration (#282)
 
@@ -205,9 +255,9 @@ An empty list, empty entry, wildcard, parameterized value or unsupported type
 fails startup. Correct the property or remove the override to restore the defaults.
 
 This check grants no upload or transcription access. Both document staging
-and the asset library keep their own rules. Actual format and audio-track
-inspection (#294), size and duration checks (#297), the upload response (#317)
-and confirmed processing and delivery (#846) remain separate.
+and the asset library keep their own rules. [Internal upload validation](#internal-recording-upload-validation-294)
+checks the actual format and audio track. Size and duration checks (#297),
+the upload response (#317) and confirmed processing and delivery (#846) remain separate.
 
 Run with JDK 17 and the offline test environment.
 
