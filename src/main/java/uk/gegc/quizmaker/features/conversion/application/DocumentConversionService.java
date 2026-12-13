@@ -8,7 +8,9 @@ import uk.gegc.quizmaker.features.conversion.domain.ConversionResult;
 import uk.gegc.quizmaker.features.conversion.domain.DocumentConverter;
 import uk.gegc.quizmaker.features.conversion.domain.UnsupportedFormatException;
 
+import java.io.InputStream;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Service for converting documents to text using appropriate converters.
@@ -21,6 +23,32 @@ public class DocumentConversionService {
 
     private final List<DocumentConverter> converters;
     private final MimeTypeDetector mimeTypeDetector;
+
+    /**
+     * Route an inspected recording outside a transaction. The caller owns the stream, the
+     * original stage deadline and the plan. Only the adapter can consume a dispatch permit.
+     * Return the converter's evidence unchanged, including any unresolved provider outcome.
+     */
+    public RecordingConverter.Conversion convertRecording(RecordingConverter.Stage stage, InputStream input,
+                                                          RecordingConverter.StagePlan plan) {
+        Objects.requireNonNull(stage, "stage");
+        Objects.requireNonNull(input, "input");
+        Objects.requireNonNull(plan, "plan");
+
+        boolean hasRecordingConverter = false;
+        for (DocumentConverter converter : converters) {
+            if (!(converter instanceof RecordingConverter recording)) {
+                continue;
+            }
+            hasRecordingConverter = true;
+            if (recording.supports(stage.mime())) {
+                // The converter validates the format/MIME pair and audio track before dispatch.
+                return recording.convert(stage, input, plan);
+            }
+        }
+        return new RecordingConverter.Conversion(hasRecordingConverter
+                ? RecordingConverter.Status.INVALID_SOURCE : RecordingConverter.Status.UNAVAILABLE, List.of());
+    }
 
     /**
      * Converts document bytes to text using the appropriate converter.
@@ -53,13 +81,14 @@ public class DocumentConversionService {
      */
     private DocumentConverter findConverter(String filenameOrMime) {
         return converters.stream()
+                .filter(converter -> !(converter instanceof RecordingConverter))
                 .filter(converter -> converter.supports(filenameOrMime))
                 .findFirst()
                 .orElse(null);
     }
 
     /**
-     * Checks if any converter supports the given filename or MIME type.
+     * Checks support for the byte-only route. A filename or MIME type cannot authorize a recording.
      * 
      * @param filenameOrMime the filename or MIME type to check
      * @return true if a suitable converter exists
