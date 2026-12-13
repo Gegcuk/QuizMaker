@@ -129,10 +129,20 @@ ending exactly between frames is indistinguishable from a shorter recording.
 For MP4 and M4A, both validation and conversion check top-level box boundaries
 against the staged file length before decoding. A declared box extending past
 EOF returns `INVALID_SOURCE` even when the selected audio ends cleanly. The
-check supports extended sizes, final boxes extending to EOF and fragmented
-MP4. For AAC and ALAC, the decoder also checks the selected track's presentation
-duration when available. These checks cannot detect a missing final fragment
-when the remaining file is self-consistent and declares no longer duration.
+check supports extended sizes, final boxes extending to EOF and fragmented MP4.
+When the selected audio has a sample index, budget for an additional local
+FFprobe pass. It streams packet sizes before presentation edits, so dropping
+even a very short indexed packet fails independently of duration rounding.
+For grouped PCM packets, compare sample counts using the frame width. Later
+fragments can legitimately add packets beyond the initial index.
+
+For AAC and ALAC, compare available presentation duration with decoded audio
+using the movie timescale from `mvhd`. Allow one movie tick plus one resampled
+frame and retain the bounded AAC padding rule. This tolerance never increases
+the duration cap. A complete clip saved without re-encoding can differ by
+several samples when the movie clock has only 1,000 ticks per second.
+A missing final fragment may be undetectable if the remaining file is
+self-consistent and no index or declared duration identifies the loss.
 
 Decoder output failures such as a full disk and unrecognized process failures
 return `UNAVAILABLE`. Validation records `FAILED/PROCESSING` in that case.

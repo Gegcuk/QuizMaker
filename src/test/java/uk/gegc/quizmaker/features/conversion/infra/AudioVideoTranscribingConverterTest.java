@@ -409,8 +409,13 @@ class AudioVideoTranscribingConverterTest {
 
     // Ask FFprobe where actual packets start, independently of our index and frame validation.
     private List<Integer> packetOffsets(Path file) throws Exception {
+        return packetOffsets(file, 0);
+    }
+
+    private List<Integer> packetOffsets(Path file, int audioStream) throws Exception {
         Path positions = root.resolve("positions");
-        var builder = new ProcessBuilder("ffprobe", "-v", "error", "-show_entries", "packet=pos",
+        var builder = new ProcessBuilder("ffprobe", "-v", "error", "-select_streams", "a:" + audioStream,
+                "-show_entries", "packet=pos",
                 "-of", "compact", file.getFileName().toString()).directory(root.toFile())
                 .redirectOutput(positions.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
         runFixtureProcess(builder, file);
@@ -492,6 +497,140 @@ class AudioVideoTranscribingConverterTest {
         assertRejectedRecording(file, stage(Format.MP4, "audio/mp4"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"aac", "alac", "libopus", "libmp3lame"})
+    void verifiesIndexedAudioEvenWhenMediaDataExtendsToEof(String codec) throws Exception {
+        Path file = root.resolve("lecture.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "testsrc2=s=128x128:r=10:d=1", "-f", "lavfi", "-i", "sine=duration=20:sample_rate=48000",
+                "-c:v", "mpeg4", "-threads", "1", "-c:a", codec, "-movflags", "+faststart"));
+        var offsets = packetOffsets(file);
+        var stage = stage(Format.MP4, "video/mp4");
+        byte[] bytes = extendMdatToEof(file);
+        assertThat(acceptedDuration(file, stage)).isBetween(Duration.ofMillis(19_950), Duration.ofMillis(20_050));
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() / 2)));
+        assertRejectedRecording(file, stage);
+    }
+
+    @Test
+    void verifiesOnlyTheChosenTrackAgainstItsOwnIndex() throws Exception {
+        Path file = root.resolve("two.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "sine=duration=1:sample_rate=48000",
+                "-f", "lavfi", "-i", "sine=duration=5:sample_rate=48000",
+                "-map", "0:a", "-map", "1:a", "-c:a", "libopus", "-movflags", "+faststart"));
+        var second = new Stage(recording, revision, Format.MP4, "audio/mp4", 1, stageId, CONFIGURATION, DEADLINE);
+        var offsets = packetOffsets(file, 1);
+        byte[] bytes = extendMdatToEof(file);
+        assertThat(acceptedDuration(file, second)).isBetween(Duration.ofMillis(4950), Duration.ofMillis(5050));
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() - 1)));
+        assertRejectedRecording(file, second);
+    }
+
+    @Test
+    void acceptsHybridMp4WithOnlyTheFirstPartInTheInitialIndex() throws Exception {
+        Path file = root.resolve("hybrid.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=5:sample_rate=44100", "-c:a", "alac", "-movflags", "+frag_keyframe",
+                "-frag_duration", "1000000"));
+        assertThat(new String(Files.readAllBytes(file), US_ASCII)).containsSubsequence("moov", "mdat", "moof", "mdat");
+        assertCompleteRecording(file, stage(Format.MP4, "audio/mp4"));
+    }
+
+    @Test
+    void readsVersionOneMovieClockAndRejectsZeroTimescale() throws Exception {
+        Path file = root.resolve("high.m4a");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=5:sample_rate=44100", "-c:a", "alac", "-movflags", "+faststart",
+                "-movie_timescale", "1000000000"));
+        byte[] bytes = Files.readAllBytes(file);
+        int header = new String(bytes, US_ASCII).indexOf("mvhd");
+        assertThat(bytes[header + 4]).isEqualTo((byte) 1);
+        assertThat(ByteBuffer.wrap(bytes).getInt(header + 24)).isEqualTo(1_000_000_000);
+        var stage = stage(Format.M4A, "audio/mp4");
+        assertCompleteRecording(file, stage);
+        ByteBuffer.wrap(bytes).putInt(header + 24, 0);
+        Files.write(file, bytes);
+        assertRejectedRecording(file, stage);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 14})
+    void rejectsMissingFinalPacketEvenBelowOneMovieTick(int tailSamples) throws Exception {
+        Path file = root.resolve("lecture.m4a");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=5:sample_rate=44100", "-af", "atrim=end_sample=" + (4096 * 50 + tailSamples),
+                "-c:a", "alac", "-movflags", "+faststart"));
+        var offsets = packetOffsets(file);
+        var stage = stage(Format.M4A, "audio/mp4");
+        byte[] bytes = extendMdatToEof(file);
+        assertThat(acceptedDuration(file, stage)).isBetween(Duration.ofMillis(4643), Duration.ofMillis(4645));
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() - 1)));
+        assertRejectedRecording(file, stage);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"alac,0.15,1.5", "alac,12.15,61.5", "aac,0.15,1.5", "aac,12.15,61.5"})
+    void acceptsStreamCopyEditsAtBothMovieTimescales(String codec, String start, String length) throws Exception {
+        Path original = root.resolve("source.m4a");
+        generate(original, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=90:sample_rate=44100", "-c:a", codec, "-movflags", "+faststart"));
+        var stage = stage(Format.M4A, "audio/mp4");
+        List<Duration> durations = new ArrayList<>();
+        List<byte[]> media = new ArrayList<>();
+        for (int scale : List.of(44100, 1000)) {
+            Path clip = root.resolve("clip-" + scale + ".m4a");
+            generate(clip, List.of("ffmpeg", "-nostdin", "-v", "error", "-ss", start, "-t", length,
+                    "-i", "source.m4a", "-c:a", "copy", "-movflags", "+faststart", "-movie_timescale",
+                    Integer.toString(scale)));
+            byte[] bytes = Files.readAllBytes(clip);
+            var boxes = new String(bytes, US_ASCII);
+            assertThat(ByteBuffer.wrap(bytes).getInt(boxes.indexOf("mvhd") + 16)).isEqualTo(scale);
+            media.add(Arrays.copyOfRange(bytes, boxes.indexOf("mdat") + 4, bytes.length));
+            durations.add(acceptedDuration(clip, stage));
+        }
+        assertThat(media.get(0)).isEqualTo(media.get(1));
+        assertThat(durations.get(0).minus(durations.get(1)).abs()).isLessThanOrEqualTo(Duration.ofMillis(1));
+    }
+
+    @Test
+    void countsSamplesWhenTheDemuxerGroupsPcmFrames() throws Exception {
+        Path file = root.resolve("pcm.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=1:sample_rate=44100", "-c:a", "pcm_s16le", "-f", "mov", "-brand", "isom",
+                "-movflags", "+faststart"));
+        var stage = stage(Format.MP4, "audio/mp4");
+        byte[] bytes = extendMdatToEof(file);
+        assertThat(acceptedDuration(file, stage)).isEqualTo(Duration.ofSeconds(1));
+        var offsets = packetOffsets(file);
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() - 1)));
+        assertRejectedRecording(file, stage);
+    }
+
+    private byte[] extendMdatToEof(Path file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file);
+        int start = new String(bytes, US_ASCII).indexOf("mdat") - 4;
+        assertThat(start).isPositive();
+        var buffer = ByteBuffer.wrap(bytes);
+        assertThat(buffer.getInt(start)).isEqualTo(bytes.length - start);
+        buffer.putInt(start, 0);
+        Files.write(file, bytes);
+        return bytes;
+    }
+
+    private Duration acceptedDuration(Path file, Stage stage) throws IOException {
+        assertThat(validateUpload(file, stage))
+                .isEqualTo(new RecordingInspector.Verified(stage.format(), stage.mime(), stage.audioStream()));
+        int before = calls.size();
+        try (var input = Files.newInputStream(file)) {
+            var result = converter(this::recordSuccess).convert(stage, input, NEW);
+            assertThat(result.status()).isEqualTo(Status.COMPLETE);
+        }
+        assertThat(working).isEmptyDirectory();
+        assertThat(calls).hasSize(before + 1);
+        return calls.get(before).chunk().duration();
+    }
+
     private Path alac(String name, String flags) throws Exception {
         Path file = root.resolve(name);
         var args = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
@@ -507,19 +646,13 @@ class AudioVideoTranscribingConverterTest {
         var validation = new DocumentValidationServiceImpl(DocumentProcessingLimits.defaults(),
                 mock(DocumentIngestionMetrics.class), mime, new FfmpegRecordingInspector(limits, clock, working));
         var upload = new MockMultipartFile("file", file.getFileName().toString(), stage.mime(), Files.readAllBytes(file));
-        var result = validation.validateRecordingUpload(upload, 0, DEADLINE);
+        var result = validation.validateRecordingUpload(upload, stage.audioStream(), DEADLINE);
         assertThat(working).isEmptyDirectory();
         return result;
     }
 
     private void assertCompleteRecording(Path file, Stage stage) throws IOException {
-        assertThat(validateUpload(file, stage)).isEqualTo(new RecordingInspector.Verified(stage.format(), stage.mime(), 0));
-        try (var input = Files.newInputStream(file)) {
-            assertThat(converter(this::recordSuccess).convert(stage, input, NEW).status()).isEqualTo(Status.COMPLETE);
-        }
-        assertThat(calls).singleElement()
-                .satisfies(call -> assertThat(call.chunk().duration()).isEqualTo(Duration.ofSeconds(5)));
-        assertThat(working).isEmptyDirectory();
+        assertThat(acceptedDuration(file, stage)).isEqualTo(Duration.ofSeconds(5));
     }
 
     private void assertRejectedRecording(Path file, Stage stage) throws IOException {

@@ -7,9 +7,11 @@ import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Requ
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
@@ -90,9 +92,10 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         }
         long frames = bytes / FRAME_BYTES;
         if (info.presentationFrames() > 0) {
-            // A resampled length can differ from the rounded presentation by one frame.
+            // Edit durations are quantized on the movie clock, independently of the audio clock.
             long expected = info.presentationFrames();
-            if (expected > maxFrames || frames < expected - 1 || frames > expected + Math.max(1, info.paddingFrames())) {
+            if (expected > maxFrames || expected - frames > info.toleranceFrames()
+                    || frames - expected > info.paddingFrames() + info.toleranceFrames()) {
                 throw new Stopped(INVALID_SOURCE);
             }
             // Only AAC can have a padded final access unit beyond the presentation edit.
@@ -106,18 +109,17 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         return frames;
     }
 
-    private record StreamInfo(long presentationFrames, long paddingFrames) { }
+    private record StreamInfo(long presentationFrames, long paddingFrames, long toleranceFrames) { }
 
     private StreamInfo inspect(Path input) throws IOException, Stopped {
         boolean isoMedia = request.format() == Format.MP4 || request.format() == Format.M4A;
-        if (isoMedia && !validMediaBoxes(input)) {
-            throw new Stopped(INVALID_SOURCE);
-        }
+        long movieScale = isoMedia ? validateMediaBoxes(input) : 0;
         Path report = directory.resolve("streams");
         // Select structural fields only. Never pass source names, provider settings or user metadata to the command.
         run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
                 "-format_whitelist", FORMATS, "-show_entries",
-                "stream=codec_type,codec_name,duration,sample_rate:stream_disposition=attached_pic:format=format_name",
+                "stream=codec_type,codec_name,duration,sample_rate,nb_frames,channels,bits_per_sample"
+                        + ":stream_disposition=attached_pic:format=format_name",
                 "-of", "compact", "input").redirectOutput(report.toFile()));
         List<String> fields = Files.readAllLines(report);
         String selected = fields.stream().filter(line -> line.startsWith("stream|") && line.contains("|codec_type=audio"))
@@ -153,6 +155,9 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 }
             }
         }
+        if (isoMedia) {
+            checkIndexedAudio(selected);
+        }
         boolean alac = selected.contains("|codec_name=alac|");
         if (isoMedia && (alac || selected.contains("|codec_name=aac|")) && !selected.contains("|duration=N/A")) {
             try {
@@ -162,65 +167,158 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 if (frames <= 0 || rate <= 0) {
                     throw new Stopped(INVALID_SOURCE);
                 }
+                // One movie tick plus one output frame for resampling. Neither extends the duration cap.
+                long tolerance = 1 + (SAMPLE_RATE + movieScale - 1) / movieScale;
                 // HE-AAC can emit up to 2048 output samples per access unit.
-                return new StreamInfo(frames, alac ? 0 : (2048L * SAMPLE_RATE + rate - 1) / rate);
+                return new StreamInfo(frames, alac ? 0 : (2048L * SAMPLE_RATE + rate - 1) / rate, tolerance);
             } catch (ArithmeticException | NumberFormatException invalid) {
                 throw new Stopped(INVALID_SOURCE);
             }
         }
-        return new StreamInfo(0, 0);
+        return new StreamInfo(0, 0, 0);
     }
 
-    // A clean decoder exit does not prove that the container arrived in full. Walk only top-level
-    // headers, skipping payloads and allowing any number of moof/mdat pairs in fragmented MP4.
-    private boolean validMediaBoxes(Path file) throws IOException, Stopped {
+    private void checkIndexedAudio(String selected) throws IOException, Stopped {
+        String declared = field(selected, "nb_frames");
+        if ("N/A".equals(declared)) {
+            // Fragmented files can have no initial sample table. Box and decode checks still apply.
+            return;
+        }
+        try {
+            long indexed = Long.parseLong(declared);
+            if (indexed <= 0) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            // The index describes physical samples, including those hidden by edits. Only the real
+            // decoder should apply the presentation edits. Stream sizes instead of retaining packets.
+            PacketTotals actual = run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                    "-format_whitelist", MOV, "-ignore_editlist", "1", "-select_streams", "a:" + request.audioStream(),
+                    "-show_entries", "packet=size:packet_side_data=", "-of", "default=nw=1:nk=1", "input"));
+            // A hybrid file may have more packets in later fragments than its initial index describes.
+            if (actual.count() >= indexed) {
+                return;
+            }
+            // FFprobe coalesces uncompressed PCM samples into larger packets. Compare sample
+            // frames using their exact byte width, before any resampling or edit-list processing.
+            if (field(selected, "codec_name").startsWith("pcm_")) {
+                int channels = Integer.parseInt(field(selected, "channels"));
+                int bits = Integer.parseInt(field(selected, "bits_per_sample"));
+                if (channels > 0 && bits > 0 && bits % 8 == 0) {
+                    long width = (long) channels * (bits / 8);
+                    if (actual.bytes() % width == 0 && actual.bytes() / width >= indexed) {
+                        return;
+                    }
+                }
+            }
+            throw new Stopped(INVALID_SOURCE);
+        } catch (NumberFormatException malformed) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+    }
+
+    private record PacketTotals(long count, long bytes) {
+        static PacketTotals read(InputStream input) throws IOException {
+            long count = 0;
+            long bytes = 0;
+            // The only selected field is an integer packet size. No payload, side data or tags.
+            try (var reader = new BufferedReader(new InputStreamReader(input, ISO_8859_1))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    int size = Integer.parseInt(line);
+                    if (size > 0) {
+                        count++;
+                        bytes = Math.addExact(bytes, size);
+                    }
+                }
+            }
+            return new PacketTotals(count, bytes);
+        }
+    }
+
+    private record Box(int type, long size, long payload) {
+        static Box read(DataInputStream input, long left) throws IOException, Stopped {
+            if (left < 8) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            long size = Integer.toUnsignedLong(input.readInt());
+            int type = input.readInt();
+            int header = 8;
+            if (size == 1) {
+                if (left < 16) {
+                    throw new Stopped(INVALID_SOURCE);
+                }
+                size = input.readLong();
+                header = 16;
+            } else if (size == 0) {
+                size = left;
+            }
+            // A uuid contains an additional 16-byte user type. Negative largesize exceeds any staged file.
+            int minimum = type == 0x75756964 ? header + 16 : header;
+            if (size < minimum || size > left) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            return new Box(type, size, size - header);
+        }
+    }
+
+    // Walk box boundaries without buffering media, allowing multiple moof/mdat pairs.
+    private long validateMediaBoxes(Path file) throws IOException, Stopped {
         long left = Files.size(file);
-        boolean first = true;
+        long scale = 0;
         boolean media = false;
         try (var input = new DataInputStream(new BufferedInputStream(Files.newInputStream(file)))) {
+            Box first = Box.read(input, left);
+            if (first.type() != 0x66747970 || first.payload() < 8) { // ftyp
+                throw new Stopped(INVALID_SOURCE);
+            }
+            String brand = new String(input.readNBytes(4), ISO_8859_1);
+            boolean matches = request.format() == Format.M4A ? brand.equals("M4A ")
+                    : brand.matches("isom|iso[0-9]|mp4[12]|avc1|dash|M4V ");
+            if (!matches) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            input.skipNBytes(first.payload() - 4);
+            left -= first.size();
             while (left > 0) {
                 remaining();
-                if (left < 8) {
-                    return false;
+                Box box = Box.read(input, left);
+                if (box.type() == 0x6d6f6f76) { // moov
+                    scale = movieTimescale(input, box.payload());
+                } else {
+                    media |= box.type() == 0x6d646174; // mdat
+                    input.skipNBytes(box.payload());
                 }
-                long size = Integer.toUnsignedLong(input.readInt());
-                int type = input.readInt();
-                int header = 8;
-                if (size == 1) {
-                    if (left < 16) {
-                        return false;
-                    }
-                    size = input.readLong();
-                    header = 16;
-                } else if (size == 0) {
-                    size = left; // Last box extends to EOF.
-                }
-                // A uuid box also contains a 16-byte user type. An unsigned largesize with
-                // the high bit set is negative here and necessarily exceeds the staged file.
-                int minimum = type == 0x75756964 ? header + 16 : header;
-                if (size < minimum || size > left) {
-                    return false;
-                }
-                long payload = size - header;
-                if (first) {
-                    if (type != 0x66747970 || payload < 8) { // ftyp, major brand and minor version
-                        return false;
-                    }
-                    String brand = new String(input.readNBytes(4), ISO_8859_1);
-                    boolean matches = request.format() == Format.M4A ? brand.equals("M4A ")
-                            : brand.matches("isom|iso[0-9]|mp4[12]|avc1|dash|M4V ");
-                    if (!matches) {
-                        return false;
-                    }
-                    payload -= 4;
-                    first = false;
-                }
-                media |= type == 0x6d646174; // mdat
-                input.skipNBytes(payload);
-                left -= size;
+                left -= box.size();
             }
         }
-        return media;
+        if (!media || scale == 0) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+        return scale;
+    }
+
+    private long movieTimescale(DataInputStream input, long left) throws IOException, Stopped {
+        while (left > 0) {
+            remaining();
+            Box child = Box.read(input, left);
+            if (child.type() == 0x6d766864) { // mvhd
+                if (child.payload() < 16) {
+                    throw new Stopped(INVALID_SOURCE);
+                }
+                int version = input.readUnsignedByte();
+                int timestamps = version == 1 ? 16 : 8;
+                if (version > 1 || child.payload() < 8 + timestamps) {
+                    throw new Stopped(INVALID_SOURCE);
+                }
+                input.skipNBytes(3 + timestamps); // flags, creation time and modification time
+                long scale = Integer.toUnsignedLong(input.readInt());
+                input.skipNBytes(left - (child.size() - child.payload()) - 8 - timestamps);
+                return scale;
+            }
+            input.skipNBytes(child.payload());
+            left -= child.size();
+        }
+        throw new Stopped(INVALID_SOURCE);
     }
 
     private static String field(String line, String key) throws Stopped {
@@ -281,7 +379,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         return size == (1L << (7 * (following + 1))) - 1 ? -1 : size;
     }
 
-    private void run(ProcessBuilder builder) throws IOException, Stopped {
+    private PacketTotals run(ProcessBuilder builder) throws IOException, Stopped {
         remaining();
         // WebM already contains packet boundaries. Re-parsing padded Opus packets causes false
         // decoder diagnostics on FFmpeg 8. Keep timestamp filling and all demuxer/decoder checks.
@@ -292,10 +390,13 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         builder.environment().clear();
         Process process = builder.start();
         var errors = new FutureTask<>(() -> FfmpegDiagnostics.read(process.getErrorStream()));
-        Thread reader = new Thread(errors, "recording-diagnostics");
-        reader.setDaemon(true);
+        var packets = new FutureTask<>(() -> PacketTotals.read(process.getInputStream()));
+        boolean countPackets = builder.redirectOutput() == ProcessBuilder.Redirect.PIPE;
         try {
-            reader.start();
+            startReader(errors, "recording-diagnostics");
+            if (countPackets) {
+                startReader(packets, "recording-packet-sizes");
+            }
             process.getOutputStream().close();
             if (!process.waitFor(remaining().toNanos(), TimeUnit.NANOSECONDS)) {
                 throw new Stopped(DEADLINE);
@@ -309,6 +410,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             if (diagnostics != FfmpegDiagnostics.NONE || process.exitValue() != 0) {
                 throw new Stopped(UNAVAILABLE);
             }
+            return countPackets ? packets.get(remaining().toNanos(), TimeUnit.NANOSECONDS) : new PacketTotals(0, 0);
         } catch (TimeoutException expired) {
             throw new Stopped(DEADLINE);
         } catch (ExecutionException unreadable) {
@@ -321,6 +423,12 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 process.destroyForcibly().onExit().join();
             }
         }
+    }
+
+    private static void startReader(FutureTask<?> task, String name) {
+        Thread reader = new Thread(task, name);
+        reader.setDaemon(true);
+        reader.start();
     }
 
     void checkBudget() throws Stopped {
