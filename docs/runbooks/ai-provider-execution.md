@@ -304,3 +304,68 @@ metadata without reading/hashing document content. Multi-owner/multi-chunk MySQL
 tests verify the bounded fetch plan used by generation. Logs and metric tags do
 not contain prompts, generated answers or credentials. Use job IDs only for log
 correlation, never metric dimensions.
+
+## Transcription monitoring (#312)
+
+`TranscriptionMetrics` accepts observations from the recording workflow. The
+Micrometer adapter registers each meter on first use. The existing
+`quizmaker.transcription.invocation` timer counts service calls including lookups
+and replays. The new meters require the stage producer in #846 and committed
+billing evidence from #308. Until then, missing series are expected. This change
+leaves Actuator access and the recording API unchanged.
+
+All names below start with `quizmaker.transcription.`. Read timer durations in
+the exporter's time unit. Each distribution provides a sample count and sum.
+
+| Suffix | Measure | Dimensions |
+| --- | --- | --- |
+| `source.seconds` | Selected audio length in seconds per stored offer, including fractions | None |
+| `provider.duration` | Attempt timer, including observed failures before dispatch | `attempt`, `dispatch`, `outcome`, `usage` |
+| `provider.tokens` | Distribution of reported provider tokens per confirmed dispatch with usage evidence | `attempt` |
+| `stage.duration` | Time from first execution through waits and retries to the terminal result | `outcome` = `DELIVERED`, `DEFINITIVE_FAILURE`, `CANCELLED` |
+| `billing.tokens` | Distribution of whole user tokens, taken directly from the stored offer or committed ledger debit | `fact` = `offered`, `settled` |
+| `billing.outcomes` | Counter of observations without a committed debit | `outcome` = `INSUFFICIENT_FUNDS`, `EXPIRED`, `RESERVED`, `PENDING`, `UNKNOWN`, `RELEASED` |
+| `replays` | Counter of repeats identified by the producer | `event` = `provider`, `stage`, `offer`, `billing`, `settlement` |
+
+For each provider attempt, `INITIAL` and `PLATFORM_RETRY` distinguish original
+work from a platform-funded retry. Dispatch is `DISPATCHED`, `NOT_DISPATCHED` or
+`UNKNOWN`. Outcome is `TRANSCRIPT`, `UNKNOWN_ACCEPTANCE` or a typed
+[`MediaTranscriptionService.Failure`](../../src/main/java/uk/gegc/quizmaker/features/conversion/application/MediaTranscriptionService.java).
+Only explicit nonnegative provider usage with confirmed dispatch has
+`usage=reported`. An explicit zero is a sample. `usage=absent` contributes no
+sample. The current provider result alone carries no token count. Keep monetary
+cost, provider tokens and the user's billing tokens separate.
+
+For example, Anna's 1,820-second lecture at an illustrative ten tokens per minute
+produces one 304-token offer. With 100 tokens available, confirmation produces
+`INSUFFICIENT_FUNDS`. A top-up and reservation still produce no settlement.
+A temporary rejection and a successful platform retry contribute two attempt
+times. Delivery ends the stage timer. Only the committed debit contributes a
+304-token settlement. Generation has a separate price and confirmation.
+
+### Alert interpretation
+
+- Over the same observation window, sum the increases in `provider.duration`
+  counts for `dispatch=DISPATCHED`. Divide known rejections (`INVALID_INPUT`,
+  `TEMPORARY_FAILURE`, `PERMANENT_FAILURE`) by known rejections plus `TRANSCRIPT`.
+  A zero denominator means insufficient evidence. Compare temporary failures and
+  retry traffic with the normal baseline, separating input problems from outages.
+- Track `UNKNOWN_ACCEPTANCE` (including uncertain handoff) and billing `UNKNOWN`
+  separately. Sustained growth calls for checking authoritative reconciliation
+  evidence. A counter measures observations, so it cannot show current backlog
+  or authorize retries, settlement or release.
+- Compare stage time sums divided by counts with the normal completion times
+  for comparable source lengths. Investigate rising latency alongside attempts
+  and failures. Check for lost usage reports when `usage=absent` grows on
+  successful dispatches. Verify recovery in subsequent windows.
+- Offers can expire, be refused or settle much later. Compare totals for trends
+  only. Investigate a suspected duplicate charge using the ledger. Keep recording,
+  owner, track, offer, provider request IDs and content out of alert labels.
+
+The stage supplies `FIRST` for a new fact and `REPLAY` for a known repeat.
+Only the replay counter changes for a known repeat. The adapter stores no IDs
+and cannot detect an unmarked duplicate. A registry failure may drop all or part
+of an observation. The first such failure per adapter logs
+`Could not record a transcription metric` without exception details. Check the
+registry and exporter before interpreting missing data. Thresholds and paging
+remain deployment decisions.

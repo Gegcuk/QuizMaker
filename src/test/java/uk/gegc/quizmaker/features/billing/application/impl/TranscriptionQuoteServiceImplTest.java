@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.billing.application.impl;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -7,6 +8,8 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.context.ConfigurationPropertiesAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import uk.gegc.quizmaker.features.billing.application.BillingProperties;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionMetrics;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionMetrics.Occurrence;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote.Confirmation;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote.Source;
@@ -251,6 +254,29 @@ class TranscriptionQuoteServiceImplTest {
                     var quote = context.getBean(TranscriptionQuoteService.class).quote(RECORDING);
                     assertThat(quote.tokensPerMinute()).isEqualTo(12);
                     assertThat(quote.amount()).isEqualTo(364);
+                });
+    }
+
+    @Test
+    void onlyTheStageObservationPublishesTheStoredOfferAmount() {
+        new ApplicationContextRunner()
+                .withBean(SimpleMeterRegistry.class, SimpleMeterRegistry::new)
+                .withBean(BillingProperties.class)
+                .withBean(TranscriptionQuoteAuthority.class, () -> stage)
+                .withBean(Clock.class, () -> Clock.fixed(NOW, ZoneOffset.UTC))
+                .withUserConfiguration(TranscriptionQuoteServiceImpl.class, MicrometerTranscriptionMetrics.class)
+                .run(context -> {
+                    var registry = context.getBean(SimpleMeterRegistry.class);
+                    var quotes = context.getBean(TranscriptionQuoteService.class);
+                    var metrics = context.getBean(TranscriptionMetrics.class);
+                    stage.offer = TranscriptionQuote.issue(stage.source, NOW, 12);
+                    var stored = quotes.quote(RECORDING);
+                    assertThat(registry.getMeters()).isEmpty();
+                    metrics.offered(Occurrence.FIRST, stored);
+                    metrics.offered(Occurrence.REPLAY, quotes.quote(RECORDING));
+                    var observed = registry.get("quizmaker.transcription.billing.tokens").tag("fact", "offered").summary();
+                    assertThat(observed.count()).isOne();
+                    assertThat(observed.totalAmount()).isEqualTo(364);
                 });
     }
 
