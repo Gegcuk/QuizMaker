@@ -527,6 +527,64 @@ class AudioVideoTranscribingConverterTest {
         assertRejectedRecording(file, second);
     }
 
+    @ParameterizedTest
+    @CsvSource({"libopus,false", "libmp3lame,false", "libopus,true", "libmp3lame,true"})
+    void verifiesLastFragmentEvenWhenMdatExtendsToEof(String codec, boolean hybrid) throws Exception {
+        Path file = root.resolve("fragmented.mp4");
+        String flags = hybrid ? "+frag_keyframe+skip_trailer"
+                : "+frag_keyframe+empty_moov+default_base_moof+skip_trailer";
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=128x128:r=10:d=1",
+                "-f", "lavfi", "-i", "sine=duration=19:sample_rate=48000",
+                "-c:v", "mpeg4", "-threads", "1", "-c:a", codec, "-movflags", flags,
+                "-frag_duration", "10000000"));
+        var stage = stage(Format.MP4, "video/mp4");
+        byte[] original = Files.readAllBytes(file);
+        String boxes = new String(original, US_ASCII);
+        assertThat(boxes.indexOf("mdat") < boxes.indexOf("moof")).isEqualTo(hybrid);
+        int lastData = boxes.lastIndexOf("mdat") + 4;
+        int lastRun = boxes.lastIndexOf("trun", lastData);
+        assertThat(lastRun).isGreaterThan(boxes.lastIndexOf("moof", lastData));
+        // Video ends at one second. The final fragment contains just one audio run.
+        var offsets = packetOffsets(file);
+        var tail = offsets.stream().filter(offset -> offset >= lastData).toList();
+        assertThat(tail).hasSize(ByteBuffer.wrap(original).getInt(lastRun + 8)).hasSizeGreaterThan(2);
+        assertThat(tail.get(0)).isEqualTo(lastData);
+        Duration complete = acceptedDuration(file, stage);
+        assertThat(complete).isBetween(Duration.ofMillis(18_950), Duration.ofMillis(19_050));
+        byte[] toEof = extendMdatToEof(file);
+        assertThat(acceptedDuration(file, stage)).isEqualTo(complete);
+
+        int middle = tail.get(tail.size() / 2);
+        Files.write(file, Arrays.copyOf(original, middle));
+        assertRejectedRecording(file, stage);
+        for (int end : List.of(middle, tail.get(tail.size() - 1), lastData - 8)) {
+            Files.write(file, Arrays.copyOf(toEof, end));
+            assertRejectedRecording(file, stage);
+        }
+    }
+
+    @Test
+    void countsEveryRunForTheSelectedTrackIdAcrossInterleavedFragments() throws Exception {
+        Path file = root.resolve("interleaved.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "sine=duration=5:sample_rate=48000",
+                "-f", "lavfi", "-i", "sine=duration=8:sample_rate=48000",
+                "-map", "0:a", "-map", "1:a", "-c:a", "libopus",
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+                "-frag_duration", "4000000", "-frag_interleave", "10",
+                "-use_stream_ids_as_track_ids", "1", "-streamid", "0:17", "-streamid", "1:42"));
+        var first = stage(Format.MP4, "audio/mp4");
+        var second = new Stage(recording, revision, Format.MP4, "audio/mp4", 1, stageId, CONFIGURATION, DEADLINE);
+        var offsets = packetOffsets(file, 1);
+        byte[] bytes = extendMdatToEof(file);
+        assertThat(new String(bytes, US_ASCII)).containsSubsequence("traf", "trun", "trun", "traf", "trun", "trun");
+        assertThat(acceptedDuration(file, first)).isBetween(Duration.ofMillis(4950), Duration.ofMillis(5050));
+        assertThat(acceptedDuration(file, second)).isBetween(Duration.ofMillis(7950), Duration.ofMillis(8050));
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() - 1)));
+        assertRejectedRecording(file, second);
+    }
+
     @Test
     void acceptsHybridMp4WithOnlyTheFirstPartInTheInitialIndex() throws Exception {
         Path file = root.resolve("hybrid.mp4");
@@ -593,6 +651,26 @@ class AudioVideoTranscribingConverterTest {
         assertThat(durations.get(0).minus(durations.get(1)).abs()).isLessThanOrEqualTo(Duration.ofMillis(1));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void requiresEveryFragmentPacketEvenWithGroupedPcm(boolean hybrid) throws Exception {
+        Path file = root.resolve("pcm.mp4");
+        String flags = hybrid ? "+frag_keyframe+skip_trailer"
+                : "+frag_keyframe+empty_moov+default_base_moof+skip_trailer";
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=5:sample_rate=44100", "-c:a", "pcm_s16le", "-f", "mov", "-brand", "isom",
+                "-movflags", flags, "-frag_duration", "2000000"));
+        var stage = stage(Format.MP4, "audio/mp4");
+        var offsets = packetOffsets(file);
+        byte[] bytes = extendMdatToEof(file);
+        String boxes = new String(bytes, US_ASCII);
+        assertThat(boxes.indexOf("mdat") < boxes.indexOf("moof")).isEqualTo(hybrid);
+        assertThat(boxes).containsSubsequence("moof", "trun", "mdat", "moof", "trun", "mdat");
+        assertCompleteRecording(file, stage);
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() - 1)));
+        assertRejectedRecording(file, stage);
+    }
+
     @Test
     void countsSamplesWhenTheDemuxerGroupsPcmFrames() throws Exception {
         Path file = root.resolve("pcm.mp4");
@@ -609,7 +687,7 @@ class AudioVideoTranscribingConverterTest {
 
     private byte[] extendMdatToEof(Path file) throws IOException {
         byte[] bytes = Files.readAllBytes(file);
-        int start = new String(bytes, US_ASCII).indexOf("mdat") - 4;
+        int start = new String(bytes, US_ASCII).lastIndexOf("mdat") - 4;
         assertThat(start).isPositive();
         var buffer = ByteBuffer.wrap(bytes);
         assertThat(buffer.getInt(start)).isEqualTo(bytes.length - start);

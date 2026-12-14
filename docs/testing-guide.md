@@ -130,11 +130,15 @@ For MP4 and M4A, both validation and conversion check top-level box boundaries
 against the staged file length before decoding. A declared box extending past
 EOF returns `INVALID_SOURCE` even when the selected audio ends cleanly. The
 check supports extended sizes, final boxes extending to EOF and fragmented MP4.
-When the selected audio has a sample index, budget for an additional local
-FFprobe pass. It streams packet sizes before presentation edits, so dropping
-even a very short indexed packet fails independently of duration rounding.
-For grouped PCM packets, compare sample counts using the frame width. Later
-fragments can legitimately add packets beyond the initial index.
+For the selected audio track, add the initial sample count (if present) to
+the counts in every `moof/traf/trun` whose `tfhd` identifies that track.
+Use the container track ID, which can differ from the audio stream ordinal.
+Budget for an additional local FFprobe pass to stream packet sizes before
+presentation edits. For grouped PCM, use the frame width to locate the end
+of the initial samples on a packet boundary, then count fragment packets
+separately. Missing indexed packets fail independently of duration
+rounding, even when the last `mdat` extends to EOF. For example, a hybrid
+track with 500 initial packets and 451 in a fragment requires all 951.
 
 For AAC and ALAC, compare available presentation duration with decoded audio
 using the movie timescale from `mvhd`. Allow one movie tick plus one resampled
