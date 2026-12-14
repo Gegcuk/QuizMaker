@@ -1,5 +1,37 @@
 # QuizMaker Testing Guide
 
+## Internal transcription metrics (#312)
+
+Inject `TranscriptionMetrics` into the recording workflow. For each new fact use
+`Occurrence.FIRST`. For a repeat identified by the authoritative producer use
+`Occurrence.REPLAY` with the same evidence. Keep the existing invocation timer
+separate. See [transcription monitoring](runbooks/ai-provider-execution.md#transcription-monitoring-312)
+for units, allowed labels, example calculations and alert interpretation.
+
+1. After storing a [quote](#internal-transcription-quotes-306), pass it to
+   `offered`. The adapter reads the original amount and measured source duration.
+   Calculating or polling a price emits no offer automatically.
+2. Report insufficient funds, expiry, reservation and unresolved outcomes through
+   `billing`. Supply the actual attempt result, elapsed time and optional reported
+   provider tokens to `provider`. Identify a platform retry explicitly. Never
+   infer usage from elapsed time, the transcript or the offer.
+3. Call `stageFinished` for a terminal stage with its entire elapsed time.
+   Call `settled` only after a committed debit, using the ledger amount.
+   The adapter performs no database reads or writes.
+
+Run on JDK 17 in the offline test environment.
+
+```sh
+./mvnw -o test -Dtest=MicrometerTranscriptionMetricsTest,TranscriptionQuoteServiceImplTest,TranscriptionQuoteTest,RecordingEstimationTest,MediaTranscriptionServiceContractTest,OpenAiTranscriptionAdapterTest,ContextTestManifestTest -DfailIfNoTests=true
+```
+
+The tests inspect real Micrometer counts, sums, timers and tags. Controlled
+observations cover a 300-token offer with a platform retry, a 304-token offer
+after a top-up, missing and reported zero usage, known repeats, uncertain
+acceptance and a throwing registry. The Spring test feeds a stored 364-token
+offer through the interface without a configured rate. #308 owns durable
+ledger evidence and #846 owns production event emission and delivery.
+
 ## Independent transcription access (#1029)
 
 Anna has only `ROLE_USER`. She can pass the server's check to request a transcript
