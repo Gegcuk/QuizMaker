@@ -12,6 +12,7 @@ import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionServi
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.UnknownAcceptance;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.RecordingConverter;
+import uk.gegc.quizmaker.features.conversion.application.RecordingInspector;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
 import uk.gegc.quizmaker.features.conversion.config.RecordingMimeProperties;
 import uk.gegc.quizmaker.features.conversion.infra.FfmpegAudioExtractor.Stopped;
@@ -88,7 +89,8 @@ public final class AudioVideoTranscribingConverter implements RecordingConverter
         }
 
         List<Part> parts = new ArrayList<>();
-        try (var extraction = new FfmpegAudioExtractor(workingRoot, stage, clock, limits)) {
+        var source = new RecordingInspector.Request(stage.format(), stage.mime(), stage.audioStream(), stage.deadline());
+        try (var extraction = new FfmpegAudioExtractor(workingRoot, source, clock, limits)) {
             extraction.checkBudget();
             long frames = extraction.extract(input);
             // Balance contiguous, non-overlapping ranges to avoid a tiny last request at the file boundary.

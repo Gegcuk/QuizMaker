@@ -319,6 +319,8 @@ uk/gegc/quizmaker/features/conversion/infra/OpenAiTranscriptionAdapterTest.java
 uk/gegc/quizmaker/features/conversion/infra/OpenAiTranscriptionAdapterTest$*.java
 uk/gegc/quizmaker/features/document/api/DocumentOpenApiContractTest.java
 uk/gegc/quizmaker/features/document/api/DocumentOpenApiContractTest$*.java
+uk/gegc/quizmaker/features/document/api/RecordingUploadMvcTest.java
+uk/gegc/quizmaker/features/document/api/RecordingUploadMvcTest$*.java
 uk/gegc/quizmaker/features/document/application/DocumentDeletionMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/document/application/DocumentDeletionMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/document/application/DocumentProcessingLimitsTest.java

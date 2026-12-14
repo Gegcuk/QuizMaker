@@ -159,6 +159,7 @@ uk/gegc/quizmaker/features/conversion/config/IngestionLimitsPropertiesTest.java
 uk/gegc/quizmaker/features/conversion/config/RecordingMimePropertiesTest.java
 uk/gegc/quizmaker/features/conversion/infra/OpenAiTranscriptionAdapterTest.java
 uk/gegc/quizmaker/features/document/api/DocumentOpenApiContractTest.java
+uk/gegc/quizmaker/features/document/api/RecordingUploadMvcTest.java
 uk/gegc/quizmaker/features/document/application/DocumentDeletionMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/document/application/DocumentProcessingLimitsTest.java
 uk/gegc/quizmaker/features/document/application/DocumentStorageReconciliationMySqlIntegrationTest.java

@@ -1,5 +1,55 @@
 # QuizMaker Testing Guide
 
+## Internal recording upload validation (#294)
+
+An authorized ingestion service can check a multipart recording through
+`DocumentValidationService` before requesting conversion. For a 30-minute
+`lecture.mp4` declared as `video/mp4`, pass the selected zero-based audio
+track and an absolute inspection deadline from the caller, outside a database
+transaction. The upload must still be available to that caller.
+
+```java
+RecordingInspector.Result result = validation.validateRecordingUpload(file, audioStream, deadline);
+```
+
+For this lecture, expect `Verified(MP4, "video/mp4", 0)` when the first audio
+track is selected. Only use that result with the exact inspected input.
+The filename extension and bare MIME must agree with the configured
+[recording types](#recording-mime-configuration-282). The check streams the
+input to private temporary storage and uses the [local decoder](#internal-recording-conversion-279)
+to check the container and selected audio through the end of the track.
+It does not interpret slides. Allow space for the bounded input and decoded
+audio during validation. The service closes its stream and cleans up the
+working files on return. Validation does not retain the recording or start
+the transcription clock. The caller supplies an inspection deadline within
+the existing decoder budget. No failure triggers an automatic retry.
+
+| Result | Meaning |
+| --- | --- |
+| `Verified` | The recording matched its declaration and the selected audio decoded. |
+| `INVALID_UPLOAD` | The multipart file was absent or empty. |
+| `UNSUPPORTED_TYPE` | The extension or declared MIME was missing, unsupported or inconsistent. |
+| `INVALID_SOURCE` | The content failed inspection, for example a renamed PDF or MP4 without audio. |
+| `INVALID_CONTEXT` | The track index, transaction or deadline was invalid. |
+| `DEADLINE`, `CANCELLED`, `UNAVAILABLE` | Inspection timed out, was interrupted or could not complete locally. |
+
+The two document uploads and `/api/v1/quizzes/generate-from-upload` retain
+their document-only contracts. A verified recording grants no dispatch,
+publication, billing or generation authority. Conversion rechecks the source
+and decodes the selected track again. Budget for both passes when measuring
+the integrated workflow. Upload cap enforcement (#297),
+media HTTP handling (#317), authorized routing (#295) and confirmed processing
+and delivery (#846) remain separate. Before activation, verify the deployment
+has the decoder binaries, isolated capacity and end-to-end input limits.
+
+Use JDK 17 and the offline FFmpeg prerequisites below. The second command
+also requires disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=RecordingUploadValidationTest,DocumentValidationServiceImplTest,AudioVideoTranscribingConverterTest,FfmpegDiagnosticsTest,RecordingConversionRoutingTest,RecordingMimePropertiesTest,LocalDocumentUploadStagingServiceTest -DfailIfNoTests=true
+./mvnw -o test -Dtest=RecordingUploadMvcTest,QuizControllerGenerateFromUploadValidationTest,DocumentProcessControllerTest,DocumentControllerFileTypeTest,DocumentOpenApiContractTest,ContextTestManifestTest -DfailIfNoTests=true
+```
+
 ## Internal recording routing (#280)
 
 Use `features.conversion.application.DocumentConversionService` (Spring bean
@@ -76,6 +126,46 @@ returns `INVALID_SOURCE` even if FFmpeg could decode it. Xing or Info counts,
 when present, also detect missing whole frames. Without those counts, a file
 ending exactly between frames is indistinguishable from a shorter recording.
 
+For MP4 and M4A, both validation and conversion check top-level box boundaries
+against the staged file length before decoding. A declared box extending past
+EOF returns `INVALID_SOURCE` even when the selected audio ends cleanly. The
+check supports extended sizes, final boxes extending to EOF and fragmented MP4.
+For the selected audio track, add the initial sample count (if present) to
+the counts in every `moof/traf/trun` whose `tfhd` identifies that track.
+Use the container track ID, which can differ from the audio stream ordinal.
+Budget for an additional local FFprobe pass to stream packet sizes before
+presentation edits. For grouped PCM, use the frame width to locate the end
+of the initial samples on a packet boundary, then count fragment packets
+separately. Missing indexed packets fail independently of duration
+rounding, even when the last `mdat` extends to EOF. For example, a hybrid
+track with 500 initial packets and 451 in a fragment requires all 951.
+
+For AAC and ALAC, compare available presentation duration with decoded audio
+using the movie timescale from `mvhd`. Allow one movie tick plus one resampled
+frame and retain the bounded AAC padding rule. This tolerance never increases
+the duration cap. A complete clip saved without re-encoding can differ by
+several samples when the movie clock has only 1,000 ticks per second.
+
+After a stream copy, a fragmented or hybrid MP4 can align audio with
+reordered H.264 frames by stretching the first timestamp interval. If the
+selected AAC or ALAC track has complete fragment indexes but decodes short,
+FFprobe reads up to two packets from that track. Compare the elapsed time
+from the first packet to the start of the last decoded frame in that pair
+with the audio samples decoded before that point. This also accounts for
+an AAC priming packet skipped by the decoder. Subtract only the measured
+leading gap and repeat the duration check. For example, an ALAC track with
+7.080 seconds on the timeline and an 80 ms leading gap delivers seven
+seconds of audio. The original presentation and delivered audio must both
+fit the 120-minute limit. A later timing discrepancy still fails the check.
+
+A missing final fragment may be undetectable if the remaining file is
+self-consistent and no index or declared duration identifies the loss.
+
+Decoder output failures such as a full disk and unrecognized process failures
+return `UNAVAILABLE`. Validation records `FAILED/PROCESSING` in that case.
+Confirmed corruption returns `INVALID_SOURCE` and records `REJECTED/TYPE_MISMATCH`.
+Neither failure reaches the dispatch plan. Raw diagnostics are discarded.
+
 The stage plan rechecks authorization and resolves each segment to a retained
 `Part` or a new `Dispatch`. The latter still needs the adapter's real dispatch
 permit. An exact saved success retains its original request, provider evidence
@@ -89,7 +179,7 @@ without combined text. Conversion never retries, publishes or charges.
 Run with JDK 17, the offline test environment, a POSIX temporary directory
 and `ffprobe` and `ffmpeg` on the trusted system PATH. CI provisions the
 FFmpeg package before entering the offline namespace. Synthetic fixture
-generation needs the MP3, AAC, MPEG-4, VP9 and Opus encoders.
+generation needs the MP3, AAC, ALAC, MPEG-4, H.264 (libx264), VP9 and Opus encoders.
 
 ```sh
 ./mvnw -o test -Dtest=AudioVideoTranscribingConverterTest,OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,RecordingMimePropertiesTest,NormalizedDocumentConversionServiceTest -DfailIfNoTests=true
@@ -99,7 +189,7 @@ The tests exercise real extraction with a local transport double or a recording
 port fake. They compare every PCM byte across the adapter boundary, check
 saved evidence and failure stops and assert cleanup. Deployment still needs
 the binaries, isolated worker capacity and representative codec, quality,
-timing and maximum-input evidence. Upload validation (#294/#297), durable
+timing and maximum-input evidence. Upload cap enforcement (#297), durable
 checkpoints, cancellation, separate confirmations and delivery (#846), and
 settlement (#308) remain independent requirements before activation.
 
@@ -153,8 +243,8 @@ Run with JDK 17 and the offline environment.
 The binding suite checks startup, units, isolation from MIME and document
 settings, and a reconstructed test consumer with a supplied deadline. It
 verifies zero audio, transport and billing interactions. The adapter suite
-checks the actual dispatch boundary. Upload validation, durable recovery and
-maximum recording capacity still require #294, #297 and #846.
+checks the actual dispatch boundary. Upload cap enforcement, durable recovery
+and maximum recording capacity still require #297 and #846.
 
 ## Recording MIME configuration (#282)
 
@@ -205,9 +295,9 @@ An empty list, empty entry, wildcard, parameterized value or unsupported type
 fails startup. Correct the property or remove the override to restore the defaults.
 
 This check grants no upload or transcription access. Both document staging
-and the asset library keep their own rules. Actual format and audio-track
-inspection (#294), size and duration checks (#297), the upload response (#317)
-and confirmed processing and delivery (#846) remain separate.
+and the asset library keep their own rules. [Internal upload validation](#internal-recording-upload-validation-294)
+checks the actual format and audio track. Size and duration checks (#297),
+the upload response (#317) and confirmed processing and delivery (#846) remain separate.
 
 Run with JDK 17 and the offline test environment.
 

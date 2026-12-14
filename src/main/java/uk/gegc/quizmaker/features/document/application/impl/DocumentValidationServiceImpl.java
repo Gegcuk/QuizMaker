@@ -2,12 +2,22 @@ package uk.gegc.quizmaker.features.document.application.impl;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
+import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingInspector;
+import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Failure;
+import uk.gegc.quizmaker.features.conversion.config.RecordingMimeProperties;
 import uk.gegc.quizmaker.features.document.api.dto.ProcessDocumentRequest;
 import uk.gegc.quizmaker.features.document.application.DocumentIngestionMetrics;
 import uk.gegc.quizmaker.features.document.application.DocumentProcessingLimits;
 import uk.gegc.quizmaker.features.document.application.DocumentValidationService;
 import uk.gegc.quizmaker.shared.exception.DocumentUploadLimitExceededException;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.util.Locale;
+import java.util.Objects;
 
 @Service
 @RequiredArgsConstructor
@@ -18,6 +28,64 @@ public class DocumentValidationServiceImpl implements DocumentValidationService 
 
     private final DocumentProcessingLimits limits;
     private final DocumentIngestionMetrics metrics;
+    private final RecordingMimeProperties recordingMime;
+    private final RecordingInspector recordingInspector;
+
+    @Override
+    public RecordingInspector.Result validateRecordingUpload(MultipartFile file, int audioStream, Instant deadline) {
+        var result = inspectRecording(file, audioStream, deadline);
+        if (result instanceof Failure failure) {
+            var reason = switch (failure) {
+                case INVALID_UPLOAD -> DocumentIngestionMetrics.Reason.INVALID_INPUT;
+                case UNSUPPORTED_TYPE, INVALID_SOURCE -> DocumentIngestionMetrics.Reason.TYPE_MISMATCH;
+                case DEADLINE -> DocumentIngestionMetrics.Reason.TIMEOUT;
+                case CANCELLED, UNAVAILABLE, INVALID_CONTEXT -> DocumentIngestionMetrics.Reason.PROCESSING;
+            };
+            metrics.recordEvent(DocumentIngestionMetrics.Stage.VALIDATION, reason.isRejectedRequest()
+                    ? DocumentIngestionMetrics.Outcome.REJECTED : DocumentIngestionMetrics.Outcome.FAILED, reason);
+        } else {
+            metrics.recordEvent(DocumentIngestionMetrics.Stage.VALIDATION,
+                    DocumentIngestionMetrics.Outcome.ACCEPTED, DocumentIngestionMetrics.Reason.NONE);
+        }
+        return result;
+    }
+
+    private RecordingInspector.Result inspectRecording(MultipartFile file, int audioStream, Instant deadline) {
+        if (TransactionSynchronizationManager.isActualTransactionActive() || audioStream < 0 || deadline == null) {
+            return Failure.INVALID_CONTEXT;
+        }
+        try {
+            if (file == null || file.isEmpty()) {
+                return Failure.INVALID_UPLOAD;
+            }
+            Format format = recordingFormat(file.getOriginalFilename());
+            String declared = file.getContentType();
+            if (!recordingMime.allows(format, declared)) {
+                return Failure.UNSUPPORTED_TYPE;
+            }
+            var request = new RecordingInspector.Request(format, declared.strip().toLowerCase(Locale.ROOT),
+                    audioStream, deadline);
+            try (var input = file.getInputStream()) {
+                return Objects.requireNonNull(recordingInspector.inspect(request, input));
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            // Multipart and filesystem exceptions may contain private filenames and paths.
+            return Failure.UNAVAILABLE;
+        }
+    }
+
+    private static Format recordingFormat(String filename) {
+        if (filename == null || filename.indexOf('\0') >= 0) {
+            return null;
+        }
+        String name = filename.strip().toLowerCase(Locale.ROOT);
+        for (Format format : Format.values()) {
+            if (name.endsWith("." + format.name().toLowerCase(Locale.ROOT))) {
+                return format;
+            }
+        }
+        return null;
+    }
 
     @Override
     public void validateFileUpload(MultipartFile file, String chunkingStrategy, Integer maxChunkSize) {
