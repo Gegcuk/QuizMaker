@@ -62,6 +62,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.Mockito.doReturn;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -311,6 +312,67 @@ class TranscriptionAccessMySqlIntegrationTest {
             access.requireCreator();
         })).isInstanceOf(ForbiddenException.class);
         assertThat(authorize()).isEqualTo(actor);
+    }
+
+    @Test
+    void sameTransactionRevocationDeniesAccessAndRollsBackWithoutCallerFlush() {
+        var id = account(sql, "revoked_in_tx", "ROLE_USER");
+        var role = roles.getRoleByName(RoleName.ROLE_USER).getRoleId();
+        var permission = permissions.getPermissionByName(GRANT).getPermissionId();
+        login("revoked_in_tx");
+        assertThat(authorize()).isEqualTo(id);
+
+        var failure = catchThrowable(() -> new TransactionTemplate(manager).executeWithoutResult(status -> {
+            permissions.removePermissionFromRole(role, permission);
+            try {
+                var actor = access.requireCreator();
+                assertThat(sql.update("UPDATE users SET display_name='Admitted' WHERE user_id=UUID_TO_BIN(?)",
+                        actor.toString())).isOne();
+            } catch (ForbiddenException denied) {
+                assertThat(assigned(role, permission)).isZero();
+                throw denied;
+            }
+        }));
+
+        assertSoftly(check -> {
+            check.assertThat(failure).isInstanceOf(ForbiddenException.class);
+            check.assertThat(assigned(role, permission)).isOne();
+            check.assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM users WHERE user_id=UUID_TO_BIN(?) AND display_name='Admitted'
+                    """, Integer.class, id.toString())).isZero();
+        });
+        assertThat(authorize()).isEqualTo(id);
+    }
+
+    @Test
+    void sameTransactionGrantIsVisibleWithoutCallerFlushAndStillRollsBack() {
+        sql.update("INSERT INTO roles(role_name) VALUES ('TEMPORARY_READER')");
+        var role = sql.queryForObject("SELECT role_id FROM roles WHERE role_name='TEMPORARY_READER'", Long.class);
+        var permission = permissions.getPermissionByName(GRANT).getPermissionId();
+        var id = account(sql, "granted_in_tx", "TEMPORARY_READER");
+        login("granted_in_tx");
+        assertThatThrownBy(this::authorize).isInstanceOf(ForbiddenException.class);
+
+        new TransactionTemplate(manager).executeWithoutResult(status -> {
+            permissions.assignPermissionToRole(role, permission);
+            assertThat(access.requireCreator()).isEqualTo(id);
+            assertThat(assigned(role, permission)).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(assigned(role, permission)).isZero();
+        assertThatThrownBy(this::authorize).isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
+    void sameTransactionDeactivationIsVisibleBeforeTheAccountLock() {
+        var id = account(sql, "deactivated_in_tx", "ROLE_USER");
+        login("deactivated_in_tx");
+        assertThat(authorize()).isEqualTo(id);
+        assertThatThrownBy(() -> new TransactionTemplate(manager).executeWithoutResult(status -> {
+            users.findById(id).orElseThrow().setActive(false);
+            access.requireCreator();
+        })).isInstanceOf(ForbiddenException.class);
+        assertThat(authorize()).isEqualTo(id);
     }
 
     @Test

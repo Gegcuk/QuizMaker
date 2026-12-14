@@ -40,6 +40,8 @@ public class TranscriptionAccessImpl implements TranscriptionAccess {
         }
 
         try {
+            // Both locking reads use JDBC. Flush the caller's pending JPA changes before either read.
+            grants.flush();
             var actor = users.lockActiveUserId(principal.getUsername());
             // Session authorities can be stale and include role names in the same namespace.
             if (actor.isEmpty() || !grants.lockPermissionGrant(actor.get(), PermissionName.TRANSCRIPTION_CREATE)) {

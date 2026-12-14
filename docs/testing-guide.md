@@ -16,6 +16,15 @@ Use the returned account ID to check the exact owner, revision and tenant before
 acting. These checks belong to the recording workflow. This permission enables no
 recording endpoint, payment, provider call or quiz action by itself.
 
+The check flushes the caller's persistence context before either JDBC locking
+read. A pending JPA revocation, grant or account deactivation is visible without
+a manual flush. The caller still owns commit and rollback. Keep the transaction
+narrow because the flush synchronizes all pending JPA changes. In
+`TranscriptionAccessMySqlIntegrationTest`, a same-transaction revocation denies
+the write and rolls back the revocation. A pending grant allows the check but
+disappears on caller rollback. A mismatched permission action denies access
+even when the permission name matches.
+
 ### Upgrade and recovery
 
 - V184 adds one permission and its initial mappings to the five built-in roles
