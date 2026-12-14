@@ -2,7 +2,10 @@ package uk.gegc.quizmaker.features.billing.application;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.PositiveOrZero;
 import lombok.Data;
@@ -78,6 +81,19 @@ public class BillingProperties {
      */
     @Valid
     private GenerationPricing generation = new GenerationPricing();
+
+    /** No commercial rate is implied when the transcription tariff is absent. */
+    @Valid
+    private TranscriptionPricing transcription = new TranscriptionPricing();
+
+    @Data
+    public static class TranscriptionPricing {
+        // Bind text before numeric conversion so a fractional value cannot be truncated by the binder.
+        @Pattern(regexp = "[0-9]{1,19}")
+        @Min(1)
+        @Max(Long.MAX_VALUE)
+        private String tokensPerMinute;
+    }
 
     @Data
     public static class GenerationPricing {

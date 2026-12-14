@@ -1675,6 +1675,14 @@ The [recording workflow](policy-driven-quiz-execution.md#recording-intake-workfl
 [remaining work](open-questions.md#recording-intake-readiness) distinguish these decisions
 from wire design, numerical tariff configuration and activation evidence.
 
+### Transcription rate precision (#306)
+
+On 14 December 2026 the owner selected option B for the rate in 7B. Configure a
+positive **whole** number of internal tokens per source minute. Keep fractional
+seconds in the measured duration and round up only the final price. No commercial
+rate has been chosen. The [quote contract](../testing-guide.md#internal-transcription-quotes-306)
+describes configuration and replay.
+
 <a id="deployment-separation-readiness"></a>
 ## Deployment sequencing — current VPS, separable components
 

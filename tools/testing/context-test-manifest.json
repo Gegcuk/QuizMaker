@@ -134,6 +134,7 @@
     "uk.gegc.quizmaker.features.billing.application.impl.BillingReserveIdempotencySimpleTest",
     "uk.gegc.quizmaker.features.billing.application.impl.CheckoutSessionSettlementServiceIntegrationTest",
     "uk.gegc.quizmaker.features.billing.application.impl.SubscriptionMutationConcurrencyMySqlIntegrationTest",
+    "uk.gegc.quizmaker.features.billing.application.impl.TranscriptionQuoteServiceImplTest",
     "uk.gegc.quizmaker.features.billing.infra.CheckoutPriceSnapshotMigrationTest",
     "uk.gegc.quizmaker.features.billing.infra.SubscriptionMutationSchemaMigrationTest",
     "uk.gegc.quizmaker.features.billing.infra.repository.PersistenceAndRepositoryTest",

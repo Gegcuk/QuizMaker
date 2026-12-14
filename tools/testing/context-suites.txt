@@ -145,6 +145,7 @@ uk/gegc/quizmaker/features/billing/application/impl/BillingIntegrationComprehens
 uk/gegc/quizmaker/features/billing/application/impl/BillingReserveIdempotencySimpleTest.java
 uk/gegc/quizmaker/features/billing/application/impl/CheckoutSessionSettlementServiceIntegrationTest.java
 uk/gegc/quizmaker/features/billing/application/impl/SubscriptionMutationConcurrencyMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/billing/application/impl/TranscriptionQuoteServiceImplTest.java
 uk/gegc/quizmaker/features/billing/infra/CheckoutPriceSnapshotMigrationTest.java
 uk/gegc/quizmaker/features/billing/infra/SubscriptionMutationSchemaMigrationTest.java
 uk/gegc/quizmaker/features/billing/infra/repository/PersistenceAndRepositoryTest.java

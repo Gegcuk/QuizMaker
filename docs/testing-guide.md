@@ -1,5 +1,48 @@
 # QuizMaker Testing Guide
 
+## Internal transcription quotes (#306)
+
+`TranscriptionQuoteService` evaluates the [approved recording price](architecture/decision-register.md#recording-intake-contract).
+Set `billing.transcription.tokens-per-minute` to a positive whole number of internal
+tokens before offering new prices. There is no default. The preflight and application
+reject invalid configured values, including fractional rates. With the property absent,
+existing generation pricing remains available. New transcription offers return
+`RATE_MISSING` once an authorized selection is available. A stored price never needs
+the current rate.
+
+For example, a lecture uploaded Monday at 14:00 UTC has a selected track of
+87,360,000 ticks at 48,000 Hz. At an illustrative ten tokens per minute, compute
+`ceil(87,360,000 × 10 / (48,000 × 60)) = 304`. Do this once for the original
+track. Bitrate, video streams, prepared chunks, provider usage and retries do not
+enter the calculation. A price outside the signed 64-bit token range is rejected.
+
+1. The stage supplies a `TranscriptionQuoteAuthority`. Without it, the service
+   returns `UNAVAILABLE`. Resolve current permission, scope and owner on every
+   lookup. Use the selected revision's verified stream and duration from
+   [recording inspection](#measured-recording-limits-297) and the original upload
+   times. Never bind this internal evidence from an HTTP request.
+2. Call `quote` under the stage owner's serialization boundary. Save the full
+   versioned offer before displaying it. Return that same offer on later reads.
+   An offer issued at 14:15 still expires Tuesday at 14:00 UTC. No balance check
+   is required to receive it.
+3. For explicit consent supply the recording, offer and command IDs. On a fresh
+   decision the caller must check funds, reserve once and commit the confirmation
+   together with the stage transition. A refusal leaves the live offer intact.
+   An exact committed replay returns the original evidence even after expiry or
+   original-file cleanup. Skip reservation and dispatch on replay. Reconcile an
+   uncertain commit before treating the command as new.
+
+The service makes no writes. #305 consumes the price, #308 owns balance and ledger
+effects, and #846 owns durable commands, expiry races and delivery. The tests use a
+stage double and round-trip the evidence without a database or external providers.
+The recording HTTP flow remains inactive.
+
+Run offline on JDK 17.
+
+```sh
+./mvnw -o test -Dtest=TranscriptionQuoteTest,TranscriptionQuoteServiceImplTest,BillingConfigurationPreflightTest,ContentLengthPerQuestionTypeTariffTest,EstimationServiceImplTest,RecordingCapsTest -DfailIfNoTests=true
+```
+
 ## Measured recording limits (#297)
 
 An authorized caller can check a recording in two steps using the
