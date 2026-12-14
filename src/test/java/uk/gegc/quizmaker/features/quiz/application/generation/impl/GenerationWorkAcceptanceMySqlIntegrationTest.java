@@ -28,6 +28,7 @@ import uk.gegc.quizmaker.features.billing.application.impl.*;
 import uk.gegc.quizmaker.features.billing.domain.model.*;
 import uk.gegc.quizmaker.features.billing.infra.mapping.*;
 import uk.gegc.quizmaker.features.billing.infra.repository.*;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.features.document.application.*;
 import uk.gegc.quizmaker.features.document.application.impl.DocumentProcessingServiceImpl;
 import uk.gegc.quizmaker.features.document.domain.model.Document;
@@ -48,8 +49,10 @@ import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.config.FeatureFlags;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.*;
@@ -65,7 +68,7 @@ import static org.mockito.Mockito.*;
         QuizGenerationIdempotencyServiceImpl.class, QuizGenerationRequestCanonicalizer.class,
         GenerationWorkServiceImpl.class, QuizGenerationCheckpointServiceImpl.class, QuizGenerationCheckpointCodec.class,
         BillingServiceImpl.class, InternalBillingServiceImpl.class, EstimationServiceImpl.class,
-        GenerationTariffServiceImpl.class, PromptTemplateServiceImpl.class,
+        GenerationTariffServiceImpl.class, TranscriptionQuoteServiceImpl.class, PromptTemplateServiceImpl.class,
         DocumentProcessingServiceImpl.class, DocumentMapper.class, DocumentProcessingLimits.class,
         BalanceMapperImpl.class, ReservationMapperImpl.class, TokenTransactionMapperImpl.class,
         GenerationWorkAcceptanceMySqlIntegrationTest.Config.class})
@@ -77,7 +80,11 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
     static class Config {
         @Bean Clock systemClock() { return Clock.systemDefaultZone(); }
         @Bean QuizJobProperties properties() { return new QuizJobProperties(); }
-        @Bean BillingProperties billingProperties() { return new BillingProperties(); }
+        @Bean BillingProperties billingProperties() {
+            var properties = new BillingProperties();
+            properties.getTranscription().setTokensPerMinute("10");
+            return properties;
+        }
         @Bean ObjectMapper mapper() { return new ObjectMapper().findAndRegisterModules(); }
         @Bean MeterRegistry metrics() { return new SimpleMeterRegistry(); }
         @Bean FeatureFlags flags() { return new FeatureFlags(); }
@@ -109,6 +116,9 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
     }
 
     @Autowired QuizGenerationFacade facade;
+    @Autowired EstimationService estimates;
+    @Autowired Clock clock;
+    @MockitoBean TranscriptionQuoteAuthority recordingAuthority;
     @Autowired QuizGenerationJobRepository jobs;
     @Autowired QuizGenerationWorkRepository works;
     @Autowired QuizGenerationOperationRepository operations;
@@ -178,6 +188,33 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
             documents.deleteById(source.getId());
             users.deleteById(owner.getId());
         });
+    }
+
+    @Test void estimatingAnUnaffordableRecordingLeavesFundsAndGenerationUntouched() {
+        transactions.executeWithoutResult(tx -> balances.findByUserId(owner.getId()).orElseThrow()
+                .setAvailableTokens(100));
+        inNewTransaction(() -> assertBalance(100, 0));
+        var uploaded = clock.instant().minusSeconds(900);
+        var selected = new TranscriptionQuote.Source(owner.getId(), UUID.randomUUID(), UUID.randomUUID(),
+                1, new AudioDuration(87_360_000, 48_000), uploaded, uploaded.plus(Duration.ofDays(1)));
+        when(recordingAuthority.forQuote(selected.recordingId())).thenReturn(
+                Optional.of(new TranscriptionQuoteAuthority.State(owner.getId(), selected, null, null)));
+
+        var offer = estimates.estimateTranscription(selected.recordingId());
+
+        assertThat(offer.amount()).isEqualTo(304);
+        assertThat(offer.source()).isEqualTo(selected);
+        verify(recordingAuthority).forQuote(selected.recordingId());
+        verifyNoMoreInteractions(recordingAuthority);
+        inNewTransaction(() -> {
+            assertBalance(100, 0);
+            assertThat(ledger.findByUserId(owner.getId())).isEmpty();
+            assertThat(entityManager.createQuery("select count(r) from Reservation r where r.userId = :owner", Long.class)
+                    .setParameter("owner", owner.getId()).getSingleResult()).isZero();
+            assertThat(entityManager.createQuery("select count(j) from QuizGenerationJob j where j.user.id = :owner", Long.class)
+                    .setParameter("owner", owner.getId()).getSingleResult()).isZero();
+        });
+        verifyGenerationWasNotExecuted();
     }
 
     @Test void acceptedRequestCommitsJobWorkReservationAndOperationLinkTogether() {

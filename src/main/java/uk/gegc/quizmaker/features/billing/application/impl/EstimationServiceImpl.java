@@ -11,6 +11,8 @@ import uk.gegc.quizmaker.features.billing.application.BillingProperties;
 import uk.gegc.quizmaker.features.billing.application.EstimationService;
 import uk.gegc.quizmaker.features.billing.application.GenerationTariff;
 import uk.gegc.quizmaker.features.billing.application.GenerationTariffService;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService;
 import uk.gegc.quizmaker.features.document.domain.model.Document;
 import uk.gegc.quizmaker.features.document.domain.model.DocumentChunk;
 import uk.gegc.quizmaker.features.document.domain.repository.DocumentChunkRepository;
@@ -37,6 +39,7 @@ public class EstimationServiceImpl implements EstimationService {
     private final DocumentChunkRepository documentChunkRepository;
     private final PromptTemplateService promptTemplateService;
     private final GenerationTariffService generationTariffService;
+    private final TranscriptionQuoteService transcriptionQuoteService;
 
     // Conservative average completion tokens per question output by type (rough heuristic)
     private static final Map<QuestionType, Integer> COMPLETION_TOKENS_PER_QUESTION;
@@ -54,6 +57,22 @@ public class EstimationServiceImpl implements EstimationService {
         m.put(QuestionType.HOTSPOT, 160);
         m.put(QuestionType.MATCHING, 160);
         COMPLETION_TOKENS_PER_QUESTION = Collections.unmodifiableMap(m);
+    }
+
+    @Override
+    public TextEstimate estimateTextGeneration(TextSource source, long selectedCharacters, Set<QuestionType> questionTypes) {
+        Objects.requireNonNull(source, "source");
+        int typeCount = Set.copyOf(questionTypes).size();
+        if (selectedCharacters < 0 || typeCount == 0) {
+            throw new IllegalArgumentException("Expected a non-negative text length and at least one question type");
+        }
+        GenerationTariff tariff = generationTariffService.currentTariff();
+        return new TextEstimate(source, tariff.version(), tariff.quoteForContent(selectedCharacters, typeCount));
+    }
+
+    @Override
+    public TranscriptionQuote estimateTranscription(UUID recordingId) {
+        return transcriptionQuoteService.quote(Objects.requireNonNull(recordingId, "recordingId"));
     }
 
     @Override

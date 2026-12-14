@@ -3,15 +3,38 @@ package uk.gegc.quizmaker.features.billing.application;
 import uk.gegc.quizmaker.features.billing.api.dto.EstimationDto;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
+import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromDocumentRequest;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
- * Estimates token usage for quiz generation and converts LLM tokens to billing tokens.
+ * Estimates generation and transcription separately. An estimate never authorizes paid work.
  */
 public interface EstimationService {
+
+    enum TextSource { TEXT, LINK }
+
+    /** Advisory price only. The generation command still requires its own exact quote. */
+    record TextEstimate(TextSource source, String tariffVersion, long billingTokens) {
+        @Override public String toString() { return "TextEstimate[redacted]"; }
+    }
+
+    /**
+     * Price the authorized, selected text before document persistence. The server measures
+     * the extracted text in String.length() units, as for document chunks. Never use URL
+     * length, raw HTML, file size or client-supplied measurements.
+     */
+    TextEstimate estimateTextGeneration(TextSource source, long selectedCharacters, Set<QuestionType> questionTypes);
+
+    /**
+     * Both AUDIO and VIDEO use the selected audio from the recording authority. The stage
+     * owner serializes this read and stores a new offer before display. A subsequent read
+     * must supply that stored offer through the authority. Propagates TranscriptionQuoteService.Rejected.
+     */
+    TranscriptionQuote estimateTranscription(UUID recordingId);
 
     /**
      * Estimate tokens required to generate a quiz from a document based on the request scope and parameters.
