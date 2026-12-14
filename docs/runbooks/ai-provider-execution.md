@@ -354,9 +354,15 @@ times. Delivery ends the stage timer. Only the committed debit contributes a
   separately. Sustained growth calls for checking authoritative reconciliation
   evidence. A counter measures observations, so it cannot show current backlog
   or authorize retries, settlement or release.
-- Compare stage time sums divided by counts with the normal completion times
-  for comparable source lengths. Investigate rising latency alongside attempts
-  and failures. Check for lost usage reports when `usage=absent` grows on
+- To track mean completion time, divide the increase in the `stage.duration`
+  sum by the increase in its count for `outcome=DELIVERED` over the same window.
+  Skip windows with no deliveries. This timer groups stages only by outcome.
+  `source.seconds` measures offers, including those that never reach execution.
+  These series cannot group completed stages by source length. A shift from
+  five-minute recordings to hour-long lectures can raise the mean even when
+  provider performance is unchanged. Check attempt times, retries and failures
+  before attributing a rise to the provider.
+- Check for lost usage reports when `usage=absent` grows on
   successful dispatches. Verify recovery in subsequent windows.
 - Offers can expire, be refused or settle much later. Compare totals for trends
   only. Investigate a suspected duplicate charge using the ledger. Keep recording,
