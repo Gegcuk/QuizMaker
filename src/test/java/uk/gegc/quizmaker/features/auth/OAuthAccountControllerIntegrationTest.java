@@ -21,9 +21,11 @@ import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.RoleRepository;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 
+import java.time.LocalDateTime;
 import java.util.Set;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -68,6 +70,8 @@ class OAuthAccountControllerIntegrationTest extends BaseIntegrationTest {
         testUser.setUsername("testuser_" + UUID.randomUUID().toString().substring(0, 8));
         testUser.setEmail("test_" + UUID.randomUUID().toString().substring(0, 8) + "@test.com");
         testUser.setHashedPassword(passwordEncoder.encode("password123"));
+        // Exercise a timestamp that rounds up to the next millisecond on a MySQL round trip.
+        testUser.setPasswordChangedAt(LocalDateTime.of(2025, 1, 1, 0, 0, 0, 394_999_500));
         testUser.setActive(true);
         testUser.setEmailVerified(true);
 
@@ -76,9 +80,10 @@ class OAuthAccountControllerIntegrationTest extends BaseIntegrationTest {
                 .orElseThrow(() -> new IllegalStateException("ROLE_USER not found"));
         testUser.setRoles(Set.of(userRole));
 
-        testUser = userRepository.save(testUser);
+        // Issue the JWT with the password version later requests will read from the database.
+        testUser = userRepository.saveAndFlush(testUser);
+        entityManager.refresh(testUser);
 
-        // Generate access token
         org.springframework.security.authentication.UsernamePasswordAuthenticationToken authToken =
                 new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
                         testUser.getUsername(),
@@ -156,7 +161,11 @@ class OAuthAccountControllerIntegrationTest extends BaseIntegrationTest {
                         .header("Authorization", "Bearer " + accessToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail", containsString("Cannot unlink the only authentication method")));
+
+        assertThat(oauthAccountRepository.existsByUserIdAndProvider(testUser.getId(), OAuthProvider.GOOGLE))
+                .isTrue();
     }
 
     @Test
