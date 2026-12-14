@@ -585,6 +585,107 @@ class AudioVideoTranscribingConverterTest {
         assertRejectedRecording(file, second);
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "aac,25,true,false", "aac,25,true,true", "aac,25,false,false", "aac,25,false,true",
+            "alac,25,true,false", "alac,25,true,true", "alac,25,false,false", "alac,25,false,true",
+            "alac,10,true,false"
+    })
+    void acceptsUnchangedAudioAfterH264Remux(String codec, int fps, boolean bFrames, boolean hybrid) throws Exception {
+        Path original = root.resolve("original.mp4");
+        var encode = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=128x128:r=" + fps + ":d=7",
+                "-f", "lavfi", "-i", "sine=duration=7:sample_rate=48000",
+                "-c:v", "libx264", "-threads", "1", "-c:a", codec, "-movflags", "+faststart"));
+        if (!bFrames) {
+            encode.addAll(List.of("-bf", "0"));
+        }
+        generate(original, encode);
+        var stage = stage(Format.MP4, "video/mp4");
+        assertThat(acceptedDuration(original, stage)).isEqualTo(Duration.ofSeconds(7));
+
+        Path remux = root.resolve("remux.mp4");
+        var copy = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-v", "error", "-i", "original.mp4",
+                "-map", "0", "-c", "copy", "-movflags"));
+        copy.addAll(hybrid ? List.of("+frag_keyframe", "-frag_duration", "2000000")
+                : List.of("+frag_keyframe+empty_moov+default_base_moof"));
+        generate(remux, copy);
+        var boxes = new String(Files.readAllBytes(remux), US_ASCII);
+        assertThat(boxes).containsSubsequence("moof", "mdat");
+        assertThat(boxes.indexOf("mdat") < boxes.indexOf("moof")).isEqualTo(hybrid);
+        assertThat(packetOffsets(remux)).hasSameSizeAs(packetOffsets(original));
+        assertThat(encodedAudio(remux)).isNotEmpty().isEqualTo(encodedAudio(original));
+
+        Duration sent = acceptedDuration(remux, stage);
+        // A fragmented AAC track can expose encoder priming and padding. No video delay is audio.
+        assertThat(sent).isBetween(Duration.ofSeconds(7), Duration.ofMillis(codec.equals("aac") ? 7040 : 7000));
+    }
+
+    private byte[] encodedAudio(Path file) throws Exception {
+        Path packets = root.resolve(file.getFileName() + ".audio");
+        generate(packets, List.of("ffmpeg", "-nostdin", "-v", "error", "-ignore_editlist", "1",
+                "-i", file.getFileName().toString(), "-map", "0:a:0", "-c:a", "copy", "-f", "data"));
+        return Files.readAllBytes(packets);
+    }
+
+    @Test
+    void checksSynchronizationOnTheSelectedAudioTrack() throws Exception {
+        Path file = root.resolve("two.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "sine=duration=3:sample_rate=48000",
+                "-f", "lavfi", "-i", "sine=duration=7:sample_rate=48000",
+                "-map", "0:a", "-map", "1:a", "-c:a:0", "libmp3lame", "-c:a:1", "alac",
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+                "-frag_duration", "1850000", "-frag_interleave", "8"));
+        var second = new Stage(recording, revision, Format.MP4, "audio/mp4", 1, stageId, CONFIGURATION, DEADLINE);
+        var offsets = packetOffsets(file, 1);
+        byte[] bytes = extendMdatToEof(file);
+        assertThat(acceptedDuration(file, second)).isEqualTo(Duration.ofSeconds(7));
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() - 1)));
+        assertRejectedRecording(file, second);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"3,0.2,7.2", "0.005,7200,7207"})
+    void rejectsUnexplainedGapsAndOverLimitPresentations(String start, String gap, double duration) throws Exception {
+        Path file = root.resolve("gap.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=s=32x32:r=5:d=1",
+                "-f", "lavfi", "-i", "sine=duration=7:sample_rate=48000",
+                "-af", "asetpts=PTS+gte(T\\," + start + ")*" + gap + "/TB",
+                "-c:v", "mpeg4", "-threads", "1", "-c:a", "alac",
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "2000000"));
+        Path report = root.resolve("duration");
+        var probe = new ProcessBuilder("ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", "gap.mp4")
+                .directory(root.toFile()).redirectOutput(report.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+        runFixtureProcess(probe, file);
+        // Same seven seconds of decoded audio. Only the placement and length of the timestamp gap vary.
+        assertThat(Double.parseDouble(Files.readString(report).strip())).isEqualTo(duration);
+        Path pcm = root.resolve("decoded.pcm");
+        generate(pcm, List.of("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", "gap.mp4",
+                "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le"));
+        assertThat(Files.size(pcm)).isEqualTo(7 * 16000 * 2);
+        assertRejectedRecording(file, stage(Format.MP4, "video/mp4"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aac", "alac"})
+    void handlesEncoderPrimingInDelayedMovieHeaders(String codec) throws Exception {
+        Path file = root.resolve("delayed.mp4");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=128x128:r=25:d=7",
+                "-f", "lavfi", "-i", "sine=duration=7:sample_rate=48000",
+                "-c:v", "libx264", "-threads", "1", "-c:a", codec,
+                "-movflags", "+frag_keyframe+delay_moov+skip_trailer", "-frag_duration", "2000000"));
+        var stage = stage(Format.MP4, "video/mp4");
+        var offsets = packetOffsets(file);
+        byte[] bytes = extendMdatToEof(file);
+        assertThat(acceptedDuration(file, stage)).isEqualTo(Duration.ofSeconds(7));
+        Files.write(file, Arrays.copyOf(bytes, offsets.get(offsets.size() - 1)));
+        assertRejectedRecording(file, stage);
+    }
+
     @Test
     void acceptsHybridMp4WithOnlyTheFirstPartInTheInitialIndex() throws Exception {
         Path file = root.resolve("hybrid.mp4");

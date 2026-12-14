@@ -90,9 +90,15 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         }
         long frames = bytes / FRAME_BYTES;
         if (info.presentationFrames() > 0) {
-            // Edit durations are quantized on the movie clock, independently of the audio clock.
             long expected = info.presentationFrames();
-            if (expected > maxFrames || expected - frames > info.toleranceFrames()
+            // Neither a synchronization gap nor edit rounding can extend the presentation limit.
+            if (expected > maxFrames) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            if (expected - frames > info.toleranceFrames() && info.fragmentSampleRate() > 0) {
+                expected -= initialGapFrames(info.fragmentSampleRate());
+            }
+            if (expected <= 0 || expected - frames > info.toleranceFrames()
                     || frames - expected > info.paddingFrames() + info.toleranceFrames()) {
                 throw new Stopped(INVALID_SOURCE);
             }
@@ -107,7 +113,40 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         return frames;
     }
 
-    private record StreamInfo(long presentationFrames, long paddingFrames, long toleranceFrames) { }
+    private record StreamInfo(long presentationFrames, long paddingFrames, long toleranceFrames,
+                              int fragmentSampleRate) { }
+
+    // A muxer can stretch the first interval to align tracks, or include AAC priming that the
+    // decoder skips. Measure elapsed time and decoded samples over the same two-packet prefix.
+    private long initialGapFrames(int rate) throws IOException, Stopped {
+        Path report = directory.resolve("streams");
+        run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                "-format_whitelist", MOV, "-select_streams", "a:" + request.audioStream(),
+                "-read_intervals", "%+#2", "-show_entries",
+                "packet=pts_time:packet_side_data=:frame=pts_time,nb_samples:frame_side_data=",
+                "-of", "compact", "input").redirectOutput(report.toFile()));
+        try {
+            var lines = Files.readAllLines(report);
+            var packet = lines.stream().filter(line -> line.startsWith("packet|")).findFirst();
+            var frames = lines.stream().filter(line -> line.startsWith("frame|")).toList();
+            if (packet.isEmpty() || frames.isEmpty() || frames.size() > 2) {
+                return 0;
+            }
+            var start = new BigDecimal(field(packet.get(), "pts_time"));
+            var end = new BigDecimal(field(frames.get(frames.size() - 1), "pts_time"));
+            // A discarded priming packet produces no frame before the first audible sample.
+            int samples = frames.size() == 1 ? 0 : Integer.parseInt(field(frames.get(0), "nb_samples"));
+            var sampleRate = BigDecimal.valueOf(rate);
+            var gap = end.subtract(start).multiply(sampleRate).subtract(BigDecimal.valueOf(samples));
+            if (samples < 0 || gap.signum() <= 0) {
+                return 0;
+            }
+            return gap.multiply(BigDecimal.valueOf(SAMPLE_RATE))
+                    .divide(sampleRate, 0, RoundingMode.HALF_UP).longValueExact();
+        } catch (ArithmeticException | NumberFormatException invalid) {
+            throw new Stopped(INVALID_SOURCE);
+        }
+    }
 
     private StreamInfo inspect(Path input) throws IOException, Stopped {
         IsoMediaIndex index = switch (request.format()) {
@@ -155,9 +194,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 }
             }
         }
-        if (index != null) {
-            checkIndexedAudio(selected, index);
-        }
+        long fragmentSamples = index == null ? 0 : checkIndexedAudio(selected, index);
         boolean alac = selected.contains("|codec_name=alac|");
         if (index != null && (alac || selected.contains("|codec_name=aac|")) && !selected.contains("|duration=N/A")) {
             try {
@@ -170,15 +207,16 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 // One movie tick plus one output frame for resampling. Neither extends the duration cap.
                 long tolerance = 1 + (SAMPLE_RATE + index.movieScale() - 1) / index.movieScale();
                 // HE-AAC can emit up to 2048 output samples per access unit.
-                return new StreamInfo(frames, alac ? 0 : (2048L * SAMPLE_RATE + rate - 1) / rate, tolerance);
+                long padding = alac ? 0 : (2048L * SAMPLE_RATE + rate - 1) / rate;
+                return new StreamInfo(frames, padding, tolerance, fragmentSamples > 0 ? rate : 0);
             } catch (ArithmeticException | NumberFormatException invalid) {
                 throw new Stopped(INVALID_SOURCE);
             }
         }
-        return new StreamInfo(0, 0, 0);
+        return new StreamInfo(0, 0, 0, 0);
     }
 
-    private void checkIndexedAudio(String selected, IsoMediaIndex index) throws IOException, Stopped {
+    private long checkIndexedAudio(String selected, IsoMediaIndex index) throws IOException, Stopped {
         String declared = field(selected, "nb_frames");
         try {
             // nb_frames covers the initial sample table only. A hybrid track uses both indexes.
@@ -196,6 +234,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             if (actual.count() < initial + fragments && actual.afterPcmPrefix() < fragments) {
                 throw new Stopped(INVALID_SOURCE);
             }
+            return fragments;
         } catch (NumberFormatException | ArithmeticException malformed) {
             throw new Stopped(INVALID_SOURCE);
         }

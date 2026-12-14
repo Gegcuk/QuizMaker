@@ -145,6 +145,19 @@ using the movie timescale from `mvhd`. Allow one movie tick plus one resampled
 frame and retain the bounded AAC padding rule. This tolerance never increases
 the duration cap. A complete clip saved without re-encoding can differ by
 several samples when the movie clock has only 1,000 ticks per second.
+
+After a stream copy, a fragmented or hybrid MP4 can align audio with
+reordered H.264 frames by stretching the first timestamp interval. If the
+selected AAC or ALAC track has complete fragment indexes but decodes short,
+FFprobe reads up to two packets from that track. Compare the elapsed time
+from the first packet to the start of the last decoded frame in that pair
+with the audio samples decoded before that point. This also accounts for
+an AAC priming packet skipped by the decoder. Subtract only the measured
+leading gap and repeat the duration check. For example, an ALAC track with
+7.080 seconds on the timeline and an 80 ms leading gap delivers seven
+seconds of audio. The original presentation and delivered audio must both
+fit the 120-minute limit. A later timing discrepancy still fails the check.
+
 A missing final fragment may be undetectable if the remaining file is
 self-consistent and no index or declared duration identifies the loss.
 
@@ -166,7 +179,7 @@ without combined text. Conversion never retries, publishes or charges.
 Run with JDK 17, the offline test environment, a POSIX temporary directory
 and `ffprobe` and `ffmpeg` on the trusted system PATH. CI provisions the
 FFmpeg package before entering the offline namespace. Synthetic fixture
-generation needs the MP3, AAC, ALAC, MPEG-4, VP9 and Opus encoders.
+generation needs the MP3, AAC, ALAC, MPEG-4, H.264 (libx264), VP9 and Opus encoders.
 
 ```sh
 ./mvnw -o test -Dtest=AudioVideoTranscribingConverterTest,OpenAiTranscriptionAdapterTest,MediaTranscriptionServiceContractTest,RecordingMimePropertiesTest,NormalizedDocumentConversionServiceTest -DfailIfNoTests=true
