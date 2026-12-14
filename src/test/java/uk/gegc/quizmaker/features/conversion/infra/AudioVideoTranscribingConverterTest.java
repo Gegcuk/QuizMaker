@@ -650,6 +650,25 @@ class AudioVideoTranscribingConverterTest {
         assertThat(calls).hasSize(1);
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    void rejectsOnlyTheWebmTrackWhoseTimelineExceedsTheLimitBeforeDispatch(int allowedGapSeconds) throws Exception {
+        Path file = root.resolve("tracks.webm");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "sine=duration=7:sample_rate=48000",
+                "-map", "0:a", "-map", "0:a",
+                "-filter:a:0", "asetpts=PTS+gte(T\\,3)*" + allowedGapSeconds + "/TB",
+                "-filter:a:1", "asetpts=PTS+gte(T\\,3)*7200/TB",
+                "-c:a", "libopus", "-threads", "1"));
+        var first = stage(Format.WEBM, "audio/webm");
+        var second = new Stage(recording, revision, Format.WEBM, "audio/webm", 1, stageId, CONFIGURATION, DEADLINE);
+        assertThat(acceptedDuration(file, first)).isEqualTo(Duration.ofSeconds(7));
+        assertThat(calls).hasSize(1);
+        assertThat(validateUpload(file, second)).isEqualTo(RecordingInspector.Failure.DURATION_LIMIT_EXCEEDED);
+        assertInvalid(converter(this::recordSuccess), file, second);
+        assertThat(calls).hasSize(1);
+    }
+
     @Test
     void videoReorderingCannotChangeTheMeasuredAacDurationWhenPaddingMasksTheGap() throws Exception {
         Path audio = root.resolve("sound.m4a");

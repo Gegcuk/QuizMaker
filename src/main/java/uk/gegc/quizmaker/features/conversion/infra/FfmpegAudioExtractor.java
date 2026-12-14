@@ -73,12 +73,14 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         long maxFrames = limits.maxDuration().toSeconds() * SAMPLE_RATE;
         long maxBytes = (maxFrames + info.paddingFrames()) * FRAME_BYTES;
         // Leave room for an excess frame. A truncated output must never be mistaken for an exact-limit input.
-        long samples = run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+        boolean webm = request.format() == Format.WEBM;
+        var decoded = run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
                 "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", "input",
                 "-map", "0:a:" + request.audioStream(), "-vn", "-sn", "-dn", "-map_metadata", "-1",
-                "-af", DecodedSamples.filter(info.sampleRate()),
+                "-af", DecodedSamples.filter(info.sampleRate(), webm),
                 "-ac", "1", "-ar", Integer.toString(SAMPLE_RATE), "-c:a", "pcm_s16le",
-                "-f", "s16le", "-fs", Long.toString(maxBytes + FRAME_BYTES), "audio.pcm"), DecodedSamples::read);
+                "-f", "s16le", "-fs", Long.toString(maxBytes + FRAME_BYTES), "audio.pcm"),
+                stream -> DecodedSamples.read(stream, webm));
         long bytes = Files.size(pcm());
         if (bytes == 0 || bytes % FRAME_BYTES != 0) {
             throw new Stopped(INVALID_SOURCE);
@@ -89,8 +91,13 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         if (minimumFrames > 0) {
             caps.checkDuration(minimumFrames, SAMPLE_RATE);
         }
+        long samples = decoded.count();
         if (samples <= 0 || Math.abs(rescale(samples, info.sampleRate(), SAMPLE_RATE) - frames) > 1) {
             throw new Stopped(UNAVAILABLE);
+        }
+        if (webm) {
+            // Gaps count toward the limit but do not add audio to the quote or the dispatched PCM.
+            caps.checkDuration(decoded.timelineTicks(), info.sampleRate());
         }
         return measure(info, measuredBytes, samples, frames);
     }

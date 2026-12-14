@@ -20,13 +20,18 @@ for the same private revision before quoting or paid processing.
    at 48,000 Hz represent 30 minutes 20 seconds. Never round to whole seconds or
    derive the price from the 16 kHz transcription chunks.
 
-The local FFmpeg build must include `aformat`, `astats` and `ametadata`. During
+The local FFmpeg build must include `aformat`, `asettb`, `astats` and `ametadata`. During
 the existing decode, the inspector streams sample counts before resampling and
 checks the resulting PCM length. For every MP4 or M4A codec, check the selected
 track's exact presentation ticks when available, before any compensation.
-For example, a 7,199-second Opus recording with a two-second timestamp gap
-exceeds the limit even if its decoded samples fit. Another track's duration
-does not affect the selected one.
+
+For WebM, the same pass measures the selected track from its earliest frame
+timestamp to its latest frame end in native sample ticks. This excludes the
+initial offset and includes gaps. Missing or invalid timestamps stop processing.
+For example, a 7,199-second Opus recording with a two-second gap exceeds the
+limit even if its decoded samples fit. A shorter track in the same file can
+still pass. Only decoded audio contributes to the WebM duration used for quotes.
+
 For a 48 kHz track, 345,600,000 samples fit and 345,600,001 exceed the limit,
 even if the resampled length is identical. An unreadable measurement stops
 processing. The converter rechecks both bounds before resolving a dispatch
