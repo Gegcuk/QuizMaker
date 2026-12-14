@@ -2,7 +2,7 @@ package uk.gegc.quizmaker.features.user.application;
 
 import java.util.UUID;
 
-/** Admission and new transcription commands only. The caller must also enforce resource ownership and scope. */
+/** The caller must also enforce resource ownership and scope. */
 public interface TranscriptionAccess {
     /**
      * Call inside the transaction performing the protected write. Flushes pending JPA changes
@@ -11,4 +11,11 @@ public interface TranscriptionAccess {
      * Use the returned account ID to check ownership and scope independently of request data.
      */
     UUID requireCreator();
+
+    /** Check current transcription access and independent quiz eligibility in the caller's transaction. */
+    Reader requireReader();
+
+    record Reader(UUID userId, boolean quizCreator) {
+        @Override public String toString() { return "TranscriptionReader[redacted]"; }
+    }
 }

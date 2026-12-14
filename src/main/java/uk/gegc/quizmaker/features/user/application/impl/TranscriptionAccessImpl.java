@@ -28,6 +28,13 @@ public class TranscriptionAccessImpl implements TranscriptionAccess {
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
+    public Reader requireReader() {
+        UUID actor = requireCreator();
+        return new Reader(actor, grants.lockPermissionGrant(actor, PermissionName.QUIZ_CREATE));
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
     public UUID requireCreator() {
         var authentication = SecurityContextHolder.getContext().getAuthentication();
         if (!(authentication instanceof UsernamePasswordAuthenticationToken) || !authentication.isAuthenticated()

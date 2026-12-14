@@ -9581,7 +9581,11 @@ Partial decisions retain their approved clauses. Their undecided parts cannot be
 ### Recording workflow from upload to reusable text
 
 The [13 December 2026 decisions](./decision-register.md#recording-intake-contract) govern
-the separate recordings API. `/api/v1/recordings` is a candidate resource path.
+the separate recordings API. [Owner status reads (#296)](../testing-guide.md#recording-status-contract-296)
+use `GET /api/v1/recordings/{recordingId}` in the `media` group. A known stage,
+including a failed or unresolved one, returns 200. A failure to read the state
+returns a problem response. The route defaults to off and requires a committed
+state reader from the recording workflow. Upload and command routes remain separate.
 The two document uploads and `POST /api/v1/quizzes/generate-from-upload` retain their
 existing request, response, permission and error behavior. The following are user-visible
 steps. [Wire details and activation evidence](./open-questions.md#recording-intake-readiness)

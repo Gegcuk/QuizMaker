@@ -461,6 +461,34 @@ class TranscriptionAccessMySqlIntegrationTest {
     }
 
     @Test
+    void recordingReaderHoldsQuizEligibilityThroughTheReadAndRefreshesItOnReconnect() throws Exception {
+        var actor = account(sql, "recording_reader", "ROLE_QUIZ_CREATOR");
+        var role = roles.getRoleByName(RoleName.ROLE_QUIZ_CREATOR).getRoleId();
+        var permission = permissions.getPermissionByName(QUIZ_CREATE.name()).getPermissionId();
+        login("recording_reader");
+        var pool = Executors.newSingleThreadExecutor();
+        var tx = new TransactionTemplate(manager);
+        try {
+            var revoke = tx.execute(status -> {
+                assertThat(access.requireReader()).isEqualTo(new TranscriptionAccess.Reader(actor, true));
+                var pending = pool.submit(() -> sql.update(
+                        "DELETE FROM role_permissions WHERE role_id=? AND permission_id=?", role, permission));
+                awaitLock("role_permissions");
+                assertThat(pending.isDone()).isFalse();
+                return pending;
+            });
+            assertThat(revoke.get(15, TimeUnit.SECONDS)).isOne();
+            assertThat(assigned(role, permission)).isZero();
+            var refreshed = tx.execute(status -> access.requireReader());
+            assertThat(refreshed).isEqualTo(new TranscriptionAccess.Reader(actor, false));
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            permissions.assignPermissionToRole(role, permission);
+        }
+    }
+
+    @Test
     void sharedGrantProtectsTheCallingTransactionWithoutBlockingAnIndependentMember() throws Exception {
         UUID anna = account(sql, "anna", "ROLE_USER");
         UUID boris = account(sql, "boris", "ROLE_USER");

@@ -5,6 +5,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
+import uk.gegc.quizmaker.features.recording.api.RecordingStatusController;
+import uk.gegc.quizmaker.features.recording.application.RecordingStatusService;
 
 /**
  * Configuration for API documentation groups.
@@ -190,11 +192,15 @@ public class OpenApiGroupConfig {
     }
 
     @Bean
-    public GroupedOpenApi mediaGroup() {
+    public GroupedOpenApi mediaGroup(@org.springframework.beans.factory.annotation.Value("${"
+            + RecordingStatusService.ENABLED + ":false}") String recordingStatusEnabled) {
+        var paths = "true".equalsIgnoreCase(recordingStatusEnabled)
+                ? new String[]{"/api/v1/media/**", RecordingStatusController.PATH}
+                : new String[]{"/api/v1/media/**"};
         return GroupedOpenApi.builder()
                 .group("media")
                 .displayName("Media Library")
-                .pathsToMatch("/api/v1/media/**")
+                .pathsToMatch(paths)
                 .build();
     }
 
