@@ -11,6 +11,7 @@ import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionServi
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.Result;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.UnknownAcceptance;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps;
 import uk.gegc.quizmaker.features.conversion.application.RecordingConverter;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
@@ -92,7 +93,7 @@ public final class AudioVideoTranscribingConverter implements RecordingConverter
         var source = new RecordingInspector.Request(stage.format(), stage.mime(), stage.audioStream(), stage.deadline());
         try (var extraction = new FfmpegAudioExtractor(workingRoot, source, clock, limits)) {
             extraction.checkBudget();
-            long frames = extraction.extract(input);
+            long frames = extraction.extract(input).pcmFrames();
             // Balance contiguous, non-overlapping ranges to avoid a tiny last request at the file boundary.
             int capacity = (OpenAiTranscriptionConfiguration.MAX_FILE_BYTES - HEADER_BYTES) / FRAME_BYTES;
             int count = Math.toIntExact((frames + capacity - 1) / capacity);
@@ -119,6 +120,8 @@ public final class AudioVideoTranscribingConverter implements RecordingConverter
             }
             extraction.checkBudget();
             return new Conversion(Status.COMPLETE, parts);
+        } catch (RecordingCaps.Rejected rejected) {
+            return new Conversion(Status.INVALID_SOURCE, parts);
         } catch (Stopped stopped) {
             return new Conversion(stopped.status, parts);
         } catch (IOException | RuntimeException unavailable) {

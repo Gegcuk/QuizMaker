@@ -37,6 +37,8 @@ public class DocumentValidationServiceImpl implements DocumentValidationService 
         if (result instanceof Failure failure) {
             var reason = switch (failure) {
                 case INVALID_UPLOAD -> DocumentIngestionMetrics.Reason.INVALID_INPUT;
+                case BYTE_LIMIT_EXCEEDED -> DocumentIngestionMetrics.Reason.UPLOAD_SIZE;
+                case DURATION_LIMIT_EXCEEDED -> DocumentIngestionMetrics.Reason.RESOURCE_LIMIT;
                 case UNSUPPORTED_TYPE, INVALID_SOURCE -> DocumentIngestionMetrics.Reason.TYPE_MISMATCH;
                 case DEADLINE -> DocumentIngestionMetrics.Reason.TIMEOUT;
                 case CANCELLED, UNAVAILABLE, INVALID_CONTEXT -> DocumentIngestionMetrics.Reason.PROCESSING;

@@ -28,9 +28,22 @@ public interface RecordingInspector {
     sealed interface Result permits Verified, Failure { }
 
     /** Properties of the inspected bytes only. Carries no authority to read, publish or transcribe. */
-    record Verified(Format format, String mime, int audioStream) implements Result { }
+    record Verified(Format format, String mime, int audioStream, long measuredBytes,
+                    RecordingCaps.AudioDuration duration) implements Result {
+        public Verified {
+            Objects.requireNonNull(format);
+            Objects.requireNonNull(mime);
+            Objects.requireNonNull(duration);
+            if (audioStream < 0 || measuredBytes <= 0) {
+                throw new IllegalArgumentException("Invalid recording measurement");
+            }
+        }
+
+        @Override public String toString() { return "VerifiedRecording[redacted]"; }
+    }
 
     enum Failure implements Result {
-        INVALID_UPLOAD, UNSUPPORTED_TYPE, INVALID_SOURCE, INVALID_CONTEXT, DEADLINE, CANCELLED, UNAVAILABLE
+        INVALID_UPLOAD, UNSUPPORTED_TYPE, INVALID_SOURCE, BYTE_LIMIT_EXCEEDED, DURATION_LIMIT_EXCEEDED,
+        INVALID_CONTEXT, DEADLINE, CANCELLED, UNAVAILABLE
     }
 }
