@@ -64,10 +64,15 @@ class RecordingRequestPrivacy {
     }
 
     private record PrivatePath(String uri, String id) {
+        private static final int UUID_TEXT_LENGTH = 36;
+
         boolean appearsIn(String logger, String text) {
-            // A short invalid path segment must not suppress unrelated application diagnostics.
-            return text != null && (text.contains(uri)
-                    || logger.startsWith("org.springframework.web.") && text.contains(id));
+            if (text == null) return false;
+            if (text.contains(uri)) return true;
+            // Security logs the decoded path without the context prefix. Never match a short
+            // malformed segment against unrelated security diagnostics.
+            boolean securityId = logger.startsWith("org.springframework.security.") && id.length() == UUID_TEXT_LENGTH;
+            return (securityId || logger.startsWith("org.springframework.web.")) && text.contains(id);
         }
     }
 

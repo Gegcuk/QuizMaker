@@ -3,14 +3,20 @@ package uk.gegc.quizmaker.features.recording.api;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.turbo.TurboFilter;
 import ch.qos.logback.core.read.ListAppender;
+import ch.qos.logback.core.spi.FilterReply;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.slf4j.LoggerFactory;
+import org.slf4j.Marker;
+import org.slf4j.helpers.MessageFormatter;
 import org.springdoc.core.models.GroupedOpenApi;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -20,6 +26,8 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.web.FilterChainProxy;
+import org.springframework.security.web.access.intercept.RequestMatcherDelegatingAuthorizationManager;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.ResultActions;
@@ -55,6 +63,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -356,6 +365,108 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
     }
 
+    static Stream<Arguments> securityDiagnostics() {
+        return Stream.of(200, 401, 404, 503).flatMap(status -> Stream.of(
+                Arguments.of(status, "", "recordings", false),
+                Arguments.of(status, "", "r%65cordings", false),
+                Arguments.of(status, "", "r%65cordings", true),
+                Arguments.of(status, "/quiz", "recordings", false),
+                Arguments.of(status, "/quiz", "r%65cordings", true)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("securityDiagnostics")
+    void securityDiagnosticsHideTheRecordingId(int status, String contextPath, String route, boolean encodeId)
+            throws Exception {
+        var segment = encodeId ? encodedRecordingId() : id.toString();
+        var path = URI.create(contextPath + "/api/v1/" + route + "/" + segment);
+        var request = get(path).contextPath(contextPath);
+        var actor = status == 404 ? account(RoleName.ROLE_QUIZ_CREATOR) : anna;
+        if (status != 401) request.with(user(actor.getUsername()));
+        stages.unavailable = status == 503;
+
+        var chain = (Logger) LoggerFactory.getLogger(FilterChainProxy.class);
+        var authorization = (Logger) LoggerFactory.getLogger(RequestMatcherDelegatingAuthorizationManager.class);
+        var loggers = List.of(chain, authorization);
+        var levels = loggers.stream().map(Logger::getLevel).toList();
+        var additive = loggers.stream().map(Logger::isAdditive).toList();
+        var captured = new ListAppender<ILoggingEvent>();
+        var thread = Thread.currentThread();
+        // Observe the real logging attempts before the privacy filter. Retain only logger names.
+        var attempted = new ArrayList<String>();
+        var probe = new TurboFilter() {
+            @Override public FilterReply decide(Marker marker, Logger logger, Level level, String message,
+                                               Object[] args, Throwable failure) {
+                if (Thread.currentThread() == thread && message != null
+                        && (logger == chain && level == Level.DEBUG || logger == authorization && level == Level.TRACE)) {
+                    String text = args == null ? message : MessageFormatter.arrayFormat(message, args).getMessage();
+                    if (text.contains(id.toString())) attempted.add(logger.getName());
+                }
+                return FilterReply.NEUTRAL;
+            }
+        };
+        var filters = chain.getLoggerContext().getTurboFilterList();
+        filters.add(0, probe);
+        captured.start();
+        try {
+            loggers.forEach(logger -> {
+                logger.setAdditive(false);
+                logger.addAppender(captured);
+                logger.setLevel(logger == chain ? Level.DEBUG : Level.TRACE);
+            });
+            var result = mockMvc.perform(request);
+            switch (status) {
+                case 200 -> result.andExpect(status().isOk()).andExpect(jsonPath("$.recordingId").value(id.toString()));
+                case 401 -> problem(result, 401, "unauthorized");
+                case 404 -> problem(result, 404, "resource-not-found");
+                case 503 -> problem(result, 503, "processing-failed");
+                default -> throw new AssertionError("Unexpected test status");
+            }
+            if (status == 401) assertThat(stages.actors).isEmpty();
+            else assertThat(stages.actors).containsExactly(actor.getId());
+            assertThat(attempted).contains(chain.getName(), authorization.getName());
+            var leaks = captured.list.stream().filter(event -> event.getFormattedMessage().contains(id.toString())
+                            || event.getFormattedMessage().contains(segment))
+                    .map(ILoggingEvent::getLoggerName).distinct().toList();
+            assertThat(leaks).as("Security loggers exposing a private recording ID").isEmpty();
+        } finally {
+            filters.remove(probe);
+            for (int i = 0; i < loggers.size(); i++) {
+                loggers.get(i).detachAppender(captured);
+                loggers.get(i).setLevel(levels.get(i));
+                loggers.get(i).setAdditive(additive.get(i));
+            }
+            captured.stop();
+        }
+    }
+
+    private String encodedRecordingId() {
+        return "%%%02X%s".formatted((int) id.toString().charAt(0), id.toString().substring(1));
+    }
+
+    @Test
+    void shortInvalidSegmentDoesNotSuppressUnrelatedSecurityDiagnostics() throws Exception {
+        var chain = (Logger) LoggerFactory.getLogger(FilterChainProxy.class);
+        var level = chain.getLevel();
+        var additive = chain.isAdditive();
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        try {
+            chain.setAdditive(false);
+            chain.addAppender(captured);
+            chain.setLevel(Level.TRACE);
+            problem(mockMvc.perform(get(PATH, "a").with(user(anna.getUsername()))), 400, "invalid-argument");
+            // This real chain diagnostic contains the same single letter as the invalid ID.
+            assertThat(captured.list).anyMatch(event -> event.getFormattedMessage().contains("Invoking AuthorizationFilter"));
+            assertThat(stages.actors).isEmpty();
+        } finally {
+            chain.detachAppender(captured);
+            chain.setLevel(level);
+            chain.setAdditive(additive);
+            captured.stop();
+        }
+    }
+
     @Test
     void detailedMvcDiagnosticsHideTheActualIdentifiersOnSuccessDenialAndOutage() throws Exception {
         UUID transcript = UUID.randomUUID();
@@ -374,7 +485,7 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         dispatcher.setEnableLoggingRequestDetails(true);
         loggers.forEach(logger -> { logger.addAppender(captured); logger.setLevel(Level.TRACE); });
         try {
-            String encodedId = "%%%02X%s".formatted((int) id.toString().charAt(0), id.toString().substring(1));
+            String encodedId = encodedRecordingId();
             var path = URI.create("/api/v1/r%65cordings/" + encodedId);
             var response = mockMvc.perform(get(path).header("X-Private-Test", "synthetic-header-value")
                             .with(user(anna.getUsername()))).andExpect(status().isOk())
