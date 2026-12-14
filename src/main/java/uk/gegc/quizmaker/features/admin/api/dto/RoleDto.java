@@ -18,7 +18,9 @@ public record RoleDto(
     @Schema(description = "Whether this is a default role assigned to new users", example = "false")
     boolean isDefault,
     
-    @Schema(description = "Set of permission names assigned to this role")
+    @Schema(description = "Current permission names. TRANSCRIPTION_CREATE is an independent initial grant "
+            + "on the five built-in roles. It grants no quiz creation or access to another owner's recording. "
+            + "Revoking it from a role survives policy reconciliation. Another assigned role may still grant it.")
     Set<String> permissions,
     
     @Schema(description = "Number of users with this role", example = "5")

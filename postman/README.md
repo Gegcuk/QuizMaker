@@ -630,7 +630,7 @@ this template with an export of a populated local environment.
 
 | Check | Expected result and evidence |
 | --- | --- |
-| Administrator calls `GET /api/v1/admin/roles` | 200; named roles and permissions. ROLE_USER lacks QUIZ_CREATE, ROLE_QUIZ_CREATOR has QUIZ_UPDATE without moderation permissions, and ROLE_ADMIN has ROLE_READ |
+| Administrator calls `GET /api/v1/admin/roles` | 200 with named roles and permissions. Each of the five built-in fixture roles has exactly one TRANSCRIPTION_CREATE grant. ROLE_USER lacks QUIZ_CREATE, ROLE_QUIZ_CREATOR has QUIZ_UPDATE without moderation permissions, and ROLE_ADMIN has ROLE_READ |
 | Reader calls `POST /api/v1/quizzes` with a valid body | 403 ProblemDetail; the reader's own quiz totalElements is unchanged |
 | Author A calls `PATCH /api/v1/quizzes/{id}` for B's private quiz | 403 ProblemDetail; administrator reads before and after, and every response field matches |
 
@@ -639,7 +639,11 @@ roles through `/auth/me`. Target identity and distinct owners are checked before
 writes. A denial is not accepted as evidence if the actor is wrong, the quiz is
 missing or the author has lost QUIZ_UPDATE. Reader pagination uses `size=1`.
 
-A successful run has **36 assertions**. Three explicit logout requests run at
+Request 03 checks the initial grants from `admin` / `getAllRoles` (#1029). A deliberately
+revoked permission stays revoked on restart. The scenario reports any difference
+from the local fixture defaults without modifying grants.
+
+A successful run has **37 assertions**. Three explicit logout requests run at
 the end. Assertion failures route execution to cleanup; one failed logout does
 not cancel the others. Negative cases check subsequent state even after an
 unexpected successful HTTP status. Temporary `accessRun*` is cleared at the end;

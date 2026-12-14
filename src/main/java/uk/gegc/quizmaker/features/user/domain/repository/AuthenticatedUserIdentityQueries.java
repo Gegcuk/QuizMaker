@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.user.domain.repository;
 
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
+
 import java.util.Optional;
 import java.util.UUID;
 
@@ -8,4 +10,7 @@ public interface AuthenticatedUserIdentityQueries {
     Optional<UUID> findActiveAuthenticatedUserId(String username);
 
     Optional<UUID> lockActiveAuthenticatedUserId(String username);
+
+    /** After locking the active account, retain one current grant path until the caller completes. */
+    boolean lockPermissionGrant(UUID userId, PermissionName permission);
 }

@@ -341,7 +341,7 @@ public class RoleServiceImpl implements RoleService {
                 
                 boolean needsUpdate = false;
                 for (String permissionName : permissionNames) {
-                    if (!currentPermissions.contains(permissionName)) {
+                    if (!PermissionName.isInitialGrantOnly(permissionName) && !currentPermissions.contains(permissionName)) {
                         try {
                             Permission permission = permissionService.getPermissionByName(permissionName);
                             existingRole.getPermissions().add(permission);
@@ -384,7 +384,8 @@ public class RoleServiceImpl implements RoleService {
                 PermissionName.FOLLOW_DELETE.name(),
                 PermissionName.NOTIFICATION_READ.name(),
                 PermissionName.BILLING_READ.name(),
-                PermissionName.BILLING_WRITE.name()
+                PermissionName.BILLING_WRITE.name(),
+                PermissionName.TRANSCRIPTION_CREATE.name()
         );
     }
 

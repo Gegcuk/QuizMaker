@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.service.admin;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -14,6 +15,7 @@ import uk.gegc.quizmaker.features.admin.aplication.impl.RoleServiceImpl;
 import uk.gegc.quizmaker.features.admin.application.RolePermissionAuditService;
 import uk.gegc.quizmaker.features.admin.application.PolicyReconciliationService;
 import uk.gegc.quizmaker.features.user.domain.model.Permission;
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.user.domain.model.Role;
 import uk.gegc.quizmaker.features.user.domain.model.RoleName;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -465,29 +467,41 @@ class RoleServiceImplTest {
     }
 
     @Test
-    @DisplayName("initializeDefaultRolesAndPermissions: initializes all default roles")
-    void initializeDefaultRolesAndPermissions() {
-        // Given
-        when(roleRepository.existsByRoleName(any())).thenReturn(false);
-        when(roleRepository.save(any(Role.class))).thenAnswer(i -> i.getArgument(0));
-
-        Permission permission = Permission.builder()
-                .permissionId(1L)
-                .permissionName("TEST_PERMISSION")
-                .build();
-
-        when(permissionService.getPermissionByName(any())).thenReturn(permission);
-        
-        // Mock PolicyReconciliationService to return null (will trigger fallback to legacy method)
-        when(policyReconciliationService.reconcileAll()).thenReturn(null);
-
-        // When
+    void fallbackSeedsTranscriptionLikeTheManifestAndRespectsSubsequentRevocation() throws Exception {
+        var policy = new ObjectMapper().readTree(getClass().getResource("/policy/role-permission-manifest.json"));
+        var permission = PermissionName.TRANSCRIPTION_CREATE;
+        Map<String, Role> roles = new HashMap<>();
+        when(policyReconciliationService.reconcileAll()).thenThrow(new IllegalStateException("Manifest unavailable"));
+        when(roleRepository.existsByRoleName(anyString())).thenAnswer(i -> roles.containsKey(i.getArgument(0)));
+        when(roleRepository.save(any(Role.class))).thenAnswer(i -> {
+            Role role = i.getArgument(0);
+            roles.put(role.getRoleName(), role);
+            return role;
+        });
+        when(permissionService.getPermissionByName(anyString())).thenAnswer(i -> {
+            var name = PermissionName.valueOf(i.getArgument(0, String.class));
+            return Permission.builder().permissionName(name.name()).resource(name.getResource())
+                    .action(name.getAction()).build();
+        });
         roleService.initializeDefaultRolesAndPermissions();
-
-        // Then
         verify(permissionService).initializePermissions();
-        // Verify roles are created for each RoleName enum value
-        verify(roleRepository, times(RoleName.values().length)).existsByRoleName(any());
-        verify(roleRepository, atLeast(RoleName.values().length)).save(any(Role.class));
+        assertEquals(5, roles.size());
+        assertEquals(roles.size(), policy.path("roles").size());
+        for (var role : RoleName.values()) {
+            var names = policy.path("roles").path(role.name()).path("permissions");
+            var manifest = new ArrayList<String>();
+            names.forEach(node -> manifest.add(node.asText()));
+            assertEquals(1, Collections.frequency(manifest, permission.name()));
+            assertEquals(role != RoleName.ROLE_USER, manifest.contains("QUIZ_CREATE"));
+            assertTrue(roles.get(role.name()).getPermissions()
+                    .removeIf(p -> p.getPermissionName().equals(permission.name())));
+        }
+        when(roleRepository.findByRoleNameWithPermissions(anyString()))
+                .thenAnswer(i -> Optional.ofNullable(roles.get(i.getArgument(0))));
+        roleService.initializeDefaultRolesAndPermissions();
+        verify(permissionService, times(2)).initializePermissions();
+        verify(roleRepository, times(5)).findByRoleNameWithPermissions(anyString());
+        assertTrue(roles.values().stream().flatMap(role -> role.getPermissions().stream())
+                .noneMatch(p -> p.getPermissionName().equals(permission.name())));
     }
-} 
+}

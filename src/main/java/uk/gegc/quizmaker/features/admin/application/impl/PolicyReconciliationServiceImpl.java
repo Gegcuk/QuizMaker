@@ -122,7 +122,7 @@ public class PolicyReconciliationServiceImpl implements PolicyReconciliationServ
             }
 
             // Update role-permission mappings
-            rolePermissionMappingsUpdated = updateRolePermissions(roleName, roleNode, errors);
+            rolePermissionMappingsUpdated = updateRolePermissions(roleName, roleNode, existingRole.isEmpty(), errors);
 
             return new ReconciliationResult(true, "Role reconciliation completed", 0, 0, 
                 rolesAdded, rolesUpdated, rolePermissionMappingsUpdated, errors);
@@ -226,6 +226,7 @@ public class PolicyReconciliationServiceImpl implements PolicyReconciliationServ
                         .collect(Collectors.toSet());
 
                     List<String> missing = expectedPermissions.stream()
+                        .filter(p -> !PermissionName.isInitialGrantOnly(p))
                         .filter(p -> !actualPermissions.contains(p))
                         .collect(Collectors.toList());
 
@@ -343,7 +344,7 @@ public class PolicyReconciliationServiceImpl implements PolicyReconciliationServ
         return updated;
     }
 
-    private int updateRolePermissions(String roleName, JsonNode roleNode, List<String> errors) {
+    private int updateRolePermissions(String roleName, JsonNode roleNode, boolean newRole, List<String> errors) {
         Role role = roleRepository.findByRoleNameWithPermissions(roleName)
             .orElseThrow(() -> new IllegalArgumentException("Role not found: " + roleName));
 
@@ -356,6 +357,11 @@ public class PolicyReconciliationServiceImpl implements PolicyReconciliationServ
         Set<String> currentPermissions = role.getPermissions().stream()
             .map(Permission::getPermissionName)
             .collect(Collectors.toSet());
+
+        // An administrator may have revoked an initial grant. Never repair it as drift.
+        if (!newRole) {
+            expectedPermissions.removeIf(p -> PermissionName.isInitialGrantOnly(p) && !currentPermissions.contains(p));
+        }
 
         // Add missing permissions
         for (String permissionName : expectedPermissions) {

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Canonical role and permission policy manifest for QuizMaker",
-  "lastUpdated": "2024-01-15T00:00:00Z",
+  "lastUpdated": "2026-12-14T00:00:00Z",
   "roles": {
     "ROLE_USER": {
       "name": "ROLE_USER",
@@ -29,6 +29,7 @@
         "ARTICLE_READ",
         "BILLING_READ",
         "BILLING_WRITE",
+        "TRANSCRIPTION_CREATE",
         "QUIZ_GROUP_READ"
       ]
     },
@@ -58,6 +59,7 @@
         "ARTICLE_READ",
         "BILLING_READ",
         "BILLING_WRITE",
+        "TRANSCRIPTION_CREATE",
         "MEDIA_READ",
         "MEDIA_CREATE",
         "MEDIA_DELETE",
@@ -100,6 +102,7 @@
         "NOTIFICATION_READ",
         "BILLING_READ",
         "BILLING_WRITE",
+        "TRANSCRIPTION_CREATE",
         "MEDIA_READ",
         "MEDIA_CREATE",
         "MEDIA_DELETE",
@@ -151,6 +154,7 @@
         "ARTICLE_READ",
         "BILLING_READ",
         "BILLING_WRITE",
+        "TRANSCRIPTION_CREATE",
         "MEDIA_READ",
         "MEDIA_CREATE",
         "MEDIA_DELETE",
@@ -220,6 +224,7 @@
         "ARTICLE_READ",
         "BILLING_READ",
         "BILLING_WRITE",
+        "TRANSCRIPTION_CREATE",
         "MEDIA_READ",
         "MEDIA_CREATE",
         "MEDIA_DELETE",

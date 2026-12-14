@@ -122,6 +122,7 @@
     "uk.gegc.quizmaker.features.auth.infra.MySqlAuthRateLimitStoreTest",
     "uk.gegc.quizmaker.features.auth.infra.OAuthExchangeCodeSchemaMigrationTest",
     "uk.gegc.quizmaker.features.auth.infra.OAuthExchangeConcurrencyIntegrationTest",
+    "uk.gegc.quizmaker.features.auth.infra.security.TranscriptionAccessMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.billing.api.BillingAdminControllerTest",
     "uk.gegc.quizmaker.features.billing.api.BillingCheckoutControllerTest",
     "uk.gegc.quizmaker.features.billing.api.BillingCheckoutPacksControllerTest",

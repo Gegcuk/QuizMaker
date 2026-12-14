@@ -9587,6 +9587,14 @@ existing request, response, permission and error behavior. The following are use
 steps. [Wire details and activation evidence](./open-questions.md#recording-intake-readiness)
 remain separate work.
 
+For user commands that require `TRANSCRIPTION_CREATE`, including admission (#1030)
+and track selection (#1031), call `TranscriptionAccess.requireCreator()` in the
+transaction performing the protected write. `@RequirePermission` and
+`AppPermissionEvaluator` check the permission name alone. Only the transactional
+check verifies the matching resource and action and holds the grant through
+completion. Use the returned account ID to verify ownership, the exact revision
+and the applicable tenant scope before acting.
+
 1. **Admit a private upload.** Resolve the authenticated owner and `TRANSCRIPTION_CREATE`
    (#1029), initially granted to all registered users independently of `QUIZ_CREATE`.
    Enforce the declared type at admission (#317), the measured file limits (#297)

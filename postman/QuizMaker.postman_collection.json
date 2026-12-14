@@ -968,6 +968,13 @@
                   "            pm.expect(byName.get('ROLE_QUIZ_CREATOR').permissions).not.to.include('QUIZ_MODERATE');",
                   "            pm.expect(byName.get('ROLE_ADMIN').permissions).to.include('ROLE_READ');",
                   "        });",
+                  "        check('Each built-in fixture role has one independent transcription grant (#1029)', () => {",
+                  "            ['ROLE_USER', 'ROLE_QUIZ_CREATOR', 'ROLE_MODERATOR', 'ROLE_ADMIN', 'ROLE_SUPER_ADMIN'].forEach(name => {",
+                  "                const role = roles.find(entry => entry.roleName === name);",
+                  "                pm.expect(role, name).to.exist;",
+                  "                pm.expect(role.permissions.filter(p => p === 'TRANSCRIPTION_CREATE'), name).to.have.lengthOf(1);",
+                  "            });",
+                  "        });",
                   "    }",
                   "}",
                   "finish('rolesChecked');"
@@ -997,7 +1004,8 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/api/v1/admin/roles"
+            "url": "{{baseUrl}}/api/v1/admin/roles",
+            "description": "Admin group, getAllRoles. Check the default transcription grant on each built-in role in the local fixtures. The reader must still lack QUIZ_CREATE. This read leaves role assignments unchanged."
           },
           "response": []
         },
