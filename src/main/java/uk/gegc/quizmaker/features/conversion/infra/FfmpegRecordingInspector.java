@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.conversion.infra;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
 import uk.gegc.quizmaker.features.conversion.infra.FfmpegAudioExtractor.Stopped;
@@ -30,9 +31,12 @@ public final class FfmpegRecordingInspector implements RecordingInspector {
         try (var extraction = new FfmpegAudioExtractor(workingRoot, request, clock, limits)) {
             extraction.checkBudget();
             // A successful probe alone can miss a truncated audio stream.
-            extraction.extract(input);
+            var measured = extraction.extract(input);
             extraction.checkBudget();
-            return new Verified(request.format(), request.mime(), request.audioStream());
+            return new Verified(request.format(), request.mime(), request.audioStream(),
+                    measured.measuredBytes(), measured.duration());
+        } catch (RecordingCaps.Rejected rejected) {
+            return rejected.failure();
         } catch (Stopped stopped) {
             return switch (stopped.status) {
                 case INVALID_SOURCE -> Failure.INVALID_SOURCE;

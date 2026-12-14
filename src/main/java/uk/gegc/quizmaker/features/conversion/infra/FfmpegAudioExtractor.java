@@ -2,6 +2,8 @@ package uk.gegc.quizmaker.features.conversion.infra;
 
 import lombok.extern.slf4j.Slf4j;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Status;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Request;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
@@ -11,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -42,11 +45,13 @@ final class FfmpegAudioExtractor implements AutoCloseable {
     private final Request request;
     private final Clock clock;
     private final RecordingLimitsProperties limits;
+    private final RecordingCaps caps;
 
     FfmpegAudioExtractor(Path root, Request request, Clock clock, RecordingLimitsProperties limits) throws IOException {
         this.request = request;
         this.clock = clock;
         this.limits = limits;
+        this.caps = new RecordingCaps(limits);
         directory = Files.createTempDirectory(root, "recording-",
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
     }
@@ -55,48 +60,50 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         return directory.resolve("audio.pcm");
     }
 
-    long extract(InputStream source) throws IOException, Stopped {
+    record Extraction(long measuredBytes, AudioDuration duration, long pcmFrames) { }
+
+    Extraction extract(InputStream source) throws IOException, Stopped, RecordingCaps.Rejected {
         Path input = directory.resolve("input");
+        long measuredBytes;
         try (var output = Files.newOutputStream(input)) {
-            byte[] buffer = new byte[32 * 1024];
-            long bytes = 0;
-            int read;
-            while ((read = source.read(buffer)) != -1) {
-                remaining();
-                bytes += read;
-                if (bytes > limits.maxBytes()) {
-                    throw new Stopped(INVALID_SOURCE);
-                }
-                output.write(buffer, 0, read);
-            }
-            if (bytes == 0) {
-                throw new Stopped(INVALID_SOURCE);
-            }
+            measuredBytes = caps.copy(source, output, this::checkBudget);
         }
 
         StreamInfo info = inspect(input);
         long maxFrames = limits.maxDuration().toSeconds() * SAMPLE_RATE;
         long maxBytes = (maxFrames + info.paddingFrames()) * FRAME_BYTES;
         // Leave room for an excess frame. A truncated output must never be mistaken for an exact-limit input.
-        run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+        long samples = run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
                 "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", "input",
                 "-map", "0:a:" + request.audioStream(), "-vn", "-sn", "-dn", "-map_metadata", "-1",
+                "-af", DecodedSamples.filter(info.sampleRate()),
                 "-ac", "1", "-ar", Integer.toString(SAMPLE_RATE), "-c:a", "pcm_s16le",
-                "-f", "s16le", "-fs", Long.toString(maxBytes + FRAME_BYTES), "audio.pcm")
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD));
+                "-f", "s16le", "-fs", Long.toString(maxBytes + FRAME_BYTES), "audio.pcm"), DecodedSamples::read);
         long bytes = Files.size(pcm());
-        if (bytes == 0 || bytes > maxBytes || bytes % FRAME_BYTES != 0) {
+        if (bytes == 0 || bytes % FRAME_BYTES != 0) {
             throw new Stopped(INVALID_SOURCE);
         }
         long frames = bytes / FRAME_BYTES;
-        if (info.presentationFrames() > 0) {
-            long expected = info.presentationFrames();
-            // Neither a synchronization gap nor edit rounding can extend the presentation limit.
-            if (expected > maxFrames) {
-                throw new Stopped(INVALID_SOURCE);
-            }
-            if (expected - frames > info.toleranceFrames() && info.fragmentSampleRate() > 0) {
-                expected -= initialGapFrames(info.fragmentSampleRate());
+        // Detect output stopped by -fs before comparing the decoder and the resampler.
+        long minimumFrames = frames - info.paddingFrames();
+        if (minimumFrames > 0) {
+            caps.checkDuration(minimumFrames, SAMPLE_RATE);
+        }
+        if (samples <= 0 || Math.abs(rescale(samples, info.sampleRate(), SAMPLE_RATE) - frames) > 1) {
+            throw new Stopped(UNAVAILABLE);
+        }
+        return measure(info, measuredBytes, samples, frames);
+    }
+
+    private Extraction measure(StreamInfo info, long measuredBytes, long samples, long frames)
+            throws IOException, Stopped, RecordingCaps.Rejected {
+        AudioDuration presentation = info.presentation();
+        if (presentation != null) {
+            long expected = rescale(presentation.ticks(), presentation.ticksPerSecond(), SAMPLE_RATE);
+            if (expected - frames > info.toleranceFrames() && info.fragmented()) {
+                long gap = initialGapTicks(info.sampleRate(), presentation.ticksPerSecond());
+                presentation = caps.checkDuration(presentation.ticks() - gap, presentation.ticksPerSecond());
+                expected = rescale(presentation.ticks(), presentation.ticksPerSecond(), SAMPLE_RATE);
             }
             if (expected <= 0 || expected - frames > info.toleranceFrames()
                     || frames - expected > info.paddingFrames() + info.toleranceFrames()) {
@@ -105,20 +112,32 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             // Only AAC can have a padded final access unit beyond the presentation edit.
             if (info.paddingFrames() > 0) {
                 frames = Math.min(frames, expected);
+                if (endsAfterPresentation(samples, info.sampleRate(), presentation)) {
+                    return new Extraction(measuredBytes, presentation, frames);
+                }
             }
         }
-        if (frames > maxFrames) {
-            throw new Stopped(INVALID_SOURCE);
-        }
-        return frames;
+        AudioDuration duration = caps.checkDuration(samples, info.sampleRate());
+        return new Extraction(measuredBytes, duration, frames);
     }
 
-    private record StreamInfo(long presentationFrames, long paddingFrames, long toleranceFrames,
-                              int fragmentSampleRate) { }
+    private static boolean endsAfterPresentation(long samples, int sampleRate, AudioDuration presentation) {
+        var decoded = BigInteger.valueOf(samples).multiply(BigInteger.valueOf(presentation.ticksPerSecond()));
+        var presented = BigInteger.valueOf(presentation.ticks()).multiply(BigInteger.valueOf(sampleRate));
+        return decoded.compareTo(presented) > 0;
+    }
+
+    private static long rescale(long ticks, int from, int to) {
+        return BigDecimal.valueOf(ticks).multiply(BigDecimal.valueOf(to))
+                .divide(BigDecimal.valueOf(from), 0, RoundingMode.HALF_UP).longValueExact();
+    }
+
+    private record StreamInfo(int sampleRate, AudioDuration presentation, long paddingFrames,
+                              long toleranceFrames, boolean fragmented) { }
 
     // A muxer can stretch the first interval to align tracks, or include AAC priming that the
     // decoder skips. Measure elapsed time and decoded samples over the same two-packet prefix.
-    private long initialGapFrames(int rate) throws IOException, Stopped {
+    private long initialGapTicks(int rate, int ticksPerSecond) throws IOException, Stopped {
         Path report = directory.resolve("streams");
         run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
                 "-format_whitelist", MOV, "-select_streams", "a:" + request.audioStream(),
@@ -141,14 +160,14 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             if (samples < 0 || gap.signum() <= 0) {
                 return 0;
             }
-            return gap.multiply(BigDecimal.valueOf(SAMPLE_RATE))
+            return gap.multiply(BigDecimal.valueOf(ticksPerSecond))
                     .divide(sampleRate, 0, RoundingMode.HALF_UP).longValueExact();
         } catch (ArithmeticException | NumberFormatException invalid) {
             throw new Stopped(INVALID_SOURCE);
         }
     }
 
-    private StreamInfo inspect(Path input) throws IOException, Stopped {
+    private StreamInfo inspect(Path input) throws IOException, Stopped, RecordingCaps.Rejected {
         IsoMediaIndex index = switch (request.format()) {
             case MP4, M4A -> new IsoMediaIndex(input, request.format(), this::checkBudget);
             default -> null;
@@ -157,7 +176,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         // Select structural fields only. Never pass source names, provider settings or user metadata to the command.
         run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
                 "-format_whitelist", FORMATS, "-show_entries",
-                "stream=codec_type,codec_name,duration,sample_rate,id,nb_frames,channels,bits_per_sample"
+                "stream=codec_type,codec_name,duration_ts,time_base,sample_rate,id,nb_frames,channels,bits_per_sample"
                         + ":stream_disposition=attached_pic:format=format_name",
                 "-of", "compact", "input").redirectOutput(report.toFile()));
         List<String> fields = Files.readAllLines(report);
@@ -196,24 +215,31 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         }
         long fragmentSamples = index == null ? 0 : checkIndexedAudio(selected, index);
         boolean alac = selected.contains("|codec_name=alac|");
-        if (index != null && (alac || selected.contains("|codec_name=aac|")) && !selected.contains("|duration=N/A")) {
-            try {
-                long frames = new BigDecimal(field(selected, "duration")).multiply(BigDecimal.valueOf(SAMPLE_RATE))
-                        .setScale(0, RoundingMode.HALF_UP).longValueExact();
-                int rate = Integer.parseInt(field(selected, "sample_rate"));
-                if (frames <= 0 || rate <= 0) {
+        try {
+            int rate = Integer.parseInt(field(selected, "sample_rate"));
+            if (rate <= 0) {
+                throw new Stopped(INVALID_SOURCE);
+            }
+            if (index != null && (alac || selected.contains("|codec_name=aac|"))
+                    && !selected.contains("|duration_ts=N/A")) {
+                String[] base = field(selected, "time_base").split("/");
+                int numerator = Integer.parseInt(base[0]);
+                if (base.length != 2 || numerator <= 0) {
                     throw new Stopped(INVALID_SOURCE);
                 }
+                // FFprobe's decimal duration and the 16 kHz transport both lose source ticks.
+                long ticks = Math.multiplyExact(Long.parseLong(field(selected, "duration_ts")), numerator);
+                AudioDuration presentation = caps.checkDuration(ticks, Integer.parseInt(base[1]));
                 // One movie tick plus one output frame for resampling. Neither extends the duration cap.
                 long tolerance = 1 + (SAMPLE_RATE + index.movieScale() - 1) / index.movieScale();
                 // HE-AAC can emit up to 2048 output samples per access unit.
                 long padding = alac ? 0 : (2048L * SAMPLE_RATE + rate - 1) / rate;
-                return new StreamInfo(frames, padding, tolerance, fragmentSamples > 0 ? rate : 0);
-            } catch (ArithmeticException | NumberFormatException invalid) {
-                throw new Stopped(INVALID_SOURCE);
+                return new StreamInfo(rate, presentation, padding, tolerance, fragmentSamples > 0);
             }
+            return new StreamInfo(rate, null, 0, 0, false);
+        } catch (ArithmeticException | NumberFormatException invalid) {
+            throw new Stopped(INVALID_SOURCE);
         }
-        return new StreamInfo(0, 0, 0, 0);
     }
 
     private long checkIndexedAudio(String selected, IsoMediaIndex index) throws IOException, Stopped {
@@ -230,7 +256,8 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             // decoder should apply the presentation edits. Stream sizes instead of retaining packets.
             PacketTotals actual = run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
                     "-format_whitelist", MOV, "-ignore_editlist", "1", "-select_streams", "a:" + request.audioStream(),
-                    "-show_entries", "packet=size:packet_side_data=", "-of", "default=nw=1:nk=1", "input"), pcmPrefix);
+                    "-show_entries", "packet=size:packet_side_data=", "-of", "default=nw=1:nk=1", "input"),
+                    stream -> PacketTotals.read(stream, pcmPrefix));
             if (actual.count() < initial + fragments && actual.afterPcmPrefix() < fragments) {
                 throw new Stopped(INVALID_SOURCE);
             }
@@ -337,10 +364,15 @@ final class FfmpegAudioExtractor implements AutoCloseable {
     }
 
     private void run(ProcessBuilder builder) throws IOException, Stopped {
-        run(builder, 0);
+        run(builder, stream -> null);
     }
 
-    private PacketTotals run(ProcessBuilder builder, long pcmPrefix) throws IOException, Stopped {
+    @FunctionalInterface
+    private interface Report<T> {
+        T read(InputStream input) throws IOException;
+    }
+
+    private <T> T run(ProcessBuilder builder, Report<T> report) throws IOException, Stopped {
         remaining();
         // WebM already contains packet boundaries. Re-parsing padded Opus packets causes false
         // decoder diagnostics on FFmpeg 8. Keep timestamp filling and all demuxer/decoder checks.
@@ -351,12 +383,12 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         builder.environment().clear();
         Process process = builder.start();
         var errors = new FutureTask<>(() -> FfmpegDiagnostics.read(process.getErrorStream()));
-        var packets = new FutureTask<>(() -> PacketTotals.read(process.getInputStream(), pcmPrefix));
-        boolean countPackets = builder.redirectOutput() == ProcessBuilder.Redirect.PIPE;
+        var output = new FutureTask<>(() -> report.read(process.getInputStream()));
+        boolean piped = builder.redirectOutput() == ProcessBuilder.Redirect.PIPE;
         try {
             startReader(errors, "recording-diagnostics");
-            if (countPackets) {
-                startReader(packets, "recording-packet-sizes");
+            if (piped) {
+                startReader(output, "recording-measurements");
             }
             process.getOutputStream().close();
             if (!process.waitFor(remaining().toNanos(), TimeUnit.NANOSECONDS)) {
@@ -371,7 +403,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             if (diagnostics != FfmpegDiagnostics.NONE || process.exitValue() != 0) {
                 throw new Stopped(UNAVAILABLE);
             }
-            return countPackets ? packets.get(remaining().toNanos(), TimeUnit.NANOSECONDS) : new PacketTotals(0, -1);
+            return piped ? output.get(remaining().toNanos(), TimeUnit.NANOSECONDS) : null;
         } catch (TimeoutException expired) {
             throw new Stopped(DEADLINE);
         } catch (ExecutionException unreadable) {

@@ -1,5 +1,49 @@
 # QuizMaker Testing Guide
 
+## Measured recording limits (#297)
+
+An authorized caller can check a recording in two steps using the
+[configured limits](#recording-and-link-limits-281). Both checks must succeed
+for the same private revision before quoting or paid processing.
+
+1. During admission, use `new RecordingCaps(limits).copy(input, output, budget)`
+   to stream into private staging. Supply a checkpoint that throws on cancellation
+   or expiry. The caller closes both streams and discards partial output on failure.
+   The returned byte count includes the entire original file, even tags removed
+   from a temporary decoder copy. A declared multipart length cannot establish
+   acceptance. The copy uses a 32 KiB buffer, reads at most 250,000,001 bytes and
+   never writes beyond 250,000,000 bytes.
+2. During inspection, validate the selected track through `RecordingInspector`.
+   `RecordingCaps.checkDuration(ticks, ticksPerSecond)` compares its measured
+   duration against 7,200 seconds in the original time base. Preserve both integers
+   from `Verified.duration()` for the quote consumer. For example, 87,360,000 samples
+   at 48,000 Hz represent 30 minutes 20 seconds. Never round to whole seconds or
+   derive the price from the 16 kHz transcription chunks.
+
+The local FFmpeg build must include `aformat`, `astats` and `ametadata`. During
+the existing decode, the inspector streams sample counts before resampling and
+checks the resulting PCM length. For indexed AAC and ALAC it also checks exact
+presentation ticks before applying the existing edit, gap and padding rules.
+For a 48 kHz track, 345,600,000 samples fit and 345,600,001 exceed the limit,
+even if the resampled length is identical. An unreadable measurement stops
+processing. The converter rechecks both bounds before resolving a dispatch
+and retains its existing `INVALID_SOURCE` outcome for exceeded limits.
+
+Use JDK 17 and the [offline decoder prerequisites](#internal-recording-conversion-279).
+Allow temporary space for a 250,000,000-byte WAV and its private input and PCM copies.
+
+```sh
+./mvnw -o test -Dtest=RecordingCapsTest,DecodedSamplesTest,RecordingUploadValidationTest,AudioVideoTranscribingConverterTest,DocumentValidationServiceImplTest -DfailIfNoTests=true
+```
+
+The exact-limit WAV and fractional overrun tests exercise local validation.
+The 48 kHz ALAC example produces exactly 115,200,000 frames after conversion
+to 16 kHz on FFmpeg 8.0.1. Checking only those frames would miss the extra
+source sample. The test asserts rejection before the dispatch plan runs.
+Private storage (#1030), asynchronous selection (#1031), HTTP admission (#317)
+and production capacity and settlement (#846) still require separate verification.
+Existing document endpoints retain their multipart limits.
+
 ## Internal recording upload validation (#294)
 
 An authorized ingestion service can check a multipart recording through
@@ -12,8 +56,9 @@ transaction. The upload must still be available to that caller.
 RecordingInspector.Result result = validation.validateRecordingUpload(file, audioStream, deadline);
 ```
 
-For this lecture, expect `Verified(MP4, "video/mp4", 0)` when the first audio
-track is selected. Only use that result with the exact inspected input.
+For this lecture, expect `Verified` with `MP4`, `video/mp4`, track zero,
+the measured file size and the [source duration](#measured-recording-limits-297)
+when the first audio track is selected. Only use that result with the exact inspected input.
 The filename extension and bare MIME must agree with the configured
 [recording types](#recording-mime-configuration-282). The check streams the
 input to private temporary storage and uses the [local decoder](#internal-recording-conversion-279)
@@ -29,6 +74,8 @@ the existing decoder budget. No failure triggers an automatic retry.
 | `Verified` | The recording matched its declaration and the selected audio decoded. |
 | `INVALID_UPLOAD` | The multipart file was absent or empty. |
 | `UNSUPPORTED_TYPE` | The extension or declared MIME was missing, unsupported or inconsistent. |
+| `BYTE_LIMIT_EXCEEDED` | The recording exceeded 250,000,000 bytes. Validation records `REJECTED/UPLOAD_SIZE`. |
+| `DURATION_LIMIT_EXCEEDED` | The selected audio exceeded 120 minutes. Validation records `REJECTED/RESOURCE_LIMIT`. |
 | `INVALID_SOURCE` | The content failed inspection, for example a renamed PDF or MP4 without audio. |
 | `INVALID_CONTEXT` | The track index, transaction or deadline was invalid. |
 | `DEADLINE`, `CANCELLED`, `UNAVAILABLE` | Inspection timed out, was interrupted or could not complete locally. |
@@ -37,9 +84,8 @@ The two document uploads and `/api/v1/quizzes/generate-from-upload` retain
 their document-only contracts. A verified recording grants no dispatch,
 publication, billing or generation authority. Conversion rechecks the source
 and decodes the selected track again. Budget for both passes when measuring
-the integrated workflow. Upload cap enforcement (#297),
-media HTTP handling (#317), authorized routing (#295) and confirmed processing
-and delivery (#846) remain separate. Before activation, verify the deployment
+the integrated workflow. Media HTTP handling (#317), authorized routing (#295)
+and confirmed processing and delivery (#846) remain separate. Before activation, verify the deployment
 has the decoder binaries, isolated capacity and end-to-end input limits.
 
 Use JDK 17 and the offline FFmpeg prerequisites below. The second command
@@ -189,8 +235,8 @@ The tests exercise real extraction with a local transport double or a recording
 port fake. They compare every PCM byte across the adapter boundary, check
 saved evidence and failure stops and assert cleanup. Deployment still needs
 the binaries, isolated worker capacity and representative codec, quality,
-timing and maximum-input evidence. Upload cap enforcement (#297), durable
-checkpoints, cancellation, separate confirmations and delivery (#846), and
+timing and maximum-input evidence. Durable checkpoints, cancellation,
+separate confirmations and delivery (#846), and
 settlement (#308) remain independent requirements before activation.
 
 ## Recording and link limits (#281)
@@ -243,8 +289,8 @@ Run with JDK 17 and the offline environment.
 The binding suite checks startup, units, isolation from MIME and document
 settings, and a reconstructed test consumer with a supplied deadline. It
 verifies zero audio, transport and billing interactions. The adapter suite
-checks the actual dispatch boundary. Upload cap enforcement, durable recovery
-and maximum recording capacity still require #297 and #846.
+checks the actual dispatch boundary. [Measured limits](#measured-recording-limits-297)
+are covered separately. Durable recovery and maximum recording capacity still require #846.
 
 ## Recording MIME configuration (#282)
 

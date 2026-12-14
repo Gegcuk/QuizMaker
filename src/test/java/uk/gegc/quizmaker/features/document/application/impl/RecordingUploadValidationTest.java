@@ -8,6 +8,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.mock.web.MockMultipartFile;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Failure;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Verified;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
@@ -21,8 +22,14 @@ import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -32,7 +39,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -77,9 +86,59 @@ class RecordingUploadValidationTest {
                 };
             }
         };
-        assertThat(validation.validateRecordingUpload(file, 0, DEADLINE)).isEqualTo(new Verified(format, mime, 0));
+        assertThat(validation.validateRecordingUpload(file, 0, DEADLINE)).isInstanceOfSatisfying(Verified.class, result -> {
+            assertThat(result.format()).isEqualTo(format);
+            assertThat(result.mime()).isEqualTo(mime);
+            assertThat(result.audioStream()).isZero();
+            assertThat(result.measuredBytes()).isEqualTo(content.length);
+            assertThat(result.duration().ticks() * 2).isEqualTo(result.duration().ticksPerSecond());
+        });
         assertThat(closed).isTrue();
         verify(metrics).recordEvent(VALIDATION, ACCEPTED, NONE);
+    }
+
+    @Test
+    void acceptsBothExactLimitsThenRejectsOneExtraByteDespiteTheMultipartClaim() throws Exception {
+        // The RIFF data is 120 min at 16 kHz. A valid JUNK chunk brings the file to the byte cap.
+        int size = 250_000_000;
+        int samples = 7_200 * 16_000;
+        int padding = size - 52 - samples * 2;
+        Path source = root.resolve("lecture.wav");
+        try (var wave = new RandomAccessFile(source.toFile(), "rw")) {
+            wave.write(ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+                    .put("RIFF".getBytes(US_ASCII)).putInt(size - 8).put("WAVEfmt ".getBytes(US_ASCII))
+                    .putInt(16).putShort((short) 1).putShort((short) 1).putInt(16_000).putInt(32_000)
+                    .putShort((short) 2).putShort((short) 16).put("JUNK".getBytes(US_ASCII)).putInt(padding).array());
+            wave.seek(44 + padding);
+            wave.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                    .put("data".getBytes(US_ASCII)).putInt(samples * 2).array());
+            wave.setLength(size);
+        }
+        var closedAt = new AtomicLong();
+        var upload = new MockMultipartFile("file", "lecture.wav", "audio/wav", new byte[]{1}) {
+            @Override public byte[] getBytes() { throw new AssertionError("Cannot buffer a recording"); }
+            @Override public InputStream getInputStream() throws IOException {
+                var channel = FileChannel.open(source);
+                return new FilterInputStream(Channels.newInputStream(channel)) {
+                    @Override public void close() throws IOException {
+                        try {
+                            closedAt.set(channel.position());
+                        } finally {
+                            super.close();
+                        }
+                    }
+                };
+            }
+        };
+        assertThat(upload.getSize()).isOne();
+        assertThat(validation.validateRecordingUpload(upload, 0, DEADLINE))
+                .isEqualTo(new Verified(Format.WAV, "audio/wav", 0, size, new AudioDuration(samples, 16_000)));
+        assertThat(closedAt).hasValue(size);
+        verify(metrics).recordEvent(VALIDATION, ACCEPTED, NONE);
+        Files.write(source, new byte[]{1}, StandardOpenOption.APPEND);
+        assertThat(validation.validateRecordingUpload(upload, 0, DEADLINE)).isEqualTo(Failure.BYTE_LIMIT_EXCEEDED);
+        assertThat(closedAt).hasValue(size + 1L);
+        verify(metrics).recordEvent(VALIDATION, REJECTED, UPLOAD_SIZE);
     }
 
     @Test
@@ -94,7 +153,8 @@ class RecordingUploadValidationTest {
     void validatesTheSelectedAudioTrackWithoutDefaultingToAnother() throws Exception {
         var video = new MockMultipartFile("file", "lecture.mp4", "video/mp4", recording(Format.MP4, true, 2));
         assertThat(validation.validateRecordingUpload(video, 1, DEADLINE))
-                .isEqualTo(new Verified(Format.MP4, "video/mp4", 1));
+                .isEqualTo(new Verified(Format.MP4, "video/mp4", 1, video.getSize(),
+                        new AudioDuration(12_000, 16_000)));
         assertThat(validation.validateRecordingUpload(video, 2, DEADLINE)).isEqualTo(Failure.INVALID_SOURCE);
         verify(metrics).recordEvent(VALIDATION, REJECTED, TYPE_MISMATCH);
     }
@@ -146,7 +206,7 @@ class RecordingUploadValidationTest {
         byte[] content = recording(Format.WAV, false, 1);
         var valid = new MockMultipartFile("file", "lecture.wav", "audio/wav", content);
         assertThat(validation.validateRecordingUpload(valid, 0, DEADLINE))
-                .isEqualTo(new Verified(Format.WAV, "audio/wav", 0));
+                .isEqualTo(new Verified(Format.WAV, "audio/wav", 0, content.length, new AudioDuration(8_000, 16_000)));
         var attempted = new AtomicBoolean();
         var broken = new MockMultipartFile("file", "lecture.wav", "audio/wav", content) {
             @Override public InputStream getInputStream() {
@@ -169,7 +229,7 @@ class RecordingUploadValidationTest {
     void distinguishesLocalDecoderOutputFailureFromInvalidWave() throws Exception {
         byte[] content = recording(Format.WAV, false, 1);
         var valid = new MockMultipartFile("file", "lecture.wav", "audio/wav", content);
-        var expected = new Verified(Format.WAV, "audio/wav", 0);
+        var expected = new Verified(Format.WAV, "audio/wav", 0, content.length, new AudioDuration(8_000, 16_000));
         assertThat(validation.validateRecordingUpload(valid, 0, DEADLINE)).isEqualTo(expected);
         var blocked = new AtomicBoolean();
         var noOutput = new MockMultipartFile("file", "lecture.wav", "audio/wav", content) {
@@ -226,7 +286,7 @@ class RecordingUploadValidationTest {
             args.addAll(List.of("-f", "lavfi", "-i", "color=s=32x32:d=0.5"));
         }
         for (int i = 0; i < audioTracks; i++) {
-            args.addAll(List.of("-f", "lavfi", "-i", "sine=duration=0.5:sample_rate=16000"));
+            args.addAll(List.of("-f", "lavfi", "-i", "sine=duration=" + (i == 0 ? "0.5" : "0.75") + ":sample_rate=16000"));
         }
         for (int i = 0; i < audioTracks + (video ? 1 : 0); i++) {
             args.addAll(List.of("-map", Integer.toString(i)));

@@ -57,6 +57,7 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.DispatchState.*;
 import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionConfiguration.*;
@@ -77,6 +78,7 @@ class AudioVideoTranscribingConverterTest {
     private final List<Request> calls = new ArrayList<>();
     private final RecordingLimitsProperties limits = new RecordingLimitsProperties(null, null, null);
     private final RecordingMimeProperties mime = new RecordingMimeProperties(null);
+    private final DocumentIngestionMetrics metrics = mock(DocumentIngestionMetrics.class);
 
     @BeforeEach
     void setUp() throws IOException {
@@ -646,6 +648,50 @@ class AudioVideoTranscribingConverterTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"47999,pcm_s16le", "48000,pcm_s16le", "48001,pcm_s16le", "48001,pcm_u8"})
+    void preservesNativeDurationEvenWhenResamplingProducesIdenticalPcmLengths(int samples, String encoding)
+            throws Exception {
+        Path file = root.resolve("precise.wav");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                "-i", "sine=sample_rate=48000:duration=2", "-af", "atrim=end_sample=" + samples, "-c:a", encoding));
+        var stage = stage(Format.WAV, "audio/wav");
+        assertThat(validateUpload(file, stage)).isInstanceOfSatisfying(RecordingInspector.Verified.class, verified -> {
+            assertThat(verified.duration().ticks()).isEqualTo(samples);
+            assertThat(verified.duration().ticksPerSecond()).isEqualTo(48_000);
+        });
+        assertThat(acceptedDuration(file, stage).toNanos()).isBetween(999_937_500L, 1_000_062_500L);
+    }
+
+    @Test
+    void rejectsOneExtraNativeSampleBeforeDispatchEvenIfItFitsAfterDownsampling() throws Exception {
+        Path file = root.resolve("lecture.m4a");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                "-i", "anullsrc=cl=mono:r=48000", "-af", "atrim=end_sample=345600001",
+                "-c:a", "alac", "-movie_timescale", "48000", "-threads", "1"));
+        var stage = stage(Format.M4A, "audio/mp4");
+        assertThat(Files.size(file)).isLessThan(250_000_000);
+        assertThat(validateUpload(file, stage)).isEqualTo(RecordingInspector.Failure.DURATION_LIMIT_EXCEEDED);
+        verify(metrics).recordEvent(DocumentIngestionMetrics.Stage.VALIDATION, DocumentIngestionMetrics.Outcome.REJECTED,
+                DocumentIngestionMetrics.Reason.RESOURCE_LIMIT);
+        assertInvalid(converter(this::recordSuccess), file, stage);
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
+    void stopsBeforeDispatchWhenTheReopenedSourceExceedsEitherLimit() throws Exception {
+        var stage = stage(Format.WAV, "audio/wav");
+        var converter = converter(this::recordSuccess);
+        var file = wave(16_000);
+        assertThat(validateUpload(file, stage)).isInstanceOf(RecordingInspector.Verified.class);
+        try (var out = new RandomAccessFile(file.toFile(), "rw")) {
+            out.setLength(250_000_001);
+        }
+        assertInvalid(converter, file, stage);
+        assertInvalid(converter, wave(7_201 * 16_000), stage);
+        assertThat(calls).isEmpty();
+    }
+
+    @ParameterizedTest
     @CsvSource({"3,0.2,7.2", "0.005,7200,7207"})
     void rejectsUnexplainedGapsAndOverLimitPresentations(String start, String gap, double duration) throws Exception {
         Path file = root.resolve("gap.mp4");
@@ -666,7 +712,14 @@ class AudioVideoTranscribingConverterTest {
         generate(pcm, List.of("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", "gap.mp4",
                 "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le"));
         assertThat(Files.size(pcm)).isEqualTo(7 * 16000 * 2);
-        assertRejectedRecording(file, stage(Format.MP4, "video/mp4"));
+        var stage = stage(Format.MP4, "video/mp4");
+        if (duration > 7200) {
+            assertThat(validateUpload(file, stage)).isEqualTo(RecordingInspector.Failure.DURATION_LIMIT_EXCEEDED);
+            assertInvalid(converter(this::recordSuccess), file, stage);
+            assertThat(calls).isEmpty();
+        } else {
+            assertRejectedRecording(file, stage);
+        }
     }
 
     @ParameterizedTest
@@ -798,8 +851,13 @@ class AudioVideoTranscribingConverterTest {
     }
 
     private Duration acceptedDuration(Path file, Stage stage) throws IOException {
-        assertThat(validateUpload(file, stage))
-                .isEqualTo(new RecordingInspector.Verified(stage.format(), stage.mime(), stage.audioStream()));
+        var inspection = validateUpload(file, stage);
+        assertThat(inspection).isInstanceOf(RecordingInspector.Verified.class);
+        var verified = (RecordingInspector.Verified) inspection;
+        assertThat(verified.format()).isEqualTo(stage.format());
+        assertThat(verified.mime()).isEqualTo(stage.mime());
+        assertThat(verified.audioStream()).isEqualTo(stage.audioStream());
+        assertThat(verified.measuredBytes()).isEqualTo(Files.size(file));
         int before = calls.size();
         try (var input = Files.newInputStream(file)) {
             var result = converter(this::recordSuccess).convert(stage, input, NEW);
@@ -807,7 +865,11 @@ class AudioVideoTranscribingConverterTest {
         }
         assertThat(working).isEmptyDirectory();
         assertThat(calls).hasSize(before + 1);
-        return calls.get(before).chunk().duration();
+        Duration sent = calls.get(before).chunk().duration();
+        var measured = verified.duration();
+        long nanos = measured.ticks() * 1_000_000_000L / measured.ticksPerSecond();
+        assertThat(Math.abs(sent.toNanos() - nanos)).isLessThanOrEqualTo(62_500);
+        return sent;
     }
 
     private Path alac(String name, String flags) throws Exception {
@@ -823,7 +885,7 @@ class AudioVideoTranscribingConverterTest {
 
     private RecordingInspector.Result validateUpload(Path file, Stage stage) throws IOException {
         var validation = new DocumentValidationServiceImpl(DocumentProcessingLimits.defaults(),
-                mock(DocumentIngestionMetrics.class), mime, new FfmpegRecordingInspector(limits, clock, working));
+                metrics, mime, new FfmpegRecordingInspector(limits, clock, working));
         var upload = new MockMultipartFile("file", file.getFileName().toString(), stage.mime(), Files.readAllBytes(file));
         var result = validation.validateRecordingUpload(upload, stage.audioStream(), DEADLINE);
         assertThat(working).isEmptyDirectory();

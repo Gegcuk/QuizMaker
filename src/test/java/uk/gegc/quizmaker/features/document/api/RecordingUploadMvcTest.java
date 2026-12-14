@@ -15,6 +15,7 @@ import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.billing.application.InternalBillingService;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.features.conversion.application.RecordingConverter;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector;
 import uk.gegc.quizmaker.features.document.application.DocumentValidationService;
@@ -71,7 +72,8 @@ class RecordingUploadMvcTest extends BaseIntegrationTest {
         var deadline = clock.instant().plusSeconds(60);
 
         assertThat(validation.validateRecordingUpload(recording, 0, deadline))
-                .isEqualTo(new RecordingInspector.Verified(Format.WAV, "audio/wav", 0));
+                .isEqualTo(new RecordingInspector.Verified(Format.WAV, "audio/wav", 0,
+                        recording.getSize(), new AudioDuration(8_000, 8_000)));
         assertThat(validation.validateRecordingUpload(
                 new MockMultipartFile("file", "private.wav", "audio/wav", "%PDF-1.7".getBytes(US_ASCII)),
                 0, deadline)).isEqualTo(RecordingInspector.Failure.INVALID_SOURCE);
