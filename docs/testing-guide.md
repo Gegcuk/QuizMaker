@@ -1,5 +1,48 @@
 # QuizMaker Testing Guide
 
+## Independent transcription access (#1029)
+
+Anna has only `ROLE_USER`. She can pass the server's check to request a transcript
+of her own lecture and still cannot create a quiz. Password and OAuth2 registration
+continue to assign both `ROLE_USER` and `ROLE_QUIZ_CREATOR`. A user with both roles
+retains access if only one role loses its grant. Custom roles need an explicit grant.
+
+Call `TranscriptionAccess.requireCreator()` inside the transaction that admits a
+recording or authorizes a new transcription. It takes no request data. It resolves
+the current authenticated, active account and holds shared locks on the account,
+membership and a matching grant through transaction completion. Missing authentication
+or missing authority stops the operation. A database error must abort the operation.
+Use the returned account ID to check the exact owner, revision and tenant before
+acting. These checks belong to the recording workflow. This permission enables no
+recording endpoint, payment, provider call or quiz action by itself.
+
+### Upgrade and recovery
+
+- V184 adds one permission and its initial mappings to the five built-in roles
+  under the [approved grant policy](architecture/decision-register.md#independent-transcription-access-1029).
+  It leaves user memberships and custom roles intact. Check for a pre-existing
+  permission with the same name before rollout. A collision stops migration so
+  that an administrator can review its meaning and assignments safely.
+- Manifest 1.1.0 and fallback initialization seed newly provisioned standard roles.
+  An absent mapping on an existing role stays absent on restart, full reconciliation
+  and single-role reconciliation. Check effective grants through
+  `GET /api/v1/admin/roles` with `ROLE_READ`. Reassign deliberately using the existing
+  role-permission operation with `ROLE_ASSIGN`. No new role name or closed client
+  enum is required. The admin permission list continues to use strings for names.
+- Capture the intended mappings before rollback. Older binaries read permission
+  names as strings but their older manifest can **remove** the new mappings on
+  startup or reconciliation. Avoid mixed-version reconciliation. After a return
+  to this version, compare the current mappings with the captured assignments and
+  explicitly restore only authorized grants. V184 runs once. Replaying migrations
+  or changing Flyway history would lose the distinction between a grant and a revocation.
+
+Run on JDK 17 with the offline environment and disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=RoleServiceImplTest,PermissionServiceImplTest,PolicyReconciliationServiceTest
+./mvnw -o test -Dtest=TranscriptionAccessMySqlIntegrationTest,AuthThrottleFetchPlanTest,ContextTestManifestTest
+```
+
 ## Internal source estimates (#305)
 
 `EstimationService` keeps generation estimates separate from transcription offers.

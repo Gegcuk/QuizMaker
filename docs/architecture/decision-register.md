@@ -1675,6 +1675,16 @@ The [recording workflow](policy-driven-quiz-execution.md#recording-intake-workfl
 [remaining work](open-questions.md#recording-intake-readiness) distinguish these decisions
 from wire design, numerical tariff configuration and activation evidence.
 
+### Independent transcription access (#1029)
+
+On 14 December 2026 the owner selected A1 for decisions 3C and 10A.
+Grant `TRANSCRIPTION_CREATE` initially to `ROLE_USER`, `ROLE_QUIZ_CREATOR`,
+`ROLE_MODERATOR`, `ROLE_ADMIN` and `ROLE_SUPER_ADMIN`. Custom roles require
+an explicit grant. Keep the existing registration roles and all quiz permissions.
+An administrator's removal of the grant from an existing role survives startup
+and policy reconciliation until explicitly reassigned. Permissions from other
+assigned roles still apply. See [upgrade and recovery](../testing-guide.md#independent-transcription-access-1029).
+
 ### Transcription rate precision (#306)
 
 On 14 December 2026 the owner selected option B for the rate in 7B. Configure a

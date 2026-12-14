@@ -132,6 +132,7 @@ uk/gegc/quizmaker/features/auth/infra/AuthThrottleSessionIntegrationTest.java
 uk/gegc/quizmaker/features/auth/infra/MySqlAuthRateLimitStoreTest.java
 uk/gegc/quizmaker/features/auth/infra/OAuthExchangeCodeSchemaMigrationTest.java
 uk/gegc/quizmaker/features/auth/infra/OAuthExchangeConcurrencyIntegrationTest.java
+uk/gegc/quizmaker/features/auth/infra/security/TranscriptionAccessMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/billing/api/BillingAdminControllerTest.java
 uk/gegc/quizmaker/features/billing/api/BillingCheckoutControllerTest.java
 uk/gegc/quizmaker/features/billing/api/BillingCheckoutPacksControllerTest.java

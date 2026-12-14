@@ -90,6 +90,8 @@ public enum PermissionName {
     BILLING_READ("billing", "read", "View billing information and balance"),
     BILLING_WRITE("billing", "write", "Manage billing operations and purchases"),
 
+    TRANSCRIPTION_CREATE("transcription", "create", "Request transcription of own recordings"),
+
     // System Permissions
     AUDIT_READ("audit", "read", "View audit logs"),
     LIVE_EVENT_HOLD_MANAGE("live-event", "hold-manage", "Manage holds on raw Live events"),
@@ -136,5 +138,10 @@ public enum PermissionName {
 
     public String getPermissionName() {
         return this.name();
+    }
+
+    /** Seeded on upgrade and role creation. Absence on an existing role is authoritative. */
+    public static boolean isInitialGrantOnly(String name) {
+        return TRANSCRIPTION_CREATE.name().equals(name);
     }
 } 

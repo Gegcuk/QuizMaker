@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.user.domain.repository;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.support.DataAccessUtils;
 import org.springframework.jdbc.core.JdbcTemplate;
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
@@ -30,6 +31,24 @@ public class AuthenticatedUserIdentityQueriesImpl implements AuthenticatedUserId
     @Override
     public Optional<UUID> lockActiveAuthenticatedUserId(String username) {
         return read(ACTIVE_ID + " FOR SHARE", username);
+    }
+
+    @Override
+    public boolean lockPermissionGrant(UUID userId, PermissionName permission) {
+        try {
+            // Restrict the join to this user's roles. Do not lock other members of a shared role.
+            return !sql.query("""
+                    SELECT 1 FROM permissions p
+                    STRAIGHT_JOIN user_roles ur ON ur.user_id = UUID_TO_BIN(?)
+                    STRAIGHT_JOIN role_permissions rp ON rp.role_id = ur.role_id AND rp.permission_id = p.permission_id
+                    WHERE p.permission_name = ? AND CAST(p.permission_name AS BINARY) = ?
+                      AND CAST(p.resource AS BINARY) = ? AND CAST(p.action AS BINARY) = ?
+                    LIMIT 1 FOR SHARE
+                    """, (row, index) -> true, PrivateSqlText.of(userId.toString()), permission.name(),
+                    permission.name(), permission.getResource(), permission.getAction()).isEmpty();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
     }
 
     private Optional<UUID> read(String statement, String username) {
