@@ -39,6 +39,7 @@ class BillingConfigurationPreflightTest {
                 .run(context -> {
                     assertThat(context.getStartupFailure()).isNull();
                     BillingProperties billing = context.getBean(BillingProperties.class);
+                    assertThat(billing.getTranscription().getTokensPerMinute()).isNull();
                     assertThat(billing.getReservationTtlMinutes()).isEqualTo(120);
                     assertThat(billing.getSafetyFactor()).isEqualTo(1.2d);
                     assertThat(billing.getCurrency()).isEqualTo("usd");
@@ -66,6 +67,29 @@ class BillingConfigurationPreflightTest {
                     .isEqualByComparingTo("0.35");
             BillingConfigurationPreflight.verifyConfiguredRatio(context.getEnvironment());
         });
+    }
+
+    @Test
+    void acceptsExplicitWholeTokensPerSourceMinute() {
+        preflightContext(null)
+                .withPropertyValues("billing.transcription.tokens-per-minute=10")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(BillingProperties.class).getTranscription().getTokensPerMinute())
+                            .isEqualTo("10");
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "0", "-1", "1.0", "10.5", "1e2", "1 0", "0x10", "9223372036854775808"})
+    void rejectsInvalidTranscriptionRateBeforeStartup(String rate) {
+        preflightContext(null)
+                .withPropertyValues("billing.transcription.tokens-per-minute=" + rate)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasStackTraceContaining("billing.transcription.tokens-per-minute");
+                });
     }
 
     @Test
