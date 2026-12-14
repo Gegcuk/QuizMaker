@@ -630,6 +630,59 @@ class AudioVideoTranscribingConverterTest {
         return Files.readAllBytes(packets);
     }
 
+    @ParameterizedTest
+    @CsvSource({"MP4,libopus", "MP4,libmp3lame", "M4A,libopus", "M4A,libmp3lame"})
+    void checksTheSelectedPresentationLimitForOtherIsoAudioCodecs(Format format, String codec) throws Exception {
+        Path file = root.resolve("tracks." + format.name().toLowerCase(Locale.ROOT));
+        // Both tracks carry the same seven seconds of audio. Only track one has a two-hour timestamp gap.
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "sine=duration=7:sample_rate=48000",
+                "-map", "0:a", "-map", "0:a", "-filter:a:1", "asetpts=PTS+gte(T\\,3)*7200/TB",
+                "-c:a", codec, "-threads", "1", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                "-frag_duration", "2000000", "-f", "mp4", "-brand", format == Format.M4A ? "M4A " : "isom"));
+        var first = stage(format, "audio/mp4");
+        assertThat(acceptedDuration(file, first)).isBetween(Duration.ofSeconds(7), Duration.ofMillis(7100));
+        assertThat(calls).hasSize(1);
+
+        var second = new Stage(recording, revision, format, "audio/mp4", 1, stageId, CONFIGURATION, DEADLINE);
+        assertThat(validateUpload(file, second)).isEqualTo(RecordingInspector.Failure.DURATION_LIMIT_EXCEEDED);
+        assertInvalid(converter(this::recordSuccess), file, second);
+        assertThat(calls).hasSize(1);
+    }
+
+    @Test
+    void videoReorderingCannotChangeTheMeasuredAacDurationWhenPaddingMasksTheGap() throws Exception {
+        Path audio = root.resolve("sound.m4a");
+        generate(audio, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=59.975:sample_rate=48000", "-c:a", "aac", "-movie_timescale", "48000"));
+        var stage = stage(Format.MP4, "video/mp4");
+        var durations = new ArrayList<RecordingInspector.Verified>();
+        var sent = new ArrayList<Duration>();
+        var packets = encodedAudio(audio);
+        for (int bFrames : List.of(0, 3)) {
+            Path video = root.resolve("video-" + bFrames + ".mp4");
+            generate(video, List.of("ffmpeg", "-nostdin", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=64x64:r=60:d=60", "-i", "sound.m4a",
+                    "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-threads", "1", "-bf",
+                    Integer.toString(bFrames), "-c:a", "copy", "-movflags",
+                    "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "2000000"));
+            assertThat(encodedAudio(video)).isNotEmpty().isEqualTo(packets);
+            generate(root.resolve(bFrames + ".pcm"), List.of("ffmpeg", "-nostdin", "-v", "error",
+                    "-i", video.getFileName().toString(), "-map", "0:a:0", "-ac", "1", "-ar", "48000",
+                    "-f", "s16le"));
+            assertThat(validateUpload(video, stage)).isInstanceOfSatisfying(RecordingInspector.Verified.class,
+                    durations::add);
+            sent.add(acceptedDuration(video, stage));
+        }
+        assertThat(Files.mismatch(root.resolve("0.pcm"), root.resolve("3.pcm"))).isEqualTo(-1);
+        // Decoded AAC includes padding past one minute. The fragmented track exposes 1,024 priming samples.
+        assertThat(Files.size(root.resolve("0.pcm"))).isGreaterThan(60L * 48_000 * 2);
+        assertThat(durations.get(0).duration().ticksPerSecond()).isEqualTo(48_000);
+        assertThat(durations.get(0).duration().ticks()).isEqualTo(2_878_800 + 1_024);
+        assertThat(durations.get(1).duration()).isEqualTo(durations.get(0).duration());
+        assertThat(sent.get(1)).isEqualTo(sent.get(0));
+    }
+
     @Test
     void checksSynchronizationOnTheSelectedAudioTrack() throws Exception {
         Path file = root.resolve("two.mp4");

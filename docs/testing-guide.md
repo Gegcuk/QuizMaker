@@ -22,8 +22,11 @@ for the same private revision before quoting or paid processing.
 
 The local FFmpeg build must include `aformat`, `astats` and `ametadata`. During
 the existing decode, the inspector streams sample counts before resampling and
-checks the resulting PCM length. For indexed AAC and ALAC it also checks exact
-presentation ticks before applying the existing edit, gap and padding rules.
+checks the resulting PCM length. For every MP4 or M4A codec, check the selected
+track's exact presentation ticks when available, before any compensation.
+For example, a 7,199-second Opus recording with a two-second timestamp gap
+exceeds the limit even if its decoded samples fit. Another track's duration
+does not affect the selected one.
 For a 48 kHz track, 345,600,000 samples fit and 345,600,001 exceed the limit,
 even if the resampled length is identical. An unreadable measurement stops
 processing. The converter rechecks both bounds before resolving a dispatch
@@ -193,9 +196,11 @@ the duration cap. A complete clip saved without re-encoding can differ by
 several samples when the movie clock has only 1,000 ticks per second.
 
 After a stream copy, a fragmented or hybrid MP4 can align audio with
-reordered H.264 frames by stretching the first timestamp interval. If the
-selected AAC or ALAC track has complete fragment indexes but decodes short,
-FFprobe reads up to two packets from that track. Compare the elapsed time
+reordered H.264 frames by stretching the first timestamp interval.
+For fragmented AAC, measure this interval even when final padding hides a
+leading gap. For ALAC, check it when decoded audio falls short of the
+presentation beyond the allowed tolerance. FFprobe reads up to two packets
+from the selected track. Compare the elapsed time
 from the first packet to the start of the last decoded frame in that pair
 with the audio samples decoded before that point. This also accounts for
 an AAC priming packet skipped by the decoder. Subtract only the measured
@@ -203,6 +208,11 @@ leading gap and repeat the duration check. For example, an ALAC track with
 7.080 seconds on the timeline and an 80 ms leading gap delivers seven
 seconds of audio. The original presentation and delivered audio must both
 fit the 120-minute limit. A later timing discrepancy still fails the check.
+
+The 60 FPS regression fixture copies the same AAC packets into two videos.
+Reordering video frames adds 576 ticks to one timeline. Both inspections
+return 2,879,824 ticks at 48 kHz, just under one minute, and the converter
+sends the same amount of audio in both cases.
 
 A missing final fragment may be undetectable if the remaining file is
 self-consistent and no index or declared duration identifies the loss.

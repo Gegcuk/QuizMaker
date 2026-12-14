@@ -100,7 +100,9 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         AudioDuration presentation = info.presentation();
         if (presentation != null) {
             long expected = rescale(presentation.ticks(), presentation.ticksPerSecond(), SAMPLE_RATE);
-            if (expected - frames > info.toleranceFrames() && info.fragmented()) {
+            // AAC tail padding can hide a leading synchronization gap in the total frame count.
+            // Measure that gap independently, after checking the unadjusted presentation cap.
+            if (info.fragmented() && (info.paddingFrames() > 0 || expected - frames > info.toleranceFrames())) {
                 long gap = initialGapTicks(info.sampleRate(), presentation.ticksPerSecond());
                 presentation = caps.checkDuration(presentation.ticks() - gap, presentation.ticksPerSecond());
                 expected = rescale(presentation.ticks(), presentation.ticksPerSecond(), SAMPLE_RATE);
@@ -214,14 +216,12 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             }
         }
         long fragmentSamples = index == null ? 0 : checkIndexedAudio(selected, index);
-        boolean alac = selected.contains("|codec_name=alac|");
         try {
             int rate = Integer.parseInt(field(selected, "sample_rate"));
             if (rate <= 0) {
                 throw new Stopped(INVALID_SOURCE);
             }
-            if (index != null && (alac || selected.contains("|codec_name=aac|"))
-                    && !selected.contains("|duration_ts=N/A")) {
+            if (index != null && !selected.contains("|duration_ts=N/A")) {
                 String[] base = field(selected, "time_base").split("/");
                 int numerator = Integer.parseInt(base[0]);
                 if (base.length != 2 || numerator <= 0) {
@@ -230,6 +230,11 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 // FFprobe's decimal duration and the 16 kHz transport both lose source ticks.
                 long ticks = Math.multiplyExact(Long.parseLong(field(selected, "duration_ts")), numerator);
                 AudioDuration presentation = caps.checkDuration(ticks, Integer.parseInt(base[1]));
+                // Every ISO track must fit its timeline. Only AAC and ALAC use the edit checks below.
+                boolean alac = selected.contains("|codec_name=alac|");
+                if (!alac && !selected.contains("|codec_name=aac|")) {
+                    return new StreamInfo(rate, null, 0, 0, false);
+                }
                 // One movie tick plus one output frame for resampling. Neither extends the duration cap.
                 long tolerance = 1 + (SAMPLE_RATE + index.movieScale() - 1) / index.movieScale();
                 // HE-AAC can emit up to 2048 output samples per access unit.
