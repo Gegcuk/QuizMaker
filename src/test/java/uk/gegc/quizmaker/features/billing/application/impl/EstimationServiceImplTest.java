@@ -13,7 +13,9 @@ import uk.gegc.quizmaker.features.ai.application.PromptTemplateService;
 import uk.gegc.quizmaker.features.billing.api.dto.EstimationDto;
 import uk.gegc.quizmaker.features.billing.application.BillingProperties;
 import uk.gegc.quizmaker.features.billing.application.ContentLengthPerQuestionTypeTariff;
+import uk.gegc.quizmaker.features.billing.application.EstimationService.TextSource;
 import uk.gegc.quizmaker.features.billing.application.GenerationTariffService;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService;
 import uk.gegc.quizmaker.features.document.domain.model.Document;
 import uk.gegc.quizmaker.features.document.domain.model.DocumentChunk;
 import uk.gegc.quizmaker.features.document.domain.repository.DocumentChunkRepository;
@@ -29,6 +31,7 @@ import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -37,6 +40,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 @ExtendWith(MockitoExtension.class)
 @DisplayName("EstimationService Tests")
@@ -53,6 +57,9 @@ class EstimationServiceImplTest {
 
     @Mock
     private PromptTemplateService promptTemplateService;
+
+    @Mock
+    private TranscriptionQuoteService transcriptionQuotes;
 
     private EstimationServiceImpl estimationService;
     private GenerationTariffService generationTariffService;
@@ -74,12 +81,71 @@ class EstimationServiceImplTest {
                 documentRepository,
                 documentChunkRepository,
                 promptTemplateService,
-                generationTariffService
+                generationTariffService,
+                transcriptionQuotes
         );
         
         // Default prompt templates - using lenient stubbing to avoid unnecessary stubbing warnings
         lenient().when(promptTemplateService.buildSystemPrompt()).thenReturn("System prompt content");
         lenient().when(promptTemplateService.loadPromptTemplate(any())).thenReturn("Template content");
+    }
+
+    @Test
+    void extractedLinkAndPlainTextMatchTheSelectedDocumentPriceBeforePersistence() {
+        var request = createRequestWithQuestionTypes(Map.of(QuestionType.MCQ_SINGLE, 5, QuestionType.TRUE_FALSE, 1));
+        String selected = "a".repeat(59_998) + "\uD83D\uDCD6";
+        var types = request.questionsPerType().keySet();
+        var link = estimationService.estimateTextGeneration(TextSource.LINK, selected.length(), types);
+        var text = estimationService.estimateTextGeneration(TextSource.TEXT, selected.length(), types);
+        assertThat(link.source()).isEqualTo(TextSource.LINK);
+        assertThat(text.source()).isEqualTo(TextSource.TEXT);
+        assertThat(link.billingTokens()).isEqualTo(45);
+        assertThat(text.billingTokens()).isEqualTo(link.billingTokens());
+        verifyNoInteractions(documentRepository, documentChunkRepository, promptTemplateService, transcriptionQuotes);
+
+        DocumentChunk chunk = new DocumentChunk();
+        chunk.setContent(selected);
+        chunk.setCharacterCount(selected.length());
+        Document document = createDocumentWithChunks(List.of(chunk));
+        document.setId(request.documentId());
+        when(documentRepository.findByIdWithChunks(request.documentId())).thenReturn(java.util.Optional.of(document));
+        var actual = estimationService.estimateQuizGeneration(request.documentId(), request);
+        assertThat(actual.quotedContentCharacters()).isEqualTo(60_000);
+        assertThat(actual.estimatedBillingTokens()).isEqualTo(link.billingTokens());
+        assertThat(actual.tariffVersion()).isEqualTo(link.tariffVersion()).isEqualTo(text.tariffVersion());
+        verifyNoInteractions(transcriptionQuotes);
+    }
+
+    @Test
+    void linkPriceUsesTheConfiguredGenerationTariffAndItsRoundingBoundary() {
+        var pricing = billingProperties.getGeneration();
+        pricing.setTariffVersion("test-tariff");
+        pricing.setBaseTokens(7);
+        pricing.setTokensPerThousandCharacters(new BigDecimal("0.5"));
+        var service = new EstimationServiceImpl(billingProperties, documentRepository, documentChunkRepository,
+                promptTemplateService, new GenerationTariffServiceImpl(billingProperties), transcriptionQuotes);
+        var types = Set.of(QuestionType.FILL_GAP, QuestionType.MCQ_SINGLE);
+        assertThat(service.estimateTextGeneration(TextSource.LINK, 0, types).billingTokens()).isEqualTo(7);
+        assertThat(service.estimateTextGeneration(TextSource.LINK, 2_000, types).billingTokens()).isEqualTo(9);
+        var over = service.estimateTextGeneration(TextSource.LINK, 2_001, types);
+        assertThat(over.tariffVersion()).isEqualTo("test-tariff");
+        assertThat(over.billingTokens()).isEqualTo(11);
+        assertThat(over.toString()).doesNotContain("test-tariff", "11");
+        verifyNoInteractions(documentRepository, documentChunkRepository, promptTemplateService, transcriptionQuotes);
+    }
+
+    @Test
+    void rejectsIncompleteTextInputsBeforeAnyLookup() {
+        Set<QuestionType> types = Set.of(QuestionType.MCQ_SINGLE);
+        assertThatThrownBy(() -> estimationService.estimateTextGeneration(null, 1, types))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> estimationService.estimateTextGeneration(TextSource.LINK, -1, types))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> estimationService.estimateTextGeneration(TextSource.TEXT, 1, Set.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> estimationService.estimateTextGeneration(TextSource.LINK, 1, null))
+                .isInstanceOf(NullPointerException.class);
+        verifyNoInteractions(documentRepository, documentChunkRepository, promptTemplateService, transcriptionQuotes);
     }
 
     @Nested

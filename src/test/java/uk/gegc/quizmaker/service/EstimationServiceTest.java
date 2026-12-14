@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import uk.gegc.quizmaker.features.ai.application.PromptTemplateService;
 import uk.gegc.quizmaker.features.billing.api.dto.EstimationDto;
 import uk.gegc.quizmaker.features.billing.application.BillingProperties;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService;
 import uk.gegc.quizmaker.features.billing.application.impl.GenerationTariffServiceImpl;
 import uk.gegc.quizmaker.features.billing.application.impl.EstimationServiceImpl;
 import uk.gegc.quizmaker.features.document.domain.model.Document;
@@ -41,7 +42,8 @@ class EstimationServiceTest {
                 documentRepository,
                 documentChunkRepository,
                 promptTemplateService,
-                new GenerationTariffServiceImpl(billingProperties)
+                new GenerationTariffServiceImpl(billingProperties),
+                mock(TranscriptionQuoteService.class)
         );
 
         // Stub template loads to fixed lengths → predictable token counts (length/4)

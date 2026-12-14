@@ -33,6 +33,7 @@ import uk.gegc.quizmaker.features.ai.infra.parser.QuestionResponseParserImpl;
 import uk.gegc.quizmaker.features.ai.infra.parser.TrueFalseQuestionParser;
 import uk.gegc.quizmaker.features.billing.api.dto.EstimationDto;
 import uk.gegc.quizmaker.features.billing.application.BillingProperties;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService;
 import uk.gegc.quizmaker.features.billing.application.impl.GenerationTariffServiceImpl;
 import uk.gegc.quizmaker.features.billing.application.EstimationService;
 import uk.gegc.quizmaker.features.billing.application.impl.EstimationServiceImpl;
@@ -210,7 +211,8 @@ class RealAiQuizGenerationIntegrationTest {
                 documentRepository,
                 documentChunkRepository,
                 promptTemplateService,
-                new GenerationTariffServiceImpl(billingProperties)
+                new GenerationTariffServiceImpl(billingProperties),
+                mock(TranscriptionQuoteService.class)
         );
     }
 

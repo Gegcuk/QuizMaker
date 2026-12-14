@@ -1,5 +1,42 @@
 # QuizMaker Testing Guide
 
+## Internal source estimates (#305)
+
+`EstimationService` keeps generation estimates separate from transcription offers.
+Neither operation confirms work, checks funds, reserves tokens or contacts a provider.
+
+- **LINK and TEXT.** After authorizing the source and selecting the text, pass the
+  server-measured character count (Java `String.length()` units) and the distinct
+  requested question types to `estimateTextGeneration`. For extracted links, exclude
+  markup and the URL. Use the same selection as the document estimate. The default
+  generation tariff quotes `3 + ceil(0.35 × 60,000 / 1,000) × 2 = 45` billing tokens
+  for 60,000 characters and two types, even before persistence. The result is advisory.
+  It carries no LLM usage prediction or authorization to start generation. Link
+  fetching and the public document estimate remain separate.
+- **AUDIO and VIDEO.** Call `estimateTranscription(recordingId)` under the recording
+  owner's serialization boundary. Only the [quote authority](#internal-transcription-quotes-306)
+  supplies the permitted selection and any stored offer. The estimator forwards the
+  complete offer or typed rejection. Without a selection there is no price. Without
+  the authority the result is `UNAVAILABLE`. The stage must store the first offer
+  before display. Repeating a calculation without that evidence cannot recover its ID.
+
+For example, Anna uploads a lecture Monday at 14:00 UTC. Her selected track lasts
+30 minutes 20 seconds. With 100 tokens available, she can still receive a 304-token
+offer at an illustrative rate of 10. Reading the stored offer after a rate change
+preserves the same ID, price and Tuesday 14:00 UTC expiry. At that instant a fresh
+estimate fails with `EXPIRED`. #308 checks funds at confirmation. #846 owns actual
+stage persistence, delivery and separate generation consent. No recording route is
+enabled by estimation.
+
+Run offline on JDK 17. The second command requires disposable test MySQL. It uses
+the real estimator and billing tables with a test recording authority. A fresh
+transaction checks the balance, ledger, reservations and generation jobs.
+
+```sh
+./mvnw -o test -Dtest=RecordingEstimationTest,EstimationServiceImplTest,TranscriptionQuoteServiceImplTest,TranscriptionQuoteTest,ContentLengthPerQuestionTypeTariffTest
+./mvnw -o test -Dtest=GenerationWorkAcceptanceMySqlIntegrationTest
+```
+
 ## Internal transcription quotes (#306)
 
 `TranscriptionQuoteService` evaluates the [approved recording price](architecture/decision-register.md#recording-intake-contract).
