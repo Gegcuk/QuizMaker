@@ -1,10 +1,12 @@
 package uk.gegc.quizmaker.features.billing.application;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -19,12 +21,14 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class TranscriptionQuoteTest {
     private static final Instant UPLOAD = Instant.parse("2026-12-14T14:00:00Z");
     private static final Instant EXPIRES = UPLOAD.plus(1, ChronoUnit.DAYS);
     private static final Instant OFFERED = UPLOAD.plusSeconds(900);
-    private static final ObjectMapper JSON = new ObjectMapper().registerModule(new JavaTimeModule());
+    private static final ObjectMapper JSON = TranscriptionQuoteJson.newMapper();
 
     @ParameterizedTest(name = "{0} ticks at {1} Hz cost {2} tokens")
     @CsvSource({
@@ -90,6 +94,37 @@ class TranscriptionQuoteTest {
         }
         assertThatThrownBy(() -> JSON.treeToValue(root, Confirmation.class))
                 .isInstanceOf(JsonProcessingException.class);
+    }
+
+    @ParameterizedTest(name = "rejects {0}/{1} = {2} without scalar coercion")
+    @CsvSource({
+            "/quote, version, 1.5", "/quote, version, '\"1\"'",
+            "/quote, tokensPerMinute, 10.9", "/quote, tokensPerMinute, '\"10\"'",
+            "/quote, amount, 304.5", "/quote, amount, '\"304\"'",
+            "/quote/source, audioStream, 1.9", "/quote/source, audioStream, '\"1\"'",
+            "/quote/source/duration, ticks, 87360000.5", "/quote/source/duration, ticks, '\"87360000\"'",
+            "/quote/source/duration, ticksPerSecond, 48000.5", "/quote/source/duration, ticksPerSecond, '\"48000\"'"
+    })
+    void rejectsCoercedReceiptNumbersFromTreeAndBytes(String parent, String field, String invalid) throws Exception {
+        var source = new Source(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 1,
+                new AudioDuration(87_360_000, 48_000), UPLOAD, EXPIRES);
+        var receipt = new Confirmation(UUID.randomUUID(), TranscriptionQuote.issue(source, OFFERED, 10), OFFERED);
+        ObjectNode root = JSON.valueToTree(receipt);
+        assertThat(JSON.treeToValue(root, Confirmation.class)).isEqualTo(receipt);
+        assertThat(TranscriptionQuoteJson.restore(JSON.writeValueAsBytes(root), Confirmation.class)).isEqualTo(receipt);
+
+        // Each corrupt value would otherwise coerce to the original, valid integer.
+        ObjectNode fields = (ObjectNode) root.requiredAt(parent);
+        fields.set(field, JSON.readTree(invalid));
+        byte[] bytes = JSON.writeValueAsBytes(root);
+        assertAll(
+                () -> assertRejectedField(field, () -> JSON.treeToValue(root, Confirmation.class)),
+                () -> assertRejectedField(field, () -> TranscriptionQuoteJson.restore(bytes, Confirmation.class)));
+    }
+
+    private static void assertRejectedField(String field, Executable read) {
+        var error = assertThrows(MismatchedInputException.class, read);
+        assertThat(error.getPath()).extracting(JsonMappingException.Reference::getFieldName).endsWith(field);
     }
 
     private Source source(AudioDuration duration) {

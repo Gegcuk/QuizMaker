@@ -1,7 +1,5 @@
 package uk.gegc.quizmaker.features.billing.application.impl;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -13,6 +11,7 @@ import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote.Confirmation;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote.Source;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteAuthority;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteJson;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService.Confirm;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService.Failure;
@@ -279,8 +278,8 @@ class TranscriptionQuoteServiceImplTest {
     }
 
     private static <T> T restore(T value, Class<T> type) throws Exception {
-        byte[] saved = new ObjectMapper().registerModule(new JavaTimeModule()).writeValueAsBytes(value);
-        return new ObjectMapper().registerModule(new JavaTimeModule()).readValue(saved, type);
+        byte[] saved = TranscriptionQuoteJson.newMapper().writeValueAsBytes(value);
+        return TranscriptionQuoteJson.restore(saved, type);
     }
 
     private static void rejected(Failure expected, Runnable action) {
