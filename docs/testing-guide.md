@@ -13,8 +13,10 @@ an uncertain publication result releases or charges the reserve.
 
 1. The recording service supplies [the quote authority](#internal-transcription-quotes-306).
    Resolve the current owner, scope, visibility, selected revision and command under
-   the stage lock. Return the original confirmation for an exact retry, including
-   after expiry. A missing or uncertain commit requires reconciliation.
+   the stage lock. Look up the original confirmation by owner and command ID
+   as well as by offer. Reusing the command for another offer must fail with
+   `CONFLICT` before checking funds. An exact retry returns the original receipt
+   even after expiry. A missing or uncertain commit requires reconciliation.
 2. In the command transaction call `TranscriptionBillingService.reserve(Confirm)`.
    It checks `TRANSCRIPTION_CREATE`, validates consent through the quote service,
    locks the owner's balance and checks the deadline again after waiting. Store
@@ -27,6 +29,8 @@ an uncertain publication result releases or charges the reserve.
    confirmation. Keep its winning version and transcript reference stable after
    later events. `PENDING` and `UNKNOWN` leave the reserve open. A missing reader
    fails with `UNAVAILABLE`. A conflicting or invalid receipt cannot change funds.
+   Duplicate JSON fields in `confirmation_v1` cause `INVALID_EVIDENCE` on both
+   replay and reconciliation. The reserve stays open until valid evidence is restored.
    Only a new committed debit feeds [settlement metrics](#internal-transcription-metrics-312).
    The recording workflow (#846) owns the reader, dispatch, recovery and emission.
 

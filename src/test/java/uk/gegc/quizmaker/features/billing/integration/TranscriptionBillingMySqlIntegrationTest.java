@@ -11,6 +11,7 @@ import org.flywaydb.core.Flyway;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
@@ -49,11 +50,14 @@ import uk.gegc.quizmaker.features.billing.application.TranscriptionOutcomeAuthor
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote.Confirmation;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService.Confirm;
 import uk.gegc.quizmaker.features.billing.application.impl.TranscriptionBillingServiceImpl;
+import uk.gegc.quizmaker.features.billing.domain.repository.TranscriptionBillingRepository;
+import uk.gegc.quizmaker.features.billing.domain.repository.TranscriptionBillingRepository.Hold;
 import uk.gegc.quizmaker.features.billing.infra.repository.TokenTransactionRepository;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.shared.exception.ForbiddenException;
 import uk.gegc.quizmaker.shared.exception.UnauthorizedException;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Map;
@@ -92,6 +96,7 @@ class TranscriptionBillingMySqlIntegrationTest {
     @Autowired PlatformTransactionManager manager;
     @Autowired UserDetailsService identities;
     @Autowired TranscriptionBillingService billing;
+    @Autowired TranscriptionBillingRepository reservations;
     @Autowired BillingService legacy;
     @Autowired InternalBillingService credits;
     @Autowired BillingProperties properties;
@@ -150,8 +155,9 @@ class TranscriptionBillingMySqlIntegrationTest {
         Stage(JdbcTemplate sql) {
             this.sql = sql;
             sql.execute("""
-                    CREATE TABLE fixture_stages(offer CHAR(36) PRIMARY KEY, command_id CHAR(36),
-                    reservation CHAR(36) UNIQUE, confirmed_at VARCHAR(40))
+                    CREATE TABLE fixture_stages(offer CHAR(36) PRIMARY KEY, owner_id CHAR(36) NOT NULL,
+                    command_id CHAR(36), reservation CHAR(36) UNIQUE, confirmed_at VARCHAR(40),
+                    UNIQUE(owner_id, command_id))
                     """);
         }
 
@@ -164,11 +170,20 @@ class TranscriptionBillingMySqlIntegrationTest {
             if (!visible || stored == null || !stored.owner.name.equals(
                     SecurityContextHolder.getContext().getAuthentication().getName())) return Optional.empty();
             var quote = stored.quote;
-            return sql.query("""
+            var byOffer = sql.queryForObject("""
                     SELECT command_id,confirmed_at FROM fixture_stages WHERE offer=? FOR UPDATE
-                    """, (rs, n) -> new State(stored.owner.id, quote.source(), quote,
-                    rs.getString(1) == null ? null : new Confirmation(UUID.fromString(rs.getString(1)),
-                            quote, Instant.parse(rs.getString(2)))), command.offerId().toString()).stream().findFirst();
+                    """, (rs, n) -> rs.getString(1) == null ? null :
+                    new Confirmation(UUID.fromString(rs.getString(1)), quote, Instant.parse(rs.getString(2))),
+                    command.offerId().toString());
+            // A reused command carries its original offer, even when the requested recording is different.
+            var committed = sql.query("""
+                    SELECT offer, confirmed_at FROM fixture_stages WHERE owner_id=? AND command_id=?
+                    """, (rs, n) -> {
+                var original = offers.get(UUID.fromString(rs.getString(1)));
+                return new Confirmation(command.commandId(), original.quote, Instant.parse(rs.getString(2)));
+            }, stored.owner.id.toString(), command.commandId().toString())
+                    .stream().findFirst().orElse(byOffer);
+            return Optional.of(new State(stored.owner.id, quote.source(), quote, committed));
         }
 
         @Override public Fact read(UUID reservationId) {
@@ -231,7 +246,8 @@ class TranscriptionBillingMySqlIntegrationTest {
         var quote = TranscriptionQuote.issue(source, START.plusSeconds(900), 10);
         var offer = new Offer(account, quote, new Confirm(source.recordingId(), quote.offerId(), command));
         stage.offers.put(quote.offerId(), offer);
-        sql.update("INSERT INTO fixture_stages(offer) VALUES (?)", quote.offerId().toString());
+        sql.update("INSERT INTO fixture_stages(offer, owner_id) VALUES (?, ?)",
+                quote.offerId().toString(), account.id.toString());
         return offer;
     }
 
@@ -458,14 +474,58 @@ class TranscriptionBillingMySqlIntegrationTest {
         }
     }
 
+    @Test void aCommandReusedForAnotherRecordingConflictsBeforeAndAfterTopUpForTheSameOwnerOnly() {
+        var first = confirm(lecture);
+        var conflict = offer(anna, UUID.randomUUID(), lecture.command.commandId());
+        funds(anna, 196, 304, "RESERVE");
+        assertQuoteConflict(conflict);
+        funds(anna, 196, 304, "RESERVE");
+        topUp(anna.id, 108);
+        funds(anna, 304, 304, "RESERVE");
+        assertQuoteConflict(conflict);
+        assertThat(confirm(lecture)).isEqualTo(new Receipt(first.reservationId(), first.confirmation(), true));
+        funds(anna, 304, 304, "RESERVE");
+
+        var boris = account(500);
+        login(boris);
+        assertThat(confirm(offer(boris, UUID.randomUUID(), lecture.command.commandId())).replay()).isFalse();
+        funds(boris, 196, 304, "RESERVE");
+    }
+
+    private void assertQuoteConflict(Offer offer) {
+        assertThatExceptionOfType(TranscriptionQuoteService.Rejected.class)
+                .isThrownBy(() -> confirm(offer))
+                .extracting(TranscriptionQuoteService.Rejected::reason)
+                .isEqualTo(TranscriptionQuoteService.Failure.CONFLICT);
+    }
+
+    @Test void reservationStorageIndependentlyRejectsDuplicateOwnerCommandAndOwnerOffer() {
+        var first = confirm(lecture);
+        var saved = first.confirmation();
+        var other = offer(anna, UUID.randomUUID(), saved.commandId());
+        // Exercise each database constraint directly, independently of the stage's earlier conflict check.
+        assertStorageConflict(new Confirmation(saved.commandId(), other.quote, saved.confirmedAt()));
+        assertStorageConflict(new Confirmation(UUID.randomUUID(), saved.quote(), saved.confirmedAt()));
+        assertThat(confirm(lecture)).isEqualTo(new Receipt(first.reservationId(), saved, true));
+        funds(anna, 196, 304, "RESERVE");
+    }
+
+    private void assertStorageConflict(Confirmation confirmation) {
+        var duplicate = new Hold(UUID.randomUUID(), confirmation, null);
+        assertThatExceptionOfType(Rejected.class).isThrownBy(() -> tx.executeWithoutResult(status -> {
+            reservations.lockFunds(anna.id).orElseThrow();
+            reservations.create(duplicate);
+        })).withNoCause().extracting(Rejected::reason).isEqualTo(Failure.CONFLICT);
+    }
+
     @Test void aReusedCommandOrOldOutcomeCannotAffectANewlyConfirmedOperation() {
         var old = confirm(lecture);
         var changed = new Confirm(lecture.command.recordingId(), lecture.command.offerId(), UUID.randomUUID());
-        assertThatThrownBy(() -> tx.execute(s -> billing.reserve(changed))).hasMessage("CONFLICT");
+        assertQuoteConflict(new Offer(anna, lecture.quote, changed));
         stage.publish(old, Outcome.DEFINITIVE_FAILURE);
         assertThat(billing.reconcile(old.reservationId()).state()).isEqualTo(State.RELEASED);
         var conflict = offer(anna, UUID.randomUUID(), lecture.command.commandId());
-        assertThatThrownBy(() -> confirm(conflict)).hasMessage("CONFLICT");
+        assertQuoteConflict(conflict);
         funds(anna, 500, 0, "RESERVE", "RELEASE");
 
         var replacement = offer(anna, lecture.quote.source(), UUID.randomUUID());
@@ -556,19 +616,64 @@ class TranscriptionBillingMySqlIntegrationTest {
         }
     }
 
-    @Test void unavailableAuthorityAndCorruptOrUnknownEvidenceNeverAuthorizeMovement() {
+    @Test void unavailableAuthorityCannotAuthorizeMovement() {
         var paid = confirm(lecture);
         assertThatThrownBy(() -> billing.reconcile(paid.reservationId())).isInstanceOf(Rejected.class)
                 .hasMessage("UNAVAILABLE").hasNoCause();
-        stage.publish(paid, Outcome.DELIVERED);
-        assertThat(sql.update("""
-                UPDATE transcription_reservations SET confirmation_v1=JSON_SET(
-                    CONVERT(confirmation_v1 USING utf8mb4), '$.quote.version', 99)
-                WHERE reservation_id=UUID_TO_BIN(?)
-                """, paid.reservationId().toString())).isOne();
-        assertThatThrownBy(() -> billing.reconcile(paid.reservationId())).hasMessage("INVALID_EVIDENCE");
-        assertThatThrownBy(() -> confirm(lecture)).hasMessage("INVALID_EVIDENCE");
         funds(anna, 196, 304, "RESERVE");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "UNKNOWN_VERSION, DELIVERED", "UNKNOWN_VERSION, CANCELLED",
+            "TRAILING_JSON, DELIVERED", "TRAILING_JSON, CANCELLED",
+            "DUPLICATE_VERSION, DELIVERED", "DUPLICATE_VERSION, CANCELLED",
+            "DUPLICATE_COMMAND, DELIVERED", "DUPLICATE_COMMAND, CANCELLED"
+    })
+    void invalidEvidenceBlocksReplayAndMovementUntilTheOriginalIsRestored(String fault, Outcome outcome) {
+        var first = confirm(lecture);
+        stage.publish(first, outcome);
+        var id = first.reservationId();
+        byte[] original = observer().queryForObject("""
+                SELECT confirmation_v1 FROM transcription_reservations WHERE reservation_id=UUID_TO_BIN(?)
+                """, byte[].class, id.toString());
+        String json = new String(original, StandardCharsets.UTF_8);
+        // Keep the valid value last. Parsing into a JSON tree first would discard the duplicate.
+        String damaged = switch (fault) {
+            case "UNKNOWN_VERSION" -> json.replace("\"version\":1", "\"version\":99");
+            case "TRAILING_JSON" -> json + "{}";
+            case "DUPLICATE_VERSION" -> json.replace("\"version\":1", "\"version\":99,\"version\":1");
+            case "DUPLICATE_COMMAND" -> json.replace("\"commandId\":",
+                    "\"commandId\":\"" + UUID.randomUUID() + "\",\"commandId\":");
+            default -> throw new AssertionError(fault);
+        };
+        assertThat(damaged.equals(json)).isFalse();
+        replaceConfirmation(id, damaged.getBytes(StandardCharsets.UTF_8));
+        Assertions.assertAll(
+                () -> assertThatExceptionOfType(Rejected.class).isThrownBy(() -> confirm(lecture))
+                        .withNoCause().extracting(Rejected::reason).isEqualTo(Failure.INVALID_EVIDENCE),
+                () -> assertThatExceptionOfType(Rejected.class).isThrownBy(() -> billing.reconcile(id))
+                        .withNoCause().extracting(Rejected::reason).isEqualTo(Failure.INVALID_EVIDENCE));
+        funds(anna, 196, 304, "RESERVE");
+        assertThat(observer().queryForObject("""
+                SELECT COUNT(*) FROM transcription_reservations
+                WHERE reservation_id=UUID_TO_BIN(?) AND outcome IS NULL
+                """, Integer.class, id.toString())).isOne();
+
+        replaceConfirmation(id, original);
+        assertThat(confirm(lecture)).isEqualTo(new Receipt(id, first.confirmation(), true));
+        boolean delivered = outcome == Outcome.DELIVERED;
+        var state = delivered ? State.SETTLED : State.RELEASED;
+        long charged = delivered ? 304 : 0;
+        assertThat(billing.reconcile(id)).isEqualTo(new Resolution(state, charged, false));
+        assertThat(billing.reconcile(id)).isEqualTo(new Resolution(state, charged, true));
+        funds(anna, delivered ? 196 : 500, 0, "RESERVE", delivered ? "COMMIT" : "RELEASE");
+    }
+
+    private void replaceConfirmation(UUID id, byte[] evidence) {
+        assertThat(sql.update("""
+                UPDATE transcription_reservations SET confirmation_v1=? WHERE reservation_id=UUID_TO_BIN(?)
+                """, evidence, id.toString())).isOne();
     }
 
     @Test void additiveUpgradePreservesExistingLedgerOrdinalsAndAcceptsBothWriters() {
