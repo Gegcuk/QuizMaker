@@ -8,6 +8,7 @@ import ch.qos.logback.core.read.ListAppender;
 import ch.qos.logback.core.spi.FilterReply;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -41,6 +42,7 @@ import org.springframework.web.method.HandlerMethod;
 import uk.gegc.quizmaker.BaseIntegrationTest;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.billing.application.InternalBillingService;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionBillingService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
@@ -125,6 +127,7 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
     @Autowired List<GroupedOpenApi> groups;
     @MockitoBean MediaTranscriptionService transcription;
     @MockitoBean InternalBillingService billing;
+    @MockitoBean TranscriptionBillingService transcriptionBilling;
     @MockitoBean AiQuizGenerationService generation;
 
     private final UUID id = UUID.randomUUID();
@@ -144,6 +147,11 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         uploaded = clock.instant().minusSeconds(3600).truncatedTo(ChronoUnit.SECONDS);
         source = new Source(id, revision, anna.getId(), scope, uploaded);
         commit(1, Step.INSPECTING);
+    }
+
+    @AfterEach
+    void readsNeverStartPaidWork() {
+        verifyNoInteractions(transcription, billing, transcriptionBilling, generation);
     }
 
     private User account(RoleName role) {
@@ -226,7 +234,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         assertThat(ready.at("/actions/0").asText()).isEqualTo("CONFIRM_TRANSCRIPTION");
         assertBalance(400, 1);
         assertThat(counts()).isEqualTo(before);
-        verifyNoInteractions(billing, transcription, generation);
     }
 
     private void assertBalance(long available, long version) {
@@ -252,10 +259,10 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         assertThat(result.has("reuseUntil")).isEqualTo(state == Step.DEFINITIVE_FAILURE);
         assertThat(statusFor(anna, state.name())).isEqualTo(result);
         assertThat(counts()).isEqualTo(before);
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     private List<Long> counts() {
+        // Hibernate creates these tables. The JDBC-only transcription reserve uses Flyway V185.
         return List.of("balances", "reservations", "token_transactions", "quiz_generation_jobs").stream()
                 .map(table -> jdbcTemplate.queryForObject("SELECT COUNT(*) FROM " + table, Long.class)).toList();
     }
@@ -320,7 +327,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
             assertThat(stages.actors).containsExactly(anna.getId(), anna.getId(), anna.getId(),
                     peer.getId(), anna.getId(), anna.getId());
             assertThat(counts()).isEqualTo(before);
-            verifyNoInteractions(transcription, billing, generation);
         } finally {
             SecurityContextHolder.setContext(previous);
         }
@@ -345,7 +351,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
                     anna.getId().toString())).isOne();
             deniedProgress(Failure.FORBIDDEN, () -> progress.fetch(id));
             assertThat(fetches.lastActor).isEqualTo(peer.getId());
-            verifyNoInteractions(transcription, billing, generation);
         } finally {
             SecurityContextHolder.setContext(previous);
         }
@@ -382,7 +387,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
                 403, "access-denied");
         assertThat(stages.actors).containsExactly(anna.getId(), anna.getId(), anna.getId(), anna.getId());
         assertThat(counts()).isEqualTo(before);
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     @Test
@@ -409,7 +413,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         var missing = problem(poll(anna), 404, "resource-not-found");
         assertThat(missing.path("detail")).isEqualTo(denied.path("detail"));
         assertThat(stages.actors).containsExactly(anna.getId(), other.getId(), anna.getId(), anna.getId(), anna.getId());
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     @Test
@@ -421,7 +424,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         stages.unavailable = false;
         commit(2, Step.PROVIDER_UNAVAILABLE);
         statusFor(anna, "PROVIDER_UNAVAILABLE");
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     @Test

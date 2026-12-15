@@ -106,7 +106,7 @@ class SourceProgressServiceTest {
     @Test
     void reconnectAfterTopUpKeepsTheSelectedOfferAndExclusiveDeadline() {
         commit(2, new Selection(List.of(new Track(0, "en"), new Track(2, "es"))));
-        var query = progress(expiry.minusNanos(1));
+        var query = progress(upload.plusSeconds(1800));
         var selection = query.recording(id);
         assertThat(selection.step()).isEqualTo(Step.RECORDING_INTAKE);
         assertThat(selection.activity()).isEqualTo(Activity.ACTION_REQUIRED);
@@ -118,18 +118,27 @@ class SourceProgressServiceTest {
                 new AudioDuration(1820, 1), upload, expiry), upload.plusSeconds(900), 10);
         commit(3, new Offer(2, quote, true));
         var low = query.recording(id);
+        assertThat(low.step()).isEqualTo(Step.TRANSCRIPTION);
+        assertThat(low.activity()).isEqualTo(Activity.ACTION_REQUIRED);
+        assertThat(low.status().state()).isEqualTo(State.INSUFFICIENT_FUNDS);
+        assertThat(low.status().stageVersion()).isEqualTo(3);
         assertThat(low.status().actions()).containsExactly(Action.TOP_UP);
         assertThat(low.status().transcriptionOffer().tokens()).isEqualTo(304);
         assertThat(low.status().transcriptionOffer().offerId()).isEqualTo(quote.offerId());
         assertThat(low.status().expiresAt()).isEqualTo(expiry);
+        var reconnected = progress(expiry.minusSeconds(60));
+        assertThat(reconnected.recording(id)).isEqualTo(low);
+
         commit(4, new Offer(2, quote, false));
-        var ready = query.recording(id);
+        var ready = reconnected.recording(id);
         assertThat(ready.step()).isEqualTo(Step.TRANSCRIPTION);
         assertThat(ready.activity()).isEqualTo(Activity.ACTION_REQUIRED);
+        assertThat(ready.status().state()).isEqualTo(State.AWAITING_TRANSCRIPTION_CONFIRMATION);
         assertThat(ready.status().stageVersion()).isEqualTo(4);
         assertThat(ready.status().transcriptionOffer()).isEqualTo(low.status().transcriptionOffer());
         assertThat(ready.status().expiresAt()).isEqualTo(expiry);
         assertThat(ready.status().actions()).containsExactly(Action.CONFIRM_TRANSCRIPTION);
+        assertThat(progress(expiry.minusNanos(1)).recording(id)).isEqualTo(ready);
         for (Instant now : List.of(expiry, expiry.plusNanos(1))) {
             var expired = progress(now).recording(id);
             assertThat(expired.activity()).isEqualTo(Activity.EXPIRED);
