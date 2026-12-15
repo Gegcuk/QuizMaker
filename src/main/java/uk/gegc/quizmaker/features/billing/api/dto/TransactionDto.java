@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.billing.api.dto;
 
+import io.swagger.v3.oas.annotations.media.Schema;
 import uk.gegc.quizmaker.features.billing.domain.model.TokenTransactionSource;
 import uk.gegc.quizmaker.features.billing.domain.model.TokenTransactionType;
 
@@ -11,12 +12,15 @@ public record TransactionDto(
         UUID userId,
         TokenTransactionType type,
         TokenTransactionSource source,
-        long amountTokens,
+        @Schema(description = "Whole billing tokens. A transcription reserve has zero debit.") long amountTokens,
+        @Schema(nullable = true, description = "For transcription, an opaque billing reference shared by related movements")
         String refId,
-        String idempotencyKey,
-        Long balanceAfterAvailable,
-        Long balanceAfterReserved,
-        String metaJson,
+        @Schema(nullable = true) String idempotencyKey,
+        @Schema(nullable = true) Long balanceAfterAvailable,
+        @Schema(nullable = true) Long balanceAfterReserved,
+        @Schema(nullable = true) String metaJson,
         LocalDateTime createdAt
-) {}
+) {
+    @Override public String toString() { return "TransactionDto[redacted]"; }
+}
 

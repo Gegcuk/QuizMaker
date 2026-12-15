@@ -217,6 +217,33 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
         verifyGenerationWasNotExecuted();
     }
 
+    @Test void extractedLinkTextUsesTheSameGenerationOperationAndReservationOnRetry() {
+        // The fixture contains the selected 1,000 characters already in a processed document.
+        // URL fetching is upstream. A LINK estimate does not create a separate paid operation.
+        var estimate = estimates.estimateTextGeneration(EstimationService.TextSource.LINK, 1_000,
+                request.questionsPerType().keySet());
+        assertThat(estimate.billingTokens()).isEqualTo(4L);
+        var first = facade.startQuizGeneration(owner.getUsername(), request, key);
+        var retry = facade.startQuizGeneration(owner.getUsername(), request, key);
+        assertThat(retry.jobId()).isEqualTo(first.jobId());
+        inNewTransaction(() -> {
+            var operation = operations.findByUserIdAndOperationTypeAndIdempotencyKey(
+                    owner.getId(), GenerationOperationType.DOCUMENT, key).orElseThrow();
+            var job = jobs.findById(first.jobId()).orElseThrow();
+            assertThat(operation.getJobId()).isEqualTo(first.jobId());
+            assertThat(job.getBillingReservationId()).isEqualTo(operation.getReservationId());
+            assertThat(reservations.findById(operation.getReservationId()).orElseThrow().getEstimatedTokens())
+                    .isEqualTo(estimate.billingTokens());
+            assertThat(ledger.findByUserId(owner.getId())).singleElement().satisfies(entry -> {
+                assertThat(entry.getSource()).isEqualTo(TokenTransactionSource.QUIZ_GENERATION);
+                assertThat(entry.getType()).isEqualTo(TokenTransactionType.RESERVE);
+                assertThat(entry.getIdempotencyKey()).isEqualTo("quiz-generation:reserve:" + operation.getId());
+            });
+            assertBalance(996, 4);
+        });
+        verifyGenerationWasNotExecuted();
+    }
+
     @Test void acceptedRequestCommitsJobWorkReservationAndOperationLinkTogether() {
         assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
         var response = facade.startQuizGeneration(owner.getUsername(), request, key);

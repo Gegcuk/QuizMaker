@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.billing.api;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.ExampleObject;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -10,6 +11,7 @@ import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springdoc.core.annotations.ParameterObject;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.web.PageableDefault;
@@ -189,25 +191,45 @@ public class BillingCheckoutController {
 
     @Operation(
             summary = "Get transaction history",
-            description = "Returns paginated token transaction history with optional filters. Requires BILLING_READ permission."
+            description = "Requires BILLING_READ. Only the authenticated account's transactions are returned. "
+                    + "Filter by type, source and inclusive timestamps. Pages start at zero, newest first. "
+                    + "TRANSCRIPTION covers the recording charge independently of QUIZ_GENERATION. "
+                    + "RESERVE moves funds to the reserve (zero debit), COMMIT charges for a delivered transcript "
+                    + "and RELEASE returns the reserved amount. Clients should tolerate new sources."
     )
     @ApiResponses({
             @ApiResponse(
                     responseCode = "200",
                     description = "Transactions retrieved",
-                    content = @Content(schema = @Schema(implementation = Page.class))
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = TransactionPageResponse.class),
+                            examples = @ExampleObject(value = """
+                                    {"content":[{"id":"58391bef-e82f-4047-b067-246673df4797",
+                                    "userId":"dc2a9add-8969-43f9-9b07-c2eb4ee51d16","type":"COMMIT",
+                                    "source":"TRANSCRIPTION","amountTokens":304,
+                                    "refId":"6ec04266-4c3a-45f2-996b-fbae8efd0483",
+                                    "idempotencyKey":"transcription:6ec04266-4c3a-45f2-996b-fbae8efd0483:COMMIT",
+                                    "balanceAfterAvailable":196,"balanceAfterReserved":0,"createdAt":"2026-12-14T14:30:00"}],
+                                    "totalPages":1,"totalElements":1,"size":20,"number":0,
+                                    "sort":{"sorted":false,"unsorted":true,"empty":true},
+                                    "first":true,"last":true,"numberOfElements":1,"empty":false,
+                                    "pageable":{"pageNumber":0,"pageSize":20,"offset":0,
+                                    "sort":{"sorted":false,"unsorted":true,"empty":true},"paged":true,"unpaged":false}}
+                                    """))
             ),
+            @ApiResponse(responseCode = "400", description = "Invalid filter",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "401", description = "Authentication required",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "403", description = "Missing BILLING_READ permission",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "404", description = "Billing feature disabled",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "404", description = "Billing feature disabled", content = @Content),
             @ApiResponse(responseCode = "429", description = "Rate limit exceeded",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     })
     @GetMapping("/transactions")
     @RequirePermission(PermissionName.BILLING_READ)
     public ResponseEntity<Page<TransactionDto>> getTransactions(
-            @Parameter(description = "Pagination parameters") @PageableDefault(size = 20) Pageable pageable,
+            @ParameterObject @PageableDefault(size = 20) Pageable pageable,
             @Parameter(description = "Filter by transaction type") @RequestParam(required = false) TokenTransactionType type,
             @Parameter(description = "Filter by transaction source") @RequestParam(required = false) TokenTransactionSource source,
             @Parameter(description = "Filter from date") @RequestParam(required = false) LocalDateTime dateFrom,

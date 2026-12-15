@@ -567,6 +567,20 @@ Run the folder twice, one iteration each. Each run verifies the marker and
 resource identity before deletion, checks the original question counts of
 both drafts, and signs out all four local sessions.
 
+## Transcription billing history (#308)
+
+Run **45 Transcription billing history** with the Local Docker environment and
+the same unshared `accessFixtureData` value as [11 Access](#repeatable-permission-checks-11-access).
+Use one iteration without redirects, stored cookies, request logs or saved responses.
+The eight requests discover `billing/getTransactions`, check its typed source filter,
+reject anonymous access, sign in the prepared reader, query the first page with
+`source=TRANSCRIPTION`, reject an invalid source and verify that logout revokes access.
+The scenario clears its temporary login and access values and can run again immediately.
+
+An empty page is valid for an account without recording charges. This read-only
+billing scenario creates no reservation or payment. The [MySQL integration suite](../docs/testing-guide.md#transcription-billing-308)
+checks a populated page against real transcription movements.
+
 ## Repeatable Auth scenario
 
 Open **10 Auth -> Run**, select **QuizMaker — Local Docker**, choose **Local** and

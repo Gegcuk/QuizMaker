@@ -42151,6 +42151,366 @@
           ]
         }
       ]
+    },
+    {
+      "name": "45 Transcription billing history",
+      "description": "Billing #308, getTransactions in the billing OpenAPI group. Use the prepared reader from the local-only accessFixtureData value. Discover the source filter, check access and page semantics, reject unknown sources and confirm logout. Reads existing history without creating billable work. A reader without transcription activity receives an empty page.",
+      "item": [
+        {
+          "name": "Q308 01 Discover the billing contract",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Billing discovery points to exactly one local group', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const groups = pm.response.json().groups.filter(group => group.group === 'billing');",
+                  "    pm.expect(groups).to.have.lengthOf(1);",
+                  "    pm.expect(groups[0].specUrl).to.equal('/v3/api-docs/billing');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q308 02 Read the transaction source schema",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/billing",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('getTransactions accepts TRANSCRIPTION and retains the original sources', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const op = spec.paths['/api/v1/billing/transactions'].get;",
+                  "    pm.expect(op.operationId).to.equal('getTransactions');",
+                  "    pm.expect(op.security.some(item => Array.isArray(item.bearerAuth))).to.equal(true);",
+                  "    const sources = op.parameters.find(p => p.name === 'source' && p.in === 'query').schema.enum;",
+                  "    pm.expect(sources).to.include.members(['TRANSCRIPTION', 'QUIZ_GENERATION', 'AI_CHECK', 'ADMIN', 'STRIPE']);",
+                  "    pm.expect(op.responses['200'].content['application/json'].schema.$ref).to.equal('#/components/schemas/TransactionPageResponse');",
+                  "    const schemas = spec.components.schemas;",
+                  "    pm.expect(schemas.TransactionPageResponse.properties.content.items.$ref).to.equal('#/components/schemas/TransactionDto');",
+                  "    pm.expect(schemas.TransactionDto.properties.source.enum).to.include('TRANSCRIPTION');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q308 03 Reject anonymous history",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/billing/transactions?source=TRANSCRIPTION&page=0&size=20",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Anonymous callers cannot read billing history', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(401);",
+                  "    pm.expect(problem).not.to.have.property('content');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q308 04 Sign in the prepared reader",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q308Login}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.unset('q308Access');",
+                  "const data = JSON.parse(pm.environment.get('accessFixtureData') || 'null');",
+                  "const reader = Array.isArray(data) ? data[0] : data;",
+                  "if (!reader || !reader.readerUsername || !reader.readerPassword) {",
+                  "    pm.execution.skipRequest();",
+                  "    throw new Error('Prepare the reader and select the local accessFixtureData value.');",
+                  "}",
+                  "pm.variables.set('q308Login', JSON.stringify({username: reader.readerUsername, password: reader.readerPassword}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.unset('q308Login');",
+                  "pm.test('The local reader receives a session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const value = pm.response.json().accessToken;",
+                  "    if (typeof value !== 'string' || !value) throw new Error('Missing session credential.');",
+                  "    pm.variables.set('q308Access', value);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q308 05 Filter the current account's history",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q308Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/billing/transactions?source=TRANSCRIPTION&page=0&size=20",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The first billing page contains only transcription movements', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.number).to.equal(0);",
+                  "    pm.expect(page.size).to.equal(20);",
+                  "    pm.expect(page.content).to.be.an('array');",
+                  "    pm.expect(page.numberOfElements).to.equal(page.content.length);",
+                  "    pm.expect(page.content.length).to.equal(Math.min(20, page.totalElements));",
+                  "    for (const row of page.content) {",
+                  "        pm.expect(row.source).to.equal('TRANSCRIPTION');",
+                  "        pm.expect(row.type).to.be.oneOf(['RESERVE', 'COMMIT', 'RELEASE']);",
+                  "        pm.expect(row.amountTokens).to.be.a('number');",
+                  "        if (row.type === 'RESERVE') pm.expect(row.amountTokens).to.equal(0);",
+                  "        else pm.expect(row.amountTokens).to.be.above(0);",
+                  "        pm.expect(row).not.to.have.property('recordingId');",
+                  "        pm.expect(row).not.to.have.property('transcriptId');",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q308 06 Reject an unknown billing source",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q308Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/billing/transactions?source=INVALID_SOURCE_FOR_308&page=0&size=20",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An unsupported source cannot silently remove the filter', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(400);",
+                  "    pm.expect(problem).not.to.have.property('content');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q308 07 Close the billing session",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q308Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The reader session closes', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q308 08 Verify session revocation",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q308Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/billing/transactions?source=TRANSCRIPTION&page=0&size=20",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.unset('q308Access');",
+                  "pm.test('The closed session no longer grants access', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(401);",
+                  "    pm.expect(problem).not.to.have.property('content');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
     }
   ]
 }

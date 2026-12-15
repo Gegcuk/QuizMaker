@@ -19,7 +19,10 @@ public interface TranscriptionQuoteAuthority {
     Optional<State> forQuote(UUID recordingId);
 
     /**
-     * Resolve the requested offer and any committed receipt for the scoped command or offer.
+     * Serialize confirmations for the same owner and command ID across offers before the
+     * balance check. Protect the requested offer against competing commands as well.
+     * After waiting, read the current committed receipt even under an older transaction
+     * snapshot. A rolled-back attempt leaves the command available for a valid confirmation.
      * Include the original receipt even when its command ID was reused with another offer.
      * Replays can use retained metadata after original-file cleanup. Never report an uncertain
      * commit as a missing receipt. Unavailable or unresolved evidence must stop processing.

@@ -1,5 +1,83 @@
 # QuizMaker Testing Guide
 
+## Transcription billing (#308)
+
+For a 1,820-second lecture at an illustrative ten tokens per minute, Anna sees an
+offer of 304 tokens even with only 100 available. A refused confirmation moves
+nothing. After a 400-token top-up, confirming that same live offer leaves 196
+available and 304 reserved. Delivery settles 304 once. Cancellation before delivery
+or definitive failure restores 500 available. Neither provider success alone nor
+an uncertain publication result releases or charges the reserve.
+
+### Recording workflow integration
+
+1. The recording service supplies [the quote authority](#internal-transcription-quotes-306).
+   Resolve the current owner, scope, visibility, selected revision and command under
+   the stage lock. The #846 implementation must serialize confirmations by
+   `(ownerId, commandId)` across recordings and protect each offer through commit.
+   Reusing the command for another offer must fail with
+   `CONFLICT` before checking funds. An exact retry returns the original receipt
+   even after expiry. A missing or uncertain commit requires reconciliation.
+2. In the command transaction call `TranscriptionBillingService.reserve(Confirm)`.
+   It checks `TRANSCRIPTION_CREATE`, validates consent through the quote service,
+   locks the owner's balance and checks the deadline again after waiting. Store
+   the returned reservation ID and confirmation with the stage transition before
+   committing. A replay returns the original receipt. Skip dispatch on replay.
+   A rejected transaction must roll back. Retry the same command and body after
+   an ambiguous acknowledgement. Never hold these locks during a provider call.
+3. For recovery call `reconcile(reservationId)` using the stored reference.
+   `TranscriptionOutcomeAuthority` supplies one committed decision for that
+   confirmation. Keep its winning version and transcript reference stable after
+   later events. `PENDING` and `UNKNOWN` leave the reserve open. A missing reader
+   fails with `UNAVAILABLE`. A conflicting or invalid receipt cannot change funds.
+   Duplicate JSON fields in `confirmation_v1` cause `INVALID_EVIDENCE` on both
+   replay and reconciliation. The reserve stays open until valid evidence is restored.
+   Only a new committed debit feeds [settlement metrics](#internal-transcription-metrics-312).
+   The recording workflow (#846) owns the reader, dispatch, recovery and emission.
+
+MySQL locking reads run in the caller's transaction for reservation and in a
+participating or new transaction for reconciliation. Acquire the account and
+grant for a user command, then stage evidence, balance and billing receipt.
+Keep balance mutations in this boundary. The scalar JDBC writes increment the
+shared balance version. Refresh any previously loaded JPA balance before reuse.
+Unique owner/command and owner/offer keys protect first writes. The separate
+reserve table keeps the quiz timeout sweep away from undecided recordings.
+
+### History and rollout
+
+V185 appends `TRANSCRIPTION` to the ledger source enum and creates an empty
+reservation table. No history rewrite or backfill is required. Deploy the
+migration and compatible readers before enabling a writer. Older JVMs with a
+closed enum cannot read new rows. If pausing activation, preserve the migration,
+ledger and outstanding evidence and keep a compatible recovery reader. Use a
+forward fix after the first new row. Paid processing remains inactive here.
+
+With bearer authentication and `BILLING_READ`, use
+`GET /api/v1/billing/transactions?source=TRANSCRIPTION&page=0&size=20`.
+The existing page and owner filter apply. `refId` is an opaque billing reference.
+`RESERVE` carries zero debit, `COMMIT` the positive charge and `RELEASE` the
+returned amount. Web and iOS clients should tolerate new sources and offer a
+separate filter. Selected link text continues to use the normal generation
+tariff and generation operation key after ingestion. URL fetching is separate.
+
+Run on JDK 17 with the offline environment and disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=TranscriptionBillingMySqlIntegrationTest,GenerationWorkAcceptanceMySqlIntegrationTest,GenerationWorkBillingMySqlIntegrationTest,TranscriptionAccessMySqlIntegrationTest
+```
+
+Race two 304-token offers for Anna's different recordings with the same command ID
+under both `READ COMMITTED` and `REPEATABLE READ`. While A holds the command,
+B must wait before checking the balance. If A commits, B must see its receipt
+even with an older snapshot and report `CONFLICT` at both 500 and 608 starting
+tokens. If A rolls back, B may reserve once. Another owner can use the same ID
+independently. Repeat these checks against the real recording workflow in #846.
+
+The stage fixture supplies decisions and stores the simulated command receipt
+in the caller's transaction. The balance, ledger, Flyway upgrade, locks, rollback
+and history API use real collaborators. Actual publication, the winner of a
+delivery/cancellation race and separate generation consent still require #846.
+
 ## Recording status contract (#296)
 
 `GET /api/v1/recordings/{recordingId}` is disabled by default. The MVC suite sets
