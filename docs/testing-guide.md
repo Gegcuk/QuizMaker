@@ -20,6 +20,9 @@ the input, staged original, decoder copy and PCM output of a full-size WAV.
 **INGESTION-CONFORMANCE** uses real admission, controlled inspection,
 selection, routing and conversion for MP3, M4A, WAV, MP4 and WebM. The
 250,000,000-byte, 120-minute WAV exercises ordered, size-bounded parts.
+Each second starts with a distinct sample. The port compares every part's
+PCM bytes against one continuous read of the original audio. Repeating the
+first twelve minutes in place of minutes 24–36 fails even with correct metadata.
 One excess byte fails admission. One excess sample at the same byte limit
 fails inspection. Neither case reaches the port. The same suite covers
 denied access, selection conflicts, stale funding and revocation.

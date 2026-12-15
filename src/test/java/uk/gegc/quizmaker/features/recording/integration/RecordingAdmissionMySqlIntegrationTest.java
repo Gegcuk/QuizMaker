@@ -85,6 +85,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -1610,7 +1611,8 @@ class RecordingAdmissionMySqlIntegrationTest {
     @Test void ingestionAcceptsBothExactLimitsAndKeepsEveryPartBoundToOneExecution() throws Exception {
         fixture.storageDirectory = Files.createDirectory(mediaRoot.resolve("storage"));
         Path wave = mediaRoot.resolve("limit.wav");
-        RecordingSamples.writeWave(wave, 250_000_000, 7_200 * 16_000);
+        int samples = 7_200 * 16_000;
+        RecordingSamples.writeWave(wave, 250_000_000, samples);
         var receipt = admitWave(wave);
         assertThat(receipt.bytes()).isEqualTo(250_000_000);
         assertThat(worker.inspect(null, 1).published()).isOne();
@@ -1620,19 +1622,25 @@ class RecordingAdmissionMySqlIntegrationTest {
         var execution = confirm(receipt);
         fixture.plan = segment -> new RecordingConverter.Dispatch(UUID.randomUUID());
         var sent = new ArrayList<MediaTranscriptionService.Request>();
-        doAnswer(call -> {
-            Fixture.outsideTransaction();
-            MediaTranscriptionService.Request request = call.getArgument(0);
-            sent.add(request);
-            try (var audio = prepared.open(request).orElseThrow()) {
-                assertThat(audio.stream().transferTo(OutputStream.nullOutputStream()))
-                        .isEqualTo(request.chunk().encodedBytes()).isLessThanOrEqualTo(25_000_000);
-            }
-            return new MediaTranscriptionService.Result(request.invocation(),
-                    MediaTranscriptionService.DispatchState.DISPATCHED,
-                    new MediaTranscriptionService.ProviderTranscript("Part " + sent.size()));
-        }).when(transcription).transcribe(any());
-        var result = confirmed.convert(execution.claim());
+        RecordingConverter.Conversion result;
+        // Read the original PCM continuously, independent of the converter's offsets and split points.
+        try (var expected = Files.newInputStream(wave)) {
+            expected.skipNBytes(Files.size(wave) - 2L * samples);
+            doAnswer(call -> {
+                Fixture.outsideTransaction();
+                MediaTranscriptionService.Request request = call.getArgument(0);
+                sent.add(request);
+                try (var audio = prepared.open(request).orElseThrow()) {
+                    assertThat(audio.format()).isEqualTo(Format.WAV);
+                    assertPartAudio(expected, audio.stream(), request.chunk());
+                }
+                return new MediaTranscriptionService.Result(request.invocation(),
+                        MediaTranscriptionService.DispatchState.DISPATCHED,
+                        new MediaTranscriptionService.ProviderTranscript("Part " + sent.size()));
+            }).when(transcription).transcribe(any());
+            result = confirmed.convert(execution.claim());
+            assertThat(expected.read()).as("All original PCM must reach the port").isEqualTo(-1);
+        }
         assertThat(result.status()).isEqualTo(Status.COMPLETE);
         assertThat(result.parts()).extracting(RecordingConverter.Part::request).containsExactlyElementsOf(sent);
         assertThat(sent).hasSizeGreaterThan(1).extracting(request -> request.invocation().dispatchId())
@@ -1656,6 +1664,25 @@ class RecordingAdmissionMySqlIntegrationTest {
                 IntStream.rangeClosed(1, ordinal).mapToObj(i -> "Part " + i).toList());
         verify(transcription, times(sent.size())).transcribe(any());
         assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    private static void assertPartAudio(InputStream expected, InputStream wave,
+                                        MediaTranscriptionService.AudioChunk chunk) throws IOException {
+        assertThat(chunk.encodedBytes()).isBetween(46L, 25_000_000L);
+        wave.skipNBytes(44); // Each prepared WAV has its own header.
+        byte[] original = new byte[32 * 1024];
+        byte[] actual = new byte[original.length];
+        long offset = 0;
+        int count;
+        while ((count = wave.read(actual)) != -1) {
+            int available = expected.readNBytes(original, 0, count);
+            int mismatch = Arrays.mismatch(original, 0, available, actual, 0, count);
+            if (mismatch >= 0) {
+                fail("Part %d differs from original PCM at byte %d within the part", chunk.ordinal(), offset + mismatch);
+            }
+            offset += count;
+        }
+        assertThat(offset + 44).isEqualTo(chunk.encodedBytes());
     }
 
     @Test void ingestionRejectsOneExcessByteOrSampleWithoutDispatchOrAnOffer() throws Exception {

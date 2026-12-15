@@ -20,11 +20,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class RecordingSamples {
     private RecordingSamples() {}
 
-    /** Sparse mono PCM at 16 kHz. Vary the sample count independently of the total file size. */
+    /** Sparse 16 kHz mono PCM with a distinct little-endian sample at the start of each second. */
     public static void writeWave(Path source, int size, int samples) throws IOException {
         int padding = size - 52 - samples * 2;
         if (padding < 0 || padding % 2 != 0) throw new IllegalArgumentException("Invalid RIFF padding");
         try (var wave = new RandomAccessFile(source.toFile(), "rw")) {
+            wave.setLength(0);
             wave.write(ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
                     .put("RIFF".getBytes(US_ASCII)).putInt(size - 8).put("WAVEfmt ".getBytes(US_ASCII))
                     .putInt(16).putShort((short) 1).putShort((short) 1).putInt(16_000).putInt(32_000)
@@ -32,7 +33,12 @@ public final class RecordingSamples {
             wave.seek(44 + padding);
             wave.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
                     .put("data".getBytes(US_ASCII)).putInt(samples * 2).array());
+            long pcmStart = wave.getFilePointer();
             wave.setLength(size);
+            for (int frame = 0; frame < samples; frame += 16_000) {
+                wave.seek(pcmStart + 2L * frame);
+                wave.writeShort(Short.reverseBytes((short) (frame / 16_000 + 1)));
+            }
         }
     }
 
