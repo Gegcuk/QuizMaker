@@ -78,6 +78,32 @@ in the caller's transaction. The balance, ledger, Flyway upgrade, locks, rollbac
 and history API use real collaborators. Actual publication, the winner of a
 delivery/cancellation race and separate generation consent still require #846.
 
+### Transcription billing decisions (#310)
+
+Run the decision tests offline on JDK 17 without MySQL.
+
+```sh
+./mvnw -o test -Dtest=TranscriptionBillingServiceImplTest,RecordingEstimationTest,TranscriptionQuoteServiceImplTest,TranscriptionQuoteTest,EstimationServiceImplTest,ContentLengthPerQuestionTypeTariffTest -DfailIfNoTests=true
+```
+
+- **BILLING-UNIT-ARITHMETIC.** At ten tokens per minute, 30 minutes, 30 minutes
+  20 seconds, 60.001 seconds and one second cost 300, 304, 11 and 1 tokens.
+  `TranscriptionBillingServiceImplTest` follows each estimate through reservation
+  and delayed settlement after a rate change. Anna can retry the same confirmation
+  after topping up until the original expiry. The quote and estimation suites
+  cover invalid measurements, chunk boundaries and unchanged text and link pricing.
+- **BILLING-UNIT-OUTCOME.** Repeating Anna's committed command after expiry
+  requires current access and returns the same reservation. Using its ID for a
+  second lecture yields `CONFLICT` even with insufficient funds. Pending or
+  uncertain publication leaves 304 reserved. Delivery settles once. Cancellation
+  or definitive failure before delivery releases once. A different confirmation,
+  winning version or transcript cannot replace the original evidence.
+
+The tests call the application services directly. An in-memory stage supplies
+the selected recording, saved consent and outcome. The repository double records
+the requested movements and balances. Use the MySQL suite above for transaction
+and concurrency guarantees and #846 for real dispatch, recovery and delivery.
+
 ## Recording status contract (#296)
 
 `GET /api/v1/recordings/{recordingId}` is disabled by default. The MVC suite sets
