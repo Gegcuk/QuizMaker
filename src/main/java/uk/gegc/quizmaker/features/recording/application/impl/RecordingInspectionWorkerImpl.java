@@ -20,6 +20,8 @@ import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRep
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -30,6 +32,10 @@ import static uk.gegc.quizmaker.features.recording.application.RecordingInspecti
 @Service
 @RequiredArgsConstructor
 public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker {
+    private static final Duration PUBLICATION_WINDOW = Duration.ofSeconds(30);
+
+    private record Claim(Job job, Instant decoderDeadline) {}
+
     private final RecordingTransactions transactions;
     private final RecordingInspectionLocks locks;
     private final RecordingInspectionRepository inspections;
@@ -54,8 +60,9 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
             long start = System.nanoTime();
             String outcome;
             try {
-                Job job = transactions.run(() -> claim(key));
-                Job result = process(key, job);
+                Claim claim = transactions.run(() -> claim(key));
+                Job job = claim.job();
+                Job result = process(key, job, claim.decoderDeadline());
                 transactions.run(() -> {
                     Locked locked = current(key, job);
                     locks.publish(locked, result);
@@ -74,17 +81,18 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
         return new Batch(next, count, published);
     }
 
-    private Job claim(Key key) {
+    private Claim claim(Key key) {
         Locked locked = locks.worker(key);
         Job job = locked.job();
         var now = clock.instant();
         if (job.state() != INSPECTING || job.until() != null && now.isBefore(job.until())) throw new Rejected(BUSY);
         var expiry = locked.row().receipt().expiresAt();
-        // Independent local decoder deadline. No paid stage has started.
-        var deadline = now.plus(limits.stageBudget());
-        Job claimed = job.claim(UUID.randomUUID(), deadline.isBefore(expiry) ? deadline : expiry);
+        // Both passes share the local budget. Keep the claim live long enough to commit a timeout.
+        Instant deadline = now.plus(limits.stageBudget());
+        Instant until = deadline.plus(PUBLICATION_WINDOW);
+        Job claimed = job.claim(UUID.randomUUID(), until.isBefore(expiry) ? until : expiry);
         inspections.save(key.revision(), claimed);
-        return claimed;
+        return new Claim(claimed, deadline.isBefore(expiry) ? deadline : expiry);
     }
 
     private Locked current(Key key, Job claimed) {
@@ -98,7 +106,7 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
         if (!clock.instant().isBefore(claimed.until())) throw new Rejected(CONFLICT);
     }
 
-    private Job process(Key key, Job job) {
+    private Job process(Key key, Job job, Instant decoderDeadline) {
         try (var guard = storage.orElseThrow().tryAcquire(key.revision()).orElse(null)) {
             if (guard == null) {
                 // A live reader (including a superseded selection) still holds this generation.
@@ -114,7 +122,7 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
                 try (var input = guard.open()) {
                     long bytes = check(key, job);
                     var measured = measure(input, bytes);
-                    var result = discovery.discover(job.media().format(), job.media().mime(), job.until(), measured);
+                    var result = discovery.discover(job.media().format(), job.media().mime(), decoderDeadline, measured);
                     if (measured.getCount() != bytes) return unavailable(job);
                     if (result.failure() != null) return failed(job, tracks, null, result.failure());
                     if (result.bytes() != bytes) return unavailable(job);
@@ -125,7 +133,7 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
             int stream = job.stream() == null ? tracks.get(0).stream() : job.stream();
             try (InputStream input = guard.open()) {
                 long bytes = check(key, job);
-                var request = new RecordingInspector.Request(job.media().format(), job.media().mime(), stream, job.until());
+                var request = new RecordingInspector.Request(job.media().format(), job.media().mime(), stream, decoderDeadline);
                 var measured = measure(input, bytes);
                 var result = inspector.inspect(request, measured);
                 if (measured.getCount() != bytes) return unavailable(job);

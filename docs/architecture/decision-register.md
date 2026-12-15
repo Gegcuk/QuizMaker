@@ -1689,6 +1689,10 @@ On 15 December 2026 the owner approved the following refinements to 2A and 4B.
 - **3A.** Local processing failure leaves the original available until its
   original deadline. Show `PROCESSING_UNAVAILABLE` and require an explicit retry.
   An interrupted claim with no committed outcome can still be recovered.
+  Discovery and validation share 600 seconds from the claim. The worker
+  retains the claim for a further 30 seconds to commit the outcome, including
+  a timeout. Recovery after a crash is possible at 630 seconds. Both deadlines
+  are capped by the original expiry and neither starts the paid stage.
 
 For example, Anna selects Russian and changes to English. The Russian quote
 cannot be confirmed with the new selection. If English fails validation, Anna

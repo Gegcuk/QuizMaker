@@ -101,17 +101,17 @@ final class FfmpegAudioExtractor implements AutoCloseable {
     }
 
     Extraction extract(InputStream source) throws IOException, Stopped, RecordingCaps.Rejected {
-        Path input = directory.resolve("input");
         long measuredBytes = stage(source);
 
-        StreamInfo info = inspect(input);
+        boolean webm = request.format() == Format.WEBM;
+        AudioInput audio = webm ? selectWebm() : new AudioInput("input", request.audioStream());
+        StreamInfo info = inspect(audio);
         long maxFrames = limits.maxDuration().toSeconds() * SAMPLE_RATE;
         long maxBytes = (maxFrames + info.paddingFrames()) * FRAME_BYTES;
         // Leave room for an excess frame. A truncated output must never be mistaken for an exact-limit input.
-        boolean webm = request.format() == Format.WEBM;
         var decoded = run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
-                "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", "input",
-                "-map", "0:a:" + request.audioStream(), "-vn", "-sn", "-dn", "-map_metadata", "-1",
+                "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", audio.file(),
+                "-map", "0:a:" + audio.stream(), "-vn", "-sn", "-dn", "-map_metadata", "-1",
                 "-af", DecodedSamples.filter(info.sampleRate(), webm),
                 "-ac", "1", "-ar", Integer.toString(SAMPLE_RATE), "-c:a", "pcm_s16le",
                 "-f", "s16le", "-fs", Long.toString(maxBytes + FRAME_BYTES), "audio.pcm"),
@@ -211,36 +211,71 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         }
     }
 
-    private StreamInfo inspect(Path input) throws IOException, Stopped, RecordingCaps.Rejected {
-        IsoMediaIndex index = switch (request.format()) {
-            case MP4, M4A -> new IsoMediaIndex(input, request.format(), this::checkBudget);
-            default -> null;
-        };
+    private record AudioInput(String file, int stream) {}
+
+    private AudioInput selectWebm() throws IOException, Stopped {
+        Path input = directory.resolve("input");
+        List<String> fields = streamFields("input", Probe.CATALOG);
+        try (InputStream stream = Files.newInputStream(input)) {
+            if (!fields.contains("format|format_name=" + WEBM)
+                    || !webm(stream.readNBytes(4096), Files.size(input))) throw new Stopped(INVALID_SOURCE);
+        }
+        long tracks = fields.stream().filter(FfmpegAudioExtractor::isAudio).count();
+        if (request.audioStream() >= tracks) throw new Stopped(INVALID_SOURCE);
+        if (tracks == 1) return new AudioInput("input", 0);
+
+        // Copy only the requested packets before enabling stream analysis. Opus needs the decoder's
+        // native rate to apply end padding, even when the container advertises the encoder input rate.
+        String selected = "selected.webm";
+        run(new ProcessBuilder("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+                "-protocol_whitelist", "file", "-format_whitelist", WEBM, "-nofind_stream_info", "-copyts",
+                "-i", "input", "-map", "0:a:" + request.audioStream(),
+                "-map_metadata", "-1", "-map_metadata:s", "-1", "-map_chapters", "-1",
+                "-c:a", "copy", "-avoid_negative_ts", "disabled", "-fs", Long.toString(limits.maxBytes() + 1),
+                "-f", "webm", selected));
+        // An output stopped by -fs must never become evidence for a shorter recording.
+        if (Files.size(directory.resolve(selected)) > limits.maxBytes()) throw new Stopped(UNAVAILABLE);
+        Files.delete(input); // Release the staged copy before allocating PCM. Storage is never modified.
+        return new AudioInput(selected, 0);
+    }
+
+    private static boolean isAudio(String line) {
+        return line.startsWith("stream|") && line.contains("|codec_type=audio");
+    }
+
+    private List<String> streamFields(String file, Probe probe) throws IOException, Stopped {
         Path report = directory.resolve("streams");
         // Select structural fields only. Never pass source names, provider settings or user metadata to the command.
         run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
                 "-format_whitelist", FORMATS, "-show_entries",
                 "stream=codec_type,codec_name,duration_ts,time_base,sample_rate,id,nb_frames,channels,bits_per_sample"
                         + ":stream_disposition=attached_pic:format=format_name",
-                "-of", "compact", "input").redirectOutput(report.toFile()), Probe.CATALOG, stream -> null);
+                "-of", "compact", file).redirectOutput(report.toFile()), probe, stream -> null);
         List<String> fields = Files.readAllLines(report);
-        String selected = fields.stream().filter(line -> line.startsWith("stream|") && line.contains("|codec_type=audio"))
-                .skip(request.audioStream()).findFirst().orElseThrow(() -> new Stopped(INVALID_SOURCE));
         boolean video = fields.stream().anyMatch(line -> line.startsWith("stream|") && line.contains("|codec_type=video")
                 && !line.contains("|disposition:attached_pic=1"));
         if (video && request.mime().strip().regionMatches(true, 0, "audio/", 0, 6)) {
             throw new Stopped(INVALID_SOURCE);
         }
+        return fields;
+    }
+
+    private StreamInfo inspect(AudioInput audio) throws IOException, Stopped, RecordingCaps.Rejected {
+        Path input = directory.resolve(audio.file());
+        IsoMediaIndex index = switch (request.format()) {
+            case MP4, M4A -> new IsoMediaIndex(input, request.format(), this::checkBudget);
+            default -> null;
+        };
+        Probe probe = request.format() == Format.WEBM ? Probe.SELECTED_AUDIO : Probe.CATALOG;
+        List<String> fields = streamFields(audio.file(), probe);
+        String selected = fields.stream().filter(FfmpegAudioExtractor::isAudio)
+                .skip(audio.stream()).findFirst().orElseThrow(() -> new Stopped(INVALID_SOURCE));
         // FFmpeg shares demuxers across related containers. Verify the source family as well.
         boolean supported = switch (request.format()) {
             case WAV -> fields.contains("format|format_name=wav");
             case MP3 -> fields.contains("format|format_name=mp3") && selected.contains("|codec_name=mp3|");
             case M4A, MP4 -> fields.contains("format|format_name=" + MOV);
-            case WEBM -> {
-                try (InputStream stream = Files.newInputStream(input)) {
-                    yield fields.contains("format|format_name=" + WEBM) && webm(stream.readNBytes(4096), Files.size(input));
-                }
-            }
+            case WEBM -> fields.contains("format|format_name=" + WEBM);
         };
         if (!supported) {
             throw new Stopped(INVALID_SOURCE);
@@ -430,8 +465,9 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         // Stream-info heuristics can decode a corrupt packet from a sibling before -select_streams
         // or -map takes effect. ISO media declares tracks in its headers. Decode only the
         // selected ordinal, including during packet checks and the later conversion pass.
-        // WebM still needs stream analysis for Opus sample rate and end trimming.
-        if (request.format() == Format.MP4 || request.format() == Format.M4A) {
+        // For WebM only the catalog and stream copy skip analysis. Decode the isolated audio normally.
+        if (request.format() == Format.MP4 || request.format() == Format.M4A
+                || request.format() == Format.WEBM && probe == Probe.CATALOG) {
             builder.command().add(1, "-nofind_stream_info");
         }
         // WebM already contains packet boundaries. Re-parsing padded Opus packets causes false
@@ -507,7 +543,8 @@ final class FfmpegAudioExtractor implements AutoCloseable {
     @Override
     public void close() {
         // Cleanup failure must not mask a provider receipt or manufacture a reason to retry.
-        for (Path path : List.of(pcm(), directory.resolve("streams"), directory.resolve("input"), directory)) {
+        for (Path path : List.of(pcm(), directory.resolve("streams"), directory.resolve("selected.webm"),
+                directory.resolve("input"), directory)) {
             try {
                 Files.deleteIfExists(path);
             } catch (IOException | SecurityException failure) {

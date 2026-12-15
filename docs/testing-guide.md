@@ -17,12 +17,15 @@ The unconfirmed original expires at 14:00 UTC Tuesday, even after a change or re
 2. Drive `RecordingInspectionWorker.inspect` independently of the request. Start
    at a null cursor and pass each returned cursor to the next call until null.
    Pages examine at most 100 entries plus one lookahead. A new pass can start
-   at null after restart. A busy object defers its item. A committed claim
-   expires at the earlier of the existing local decoder deadline and the original
-   expiry. The deadline is exclusive. At or after `claim_until` the worker
-   cannot publish, even if the token is unchanged. If the deadline passes
-   during the writes, both versions roll back. A new claim can recover the
-   work. Neither inspection nor recovery starts the paid execution budget.
+   at null after restart. A busy object defers its item. Discovery and validation
+   share 600 seconds from the claim. The worker has another 30 seconds to
+   record the outcome. For a 14:00 claim, a timeout at 14:10 leaves Anna's
+   recording in `PROCESSING_UNAVAILABLE` until she retries. If the process
+   crashes without committing an outcome, recovery can begin at 14:10:30.
+   Both deadlines are capped by the original expiry. At or after `claim_until`
+   the worker cannot publish, even if the token is unchanged. If the deadline
+   passes during the writes, both versions roll back. Neither inspection nor
+   recovery starts the paid execution budget.
 3. Call `RecordingInspectionService.read` as the current owner. The worker checks
    the admitted account, grant, scope and version independently of a login
    session. It commits the claim before opening storage, checks again after
@@ -38,11 +41,15 @@ The unconfirmed original expires at 14:00 UTC Tuesday, even after a change or re
    optional hints. An absolute container stream number can identify a different
    track. A sole original track is automatic. The last remaining alternative
    after a rejection still needs explicit selection. A silent or fully invalid
-   original releases its slot and enters cleanup. For MP4 and M4A the
+   original releases its slot and enters cleanup. For MP4, M4A and WebM the
    decoder reads the track list from container headers. Packet validation
    is specific to the chosen stream. For example, a damaged first packet
-   in Russian must leave an intact English track accessible. WebM retains
-   stream analysis for accurate Opus duration and trimming.
+   in Russian must leave an intact English track accessible. For multi-track
+   WebM, copy the chosen audio packets and timestamps into a private WebM
+   without re-encoding. Run normal stream analysis on that track alone.
+   A 505 ms Opus clip encoded from 16 kHz must yield 24,240 native samples
+   at 48 kHz and 8,080 mono frames at 16 kHz after trimming. Keep the original
+   audio ordinal and original byte count in the verified result.
 5. For `PROCESSING_UNAVAILABLE`, request `retry` explicitly with the same source
    identity and observed version. Polling never requeues work. Current access,
    lifecycle and expiry take precedence over replay. The last accepted command
@@ -684,7 +691,10 @@ The converter uses local FFprobe and FFmpeg processes with cleared environments
 and fixed private filenames. It checks the selected stream and decodes only audio
 from MP3, M4A, WAV, MP4 or WebM before requesting any dispatch. It stages at
 most 250,000,000 input bytes and checks the decoded mono 16 kHz, 16-bit PCM
-against 120 minutes (230,400,000 bytes). Allow disk space for both files,
+against 120 minutes (230,400,000 bytes). For multi-track WebM, allow up to
+250,000,000 bytes for the isolated track alongside the staged input. The
+staged copy is removed before PCM decoding. An oversized intermediate
+stops processing with an unavailable result. Allow additional space for
 probe output and decoder write granularity per active conversion. Each
 request reads a bounded range with a WAV header. For exactly 110 minutes of
 decoded audio, nine contiguous requests each fit the 25,000,000-byte file

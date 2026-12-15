@@ -97,6 +97,7 @@ class RecordingAdmissionMySqlIntegrationTest {
     private static final String PASSWORD = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root");
     private static final Instant START = Instant.parse("2026-12-14T14:00:00.123456789Z");
     private static final Instant EXPIRY = START.plusSeconds(86400);
+    private static final Instant CLAIM_UNTIL = START.plusSeconds(630);
 
     private static final Scope PERSONAL = new Scope(UUID.randomUUID(), null);
     private static final byte[] BODY = "private-lecture".getBytes(StandardCharsets.UTF_8);
@@ -230,7 +231,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         volatile boolean failDelete;
         volatile Runnable beforeClose;
         volatile Runnable beforeOpen;
-        volatile java.util.function.UnaryOperator<byte[]> readView;
+        volatile java.util.function.Function<byte[], InputStream> readView;
         volatile Runnable afterGuard;
 
         void reset() {
@@ -241,7 +242,7 @@ class RecordingAdmissionMySqlIntegrationTest {
             refuseWrite = loseDeleteAck = failDelete = false;
             beforeClose = () -> {};
             beforeOpen = () -> {};
-            readView = bytes -> bytes;
+            readView = ByteArrayInputStream::new;
             afterGuard = () -> {};
         }
 
@@ -280,7 +281,7 @@ class RecordingAdmissionMySqlIntegrationTest {
                 @Override public InputStream open() {
                     outsideTransaction();
                     beforeOpen.run();
-                    return new ByteArrayInputStream(readView.apply(objects.get(revision)));
+                    return readView.apply(objects.get(revision));
                 }
 
                 @Override public void delete() throws IOException {
@@ -968,6 +969,10 @@ class RecordingAdmissionMySqlIntegrationTest {
         if (count > 1) args.addAll(List.of("-metadata:s:a:1", "language=rus"));
         String name = "synthetic-" + count + ".mp4";
         args.addAll(List.of("-c:v", "mpeg4", "-threads", "1", "-metadata", "title=private-lecture", name));
+        return generate(args, name);
+    }
+
+    private byte[] generate(List<String> args, String name) throws Exception {
         var builder = new ProcessBuilder(args).directory(mediaRoot.toFile())
                 .redirectError(ProcessBuilder.Redirect.DISCARD).redirectOutput(ProcessBuilder.Redirect.DISCARD);
         builder.environment().clear();
@@ -1110,9 +1115,9 @@ class RecordingAdmissionMySqlIntegrationTest {
             assertThat(job(first)).isEqualTo("INSPECTING:0:claimed");
             release.countDown();
             assertThatThrownBy(() -> blocked.get(15, TimeUnit.SECONDS)).hasCauseInstanceOf(SimulatedCrash.class);
-            time(START.plusSeconds(600).minusNanos(1));
+            time(CLAIM_UNTIL.minusNanos(1));
             assertThat(worker.inspect(null, 5).examined()).isZero();
-            time(START.plusSeconds(600));
+            time(CLAIM_UNTIL);
             // Reconstruct an independent service instance from the production dependencies.
             var restarted = context.getAutowireCapableBeanFactory()
                     .createBean(uk.gegc.quizmaker.features.recording.application.impl.RecordingInspectionWorkerImpl.class);
@@ -1157,7 +1162,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         denied(DENIED, () -> inspections.read(recording));
         denied(DENIED, () -> inspections.select(recording, revision, 1, 1));
         denied(DENIED, () -> quote(source, 2));
-        time(START.plusSeconds(601));
+        time(CLAIM_UNTIL.plusSeconds(1));
         assertThat(worker.inspect(null, 5).published()).isZero();
         assertThat(stored(source)).isEqualTo("PENDING:2:KEEP");
     }
@@ -1204,7 +1209,7 @@ class RecordingAdmissionMySqlIntegrationTest {
             assertThat(cleanup.sweep(null, 10).deleted()).isOne();
             assertThat(worker.inspect(null, 5).examined()).isZero();
         } else {
-            time(START.plusSeconds(600));
+            time(CLAIM_UNTIL);
             assertThat(worker.inspect(null, 5).published()).isOne();
             assertThat(job(source)).isEqualTo("READY:1:free");
         }
@@ -1215,8 +1220,33 @@ class RecordingAdmissionMySqlIntegrationTest {
     void damagedPacketStillRequiresExplicitConsentForTheHealthyTrack(
             int damaged, int packetIndex, boolean startWithHealthy) throws Exception {
         byte[] body = lecture(2);
+        damagePacket(body, "synthetic-2.mp4", damaged, packetIndex);
+        assertHealthyChoice(inspectUpload(body), damaged, startWithHealthy,
+                new AudioDuration(damaged == 1 ? 8000 : 12000, 16000));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,16000", "1,16000", "0,48000", "1,48000"})
+    void damagedFirstWebmPacketPreservesOtherLanguageAndOpusTrimming(int damaged, int rate) throws Exception {
+        String name = "bilingual.webm";
+        byte[] body = generate(List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=s=32x32:d=0.5",
+                "-f", "lavfi", "-i", "sine=duration=0.505:sample_rate=" + rate,
+                "-f", "lavfi", "-i", "sine=frequency=800:duration=0.755:sample_rate=" + rate,
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-metadata:s:a:0", "language=eng",
+                "-metadata:s:a:1", "language=rus", "-c:v", "libvpx-vp9", "-c:a", "libopus",
+                "-threads", "1", name), name);
+        damagePacket(body, name, damaged, 0);
+        Receipt source = admissions.admitForInspection(UUID.randomUUID(), new ByteArrayInputStream(body),
+                new Media(Format.WEBM, "video/webm"));
+        // 505 ms and 755 ms require end trimming. Opus decodes at 48 kHz for either input rate.
+        assertHealthyChoice(source, damaged, true, new AudioDuration(damaged == 1 ? 24240 : 36240, 48000));
+        assertThat(fixture.objects.get(source.source().revisionId())).containsExactly(body);
+    }
+
+    private void damagePacket(byte[] body, String name, int damaged, int packetIndex) throws Exception {
         var builder = new ProcessBuilder("ffprobe", "-v", "error", "-select_streams", "a:" + damaged,
-                "-show_entries", "packet=pos,size", "-of", "csv=p=0", "synthetic-2.mp4")
+                "-show_entries", "packet=pos,size", "-of", "csv=p=0", name)
                 .directory(mediaRoot.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
         builder.environment().clear();
         var probe = builder.start();
@@ -1227,18 +1257,25 @@ class RecordingAdmissionMySqlIntegrationTest {
             var packets = probe.inputReader().lines().filter(line -> !line.isBlank()).toList();
             var packet = packets.get(packetIndex < 0 ? packets.size() + packetIndex : packetIndex).split(",");
             int position = Integer.parseInt(packet[1]);
+            if (name.endsWith(".webm")) {
+                // FFprobe points at the block header. Keep the track, timestamp and flags intact.
+                assertThat(Byte.toUnsignedInt(body[position])).isEqualTo(0x82 + damaged);
+                assertThat(body[position + 3] & 0x06).isZero(); // one packet, no lacing
+                position += 4;
+            }
             java.util.Arrays.fill(body, position, position + Integer.parseInt(packet[0]), (byte) 0xff);
         } finally {
             if (probe.isAlive()) probe.destroyForcibly().onExit().join();
         }
-        Receipt source = inspectUpload(body);
+    }
+
+    private void assertHealthyChoice(Receipt source, int damaged, boolean startWithHealthy, AudioDuration duration) {
         UUID recording = id(source);
         UUID revision = source.source().revisionId();
         assertThat(worker.inspect(null, 1).published()).isOne();
         assertThat(inspections.read(recording).choices()).containsExactly(new Track(0, "eng"), new Track(1, "rus"));
         int healthy = 1 - damaged;
         String language = healthy == 0 ? "eng" : "rus";
-        var duration = new AudioDuration(healthy == 0 ? 8000 : 12000, 16000);
         if (startWithHealthy) {
             inspections.select(recording, revision, 1, healthy);
             assertThat(worker.inspect(null, 1).published()).isOne();
@@ -1420,13 +1457,13 @@ class RecordingAdmissionMySqlIntegrationTest {
         var pending = inspections.read(recording);
         var opens = new AtomicInteger();
         fixture.readView = original -> {
-            if (opens.incrementAndGet() != faultAt) return original;
-            return java.util.Arrays.copyOf(original, switch (mode) {
+            if (opens.incrementAndGet() != faultAt) return new ByteArrayInputStream(original);
+            return new ByteArrayInputStream(java.util.Arrays.copyOf(original, switch (mode) {
                 case "HALF" -> original.length / 2;
                 case "EMPTY" -> 0;
                 case "EXTRA" -> original.length + 1;
                 default -> throw new AssertionError();
-            });
+            }));
         };
         assertThat(worker.inspect(null, 1).published()).isOne();
         assertThat(opens).hasValue(faultAt);
@@ -1440,7 +1477,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(slots(anna)).isOne();
         assertThat(cleanup.sweep(null, 5).deleted()).isZero();
         assertThat(fixture.objects.get(revision)).containsExactly(body);
-        fixture.readView = original -> original;
+        fixture.readView = ByteArrayInputStream::new;
         time(START.plusSeconds(1800));
         assertThat(worker.inspect(null, 1).examined()).isZero();
         inspections.retry(recording, revision, failed.version());
@@ -1452,6 +1489,80 @@ class RecordingAdmissionMySqlIntegrationTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"1,1,600", "1,2,600", "2,1,601", "2,1,629"})
+    void decoderTimeoutStopsFurtherReadsUntilExplicitRetry(int tracks, int slowPass, int elapsed) throws Exception {
+        byte[] body = lecture(tracks);
+        Receipt source = inspectUpload(body);
+        UUID recording = id(source);
+        UUID revision = source.source().revisionId();
+        if (tracks == 2) {
+            assertThat(worker.inspect(null, 1).published()).isOne();
+            inspections.select(recording, revision, 1, 1);
+        }
+        var pending = inspections.read(recording);
+        var opens = new AtomicInteger();
+        var reached = new AtomicBoolean();
+        fixture.readView = original -> {
+            if (opens.incrementAndGet() != slowPass) {
+                // Discovery and validation must share one budget.
+                time(START.plusSeconds(300));
+                return new ByteArrayInputStream(original);
+            }
+            return new ByteArrayInputStream(original) {
+                @Override public int read(byte[] buffer, int offset, int length) {
+                    int count = super.read(buffer, offset, length);
+                    if (count > 0) {
+                        reached.set(true);
+                        time(START.plusSeconds(elapsed));
+                    }
+                    return count;
+                }
+            };
+        };
+        var run = worker.inspect(null, 1);
+        assertThat(reached).isTrue();
+        assertThat(run.published()).isOne();
+        var failed = inspections.read(recording);
+        assertThat(failed.state()).isEqualTo(State.PROCESSING_UNAVAILABLE);
+        assertThat(failed.choices()).isEqualTo(pending.choices());
+        assertThat(failed.selectedStream()).isEqualTo(pending.selectedStream());
+        assertThat(job(source)).isEqualTo("PROCESSING_UNAVAILABLE:" + failed.version() + ":free");
+        assertThat(stored(source)).isEqualTo("PENDING:" + failed.version() + ":KEEP");
+        denied(CONFLICT, () -> quote(source, failed.version()));
+        for (int seconds : List.of(630, 1260, 1890)) {
+            time(START.plusSeconds(seconds));
+            assertThat(worker.inspect(null, 1).examined()).isZero();
+        }
+        assertThat(opens).hasValue(slowPass);
+        assertThat(cleanup.sweep(null, 1).deleted()).isZero();
+        assertThat(fixture.objects.get(revision)).containsExactly(body);
+        fixture.readView = ByteArrayInputStream::new;
+        var retry = inspections.retry(recording, revision, failed.version());
+        assertThat(inspections.retry(recording, revision, failed.version())).isEqualTo(retry);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var selected = quote(source, retry.version() + 1).source();
+        assertThat(selected.audioStream()).isEqualTo(tracks - 1);
+        assertThat(selected.expiresAt()).isEqualTo(EXPIRY);
+    }
+
+    @Test void lastSecondsOfOriginalLifetimeAreAvailableToTheDecoderButNeverExtendTheClaim() throws Exception {
+        Receipt source = inspectUpload(lecture(1));
+        time(EXPIRY.minusSeconds(15));
+        var reached = new AtomicBoolean();
+        fixture.beforeOpen = () -> {
+            var job = tx.execute(status -> jobs.lock(source.source().revisionId()).orElseThrow());
+            assertThat(job.until()).isEqualTo(EXPIRY);
+            reached.set(true);
+        };
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(reached).isTrue();
+        assertThat(quote(source, 1).source().expiresAt()).isEqualTo(EXPIRY);
+        time(EXPIRY);
+        denied(EXPIRED, () -> quote(source, 1));
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+    }
+
+    @ParameterizedTest
     @ValueSource(longs = {-1, 0, 1_000_000_000})
     void claimDeadlineIsExclusiveEvenBeforeTakeover(long offsetNanos) throws Exception {
         Receipt source = inspectUpload(lecture(1));
@@ -1459,7 +1570,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         fixture.afterGuard = () -> {
             assertThat(job(source)).isEqualTo("INSPECTING:0:claimed");
             reached.set(true);
-            time(START.plusSeconds(600).plusNanos(offsetNanos));
+            time(CLAIM_UNTIL.plusNanos(offsetNanos));
         };
         var run = worker.inspect(null, 1);
         assertThat(reached).isTrue();
@@ -1481,7 +1592,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         doAnswer(call -> {
             Object result = call.callRealMethod();
             reached.set(true);
-            time(START.plusSeconds(600));
+            time(CLAIM_UNTIL);
             return result;
         }).doCallRealMethod().when(rows).apply(any(), any(), anyBoolean());
         assertThat(worker.inspect(null, 1).published()).isZero();

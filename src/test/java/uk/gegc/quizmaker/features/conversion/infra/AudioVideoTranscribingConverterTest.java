@@ -651,6 +651,43 @@ class AudioVideoTranscribingConverterTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"0,8080", "1,12080"})
+    void selectedWebmPcmMatchesDirectDecodeAtDifferentOpusInputRates(int stream, int expectedFrames)
+            throws Exception {
+        Path file = root.resolve("tracks.webm");
+        generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "sine=duration=0.505:sample_rate=16000",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=0.755:sample_rate=48000",
+                "-map", "0:a", "-map", "1:a", "-c:a", "libopus", "-threads", "1"));
+        Path reference = root.resolve("direct.pcm");
+        generate(reference, List.of("ffmpeg", "-nostdin", "-v", "error", "-fflags", "+noparse",
+                "-i", "tracks.webm", "-map", "0:a:" + stream, "-ac", "1", "-ar", "16000", "-f", "s16le"));
+        byte[] expected = Files.readAllBytes(reference);
+        assertThat(expected).hasSize(expectedFrames * 2);
+        long originalBytes = Files.size(file);
+        var stage = new Stage(recording, revision, Format.WEBM, "audio/webm", stream, stageId, CONFIGURATION, DEADLINE);
+        assertThat(validateUpload(file, stage)).isInstanceOfSatisfying(RecordingInspector.Verified.class, result -> {
+            assertThat(result.audioStream()).isEqualTo(stream);
+            assertThat(result.measuredBytes()).isEqualTo(originalBytes);
+            assertThat(result.duration().ticksPerSecond()).isEqualTo(48000);
+            assertThat(result.duration().ticks()).isEqualTo(expectedFrames * 3L);
+        });
+        var converter = converter(request -> {
+            try (var audio = source.open(request).orElseThrow()) {
+                assertWave(audio.stream().readNBytes(44), expected.length + 44);
+                assertThat(audio.stream().readAllBytes()).containsExactly(expected);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+            return recordSuccess(request);
+        });
+        try (var input = Files.newInputStream(file)) {
+            assertThat(converter.convert(stage, input, NEW).status()).isEqualTo(Status.COMPLETE);
+        }
+        assertThat(calls).hasSize(1);
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {0, 2})
     void rejectsOnlyTheWebmTrackWhoseTimelineExceedsTheLimitBeforeDispatch(int allowedGapSeconds) throws Exception {
         Path file = root.resolve("tracks.webm");
