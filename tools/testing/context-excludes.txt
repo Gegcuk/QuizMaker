@@ -531,6 +531,8 @@ uk/gegc/quizmaker/features/quizgroup/domain/repository/QuizGroupRepositoryTest.j
 uk/gegc/quizmaker/features/quizgroup/domain/repository/QuizGroupRepositoryTest$*.java
 uk/gegc/quizmaker/features/recording/api/RecordingStatusMvcTest.java
 uk/gegc/quizmaker/features/recording/api/RecordingStatusMvcTest$*.java
+uk/gegc/quizmaker/features/recording/integration/RecordingAdmissionMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/recording/integration/RecordingAdmissionMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionIntegrationTest.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionIntegrationTest$*.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionTest.java

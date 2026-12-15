@@ -9606,6 +9606,10 @@ and the applicable tenant scope before acting.
    per user (#1030). Concurrent admissions must not both take the last slot.
    Persist the private source revision and original 24-hour deadline. Return an ID
    while inspection is pending. Admission does not reserve funds or start transcription.
+   The [internal admission contract](../testing-guide.md#private-recording-admission-1030)
+   serializes per account across scopes. [Cancellation, invalidity and quota after failure](decision-register.md#temporary-recording-originals-1030)
+   govern reuse and disposal. The stage writer must publish its lifecycle fact in
+   the same transaction as the source transition.
 2. **Inspect and select.** #1031 discovers audio tracks on the staged revision and
    uses #294 and #297 for validation. Reject missing audio, select a single track or
    wait for the owner to choose among multiple tracks. A bilingual lecture must not

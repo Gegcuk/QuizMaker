@@ -1675,6 +1675,22 @@ The [recording workflow](policy-driven-quiz-execution.md#recording-intake-workfl
 [remaining work](open-questions.md#recording-intake-readiness) distinguish these decisions
 from wire design, numerical tariff configuration and activation evidence.
 
+### Temporary recording originals (#1030)
+
+On 15 December 2026 the owner chose 1A, 2A and 3A for the following lifecycle cases.
+
+- A final cancellation ends reuse. Release the slot and delete the original when
+  recovery permits. An owner who changes their mind uploads again.
+- A conclusively invalid source also releases its slot and is removed as soon as
+  recovery permits. A decoder outage alone cannot establish invalidity.
+- A definitive technical failure counts toward the unconfirmed limit for the
+  remainder of the original window. If another upload has taken the slot since
+  confirmation, preserve all existing originals. Refuse new admissions until
+  occupancy falls below the configured limit. Never evict an existing upload.
+
+Unresolved outcomes keep the evidence needed for reconciliation. These decisions
+leave paid transcripts, reservation settlement and retry budgets unchanged.
+
 ### Independent transcription access (#1029)
 
 On 14 December 2026 the owner selected A1 for decisions 3C and 10A.
