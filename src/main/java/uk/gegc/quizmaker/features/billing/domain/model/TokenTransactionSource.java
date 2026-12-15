@@ -4,6 +4,7 @@ public enum TokenTransactionSource {
     QUIZ_GENERATION,
     AI_CHECK,
     ADMIN,
-    STRIPE
+    STRIPE,
+    TRANSCRIPTION
 }
 

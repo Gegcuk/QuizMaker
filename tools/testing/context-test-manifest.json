@@ -142,6 +142,7 @@
     "uk.gegc.quizmaker.features.billing.integration.BalanceEndpointIntegrationTest",
     "uk.gegc.quizmaker.features.billing.integration.BillingIntegrationTest",
     "uk.gegc.quizmaker.features.billing.integration.StripeWebhookSecurityTest",
+    "uk.gegc.quizmaker.features.billing.integration.TranscriptionBillingMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.bugreport.api.BugReportAdminControllerTest",
     "uk.gegc.quizmaker.features.bugreport.api.BugReportControllerTest",
     "uk.gegc.quizmaker.features.bugreport.api.BugReportOpenApiContractTest",

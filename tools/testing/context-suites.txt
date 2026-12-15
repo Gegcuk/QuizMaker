@@ -153,6 +153,7 @@ uk/gegc/quizmaker/features/billing/infra/repository/PersistenceAndRepositoryTest
 uk/gegc/quizmaker/features/billing/integration/BalanceEndpointIntegrationTest.java
 uk/gegc/quizmaker/features/billing/integration/BillingIntegrationTest.java
 uk/gegc/quizmaker/features/billing/integration/StripeWebhookSecurityTest.java
+uk/gegc/quizmaker/features/billing/integration/TranscriptionBillingMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/bugreport/api/BugReportAdminControllerTest.java
 uk/gegc/quizmaker/features/bugreport/api/BugReportControllerTest.java
 uk/gegc/quizmaker/features/bugreport/api/BugReportOpenApiContractTest.java
