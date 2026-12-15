@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
@@ -630,6 +631,107 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(fixture.objects).hasSize(1);
     }
 
+    private void withConflictingMeter(String name, String outcome, Runnable scenario) {
+        String[] tags = outcome == null ? new String[0] : new String[]{"outcome", outcome};
+        var previous = metrics.find(name).tags(tags).meter();
+        if (previous != null) metrics.remove(previous);
+        var incompatible = Gauge.builder(name, () -> 1).tags(tags).register(metrics);
+        try {
+            if (outcome == null) {
+                assertThatThrownBy(() -> metrics.summary(name)).isInstanceOf(IllegalArgumentException.class);
+            } else {
+                assertThatThrownBy(() -> metrics.counter(name, tags)).isInstanceOf(IllegalArgumentException.class);
+            }
+            scenario.run();
+        } finally {
+            metrics.remove(incompatible);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"occupied", "bytes", "ACCEPTED", "REPLAY"})
+    void meterConflictCannotChangeAdmissionOrReplay(String meter) {
+        UUID command = UUID.randomUUID();
+        boolean summary = meter.equals("occupied") || meter.equals("bytes");
+        String name = summary ? "recording.admission." + meter : "recording.admission";
+        withConflictingMeter(name, summary ? null : meter, () -> {
+            Receipt first = upload(command);
+            assertThat(upload(command)).isEqualTo(first);
+            assertThat(slots(anna)).isOne();
+            assertThat(stored(first)).isEqualTo("PENDING:0:KEEP");
+            assertThat(fixture.objects).containsOnlyKeys(first.source().revisionId());
+            assertThat(fixture.objects.get(first.source().revisionId())).isEqualTo(BODY);
+        });
+    }
+
+    @Test void rejectionMeterConflictPreservesTheOriginalFailure() {
+        withConflictingMeter("recording.admission", "INVALID_INPUT", () ->
+                denied(INVALID_INPUT, () -> admissions.admit(null, new ByteArrayInputStream(BODY))));
+        assertThat(slots(anna)).isZero();
+        assertThat(fixture.objects).isEmpty();
+    }
+
+    @Test void successfulAdmissionAndCleanupRecordOnlyTheirOwnMeasurements() {
+        var occupied = metrics.summary("recording.admission.occupied");
+        var bytes = metrics.summary("recording.admission.bytes");
+        var accepted = metrics.counter("recording.admission", "outcome", "ACCEPTED");
+        double slotsBefore = occupied.totalAmount();
+        double bytesBefore = bytes.totalAmount();
+        double acceptedBefore = accepted.count();
+        Receipt first = upload();
+        Receipt second = upload();
+        assertThat(occupied.totalAmount()).isEqualTo(slotsBefore + 1); // zero then one occupied slot
+        assertThat(bytes.totalAmount()).isEqualTo(bytesBefore + first.bytes() + second.bytes());
+        assertThat(accepted.count()).isEqualTo(acceptedBefore + 2);
+
+        stage(first, 1, INVALID, false, null);
+        var backlog = metrics.summary("recording.cleanup.backlog.sample");
+        var deleted = metrics.counter("recording.cleanup", "outcome", "DELETED");
+        double backlogBefore = backlog.totalAmount();
+        double deletedBefore = deleted.count();
+        assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+        assertThat(backlog.totalAmount()).isEqualTo(backlogBefore + 1);
+        assertThat(deleted.count()).isEqualTo(deletedBefore + 1);
+        assertThat(fixture.objects).containsOnlyKeys(second.source().revisionId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void compensationMeterConflictPreservesTheActualRecoveryOutcome(boolean deferred) {
+        UUID command = UUID.randomUUID();
+        fixture.failDelete = deferred;
+        String outcome = deferred ? "RECOVERY_PENDING" : "COMPENSATED";
+        var other = metrics.counter("recording.admission", "outcome", deferred ? "COMPENSATED" : "RECOVERY_PENDING");
+        double before = other.count();
+        withConflictingMeter("recording.admission", outcome, () ->
+                denied(INVALID_INPUT, () -> admissions.admit(command, InputStream.nullInputStream())));
+        assertThat(other.count()).isEqualTo(before);
+        assertThat(slots(anna)).isZero();
+        assertThat(observer().queryForObject("SELECT disposal FROM recording_sources WHERE phase='ABORTED'",
+                String.class)).isEqualTo(deferred ? "DELETE" : "GONE");
+        assertThat(fixture.objects).hasSize(deferred ? 1 : 0);
+        fixture.failDelete = false;
+        assertThat(cleanup.sweep(null, 10).deleted()).isEqualTo(deferred ? 1 : 0);
+        assertThat(fixture.objects).isEmpty();
+        assertThat(upload(command)).isEqualTo(upload(command));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void meterConflictCannotInterruptCleanupOfTwoOriginals(boolean backlog) {
+        Receipt first = upload();
+        Receipt second = upload();
+        stage(first, 1, INVALID, false, null);
+        stage(second, 1, INVALID, false, null);
+        withConflictingMeter(backlog ? "recording.cleanup.backlog.sample" : "recording.cleanup",
+                backlog ? null : "DELETED", () -> assertThat(cleanup.sweep(null, 10))
+                        .isEqualTo(new RecordingCleanupService.Batch(null, 2, 2, 0)));
+        assertThat(stored(first)).isEqualTo("INVALID:1:GONE");
+        assertThat(stored(second)).isEqualTo("INVALID:1:GONE");
+        assertThat(fixture.objects).isEmpty();
+        assertThat(fixture.deletes).hasValue(2);
+    }
+
     @Test void traceActuallySeesTheWriteAndReplayWithoutPrivateRecordingValues() {
         UUID command = UUID.randomUUID();
         var log = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core");
@@ -641,10 +743,16 @@ class RecordingAdmissionMySqlIntegrationTest {
         Receipt result;
         try {
             result = upload(command);
+            var replays = metrics.counter("recording.admission", "outcome", "REPLAY");
+            double replayBefore = replays.count();
             assertThat(upload(command)).isEqualTo(result);
+            assertThat(replays.count()).isEqualTo(replayBefore + 1);
             stage(result, 1, INVALID, false, null);
             fixture.failDelete = true;
+            var unavailable = metrics.counter("recording.cleanup", "outcome", "UNAVAILABLE");
+            double unavailableBefore = unavailable.count();
             assertThat(cleanup.sweep(null, 10).deferred()).isOne();
+            assertThat(unavailable.count()).isEqualTo(unavailableBefore + 1);
         } finally {
             log.setLevel(level);
             log.detachAppender(events);
@@ -655,8 +763,6 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(logs).contains("INSERT INTO recording_sources", "submission_digest", "command_id=UUID_TO_BIN")
                 .doesNotContain(command.toString(), id(result).toString(), result.source().revisionId().toString(),
                         "private-lecture", "private-object-key");
-        assertThat(metrics.find("recording.admission").tag("outcome", "REPLAY").counter().count()).isPositive();
-        assertThat(metrics.find("recording.cleanup").tag("outcome", "UNAVAILABLE").counter().count()).isPositive();
     }
 
     @Test void upgradeFromExistingTranscriptionSchemaPreservesAccountsAndAddsIndexedEmptySources() {

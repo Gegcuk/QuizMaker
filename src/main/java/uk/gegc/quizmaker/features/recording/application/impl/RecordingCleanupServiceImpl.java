@@ -1,6 +1,5 @@
 package uk.gegc.quizmaker.features.recording.application.impl;
 
-import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -31,7 +30,7 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
     private final Optional<RecordingLifecycleAuthority> lifecycle;
     private final Optional<RecordingStorage> storage;
     private final Clock clock;
-    private final MeterRegistry metrics;
+    private final RecordingMetrics metrics;
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
@@ -89,7 +88,7 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
         int page = Math.min(limit, PAGE_SIZE);
         var candidates = transactions.run(() -> rows.due(after, clock.instant(), page + 1));
         int count = Math.min(candidates.size(), page);
-        metrics.summary("recording.cleanup.backlog.sample").record(candidates.size());
+        metrics.backlog(candidates.size());
         int deleted = 0;
         for (int i = 0; i < count; i++) {
             var key = candidates.get(i).key();
@@ -108,7 +107,7 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
             } catch (IOException | RuntimeException failure) {
                 outcome = "UNAVAILABLE";
             }
-            metrics.counter("recording.cleanup", "outcome", outcome).increment();
+            metrics.cleanup(outcome);
         }
         Cursor next = candidates.size() > page ? candidates.get(count - 1).cursor() : null;
         return new Batch(next, count, deleted, count - deleted);

@@ -1,6 +1,5 @@
 package uk.gegc.quizmaker.features.recording.application.impl;
 
-import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
@@ -41,7 +40,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
     private final RecordingAdmissionProperties settings;
     private final RecordingLimitsProperties limits;
     private final Clock clock;
-    private final MeterRegistry metrics;
+    private final RecordingMetrics metrics;
 
     @Override public Receipt admit(UUID command, InputStream input) {
         try {
@@ -64,10 +63,10 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
                 throw new Rejected(UNAVAILABLE);
             }
         } catch (Rejected failure) {
-            record(failure.reason().name());
+            metrics.admission(failure.reason().name());
             throw failure;
         } catch (RuntimeException failure) {
-            record("UNAVAILABLE");
+            metrics.admission("UNAVAILABLE");
             throw new Rejected(UNAVAILABLE);
         }
     }
@@ -79,7 +78,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
         if (prior.isPresent()) return prior;
         int limit = settings.maxUnconfirmed();
         int occupied = rows.occupied(key.owner(), clock.instant(), limit);
-        metrics.summary("recording.admission.occupied").record(occupied);
+        metrics.occupied(occupied);
         if (occupied >= limit) throw new Rejected(LIMIT);
         rows.claim(key, command);
         return Optional.empty();
@@ -107,8 +106,8 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
                 rows.publish(key, uploaded, content.bytes(), content.digest());
                 return new Receipt(key.source(uploaded), uploaded.plusSeconds(86400), content.bytes());
             });
-            metrics.summary("recording.admission.bytes").record(receipt.bytes());
-            record("ACCEPTED");
+            metrics.admittedBytes(receipt.bytes());
+            metrics.admission("ACCEPTED");
             return receipt;
         } catch (IOException | RuntimeException failure) {
             // Observe the actual commit under the same owner lock before compensating a lost acknowledgement.
@@ -121,10 +120,10 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
                 if (aborted) {
                     guard.delete();
                     transactions.run(() -> { rows.deleted(key); return null; });
-                    record("COMPENSATED");
+                    metrics.admission("COMPENSATED");
                 }
             } catch (IOException | RuntimeException deferred) {
-                record("RECOVERY_PENDING");
+                metrics.admission("RECOVERY_PENDING");
             }
             throw failure;
         }
@@ -139,7 +138,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
                     || !MessageDigest.isEqual(row.digest(), retry.digest())) throw new Rejected(CONFLICT);
             return row.receipt();
         });
-        record("REPLAY");
+        metrics.admission("REPLAY");
         return receipt;
     }
 
@@ -199,10 +198,6 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
         } catch (NoSuchAlgorithmException | IOException failure) {
             throw new Rejected(UNAVAILABLE);
         }
-    }
-
-    private void record(String outcome) {
-        metrics.counter("recording.admission", "outcome", outcome).increment();
     }
 
     private record Start(Key key, boolean replay) {}
