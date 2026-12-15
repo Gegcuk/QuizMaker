@@ -132,6 +132,7 @@ public final class AudioVideoTranscribingConverter implements RecordingConverter
     private Part resolve(Segment segment, StagePlan plan, FfmpegAudioExtractor extraction, long start,
                          List<Part> previous) throws Stopped {
         Decision decision = plan.resolve(segment);
+        if (decision == Stop.DEADLINE) throw new Stopped(Status.DEADLINE);
         if (decision instanceof Part saved) {
             if (!segment.equals(saved.segment()) || used(previous, saved.request().invocation().dispatchId())) {
                 throw new Stopped(Status.INVALID_EVIDENCE);

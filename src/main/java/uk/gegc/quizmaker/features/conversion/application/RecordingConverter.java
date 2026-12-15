@@ -56,7 +56,8 @@ public interface RecordingConverter extends DocumentConverter {
     }
 
     /**
-     * The stage owner checks current access and provides either exact retained evidence or a new dispatch ID.
+     * The stage owner checks current access and provides exact retained evidence, a new dispatch ID
+     * or a stop decision if the execution budget expires during the check.
      * An ID is not a permit. The transcription adapter still checks its dispatch authority.
      */
     @FunctionalInterface
@@ -64,7 +65,9 @@ public interface RecordingConverter extends DocumentConverter {
         Decision resolve(Segment segment);
     }
 
-    sealed interface Decision permits Dispatch, Part { }
+    sealed interface Decision permits Dispatch, Part, Stop { }
+
+    enum Stop implements Decision { DEADLINE }
 
     record Dispatch(UUID id) implements Decision {
         public Dispatch { Objects.requireNonNull(id); }

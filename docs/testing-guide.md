@@ -1,5 +1,55 @@
 # QuizMaker Testing Guide
 
+## Confirmed recording routing (#295)
+
+Anna selects the second audio track of a bilingual MP4 lecture. The Russian
+track has audio ordinal 1. Upload, selection and a price offer leave the
+converter idle. Only a committed confirmation with an active reservation and a
+live execution claim allows the workflow to submit that track for conversion.
+
+1. The worker calls `ConfirmedRecordingService.convert` with the stage ID and
+   claim ID outside a transaction. The workflow supplies `RecordingRoutingAuthority`.
+   Its non-locking lookup locates the stored owner and revision. Under the router's
+   READ COMMITTED transaction, lock the current grant and scope, source,
+   inspection, then stage and funding. Withhold missing, cancelled, unresolved,
+   superseded and replayed work. A historical billing receipt alone cannot establish
+   a current hold. The hold and stage must agree on the entire confirmation.
+2. Compare the committed RUNNING lifecycle and the READY inspection separately.
+   The inspection version remains the one captured at confirmation. Changing tracks
+   and switching back before confirmation invalidates an earlier selection even when
+   its duration is identical. Open only the guarded private revision outside MySQL.
+   Recheck after opening and before resolving each segment. A busy guard returns
+   `BUSY`. A short or oversized storage read cannot authorize a provider call.
+3. Pass the original configuration and the deadline derived from the persisted
+   first execution time to [the converter router](#internal-recording-routing-280).
+   For an execution started at 13:59:59 with upload expiry at 14:00, the deadline
+   is 14:09:59. At that deadline the worker cannot start another conversion.
+   Under the segment locks, resolve only an exact saved part or a dispatch ID from
+   the stage plan. If the budget expires while waiting for a segment lock, the
+   segment transaction rolls back and routing records `DEADLINE`. The converter
+   keeps earlier receipts, including a saved part returned at the deadline,
+   and blocks any new dispatch.
+   The adapter still requires a separate physical dispatch permit.
+4. Preserve the returned parts and provider evidence even on failure to close the
+   reader. Reconcile `UNKNOWN_ACCEPTANCE` before any further paid attempt. The
+   `recording.routing` timer groups elapsed time by outcome. `COMPLETE` describes
+   conversion only. It never records a delivery, charge or generation request.
+
+Run on JDK 17 with offline FFmpeg and disposable MySQL.
+
+```sh
+./mvnw -o test '-Dtest=RecordingAdmissionMySqlIntegrationTest#confirmedRoute*,RecordingConversionRoutingTest,RecordingUploadMvcTest,TranscriptionAccessMySqlIntegrationTest'
+```
+
+`UPLOAD-ROUTING` exercises private admission, inspection, selection, the real
+converter router and FFmpeg with an offline transcription double. The WAV and
+bilingual MP4 fixtures produce 500 ms and 750 ms of selected audio respectively.
+`UPLOAD-ROUTING-FAILURE` uses a typed converter double to preserve failures
+and partial results. Storage, scope, stage authority and funding are fixtures.
+Without a workflow authority the internal entry point fails closed. #298 owns
+broader ingestion conformance. #846 must supply durable claims, reservation
+checks, dispatch permits, recovery, delivery and settlement before activation.
+
 ## Asynchronous recording inspection (#1031)
 
 Anna uploads a bilingual lecture at 14:00 UTC on Monday. Only speech is used.
@@ -87,8 +137,9 @@ Run the offline FFmpeg and disposable MySQL suites on JDK 17.
 
 The tests supply storage and current scope. Activation still requires the
 production implementations, an independent worker driver, dedicated admission
-(#317), confirmed routing (#295) and integrated status, offers, capacity and
-delivery (#846). Keep the HTTP status flag disabled until the real reader exists.
+(#317) and integration of [confirmed routing](#confirmed-recording-routing-295)
+with status, offers, capacity and delivery (#846). Keep the HTTP status flag
+disabled until the real reader exists.
 
 ## Private recording admission (#1030)
 

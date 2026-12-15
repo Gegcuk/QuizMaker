@@ -19,7 +19,7 @@ import java.util.Objects;
 @Service("documentProcessConversionService")
 @RequiredArgsConstructor
 @Slf4j
-public class DocumentConversionService {
+public class DocumentConversionService implements RecordingConversionService {
 
     private final List<DocumentConverter> converters;
     private final MimeTypeDetector mimeTypeDetector;
@@ -29,6 +29,7 @@ public class DocumentConversionService {
      * original stage deadline and the plan. Only the adapter can consume a dispatch permit.
      * Return the converter's evidence unchanged, including any unresolved provider outcome.
      */
+    @Override
     public RecordingConverter.Conversion convertRecording(RecordingConverter.Stage stage, InputStream input,
                                                           RecordingConverter.StagePlan plan) {
         Objects.requireNonNull(stage, "stage");

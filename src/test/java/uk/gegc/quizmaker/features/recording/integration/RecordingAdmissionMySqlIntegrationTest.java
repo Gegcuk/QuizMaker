@@ -40,16 +40,23 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionBillingService;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
 import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery.Track;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
+import uk.gegc.quizmaker.features.conversion.application.RecordingConverter;
+import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Status;
+import uk.gegc.quizmaker.features.conversion.infra.AudioVideoTranscribingConverter;
 import uk.gegc.quizmaker.features.recording.application.*;
+import uk.gegc.quizmaker.features.recording.application.ConfirmedRecordingService.Claim;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.*;
 import uk.gegc.quizmaker.features.recording.application.RecordingInspectionService.Media;
 import uk.gegc.quizmaker.features.recording.application.RecordingInspectionService.State;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Fact;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Outcome;
+import uk.gegc.quizmaker.features.recording.application.RecordingRoutingAuthority.Execution;
+import uk.gegc.quizmaker.features.recording.application.RecordingRoutingAuthority.OpenReservation;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Source;
 import uk.gegc.quizmaker.features.recording.application.impl.RecordingCleanupServiceImpl;
@@ -62,6 +69,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -78,7 +86,10 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionConfiguration.CONFIGURATION;
 import static uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Failure.*;
 import static uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Outcome.*;
 
@@ -110,6 +121,8 @@ class RecordingAdmissionMySqlIntegrationTest {
     @Autowired uk.gegc.quizmaker.features.user.application.TranscriptionAccess access;
     @Autowired RecordingInspectionService inspections;
     @Autowired RecordingInspectionWorker worker;
+    @Autowired ConfirmedRecordingService confirmed;
+    @MockitoSpyBean AudioVideoTranscribingConverter converter;
     @MockitoSpyBean JdbcRecordingInspectionRepository jobs;
     @org.junit.jupiter.api.io.TempDir Path mediaRoot;
     @Autowired Fixture fixture;
@@ -168,7 +181,8 @@ class RecordingAdmissionMySqlIntegrationTest {
 
     @AfterEach void clear() {
         SecurityContextHolder.clearContext();
-        verifyNoInteractions(transcription, billing, generation);
+        verifyNoMoreInteractions(transcription);
+        verifyNoInteractions(billing, generation);
         assertThat(fixture.busy).isEmpty();
         assertThat(observer().queryForObject("SELECT COUNT(*) FROM transcription_reservations", Integer.class)).isZero();
         assertThat(observer().queryForObject("SELECT COUNT(*) FROM token_transactions", Integer.class)).isZero();
@@ -220,7 +234,11 @@ class RecordingAdmissionMySqlIntegrationTest {
     }
 
 
-    static final class Fixture implements RecordingStorage, RecordingLifecycleAuthority, RecordingScopeAuthority {
+    static final class Fixture implements RecordingStorage, RecordingLifecycleAuthority, RecordingScopeAuthority,
+            RecordingRoutingAuthority {
+        volatile Source located;
+        volatile Execution execution;
+        volatile java.util.function.Function<RecordingConverter.Segment, RecordingConverter.Decision> plan;
         final Map<UUID, byte[]> objects = new ConcurrentHashMap<>();
         final Set<UUID> busy = ConcurrentHashMap.newKeySet();
         final Map<UUID, Fact> facts = new ConcurrentHashMap<>();
@@ -235,6 +253,9 @@ class RecordingAdmissionMySqlIntegrationTest {
         volatile Runnable afterGuard;
 
         void reset() {
+            located = null;
+            execution = null;
+            plan = segment -> { throw new AssertionError("Unexpected segment"); };
             objects.clear();
             facts.clear();
             deletes.set(0);
@@ -254,6 +275,24 @@ class RecordingAdmissionMySqlIntegrationTest {
         @Override public Fact lock(Source source) {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
             return facts.get(source.recordingId());
+        }
+
+        @Override public Optional<Source> locate(Claim claim) {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            assertThat(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                    .isEqualTo(java.sql.Connection.TRANSACTION_READ_COMMITTED);
+            return Optional.ofNullable(located);
+        }
+
+        @Override public Optional<Execution> lock(Claim claim) {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            return Optional.ofNullable(execution);
+        }
+
+        @Override public RecordingConverter.Decision resolve(Execution current, RecordingConverter.Segment segment) {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            assertThat(current).isEqualTo(execution);
+            return plan.apply(segment);
         }
 
         @Override public Optional<Guard> tryAcquire(UUID revision) {
@@ -999,6 +1038,507 @@ class RecordingAdmissionMySqlIntegrationTest {
                 SELECT CONCAT(state,':',stage_version,':',IF(claim_id IS NULL,'free','claimed'))
                 FROM recording_inspections WHERE revision_id=UUID_TO_BIN(?)
                 """, String.class, receipt.source().revisionId().toString());
+    }
+
+    private Receipt ready(boolean video) throws Exception {
+        if (!video) {
+            byte[] wav = generate(List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "sine=duration=0.5:sample_rate=16000", "lecture.wav"), "lecture.wav");
+            var source = admissions.admitForInspection(UUID.randomUUID(), new ByteArrayInputStream(wav),
+                    new Media(Format.WAV, "audio/wav"));
+            assertThat(worker.inspect(null, 1).published()).isOne();
+            return source;
+        }
+        var source = inspectUpload(lecture(2));
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        inspections.select(id(source), source.source().revisionId(), 1, 1);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        return source;
+    }
+
+    private Execution confirm(Receipt receipt) {
+        long version = inspections.read(id(receipt)).version();
+        var selected = quote(receipt, version);
+        var offer = TranscriptionQuote.issue(selected.source(), START, 10);
+        var consent = new TranscriptionQuote.Confirmation(UUID.randomUUID(), offer, clock.instant());
+        var hold = new OpenReservation(UUID.randomUUID(), consent);
+        stage(receipt, version + 1, RUNNING, false, null);
+        fixture.located = receipt.source();
+        fixture.execution = new Execution(new Claim(UUID.randomUUID(), UUID.randomUUID()),
+                fixture.facts.get(id(receipt)), version, consent, hold.id(), hold, CONFIGURATION, clock.instant());
+        SecurityContextHolder.clearContext();
+        return fixture.execution;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void confirmedRouteSendsTheInspectedAudioOnceEvenAcrossUploadExpiry(boolean video) throws Exception {
+        assertThat(tx.execute(status -> access.requireReader()).quizCreator()).isFalse();
+        var receipt = ready(video);
+        time(EXPIRY.minusSeconds(1));
+        var execution = confirm(receipt);
+        var claim = execution.claim();
+        var dispatch = UUID.randomUUID();
+        var deadline = EXPIRY.plusSeconds(599);
+        var expected = new RecordingConverter.Stage(id(receipt), receipt.source().revisionId(),
+                video ? Format.MP4 : Format.WAV, video ? "video/mp4" : "audio/wav",
+                video ? 1 : 0, claim.stageId(), CONFIGURATION, deadline);
+        fixture.plan = segment -> {
+            assertThat(segment.stage()).isEqualTo(expected);
+            assertThat(segment.ordinal()).isOne();
+            return new RecordingConverter.Dispatch(dispatch);
+        };
+        doAnswer(call -> {
+            Fixture.outsideTransaction();
+            MediaTranscriptionService.Request request = call.getArgument(0);
+            assertThat(request.chunk().recordingId()).isEqualTo(id(receipt));
+            assertThat(request.chunk().duration()).isEqualTo(Duration.ofMillis(video ? 750 : 500));
+            assertThat(request.invocation().stageId()).isEqualTo(claim.stageId());
+            assertThat(request.invocation().dispatchId()).isEqualTo(dispatch);
+            assertThat(request.deadline()).isEqualTo(deadline);
+            return new MediaTranscriptionService.Result(request.invocation(),
+                    MediaTranscriptionService.DispatchState.DISPATCHED,
+                    new MediaTranscriptionService.ProviderTranscript("Private lecture output"));
+        }).when(transcription).transcribe(any());
+        time(EXPIRY.plusSeconds(10));
+        var timer = metrics.timer("recording.routing", "outcome", "COMPLETE");
+        long before = timer.count();
+        var result = traceConfirmedRoute(receipt, execution);
+        verify(converter).convert(eq(expected), any(), any());
+        verify(transcription).transcribe(any());
+        assertThat(result.text()).isEqualTo("Private lecture output");
+        assertThat(result.parts()).hasSize(1);
+        assertThat(stored(receipt)).isEqualTo("RUNNING:" + (execution.inspectionVersion() + 1) + ":KEEP");
+        assertThat(timer.count()).isEqualTo(before + 1);
+        assertThat(claim + " " + execution + " " + execution.funding() + " " + result)
+                .doesNotContain(anna.id().toString(), id(receipt).toString(), claim.claimId().toString(),
+                        execution.reservationId().toString(), "Private lecture output");
+    }
+
+    private RecordingConverter.Conversion traceConfirmedRoute(Receipt receipt, Execution execution) {
+        Logger log = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core");
+        var events = new ListAppender<ILoggingEvent>();
+        Level level = log.getLevel();
+        events.start();
+        log.addAppender(events);
+        log.setLevel(Level.TRACE);
+        RecordingConverter.Conversion result;
+        try {
+            result = confirmed.convert(execution.claim());
+            fixture.execution = null;
+            denied(DENIED, () -> confirmed.convert(execution.claim()));
+        } finally {
+            log.setLevel(level);
+            log.detachAppender(events);
+            events.stop();
+        }
+        String logs = events.list.stream().map(ILoggingEvent::getFormattedMessage)
+                .collect(java.util.stream.Collectors.joining("\n"));
+        var request = result.parts().get(0).request();
+        assertThat(logs).contains("FROM recording_sources", "FROM recording_inspections")
+                .doesNotContain(anna.id().toString(), id(receipt).toString(), receipt.source().revisionId().toString(),
+                        request.invocation().dispatchId().toString(), request.invocation().stageId().toString(),
+                        execution.claim().claimId().toString(), execution.reservationId().toString(), result.text());
+        assertThat(metrics.find("recording.routing").timers()).isNotEmpty().allSatisfy(timer ->
+                assertThat(timer.getId().getTags()).extracting(io.micrometer.core.instrument.Tag::getKey)
+                        .containsExactly("outcome"));
+        return result;
+    }
+
+    @Test void confirmedRouteDoesNotTreatAdmissionSelectionOrAnOfferAsFunding() throws Exception {
+        var source = inspectUpload(lecture(2));
+        var claim = new Claim(UUID.randomUUID(), UUID.randomUUID());
+        denied(DENIED, () -> confirmed.convert(claim));
+        fixture.located = source.source();
+        denied(CONFLICT, () -> confirmed.convert(claim));
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(inspections.read(id(source)).state()).isEqualTo(State.TRACK_SELECTION_REQUIRED);
+        denied(CONFLICT, () -> confirmed.convert(claim));
+        inspections.select(id(source), source.source().revisionId(), 1, 1);
+        denied(CONFLICT, () -> confirmed.convert(claim));
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(TranscriptionQuote.issue(quote(source, 3).source(), START, 10).amount()).isPositive();
+        denied(CONFLICT, () -> confirmed.convert(claim));
+        assertThat(stored(source)).isEqualTo("PENDING:3:KEEP");
+        stage(source, 4, RUNNING, false, null);
+        denied(DENIED, () -> confirmed.convert(claim));
+        verifyNoInteractions(converter);
+    }
+
+    @Test void confirmedRouteChecksTheActualOwnerCurrentMembershipAndGrantAgainAfterOpening() throws Exception {
+        var other = account();
+        var organization = new Scope(PERSONAL.installationId(), UUID.randomUUID());
+        fixture.scope = organization;
+        var receipt = ready(true);
+        var execution = confirm(receipt);
+        var source = receipt.source();
+        fixture.located = new Source(id(receipt), source.revisionId(), other.id(), organization, START);
+        denied(DENIED, () -> confirmed.convert(execution.claim()));
+        fixture.located = new Source(id(receipt), UUID.randomUUID(), anna.id(), organization, START);
+        denied(DENIED, () -> confirmed.convert(execution.claim()));
+        fixture.located = source;
+        fixture.scope = new Scope(organization.installationId(), UUID.randomUUID());
+        denied(DENIED, () -> confirmed.convert(execution.claim()));
+        fixture.scope = new Scope(UUID.randomUUID(), organization.organizationId());
+        denied(DENIED, () -> confirmed.convert(execution.claim()));
+        fixture.scope = organization;
+        fixture.beforeOpen = () -> assertThat(observer().update(
+                "DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)", anna.id.toString())).isOne();
+        denied(DENIED, () -> confirmed.convert(execution.claim()));
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM user_roles WHERE user_id=UUID_TO_BIN(?)",
+                Integer.class, anna.id.toString())).isZero();
+        denied(DENIED, () -> confirmed.convert(execution.claim()));
+        assertThat(stored(receipt)).isEqualTo("RUNNING:4:KEEP");
+        verifyNoInteractions(converter);
+    }
+
+    @Test void confirmedRouteRejectsStaleSelectionsEvenAfterReturningToTheSameTrack() throws Exception {
+        var receipt = ready(true);
+        var revision = receipt.source().revisionId();
+        var original = quote(receipt, 3);
+        inspections.select(id(receipt), revision, 3, 0);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var other = quote(receipt, 5);
+        inspections.select(id(receipt), revision, 5, 1);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var current = confirm(receipt);
+        var claim = current.claim();
+        assertThat(current.confirmation().quote().source()).isEqualTo(original.source());
+        assertThat(current.inspectionVersion()).isEqualTo(7);
+        fixture.execution = new Execution(claim, current.lifecycle(), original.version(), current.confirmation(),
+                current.reservationId(), current.funding(), CONFIGURATION, START);
+        denied(INVALID_EVIDENCE, () -> confirmed.convert(claim));
+
+        var different = new TranscriptionQuote.Confirmation(UUID.randomUUID(),
+                TranscriptionQuote.issue(other.source(), START, 10), START);
+        fixture.execution = new Execution(claim, current.lifecycle(), 7, different, current.reservationId(),
+                new OpenReservation(current.reservationId(), different), CONFIGURATION, START);
+        denied(INVALID_EVIDENCE, () -> confirmed.convert(claim));
+        fixture.execution = new Execution(claim, current.lifecycle(), 7, current.confirmation(), current.reservationId(),
+                new OpenReservation(current.reservationId(), different), CONFIGURATION, START);
+        denied(INVALID_EVIDENCE, () -> confirmed.convert(claim));
+        fixture.execution = new Execution(claim, current.lifecycle(), 7, current.confirmation(), UUID.randomUUID(),
+                current.funding(), CONFIGURATION, START);
+        denied(INVALID_EVIDENCE, () -> confirmed.convert(claim));
+        fixture.execution = new Execution(claim, current.lifecycle(), 7, current.confirmation(), current.reservationId(),
+                null, CONFIGURATION, START);
+        denied(INVALID_EVIDENCE, () -> confirmed.convert(claim));
+        fixture.execution = current;
+        denied(INVALID_EVIDENCE, () -> confirmed.convert(new Claim(claim.stageId(), UUID.randomUUID())));
+        denied(INVALID_EVIDENCE, () -> confirmed.convert(new Claim(UUID.randomUUID(), claim.claimId())));
+        verifyNoInteractions(converter);
+        assertThat(stored(receipt)).isEqualTo("RUNNING:8:KEEP");
+    }
+
+    private void successfulTranscription() {
+        doAnswer(call -> {
+            Fixture.outsideTransaction();
+            MediaTranscriptionService.Request request = call.getArgument(0);
+            return new MediaTranscriptionService.Result(request.invocation(),
+                    MediaTranscriptionService.DispatchState.DISPATCHED,
+                    new MediaTranscriptionService.ProviderTranscript("Recorded lecture"));
+        }).when(transcription).transcribe(any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1,COMPLETE", "0,DEADLINE", "1,DEADLINE"})
+    void confirmedRouteKeepsTheOriginalReceiptWhenResolutionReachesTheDeadline(long nanos, Status expected)
+            throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        successfulTranscription();
+        fixture.plan = segment -> new RecordingConverter.Dispatch(UUID.randomUUID());
+        var initial = confirmed.convert(claim);
+        assertThat(initial.status()).isEqualTo(Status.COMPLETE);
+        var saved = initial.parts().get(0);
+        var resolved = new AtomicBoolean();
+        fixture.plan = segment -> {
+            assertThat(segment).isEqualTo(saved.segment());
+            assertThat(resolved.compareAndSet(false, true)).isTrue();
+            time(START.plusSeconds(600).plusNanos(nanos));
+            return saved;
+        };
+
+        var resumed = confirmed.convert(claim);
+
+        assertThat(resolved).isTrue();
+        verify(transcription).transcribe(saved.request());
+        assertThat(resumed.status()).isEqualTo(expected);
+        assertThat(resumed.parts()).containsExactly(saved);
+        if (expected == Status.DEADLINE) {
+            assertThatThrownBy(resumed::text).isInstanceOf(IllegalStateException.class);
+        } else {
+            assertThat(resumed.text()).isEqualTo(initial.text());
+        }
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1,COMPLETE", "0,DEADLINE", "1,DEADLINE"})
+    void confirmedRouteChecksTheBudgetBeforeSendingANewDispatch(long nanos, Status expected) throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        var dispatch = new RecordingConverter.Dispatch(UUID.randomUUID());
+        var resolved = new AtomicBoolean();
+        fixture.plan = segment -> {
+            assertThat(resolved.compareAndSet(false, true)).isTrue();
+            time(START.plusSeconds(600).plusNanos(nanos));
+            return dispatch;
+        };
+        successfulTranscription();
+
+        var result = confirmed.convert(claim);
+
+        assertThat(resolved).isTrue();
+        assertThat(result.status()).isEqualTo(expected);
+        if (expected == Status.DEADLINE) {
+            verifyNoInteractions(transcription);
+            assertThat(result.parts()).isEmpty();
+        } else {
+            assertThat(result.parts()).hasSize(1);
+            var request = result.parts().get(0).request();
+            assertThat(request.invocation().dispatchId()).isEqualTo(dispatch.id());
+            verify(transcription).transcribe(request);
+        }
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    @Test void confirmedRouteReportsDeadlineWhenTheSecondSegmentWaitsForTheSourceLock() throws Exception {
+        // 805 seconds exceed one provider request after conversion to mono 16 kHz PCM.
+        var wav = generate(List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=805:sample_rate=8000", "-c:a", "pcm_u8", "lecture.wav"), "lecture.wav");
+        var receipt = admissions.admitForInspection(UUID.randomUUID(), new ByteArrayInputStream(wav),
+                new Media(Format.WAV, "audio/wav"));
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var claim = confirm(receipt).claim();
+        var first = new CompletableFuture<MediaTranscriptionService.Request>();
+        var locked = new CompletableFuture<Void>();
+        fixture.plan = segment -> {
+            assertThat(segment.ordinal()).isOne();
+            return new RecordingConverter.Dispatch(UUID.randomUUID());
+        };
+        doAnswer(call -> {
+            Fixture.outsideTransaction();
+            MediaTranscriptionService.Request request = call.getArgument(0);
+            assertThat(first.complete(request)).isTrue();
+            await(locked);
+            return new MediaTranscriptionService.Result(request.invocation(),
+                    MediaTranscriptionService.DispatchState.DISPATCHED,
+                    new MediaTranscriptionService.ProviderTranscript("First part"));
+        }).when(transcription).transcribe(any());
+        var deadline = metrics.timer("recording.routing", "outcome", "DEADLINE");
+        var unavailable = metrics.timer("recording.routing", "outcome", "UNAVAILABLE");
+        long deadlines = deadline.count();
+        long outages = unavailable.count();
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var conversion = pool.submit(() -> confirmed.convert(claim));
+            var request = first.get(60, TimeUnit.SECONDS);
+            assertThat(request.chunk().ordinal()).isOne();
+            assertThat(request.deadline()).isEqualTo(START.plusSeconds(600));
+            tx.executeWithoutResult(status -> {
+                assertThat(rows.lock(anna.id(), id(receipt))).isPresent();
+                locked.complete(null);
+                awaitLock("recording_sources");
+                time(request.deadline());
+            });
+
+            var result = await(conversion);
+            verify(transcription).transcribe(request);
+            assertThat(result.parts()).singleElement().satisfies(part -> {
+                assertThat(part.request()).isEqualTo(request);
+                assertThat(part.result().outcome()).isEqualTo(new MediaTranscriptionService.ProviderTranscript("First part"));
+            });
+            assertThat(result.status()).isEqualTo(Status.DEADLINE);
+            assertThatThrownBy(result::text).isInstanceOf(IllegalStateException.class);
+            assertThat(deadline.count()).isEqualTo(deadlines + 1);
+            assertThat(unavailable.count()).isEqualTo(outages);
+            assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+        } finally {
+            locked.complete(null);
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"EXPIRED,DEADLINE", "UNAVAILABLE,UNAVAILABLE"})
+    void confirmedRouteRollsBackResolutionBeforeClassifyingItsFailure(Failure reason, Status expected)
+            throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        var wrote = new AtomicBoolean();
+        fixture.plan = segment -> {
+            assertThat(sql.update("""
+                    UPDATE recording_sources SET stage_version=stage_version+1
+                    WHERE recording_id=UUID_TO_BIN(?) AND phase='RUNNING' AND stage_version=2
+                    """, id(receipt).toString())).isOne();
+            wrote.set(true);
+            // A coincident outage must keep its own classification even at the deadline.
+            time(segment.stage().deadline());
+            throw new Rejected(reason);
+        };
+
+        var result = confirmed.convert(claim);
+
+        assertThat(wrote).isTrue();
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+        assertThat(result.status()).isEqualTo(expected);
+        assertThat(result.parts()).isEmpty();
+        verifyNoInteractions(transcription);
+    }
+
+    @Test void confirmedRouteHonorsTheOriginalExecutionWindowAndRejectsOuterTransactions() throws Exception {
+        var receipt = ready(false);
+        var execution = confirm(receipt);
+        var claim = execution.claim();
+        tx.executeWithoutResult(status -> denied(CALLER_TRANSACTION, () -> confirmed.convert(claim)));
+        denied(INVALID_INPUT, () -> confirmed.convert(new Claim(null, claim.claimId())));
+        var deadline = START.plusSeconds(600);
+        var opened = new AtomicInteger();
+        fixture.beforeOpen = () -> {
+            opened.incrementAndGet();
+            time(deadline);
+        };
+        time(deadline.minusNanos(1));
+        denied(EXPIRED, () -> confirmed.convert(claim));
+        assertThat(opened).hasValue(1);
+        time(deadline.plusNanos(1));
+        denied(EXPIRED, () -> confirmed.convert(claim));
+        assertThat(opened).hasValue(1);
+        verifyNoInteractions(converter);
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void confirmedRouteRechecksCancellationDuringStorageOpenWithoutBlockingAnotherUpload(boolean recovery)
+            throws Exception {
+        var other = account();
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        var pool = Executors.newSingleThreadExecutor();
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try {
+            fixture.beforeOpen = () -> {
+                reached.countDown();
+                try {
+                    assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            };
+            // A delete intent denies the revision itself. A retained original still has a cancelled stage.
+            var blocked = pool.submit(() -> denied(recovery ? CONFLICT : DENIED, () -> confirmed.convert(claim)));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            denied(BUSY, () -> confirmed.convert(claim));
+            login(other);
+            var independent = upload();
+            assertThat(stored(independent)).isEqualTo("PENDING:0:KEEP");
+            stage(receipt, 3, CANCELLED, recovery, null);
+            assertThat(stored(receipt)).isEqualTo(recovery ? "CANCELLED:3:KEEP" : "CANCELLED:3:DELETE");
+            release.countDown();
+            await(blocked);
+            verifyNoInteractions(converter);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Status.class, names = {"INVALID_SOURCE", "UNAVAILABLE", "FAILED", "UNKNOWN_ACCEPTANCE"})
+    void confirmedRoutePreservesConverterFailuresAndOriginalPartsEvenIfClosingFails(Status status) throws Exception {
+        var receipt = ready(false);
+        var execution = confirm(receipt);
+        var claim = execution.claim();
+        var returned = new AtomicReference<RecordingConverter.Conversion>();
+        var closed = new AtomicBoolean();
+        fixture.afterGuard = () -> {
+            closed.set(true);
+            throw new IllegalStateException("private storage path");
+        };
+        fixture.plan = segment -> new RecordingConverter.Dispatch(UUID.randomUUID());
+        doAnswer(call -> {
+            Fixture.outsideTransaction();
+            RecordingConverter.Stage stage = call.getArgument(0);
+            InputStream input = call.getArgument(1);
+            RecordingConverter.StagePlan plan = call.getArgument(2);
+            assertThat(input.readAllBytes()).isEqualTo(fixture.objects.get(receipt.source().revisionId()));
+            var parts = new ArrayList<RecordingConverter.Part>();
+            if (status == Status.FAILED || status == Status.UNKNOWN_ACCEPTANCE) {
+                var segment = new RecordingConverter.Segment(stage, 1, Duration.ZERO, Duration.ofMillis(500), 16044);
+                var dispatch = (RecordingConverter.Dispatch) plan.resolve(segment);
+                var invocation = new MediaTranscriptionService.Invocation(MediaTranscriptionService.CONTRACT_VERSION,
+                        claim.stageId(), dispatch.id());
+                var chunk = new MediaTranscriptionService.AudioChunk(id(receipt), 1, UUID.randomUUID(),
+                        segment.encodedBytes(), segment.duration());
+                var request = new MediaTranscriptionService.Request(invocation, chunk, CONFIGURATION, stage.deadline());
+                var result = new MediaTranscriptionService.Result(invocation,
+                        MediaTranscriptionService.DispatchState.DISPATCHED, status == Status.FAILED
+                        ? MediaTranscriptionService.Failure.TEMPORARY_FAILURE
+                        : MediaTranscriptionService.UnknownAcceptance.INSTANCE);
+                parts.add(new RecordingConverter.Part(segment, request, result));
+            }
+            returned.set(new RecordingConverter.Conversion(status, parts));
+            return returned.get();
+        }).when(converter).convert(any(), any(), any());
+        var result = confirmed.convert(claim);
+        assertThat(closed).isTrue();
+        assertThat(result).isSameAs(returned.get());
+        assertThat(result.status()).isEqualTo(status);
+        assertThatThrownBy(result::text).isInstanceOf(IllegalStateException.class);
+        verify(converter).convert(any(), any(), any());
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    @Test void confirmedRouteRechecksTheGrantAfterDecodingBeforeResolvingAnyPart() throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        var reached = new AtomicBoolean();
+        fixture.readView = bytes -> new ByteArrayInputStream(bytes) {
+            @Override public int read(byte[] b, int off, int len) {
+                Fixture.outsideTransaction();
+                int count = super.read(b, off, len);
+                if (count == -1 && reached.compareAndSet(false, true)) {
+                    assertThat(observer().update("DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)",
+                            anna.id.toString())).isOne();
+                }
+                return count;
+            }
+        };
+        var result = confirmed.convert(claim);
+        assertThat(reached).isTrue();
+        assertThat(result.status()).isEqualTo(Status.UNAVAILABLE);
+        assertThat(result.parts()).isEmpty();
+        verify(converter).convert(any(), any(), any());
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 1})
+    void confirmedRouteStopsOnIncompleteOrOversizedStorageReads(int delta) throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        fixture.readView = bytes -> new ByteArrayInputStream(java.util.Arrays.copyOf(bytes, bytes.length + delta));
+        var result = confirmed.convert(claim);
+        assertThat(result.status()).isEqualTo(Status.UNAVAILABLE);
+        assertThat(result.parts()).isEmpty();
+        verify(converter).convert(any(), any(), any());
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    @Test void confirmedRouteDoesNotRetargetAReplacedClaimDuringStorageOpen() throws Exception {
+        var receipt = ready(false);
+        var execution = confirm(receipt);
+        fixture.beforeOpen = () -> fixture.execution = new Execution(execution.claim(), execution.lifecycle(),
+                execution.inspectionVersion(), execution.confirmation(), execution.reservationId(), execution.funding(),
+                new MediaTranscriptionService.ConfigurationRef(UUID.randomUUID(), 1), START);
+        denied(CONFLICT, () -> confirmed.convert(execution.claim()));
+        assertThat(fixture.execution).isNotEqualTo(execution);
+        verifyNoInteractions(converter);
     }
 
     @Test void bilingualSelectionSurvivesReconnectAndChangingItInvalidatesTheOldEvidence() throws Exception {
