@@ -158,18 +158,18 @@ public class JdbcRecordingSourceRepository implements RecordingSourceRepository 
         return new Key(uuid(rs, 1), new Scope(uuid(rs, 2), uuid(rs, 3)), uuid(rs, 4), uuid(rs, 5));
     }
 
-    private static UUID uuid(ResultSet rs, int column) throws SQLException {
+    static UUID uuid(ResultSet rs, int column) throws SQLException {
         String value = rs.getString(column);
         return value == null ? null : UUID.fromString(value);
     }
 
-    private static String string(UUID id) { return id == null ? null : id.toString(); }
+    static String string(UUID id) { return id == null ? null : id.toString(); }
 
-    private static BigDecimal seconds(Instant value) {
+    static BigDecimal seconds(Instant value) {
         return BigDecimal.valueOf(value.getEpochSecond()).add(BigDecimal.valueOf(value.getNano(), 9));
     }
 
-    private static Instant instant(BigDecimal seconds) {
+    static Instant instant(BigDecimal seconds) {
         long whole = seconds.longValue();
         return Instant.ofEpochSecond(whole, seconds.subtract(BigDecimal.valueOf(whole)).movePointRight(9).longValueExact());
     }

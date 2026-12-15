@@ -1675,6 +1675,30 @@ The [recording workflow](policy-driven-quiz-execution.md#recording-intake-workfl
 [remaining work](open-questions.md#recording-intake-readiness) distinguish these decisions
 from wire design, numerical tariff configuration and activation evidence.
 
+### Recording inspection and selection (#1031)
+
+On 15 December 2026 the owner approved the following refinements to 2A and 4B.
+
+- **1A.** Before confirmation the owner may switch tracks. A new selection
+  immediately invalidates the previous offer and requires fresh validation and
+  pricing. The original expiry stands. An unchanged selection keeps its offer.
+  Decision 8A protects the price for the same selection across tariff changes.
+- **2A.** A definitively unusable track is removed from the available choices.
+  Require explicit consent for another track, even when just one remains.
+  Only a source with no usable choices becomes invalid.
+- **3A.** Local processing failure leaves the original available until its
+  original deadline. Show `PROCESSING_UNAVAILABLE` and require an explicit retry.
+  An interrupted claim with no committed outcome can still be recovered.
+  Discovery and validation share 600 seconds from the claim. The worker
+  retains the claim for a further 30 seconds to commit the outcome, including
+  a timeout. Recovery after a crash is possible at 630 seconds. Both deadlines
+  are capped by the original expiry and neither starts the paid stage.
+
+For example, Anna selects Russian and changes to English. The Russian quote
+cannot be confirmed with the new selection. If English fails validation, Anna
+can choose Russian again. No automatic switch, charge or new storage window
+follows the failure.
+
 ### Temporary recording originals (#1030)
 
 On 15 December 2026 the owner chose 1A, 2A and 3A for the following lifecycle cases.

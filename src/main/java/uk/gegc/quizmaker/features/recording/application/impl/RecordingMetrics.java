@@ -29,6 +29,15 @@ final class RecordingMetrics {
         observe(() -> registry.counter("recording.cleanup", "outcome", outcome).increment());
     }
 
+    void inspections(int candidates) {
+        observe(() -> registry.summary("recording.inspection.backlog.sample").record(candidates));
+    }
+
+    void inspected(String outcome, long elapsedNanos) {
+        observe(() -> registry.timer("recording.inspection", "outcome", outcome)
+                .record(elapsedNanos, java.util.concurrent.TimeUnit.NANOSECONDS));
+    }
+
     private static void observe(Runnable measurement) {
         try {
             measurement.run();

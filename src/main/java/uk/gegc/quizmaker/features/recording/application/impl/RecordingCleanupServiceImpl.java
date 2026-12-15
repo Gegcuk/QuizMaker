@@ -8,6 +8,7 @@ import uk.gegc.quizmaker.features.recording.application.*;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Rejected;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Fact;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Source;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository.Key;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository.Row;
@@ -27,6 +28,7 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
     private static final int PAGE_SIZE = 100;
     private final RecordingTransactions transactions;
     private final RecordingSourceRepository rows;
+    private final RecordingInspectionRepository inspections;
     private final Optional<RecordingLifecycleAuthority> lifecycle;
     private final Optional<RecordingStorage> storage;
     private final Clock clock;
@@ -121,6 +123,21 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
             // We own the storage guard. No active writer can still publish this claim.
             rows.abort(key);
             return true;
+        }
+        // Before confirmation, the inspection and its source version commit together.
+        // Older receipts and subsequent lifecycle writers still require their own evidence.
+        if (row.fact().outcome() == PENDING && !row.fact().recoveryRequired()
+                && !clock.instant().isBefore(row.receipt().expiresAt())) {
+            var inspection = inspections.lock(key.revision());
+            if (inspection.isPresent() && inspection.get().version() == row.fact().version()) {
+                var job = inspection.get();
+                if (job.state() == RecordingInspectionService.State.INVALID_SOURCE) throw new Rejected(INVALID_EVIDENCE);
+                inspections.save(key.revision(), job.finish(RecordingInspectionService.State.EXPIRED,
+                        java.util.List.of(), null, null));
+                rows.apply(key, new Fact(1, row.receipt().source(), job.version() + 1,
+                        PENDING, false, null), true);
+                return true;
+            }
         }
         return refresh(row);
     }

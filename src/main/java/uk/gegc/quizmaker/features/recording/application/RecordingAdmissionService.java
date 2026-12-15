@@ -11,6 +11,9 @@ public interface RecordingAdmissionService {
     /** Borrow the original stream. A receipt acknowledges admission only, even on late replay. */
     Receipt admit(UUID commandId, InputStream input);
 
+    /** Publish the receipt and its pending inspection atomically. Media declarations are untrusted. */
+    Receipt admitForInspection(UUID commandId, InputStream input, RecordingInspectionService.Media media);
+
     /** Resolve the exact currently reusable revision for the authenticated owner. */
     Receipt available(UUID recordingId);
 

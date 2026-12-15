@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockMultipartFile;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
@@ -147,6 +148,29 @@ class RecordingUploadValidationTest {
         byte[] m4a = recording(Format.M4A, false, 1);
         assertInvalid("lecture.m4a", "audio/mp4", mp4);
         assertInvalid("lecture.mp4", "audio/mp4", m4a);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void discoveryUsesAudioOrdinalsAndOnlySafeLanguageCodes(int count) throws Exception {
+        var inspector = new FfmpegRecordingInspector(new RecordingLimitsProperties(null, null, null),
+                Clock.fixed(NOW, ZoneOffset.UTC), work);
+        byte[] original = recording(Format.MP4, true, count);
+        var found = inspector.discover(Format.MP4, "video/mp4", DEADLINE, new ByteArrayInputStream(original));
+        if (count == 0) {
+            assertThat(found.failure()).isEqualTo(Failure.INVALID_SOURCE);
+            assertThat(found.tracks()).isEmpty();
+        } else {
+            assertThat(found.failure()).isNull();
+            assertThat(found.bytes()).isEqualTo(original.length);
+            assertThat(found.tracks()).hasSize(count);
+            assertThat(found.tracks().get(0).stream()).isZero();
+            assertThat(found.tracks().get(0).language()).isEqualTo("eng");
+            if (count == 2) {
+                assertThat(found.tracks().get(1).stream()).isOne();
+                assertThat(found.tracks().get(1).language()).isEqualTo("rus");
+            }
+        }
     }
 
     @Test
@@ -295,6 +319,10 @@ class RecordingUploadValidationTest {
             args.addAll(List.of("-c:v", format == Format.WEBM ? "libvpx-vp9" : "mpeg4", "-threads", "1"));
         }
         String filename = "synthetic." + format.name().toLowerCase(Locale.ROOT);
+        if (format == Format.MP4 && audioTracks > 0) {
+            args.addAll(List.of("-metadata:s:a:0", "language=eng"));
+            if (audioTracks == 2) args.addAll(List.of("-metadata:s:a:1", "language=rus"));
+        }
         args.add(filename);
         var builder = new ProcessBuilder(args).directory(root.toFile())
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD);

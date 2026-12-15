@@ -6,12 +6,15 @@ import org.springframework.stereotype.Service;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector;
 import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
+import uk.gegc.quizmaker.features.conversion.config.RecordingMimeProperties;
 import uk.gegc.quizmaker.features.recording.application.*;
+import uk.gegc.quizmaker.features.recording.application.RecordingInspectionService.Media;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
 import uk.gegc.quizmaker.features.recording.config.RecordingAdmissionProperties;
-import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository.Key;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository.Row;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository;
 import uk.gegc.quizmaker.features.user.application.TranscriptionAccess;
 
 import java.io.IOException;
@@ -22,6 +25,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -39,10 +43,21 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
     private final RecordingTransactions transactions;
     private final RecordingAdmissionProperties settings;
     private final RecordingLimitsProperties limits;
+    private final RecordingMimeProperties types;
+    private final RecordingInspectionRepository inspections;
     private final Clock clock;
     private final RecordingMetrics metrics;
 
     @Override public Receipt admit(UUID command, InputStream input) {
+        return admit(command, input, null);
+    }
+
+    @Override public Receipt admitForInspection(UUID command, InputStream input, Media media) {
+        if (media == null || !types.allows(media.format(), media.mime())) throw new Rejected(INVALID_INPUT);
+        return admit(command, input, new Media(media.format(), media.mime().strip().toLowerCase(Locale.ROOT)));
+    }
+
+    private Receipt admit(UUID command, InputStream input, Media media) {
         try {
             if (command == null || input == null) throw new Rejected(INVALID_INPUT);
             Start start = transactions.run(() -> {
@@ -52,11 +67,11 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
                         .orElseGet(() -> new Start(proposed, false));
             });
             Key key = start.key();
-            if (start.replay()) return retry(key, input);
+            if (start.replay()) return retry(key, input, media);
             try (var guard = storage.orElseThrow().tryAcquire(key.revision()).orElseThrow(() -> new Rejected(BUSY))) {
                 Optional<Row> existing = transactions.run(() -> reserve(key, command));
-                if (existing.isPresent()) return retry(existing.get().key(), input);
-                return write(key, guard, input);
+                if (existing.isPresent()) return retry(existing.get().key(), input, media);
+                return write(key, guard, input, media);
             } catch (Rejected failure) {
                 throw new Rejected(failure.reason());
             } catch (IOException | RuntimeException failure) {
@@ -93,7 +108,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
         return prior;
     }
 
-    private Receipt write(Key key, RecordingStorage.Guard guard, InputStream input) throws IOException {
+    private Receipt write(Key key, RecordingStorage.Guard guard, InputStream input, Media media) throws IOException {
         try {
             Content content;
             try (OutputStream out = guard.create()) {
@@ -104,6 +119,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
                 if (!transactions.lock(key).writing()) throw new Rejected(CONFLICT);
                 Instant uploaded = clock.instant();
                 rows.publish(key, uploaded, content.bytes(), content.digest());
+                if (media != null) inspections.enqueue(key.revision(), media);
                 return new Receipt(key.source(uploaded), uploaded.plusSeconds(86400), content.bytes());
             });
             metrics.admittedBytes(receipt.bytes());
@@ -129,12 +145,13 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
         }
     }
 
-    private Receipt retry(Key key, InputStream input) {
+    private Receipt retry(Key key, InputStream input, Media media) {
         Content retry = copy(input, OutputStream.nullOutputStream());
         Receipt receipt = transactions.run(() -> {
             requireOwner(key);
             Row row = transactions.lock(key);
-            if (row.receipt() == null || row.receipt().bytes() != retry.bytes()
+            var declaration = inspections.lock(key.revision()).map(RecordingInspectionRepository.Job::media);
+            if (!declaration.equals(Optional.ofNullable(media)) || row.receipt() == null || row.receipt().bytes() != retry.bytes()
                     || !MessageDigest.isEqual(row.digest(), retry.digest())) throw new Rejected(CONFLICT);
             return row.receipt();
         });

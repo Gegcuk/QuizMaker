@@ -17,8 +17,10 @@ and definitive failure behavior are implementation inputs.
 - **Lifecycle.** #1029 covers the permission and default grant. #1030 covers private
   originals, quota and cleanup. The [temporary storage decisions](decision-register.md#temporary-recording-originals-1030)
   settle cancellation, invalidity and quota after failure. #1031 covers inspection
-  and selection. Decide whether an owner can change an already quoted track. No extra storage window,
-  automatic retry or free processing rate is implied.
+  and selection. [Selection changes and explicit retry](decision-register.md#recording-inspection-and-selection-1031)
+  are settled. #846 must bind offers and confirmation to the current inspection
+  version and prove that changing tracks invalidates the previous offer atomically.
+  No extra storage window, automatic retry or free processing rate is implied.
 - **Activation.** Configure the numerical rate N. Prove race-safe expiry, confirmation,
   recovery and settlement with #306, #308 and #846. Validate real ingress and processing
   capacity, including multipart overhead and concurrent storage. The checked-in default

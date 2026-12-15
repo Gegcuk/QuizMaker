@@ -28,6 +28,20 @@ public class TranscriptionAccessImpl implements TranscriptionAccess {
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
+    public void requireWorkerGrant(UUID storedOwner) {
+        try {
+            grants.flush();
+            if (storedOwner == null || !grants.lockActiveRecordingOwner(storedOwner)
+                    || !grants.lockPermissionGrant(storedOwner, PermissionName.TRANSCRIPTION_CREATE)) {
+                throw new ForbiddenException("Transcription permission required");
+            }
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
     public Reader requireReader() {
         UUID actor = requireCreator();
         return new Reader(actor, grants.lockPermissionGrant(actor, PermissionName.QUIZ_CREATE));

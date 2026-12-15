@@ -9,6 +9,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
@@ -39,21 +40,31 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionBillingService;
+import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery.Track;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
+import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
+import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.features.recording.application.*;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.*;
+import uk.gegc.quizmaker.features.recording.application.RecordingInspectionService.Media;
+import uk.gegc.quizmaker.features.recording.application.RecordingInspectionService.State;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Fact;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Outcome;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Source;
 import uk.gegc.quizmaker.features.recording.application.impl.RecordingCleanupServiceImpl;
 import uk.gegc.quizmaker.features.recording.config.RecordingAdmissionProperties;
+import uk.gegc.quizmaker.features.recording.infra.repository.JdbcRecordingInspectionRepository;
 import uk.gegc.quizmaker.features.recording.infra.repository.JdbcRecordingSourceRepository;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -86,6 +97,7 @@ class RecordingAdmissionMySqlIntegrationTest {
     private static final String PASSWORD = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root");
     private static final Instant START = Instant.parse("2026-12-14T14:00:00.123456789Z");
     private static final Instant EXPIRY = START.plusSeconds(86400);
+    private static final Instant CLAIM_UNTIL = START.plusSeconds(630);
 
     private static final Scope PERSONAL = new Scope(UUID.randomUUID(), null);
     private static final byte[] BODY = "private-lecture".getBytes(StandardCharsets.UTF_8);
@@ -95,6 +107,11 @@ class RecordingAdmissionMySqlIntegrationTest {
     @Autowired UserDetailsService identities;
     @Autowired RecordingAdmissionService admissions;
     @Autowired RecordingCleanupService cleanup;
+    @Autowired uk.gegc.quizmaker.features.user.application.TranscriptionAccess access;
+    @Autowired RecordingInspectionService inspections;
+    @Autowired RecordingInspectionWorker worker;
+    @MockitoSpyBean JdbcRecordingInspectionRepository jobs;
+    @org.junit.jupiter.api.io.TempDir Path mediaRoot;
     @Autowired Fixture fixture;
     @Autowired ApplicationContext context;
     @Autowired MeterRegistry metrics;
@@ -214,6 +231,8 @@ class RecordingAdmissionMySqlIntegrationTest {
         volatile boolean failDelete;
         volatile Runnable beforeClose;
         volatile Runnable beforeOpen;
+        volatile java.util.function.Function<byte[], InputStream> readView;
+        volatile Runnable afterGuard;
 
         void reset() {
             objects.clear();
@@ -223,6 +242,8 @@ class RecordingAdmissionMySqlIntegrationTest {
             refuseWrite = loseDeleteAck = failDelete = false;
             beforeClose = () -> {};
             beforeOpen = () -> {};
+            readView = ByteArrayInputStream::new;
+            afterGuard = () -> {};
         }
 
         @Override public Optional<Scope> lockCurrent(UUID authenticatedOwner) {
@@ -260,7 +281,7 @@ class RecordingAdmissionMySqlIntegrationTest {
                 @Override public InputStream open() {
                     outsideTransaction();
                     beforeOpen.run();
-                    return new ByteArrayInputStream(objects.get(revision));
+                    return readView.apply(objects.get(revision));
                 }
 
                 @Override public void delete() throws IOException {
@@ -273,6 +294,7 @@ class RecordingAdmissionMySqlIntegrationTest {
                 @Override public void close() {
                     outsideTransaction();
                     assertThat(busy.remove(revision)).isTrue();
+                    afterGuard.run();
                 }
             });
         }
@@ -802,6 +824,17 @@ class RecordingAdmissionMySqlIntegrationTest {
                     SELECT DISTINCT INDEX_NAME FROM information_schema.statistics
                     WHERE table_schema=DATABASE() AND table_name='recording_sources'
                     """, String.class)).contains("ix_recording_occupancy", "ix_recording_cleanup");
+            var withInspection = Flyway.configure().dataSource(source).target("187").load();
+            assertThat(withInspection.migrate().migrationsExecuted).isOne();
+            assertThat(withInspection.migrate().migrationsExecuted).isZero();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_inspections", Integer.class)).isZero();
+            assertThat(db.update(insert, owner.toString(), UUID.randomUUID().toString(), 1)).isOne();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_sources", Integer.class)).isEqualTo(2);
+            assertThatThrownBy(() -> db.update("""
+                    INSERT INTO recording_inspections(revision_id,media_format,mime,state,tracks,selected_stream,
+                        ticks,ticks_per_second)
+                    SELECT revision_id,'MP4','video/mp4','READY',JSON_ARRAY(),0,7201,1 FROM recording_sources
+                    """)).isInstanceOf(org.springframework.dao.DataAccessException.class);
         } finally {
             admin.execute("DROP DATABASE " + schema);
         }
@@ -903,6 +936,670 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(rows.occupied(anna.id, START, 3)).isOne();
         assertThat(cleanup.sweep(null, 10).deleted()).isOne();
         assertThat(rows.due(null, EXPIRY, 11)).hasSize(11);
+        sql.update("""
+                INSERT INTO recording_inspections(revision_id,media_format,mime,state,tracks)
+                SELECT revision_id,'MP4','video/mp4','INSPECTING',JSON_ARRAY()
+                FROM recording_sources WHERE disposal='KEEP'
+                """);
+        sql.queryForList("ANALYZE TABLE recording_inspections");
+        var scan = sql.queryForList("""
+                EXPLAIN SELECT BIN_TO_UUID(s.owner_id), BIN_TO_UUID(s.installation_id), BIN_TO_UUID(s.organization_id),
+                    BIN_TO_UUID(s.recording_id), BIN_TO_UUID(i.revision_id), i.due_at, i.seq
+                FROM recording_inspections i FORCE INDEX (ix_inspection_due)
+                STRAIGHT_JOIN recording_sources s ON s.revision_id=i.revision_id
+                WHERE i.due_at<=? ORDER BY i.due_at, i.seq LIMIT 11
+                """, START.getEpochSecond());
+        assertThat(scan.get(0).get("key")).isEqualTo("ix_inspection_due");
+        assertThat(String.valueOf(scan.get(0).get("Extra"))).doesNotContain("filesort");
+        assertThat(scan.get(1).get("type")).isEqualTo("eq_ref");
+        var page = jobs.due(null, START, 11);
+        assertThat(page).hasSize(11);
+        assertThat(jobs.due(page.get(10).cursor(), START, 11)).hasSize(11).doesNotContainAnyElementsOf(page);
     }
 
+    private static final Media VIDEO = new Media(Format.MP4, "video/mp4");
+
+    private byte[] lecture(int count) throws Exception {
+        var args = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=s=32x32:d=0.5"));
+        if (count > 0) args.addAll(List.of("-f", "lavfi", "-i", "sine=duration=0.5:sample_rate=16000"));
+        if (count > 1) args.addAll(List.of("-f", "lavfi", "-i", "sine=duration=0.75:sample_rate=16000"));
+        for (int i = 0; i <= count; i++) args.addAll(List.of("-map", Integer.toString(i)));
+        if (count > 0) args.addAll(List.of("-metadata:s:a:0", "language=eng"));
+        if (count > 1) args.addAll(List.of("-metadata:s:a:1", "language=rus"));
+        String name = "synthetic-" + count + ".mp4";
+        args.addAll(List.of("-c:v", "mpeg4", "-threads", "1", "-metadata", "title=private-lecture", name));
+        return generate(args, name);
+    }
+
+    private byte[] generate(List<String> args, String name) throws Exception {
+        var builder = new ProcessBuilder(args).directory(mediaRoot.toFile())
+                .redirectError(ProcessBuilder.Redirect.DISCARD).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+        builder.environment().clear();
+        Process process = builder.start();
+        try {
+            assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
+            assertThat(process.exitValue()).isZero();
+            return Files.readAllBytes(mediaRoot.resolve(name));
+        } finally {
+            if (process.isAlive()) process.destroyForcibly().onExit().join();
+        }
+    }
+
+    private Receipt inspectUpload(byte[] bytes) {
+        return admissions.admitForInspection(UUID.randomUUID(), new ByteArrayInputStream(bytes), VIDEO);
+    }
+
+    private RecordingInspectionService.Evidence quote(Receipt source, long version) {
+        return tx.execute(status -> inspections.forQuote(id(source), source.source().revisionId(), version));
+    }
+
+    private String job(Receipt receipt) {
+        return observer().queryForObject("""
+                SELECT CONCAT(state,':',stage_version,':',IF(claim_id IS NULL,'free','claimed'))
+                FROM recording_inspections WHERE revision_id=UUID_TO_BIN(?)
+                """, String.class, receipt.source().revisionId().toString());
+    }
+
+    @Test void bilingualSelectionSurvivesReconnectAndChangingItInvalidatesTheOldEvidence() throws Exception {
+        assertThat(tx.execute(status -> access.requireReader()).quizCreator()).isFalse();
+        byte[] body = lecture(2);
+        UUID command = UUID.randomUUID();
+        var receipt = admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO);
+        UUID recording = id(receipt);
+        UUID revision = receipt.source().revisionId();
+        assertThat(job(receipt)).isEqualTo("INSPECTING:0:free");
+        assertThat(inspections.read(recording).state()).isEqualTo(State.INSPECTING);
+        denied(CONFLICT, () -> quote(receipt, 0));
+        SecurityContextHolder.clearContext();
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        login(anna);
+        var choices = inspections.read(recording);
+        assertThat(choices.state()).isEqualTo(State.TRACK_SELECTION_REQUIRED);
+        assertThat(choices.choices()).containsExactly(new Track(0, "eng"), new Track(1, "rus"));
+        assertThat(choices.selectedStream()).isNull();
+        assertThat(choices.beforeOffer().orElseThrow().stage()).isEqualTo(new RecordingStateReader.Selection(
+                List.of(new RecordingStateReader.Track(0, "eng"), new RecordingStateReader.Track(1, "rus"))));
+        assertThat(inspections.read(recording)).isEqualTo(choices);
+        denied(CONFLICT, () -> quote(receipt, choices.version()));
+        denied(INVALID_INPUT, () -> inspections.select(recording, revision, choices.version(), 2));
+        denied(CONFLICT, () -> inspections.select(recording, UUID.randomUUID(), choices.version(), 1));
+        var pending = inspections.select(recording, revision, choices.version(), 1);
+        assertThat(pending.state()).isEqualTo(State.INSPECTING);
+        assertThat(inspections.select(recording, revision, choices.version(), 1)).isEqualTo(pending);
+        denied(CONFLICT, () -> inspections.select(recording, revision, choices.version(), 0));
+        assertThat(worker.inspect(null, 5).published()).isOne();
+        var ready = inspections.read(recording);
+        assertThat(ready.state()).isEqualTo(State.READY);
+        assertThat(ready.beforeOffer()).isEmpty();
+        assertThat(inspections.select(recording, revision, choices.version(), 1)).isEqualTo(ready);
+        assertThat(worker.inspect(null, 5).examined()).isZero();
+        var evidence = quote(receipt, ready.version());
+        assertThat(evidence.media()).isEqualTo(VIDEO);
+        assertThat(evidence.source().ownerId()).isEqualTo(anna.id());
+        assertThat(evidence.source().sourceRevisionId()).isEqualTo(revision);
+        assertThat(evidence.source().audioStream()).isOne();
+        assertThat(evidence.source().duration()).isEqualTo(new AudioDuration(12000, 16000));
+        assertThat(evidence.source().expiresAt()).isEqualTo(EXPIRY);
+        time(START.plusSeconds(3600));
+        inspections.select(recording, revision, ready.version(), 0);
+        denied(CONFLICT, () -> quote(receipt, ready.version()));
+        denied(CONFLICT, () -> inspections.select(recording, revision, choices.version(), 1));
+        assertThat(worker.inspect(null, 5).published()).isOne();
+        var changed = inspections.read(recording);
+        assertThat(changed.selectedStream()).isZero();
+        assertThat(quote(receipt, changed.version()).source().duration()).isEqualTo(new AudioDuration(8000, 16000));
+        assertThat(admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO)).isEqualTo(receipt);
+        denied(CONFLICT, () -> admissions.admitForInspection(command, new ByteArrayInputStream(body),
+                new Media(Format.MP4, "audio/mp4")));
+        assertThat(worker.inspect(null, 5).examined()).isZero();
+        assertThat(slots(anna)).isOne();
+        time(EXPIRY.minusNanos(1));
+        assertThat(quote(receipt, changed.version()).source().expiresAt()).isEqualTo(EXPIRY);
+        time(EXPIRY);
+        denied(EXPIRED, () -> quote(receipt, changed.version()));
+        denied(EXPIRED, () -> inspections.select(recording, revision, ready.version(), 0));
+        assertThat(inspections.read(recording).choices()).isEmpty();
+        assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+        time(EXPIRY.plusNanos(1));
+        assertThat(inspections.read(recording).state()).isEqualTo(State.EXPIRED);
+        assertThat(fixture.objects).isEmpty();
+    }
+
+    @Test void onlyAnUnusableSourceIsDisposedAndTheSingleTrackIsMeasuredAutomatically() throws Exception {
+        var silent = inspectUpload(lecture(0));
+        var single = inspectUpload(lecture(1));
+        byte[] broken = lecture(2);
+        var truncated = inspectUpload(java.util.Arrays.copyOf(broken, broken.length / 2));
+        assertThat(worker.inspect(null, 10).published()).isEqualTo(3);
+        for (var invalid : List.of(silent, truncated)) {
+            assertThat(inspections.read(id(invalid)).state()).isEqualTo(State.INVALID_SOURCE);
+            assertThat(stored(invalid)).isEqualTo("INVALID:1:DELETE");
+            denied(CONFLICT, () -> quote(invalid, 1));
+        }
+        assertThat(slots(anna)).isOne();
+        assertThat(quote(single, 1).source().audioStream()).isZero();
+        assertThat(quote(single, 1).source().duration()).isEqualTo(new AudioDuration(8000, 16000));
+        assertThat(cleanup.sweep(null, 10).deleted()).isEqualTo(2);
+        assertThat(fixture.objects).containsOnlyKeys(single.source().revisionId());
+    }
+
+    @Test void committedClaimSurvivesProcessLossAndAnotherOwnerCanFinishWhileItIsHeld() throws Exception {
+        byte[] one = lecture(1);
+        Receipt first = inspectUpload(one);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            fixture.beforeOpen = () -> {
+                fixture.beforeOpen = () -> {};
+                reached.countDown();
+                try {
+                    assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                throw new SimulatedCrash();
+            };
+            var blocked = pool.submit(() -> worker.inspect(null, 1));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            assertThat(job(first)).isEqualTo("INSPECTING:0:claimed");
+            SecurityContextHolder.clearContext();
+            login(anna);
+            assertThat(inspections.read(id(first)).state()).isEqualTo(State.INSPECTING);
+            var boris = account();
+            login(boris);
+            var second = inspectUpload(one);
+            assertThat(worker.inspect(null, 5).published()).isOne();
+            assertThat(job(second)).isEqualTo("READY:1:free");
+            assertThat(job(first)).isEqualTo("INSPECTING:0:claimed");
+            release.countDown();
+            assertThatThrownBy(() -> blocked.get(15, TimeUnit.SECONDS)).hasCauseInstanceOf(SimulatedCrash.class);
+            time(CLAIM_UNTIL.minusNanos(1));
+            assertThat(worker.inspect(null, 5).examined()).isZero();
+            time(CLAIM_UNTIL);
+            // Reconstruct an independent service instance from the production dependencies.
+            var restarted = context.getAutowireCapableBeanFactory()
+                    .createBean(uk.gegc.quizmaker.features.recording.application.impl.RecordingInspectionWorkerImpl.class);
+            SecurityContextHolder.clearContext();
+            assertThat(restarted.inspect(null, 5).published()).isOne();
+            login(anna);
+            assertThat(job(first)).isEqualTo("READY:1:free");
+            assertThat(quote(first, 1).source().expiresAt()).isEqualTo(EXPIRY);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void wrongAccountScopeAndRevocationCannotObserveOrChangeARecording() throws Exception {
+        var source = inspectUpload(lecture(2));
+        UUID recording = id(source);
+        UUID revision = source.source().revisionId();
+        assertThat(worker.inspect(null, 5).published()).isOne();
+        assertThat(inspections.read(recording).choices()).hasSize(2);
+        Runnable deny = () -> {
+            denied(DENIED, () -> inspections.read(recording));
+            denied(DENIED, () -> inspections.select(recording, revision, 1, 1));
+            denied(DENIED, () -> inspections.retry(recording, revision, 1));
+            denied(DENIED, () -> quote(source, 1));
+            assertThat(job(source)).isEqualTo("TRACK_SELECTION_REQUIRED:1:free");
+        };
+        SecurityContextHolder.clearContext();
+        deny.run();
+        login(account());
+        deny.run();
+        login(anna);
+        fixture.scope = new Scope(PERSONAL.installationId(), UUID.randomUUID());
+        deny.run();
+        fixture.scope = PERSONAL;
+        inspections.select(recording, revision, 1, 1);
+        fixture.beforeOpen = () -> assertThat(observer().update(
+                "DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)", anna.id.toString())).isOne();
+        assertThat(worker.inspect(null, 5).published()).isZero();
+        assertThat(job(source)).isEqualTo("INSPECTING:2:claimed");
+        denied(DENIED, () -> inspections.read(recording));
+        denied(DENIED, () -> inspections.select(recording, revision, 1, 1));
+        denied(DENIED, () -> quote(source, 2));
+        time(CLAIM_UNTIL.plusSeconds(1));
+        assertThat(worker.inspect(null, 5).published()).isZero();
+        assertThat(stored(source)).isEqualTo("PENDING:2:KEEP");
+    }
+
+    @Test void unavailableRequiresAnExplicitRepeatAndKeepsTheOriginalExpiry() throws Exception {
+        Receipt source = inspectUpload(lecture(1));
+        UUID recording = id(source);
+        UUID revision = source.source().revisionId();
+        fixture.beforeOpen = () -> { throw new IllegalStateException("private-lecture"); };
+        assertThat(worker.inspect(null, 5).published()).isOne();
+        assertThat(inspections.read(recording).state()).isEqualTo(State.PROCESSING_UNAVAILABLE);
+        assertThat(job(source)).isEqualTo("PROCESSING_UNAVAILABLE:1:free");
+        denied(CONFLICT, () -> quote(source, 1));
+        fixture.beforeOpen = () -> {};
+        time(START.plusSeconds(1800));
+        assertThat(worker.inspect(null, 5).examined()).isZero();
+        assertThat(slots(anna)).isOne();
+        var pending = inspections.retry(recording, revision, 1);
+        assertThat(inspections.retry(recording, revision, 1)).isEqualTo(pending);
+        assertThat(worker.inspect(null, 5).published()).isOne();
+        assertThat(inspections.retry(recording, revision, 1).state()).isEqualTo(State.READY);
+        assertThat(quote(source, 3).source().expiresAt()).isEqualTo(EXPIRY);
+        assertThat(worker.inspect(null, 5).examined()).isZero();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void resultAfterExpiryOrAnInterruptedPublicationCannotBecomeEvidence(boolean expire) throws Exception {
+        Receipt source = inspectUpload(lecture(1));
+        var reached = new AtomicBoolean();
+        doAnswer(call -> {
+            Object result = call.callRealMethod();
+            reached.set(true);
+            if (expire) time(EXPIRY);
+            else throw new IllegalStateException("private-diagnostics");
+            return result;
+        }).doCallRealMethod().when(rows).apply(any(), any(), anyBoolean());
+        assertThat(worker.inspect(null, 5).published()).isZero();
+        assertThat(reached).isTrue();
+        assertThat(job(source)).isEqualTo("INSPECTING:0:claimed");
+        assertThat(stored(source)).isEqualTo("PENDING:0:KEEP");
+        if (expire) {
+            denied(EXPIRED, () -> quote(source, 1));
+            assertThat(inspections.read(id(source)).state()).isEqualTo(State.EXPIRED);
+            assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+            assertThat(worker.inspect(null, 5).examined()).isZero();
+        } else {
+            time(CLAIM_UNTIL);
+            assertThat(worker.inspect(null, 5).published()).isOne();
+            assertThat(job(source)).isEqualTo("READY:1:free");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1,-2,false", "1,0,false", "0,0,false", "1,0,true", "0,0,true"})
+    void damagedPacketStillRequiresExplicitConsentForTheHealthyTrack(
+            int damaged, int packetIndex, boolean startWithHealthy) throws Exception {
+        byte[] body = lecture(2);
+        damagePacket(body, "synthetic-2.mp4", damaged, packetIndex);
+        assertHealthyChoice(inspectUpload(body), damaged, startWithHealthy,
+                new AudioDuration(damaged == 1 ? 8000 : 12000, 16000));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,16000", "1,16000", "0,48000", "1,48000"})
+    void damagedFirstWebmPacketPreservesOtherLanguageAndOpusTrimming(int damaged, int rate) throws Exception {
+        String name = "bilingual.webm";
+        byte[] body = generate(List.of("ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=s=32x32:d=0.5",
+                "-f", "lavfi", "-i", "sine=duration=0.505:sample_rate=" + rate,
+                "-f", "lavfi", "-i", "sine=frequency=800:duration=0.755:sample_rate=" + rate,
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-metadata:s:a:0", "language=eng",
+                "-metadata:s:a:1", "language=rus", "-c:v", "libvpx-vp9", "-c:a", "libopus",
+                "-threads", "1", name), name);
+        damagePacket(body, name, damaged, 0);
+        Receipt source = admissions.admitForInspection(UUID.randomUUID(), new ByteArrayInputStream(body),
+                new Media(Format.WEBM, "video/webm"));
+        // 505 ms and 755 ms require end trimming. Opus decodes at 48 kHz for either input rate.
+        assertHealthyChoice(source, damaged, true, new AudioDuration(damaged == 1 ? 24240 : 36240, 48000));
+        assertThat(fixture.objects.get(source.source().revisionId())).containsExactly(body);
+    }
+
+    private void damagePacket(byte[] body, String name, int damaged, int packetIndex) throws Exception {
+        var builder = new ProcessBuilder("ffprobe", "-v", "error", "-select_streams", "a:" + damaged,
+                "-show_entries", "packet=pos,size", "-of", "csv=p=0", name)
+                .directory(mediaRoot.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+        builder.environment().clear();
+        var probe = builder.start();
+        try {
+            assertThat(probe.waitFor(30, TimeUnit.SECONDS)).isTrue();
+            assertThat(probe.exitValue()).isZero();
+            // AAC priming has side data, so its CSV row can have a trailing comma.
+            var packets = probe.inputReader().lines().filter(line -> !line.isBlank()).toList();
+            var packet = packets.get(packetIndex < 0 ? packets.size() + packetIndex : packetIndex).split(",");
+            int position = Integer.parseInt(packet[1]);
+            if (name.endsWith(".webm")) {
+                // FFprobe points at the block header. Keep the track, timestamp and flags intact.
+                assertThat(Byte.toUnsignedInt(body[position])).isEqualTo(0x82 + damaged);
+                assertThat(body[position + 3] & 0x06).isZero(); // one packet, no lacing
+                position += 4;
+            }
+            java.util.Arrays.fill(body, position, position + Integer.parseInt(packet[0]), (byte) 0xff);
+        } finally {
+            if (probe.isAlive()) probe.destroyForcibly().onExit().join();
+        }
+    }
+
+    private void assertHealthyChoice(Receipt source, int damaged, boolean startWithHealthy, AudioDuration duration) {
+        UUID recording = id(source);
+        UUID revision = source.source().revisionId();
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(inspections.read(recording).choices()).containsExactly(new Track(0, "eng"), new Track(1, "rus"));
+        int healthy = 1 - damaged;
+        String language = healthy == 0 ? "eng" : "rus";
+        if (startWithHealthy) {
+            inspections.select(recording, revision, 1, healthy);
+            assertThat(worker.inspect(null, 1).published()).isOne();
+            assertThat(quote(source, 3).source().duration()).isEqualTo(duration);
+        }
+        inspections.select(recording, revision, inspections.read(recording).version(), damaged);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var remaining = inspections.read(recording);
+        assertThat(remaining.state()).isEqualTo(State.TRACK_SELECTION_REQUIRED);
+        assertThat(remaining.choices()).containsExactly(new Track(healthy, language));
+        assertThat(remaining.selectedStream()).isNull();
+        assertThat(remaining.beforeOffer().orElseThrow().stage()).isEqualTo(
+                new RecordingStateReader.Selection(List.of(new RecordingStateReader.Track(healthy, language)), true));
+        denied(CONFLICT, () -> quote(source, remaining.version()));
+        denied(INVALID_INPUT, () -> inspections.select(recording, revision, remaining.version(), damaged));
+        assertThat(worker.inspect(null, 1).examined()).isZero();
+        assertThat(cleanup.sweep(null, 5).deleted()).isZero();
+        inspections.select(recording, revision, remaining.version(), healthy);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var verified = quote(source, remaining.version() + 2).source();
+        assertThat(verified.audioStream()).isEqualTo(healthy);
+        assertThat(verified.duration()).isEqualTo(duration);
+        assertThat(fixture.objects).containsOnlyKeys(revision);
+    }
+
+    @Test void laterChoiceFencesInFlightDecoderAndBusyOriginalDoesNotBlockThePage() throws Exception {
+        Receipt source = inspectUpload(lecture(2));
+        UUID recording = id(source);
+        UUID revision = source.source().revisionId();
+        worker.inspect(null, 1);
+        inspections.select(recording, revision, 1, 0);
+        var reached = new AtomicBoolean();
+        fixture.beforeOpen = () -> {
+            fixture.beforeOpen = () -> {};
+            assertThat(job(source)).isEqualTo("INSPECTING:2:claimed");
+            inspections.select(recording, revision, 2, 1);
+            reached.set(true);
+            Receipt peer = inspectUpload(fixture.objects.get(revision));
+            var first = worker.inspect(null, 1);
+            assertThat(first.published()).isZero();
+            assertThat(first.next()).isNotNull();
+            assertThat(worker.inspect(first.next(), 1).published()).isOne();
+            assertThat(job(peer)).isEqualTo("TRACK_SELECTION_REQUIRED:1:free");
+        };
+        assertThat(worker.inspect(null, 1).published()).isZero();
+        assertThat(reached).isTrue();
+        assertThat(job(source)).isEqualTo("INSPECTING:3:free");
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(quote(source, 4).source().audioStream()).isOne();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void lostSelectionReplyConvergesOnOneVersionWithTheSameRequest(boolean commit) throws Exception {
+        var source = inspectUpload(lecture(2));
+        UUID revision = source.source().revisionId();
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var reached = new AtomicBoolean();
+        doAnswer(call -> {
+            Object result = call.callRealMethod();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                private void fault() {
+                    reached.set(true);
+                    throw new IllegalStateException("private-commit-details");
+                }
+                @Override public void beforeCommit(boolean readOnly) { if (!commit) fault(); }
+                @Override public void afterCommit() { if (commit) fault(); }
+            });
+            return result;
+        }).doCallRealMethod().when(rows).apply(any(), any(), anyBoolean());
+        denied(UNAVAILABLE, () -> inspections.select(id(source), revision, 1, 1));
+        assertThat(reached).isTrue();
+        assertThat(job(source)).isEqualTo(commit ? "INSPECTING:2:free" : "TRACK_SELECTION_REQUIRED:1:free");
+        assertThat(stored(source)).isEqualTo(commit ? "PENDING:2:KEEP" : "PENDING:1:KEEP");
+        assertThat(inspections.select(id(source), revision, 1, 1).version()).isEqualTo(2);
+        assertThat(worker.inspect(null, 2).published()).isOne();
+        assertThat(inspections.select(id(source), revision, 1, 1).version()).isEqualTo(3);
+        assertThat(worker.inspect(null, 2).examined()).isZero();
+        assertThat(job(source)).isEqualTo("READY:3:free");
+    }
+
+    @Test void inspectionAndReplayKeepIdentifiersAndTagsOutOfJdbcTraceAndMeters() throws Exception {
+        byte[] input = lecture(2);
+        Logger log = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core");
+        var events = new ListAppender<ILoggingEvent>();
+        Level level = log.getLevel();
+        events.start();
+        log.addAppender(events);
+        log.setLevel(Level.TRACE);
+        Receipt receipt;
+        var timer = metrics.timer("recording.inspection", "outcome", "TRACK_SELECTION_REQUIRED");
+        long before = timer.count();
+        try {
+            receipt = inspectUpload(input);
+            assertThat(worker.inspect(null, 1).published()).isOne();
+            var pending = inspections.select(id(receipt), receipt.source().revisionId(), 1, 1);
+            assertThat(inspections.select(id(receipt), receipt.source().revisionId(), 1, 1)).isEqualTo(pending);
+            withConflictingMeter("recording.inspection", "READY", () -> {
+                assertThat(worker.inspect(null, 1).published()).isOne();
+                assertThat(quote(receipt, 3).source().audioStream()).isOne();
+            });
+        } finally {
+            log.setLevel(level);
+            log.detachAppender(events);
+            events.stop();
+        }
+        assertThat(timer.count()).isEqualTo(before + 1);
+        String logs = events.list.stream().map(ILoggingEvent::getFormattedMessage)
+                .collect(java.util.stream.Collectors.joining("\n"));
+        assertThat(logs).contains("INSERT INTO recording_inspections", "UPDATE recording_inspections", "command_version")
+                .doesNotContain(anna.id().toString(), id(receipt).toString(), receipt.source().revisionId().toString(),
+                        "private-lecture", "\"language\"", "synthetic-2.mp4");
+        assertThat(metrics.find("recording.inspection").timers()).allSatisfy(meter ->
+                assertThat(meter.getId().getTags()).noneMatch(tag -> tag.getValue().contains(anna.id().toString())));
+    }
+
+    @Test void failedEnqueueRollsBackAdmissionAndRetryCreatesOnlyOnePendingInspection() throws Exception {
+        var command = UUID.randomUUID();
+        byte[] bytes = lecture(1);
+        var reached = new AtomicBoolean();
+        doAnswer(call -> {
+            call.callRealMethod();
+            reached.set(true);
+            throw new IllegalStateException("private-diagnostics");
+        }).doCallRealMethod().when(jobs).enqueue(any(), any());
+        denied(UNAVAILABLE, () -> admissions.admitForInspection(command, new ByteArrayInputStream(bytes), VIDEO));
+        assertThat(reached).isTrue();
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM recording_inspections", Integer.class)).isZero();
+        assertThat(slots(anna)).isZero();
+        assertThat(fixture.objects).isEmpty();
+        Receipt retry = admissions.admitForInspection(command, new ByteArrayInputStream(bytes), VIDEO);
+        assertThat(job(retry)).isEqualTo("INSPECTING:0:free");
+        assertThat(slots(anna)).isOne();
+        assertThat(worker.inspect(null, 10).published()).isOne();
+    }
+
+    @Test void losingAccessAfterDecodePreventsPublicationEvenWithAValidClaim() throws Exception {
+        var source = inspectUpload(lecture(1));
+        AtomicInteger opened = new AtomicInteger();
+        fixture.beforeOpen = opened::incrementAndGet;
+        fixture.afterGuard = () -> {
+            assertThat(opened).hasValue(2);
+            assertThat(observer().update("UPDATE users SET is_active=FALSE WHERE user_id=UUID_TO_BIN(?)",
+                    anna.id.toString())).isOne();
+        };
+        assertThat(worker.inspect(null, 10).published()).isZero();
+        assertThat(opened).hasValue(2);
+        assertThat(job(source)).isEqualTo("INSPECTING:0:claimed");
+        assertThat(stored(source)).isEqualTo("PENDING:0:KEEP");
+        denied(DENIED, () -> inspections.read(id(source)));
+        denied(DENIED, () -> quote(source, 0));
+    }
+
+    @Test void confirmationPreventsReselectionAndUseOfSupersededQuoteEvidence() throws Exception {
+        var receipt = inspectUpload(lecture(2));
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var revision = receipt.source().revisionId();
+        inspections.select(id(receipt), revision, 1, 0);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(quote(receipt, 3).source().audioStream()).isZero();
+        stage(receipt, 4, RUNNING, false, null);
+        denied(CONFLICT, () -> inspections.select(id(receipt), revision, 3, 1));
+        denied(CONFLICT, () -> quote(receipt, 3));
+        assertThat(stored(receipt)).isEqualTo("RUNNING:4:KEEP");
+        assertThat(worker.inspect(null, 10).examined()).isZero();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1,1,HALF", "1,2,HALF", "2,1,HALF", "1,1,EMPTY", "2,1,EXTRA"})
+    void incompleteStoragePassNeverDiscardsTheOriginalOrTheChoice(int tracks, int faultAt, String mode)
+            throws Exception {
+        byte[] body = lecture(tracks);
+        Receipt source = inspectUpload(body);
+        UUID recording = id(source);
+        UUID revision = source.source().revisionId();
+        if (tracks == 2) {
+            assertThat(worker.inspect(null, 1).published()).isOne();
+            inspections.select(recording, revision, 1, 1);
+        }
+        var pending = inspections.read(recording);
+        var opens = new AtomicInteger();
+        fixture.readView = original -> {
+            if (opens.incrementAndGet() != faultAt) return new ByteArrayInputStream(original);
+            return new ByteArrayInputStream(java.util.Arrays.copyOf(original, switch (mode) {
+                case "HALF" -> original.length / 2;
+                case "EMPTY" -> 0;
+                case "EXTRA" -> original.length + 1;
+                default -> throw new AssertionError();
+            }));
+        };
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(opens).hasValue(faultAt);
+        var failed = inspections.read(recording);
+        assertThat(failed.state()).isEqualTo(State.PROCESSING_UNAVAILABLE);
+        assertThat(failed.choices()).isEqualTo(pending.choices());
+        assertThat(failed.selectedStream()).isEqualTo(pending.selectedStream());
+        assertThat(failed.receipt()).isEqualTo(source);
+        assertThat(stored(source)).isEqualTo("PENDING:" + failed.version() + ":KEEP");
+        denied(CONFLICT, () -> quote(source, failed.version()));
+        assertThat(slots(anna)).isOne();
+        assertThat(cleanup.sweep(null, 5).deleted()).isZero();
+        assertThat(fixture.objects.get(revision)).containsExactly(body);
+        fixture.readView = ByteArrayInputStream::new;
+        time(START.plusSeconds(1800));
+        assertThat(worker.inspect(null, 1).examined()).isZero();
+        inspections.retry(recording, revision, failed.version());
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var selected = quote(source, inspections.read(recording).version()).source();
+        assertThat(selected.audioStream()).isEqualTo(tracks - 1);
+        assertThat(selected.duration()).isEqualTo(new AudioDuration(tracks == 1 ? 8000 : 12000, 16000));
+        assertThat(selected.expiresAt()).isEqualTo(EXPIRY);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1,1,600", "1,2,600", "2,1,601", "2,1,629"})
+    void decoderTimeoutStopsFurtherReadsUntilExplicitRetry(int tracks, int slowPass, int elapsed) throws Exception {
+        byte[] body = lecture(tracks);
+        Receipt source = inspectUpload(body);
+        UUID recording = id(source);
+        UUID revision = source.source().revisionId();
+        if (tracks == 2) {
+            assertThat(worker.inspect(null, 1).published()).isOne();
+            inspections.select(recording, revision, 1, 1);
+        }
+        var pending = inspections.read(recording);
+        var opens = new AtomicInteger();
+        var reached = new AtomicBoolean();
+        fixture.readView = original -> {
+            if (opens.incrementAndGet() != slowPass) {
+                // Discovery and validation must share one budget.
+                time(START.plusSeconds(300));
+                return new ByteArrayInputStream(original);
+            }
+            return new ByteArrayInputStream(original) {
+                @Override public int read(byte[] buffer, int offset, int length) {
+                    int count = super.read(buffer, offset, length);
+                    if (count > 0) {
+                        reached.set(true);
+                        time(START.plusSeconds(elapsed));
+                    }
+                    return count;
+                }
+            };
+        };
+        var run = worker.inspect(null, 1);
+        assertThat(reached).isTrue();
+        assertThat(run.published()).isOne();
+        var failed = inspections.read(recording);
+        assertThat(failed.state()).isEqualTo(State.PROCESSING_UNAVAILABLE);
+        assertThat(failed.choices()).isEqualTo(pending.choices());
+        assertThat(failed.selectedStream()).isEqualTo(pending.selectedStream());
+        assertThat(job(source)).isEqualTo("PROCESSING_UNAVAILABLE:" + failed.version() + ":free");
+        assertThat(stored(source)).isEqualTo("PENDING:" + failed.version() + ":KEEP");
+        denied(CONFLICT, () -> quote(source, failed.version()));
+        for (int seconds : List.of(630, 1260, 1890)) {
+            time(START.plusSeconds(seconds));
+            assertThat(worker.inspect(null, 1).examined()).isZero();
+        }
+        assertThat(opens).hasValue(slowPass);
+        assertThat(cleanup.sweep(null, 1).deleted()).isZero();
+        assertThat(fixture.objects.get(revision)).containsExactly(body);
+        fixture.readView = ByteArrayInputStream::new;
+        var retry = inspections.retry(recording, revision, failed.version());
+        assertThat(inspections.retry(recording, revision, failed.version())).isEqualTo(retry);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var selected = quote(source, retry.version() + 1).source();
+        assertThat(selected.audioStream()).isEqualTo(tracks - 1);
+        assertThat(selected.expiresAt()).isEqualTo(EXPIRY);
+    }
+
+    @Test void lastSecondsOfOriginalLifetimeAreAvailableToTheDecoderButNeverExtendTheClaim() throws Exception {
+        Receipt source = inspectUpload(lecture(1));
+        time(EXPIRY.minusSeconds(15));
+        var reached = new AtomicBoolean();
+        fixture.beforeOpen = () -> {
+            var job = tx.execute(status -> jobs.lock(source.source().revisionId()).orElseThrow());
+            assertThat(job.until()).isEqualTo(EXPIRY);
+            reached.set(true);
+        };
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(reached).isTrue();
+        assertThat(quote(source, 1).source().expiresAt()).isEqualTo(EXPIRY);
+        time(EXPIRY);
+        denied(EXPIRED, () -> quote(source, 1));
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1, 0, 1_000_000_000})
+    void claimDeadlineIsExclusiveEvenBeforeTakeover(long offsetNanos) throws Exception {
+        Receipt source = inspectUpload(lecture(1));
+        var reached = new AtomicBoolean();
+        fixture.afterGuard = () -> {
+            assertThat(job(source)).isEqualTo("INSPECTING:0:claimed");
+            reached.set(true);
+            time(CLAIM_UNTIL.plusNanos(offsetNanos));
+        };
+        var run = worker.inspect(null, 1);
+        assertThat(reached).isTrue();
+        assertThat(run.published()).isEqualTo(offsetNanos < 0 ? 1 : 0);
+        if (offsetNanos >= 0) {
+            assertThat(job(source)).isEqualTo("INSPECTING:0:claimed");
+            assertThat(stored(source)).isEqualTo("PENDING:0:KEEP");
+            denied(CONFLICT, () -> quote(source, 1));
+            fixture.afterGuard = () -> {};
+            assertThat(worker.inspect(null, 1).published()).isOne();
+        }
+        assertThat(job(source)).isEqualTo("READY:1:free");
+        assertThat(quote(source, 1).source().expiresAt()).isEqualTo(EXPIRY);
+    }
+
+    @Test void crossingClaimDeadlineAfterWritingRollsBackBothVersions() throws Exception {
+        Receipt source = inspectUpload(lecture(1));
+        var reached = new AtomicBoolean();
+        doAnswer(call -> {
+            Object result = call.callRealMethod();
+            reached.set(true);
+            time(CLAIM_UNTIL);
+            return result;
+        }).doCallRealMethod().when(rows).apply(any(), any(), anyBoolean());
+        assertThat(worker.inspect(null, 1).published()).isZero();
+        assertThat(reached).isTrue();
+        assertThat(job(source)).isEqualTo("INSPECTING:0:claimed");
+        assertThat(stored(source)).isEqualTo("PENDING:0:KEEP");
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(job(source)).isEqualTo("READY:1:free");
+    }
 }

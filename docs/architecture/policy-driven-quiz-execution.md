@@ -9614,7 +9614,11 @@ and the applicable tenant scope before acting.
    uses #294 and #297 for validation. Reject missing audio, select a single track or
    wait for the owner to choose among multiple tracks. A bilingual lecture must not
    silently default to the first language. Distinguish corrupt input from processing
-   unavailability. Reconnecting reads the latest authorized state through #296.
+   unavailability. [Inspection commands and recovery](../testing-guide.md#asynchronous-recording-inspection-1031)
+   bind each choice to its revision and version. The owner can change tracks
+   before confirmation. [A rejected track and a local outage](decision-register.md#recording-inspection-and-selection-1031)
+   require different actions. Reconnecting uses the latest authorized state
+   through #296 once the combined workflow reader is active.
    The [internal progress projection](../testing-guide.md#internal-source-progress-309)
    reuses that read for #846. It groups the exact owner-visible state by step and
    activity without adding a polling endpoint or changing the status response.
