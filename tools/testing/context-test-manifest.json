@@ -236,6 +236,7 @@
     "uk.gegc.quizmaker.features.quizgroup.api.QuizGroupControllerTest",
     "uk.gegc.quizmaker.features.quizgroup.domain.repository.QuizGroupMembershipRepositoryTest",
     "uk.gegc.quizmaker.features.quizgroup.domain.repository.QuizGroupRepositoryTest",
+    "uk.gegc.quizmaker.features.recording.api.RecordingStatusMvcTest",
     "uk.gegc.quizmaker.features.repetition.api.RepetitionControllerActionIntegrationTest",
     "uk.gegc.quizmaker.features.repetition.api.RepetitionControllerActionTest",
     "uk.gegc.quizmaker.features.repetition.api.RepetitionControllerQueryIntegrationTest",

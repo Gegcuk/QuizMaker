@@ -527,6 +527,8 @@ uk/gegc/quizmaker/features/quizgroup/domain/repository/QuizGroupMembershipReposi
 uk/gegc/quizmaker/features/quizgroup/domain/repository/QuizGroupMembershipRepositoryTest$*.java
 uk/gegc/quizmaker/features/quizgroup/domain/repository/QuizGroupRepositoryTest.java
 uk/gegc/quizmaker/features/quizgroup/domain/repository/QuizGroupRepositoryTest$*.java
+uk/gegc/quizmaker/features/recording/api/RecordingStatusMvcTest.java
+uk/gegc/quizmaker/features/recording/api/RecordingStatusMvcTest$*.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionIntegrationTest.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionIntegrationTest$*.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionTest.java

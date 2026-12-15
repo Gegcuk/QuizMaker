@@ -1,5 +1,61 @@
 # QuizMaker Testing Guide
 
+## Recording status contract (#296)
+
+`GET /api/v1/recordings/{recordingId}` is disabled by default. The MVC suite sets
+`quizmaker.recordings.status-enabled=true` and supplies a test-only `RecordingStateReader`.
+The flag requires a reader bean at startup. Keep it off until the recording workflow
+can supply committed, owner-visible evidence. With the flag on, discover the operation
+through `/api/v1/api-summary` and `/v3/api-docs/media`. Existing uploads and quiz
+generation status retain their contracts.
+
+Use bearer authentication and a canonical recording UUID. Each read checks the active
+account and current `TRANSCRIPTION_CREATE` grant, owner, installation and organization.
+The reader resolves current membership and visibility on the server. It must return
+one coherent snapshot for the requested revision and stage. Use an empty result for
+inaccessible or missing recordings and fail the read if authoritative facts are
+unavailable. A delivered reference requires durable text the owner can currently read.
+Only supply a generation offer eligible for that transcript and scope. The service
+also checks the current `QUIZ_CREATE` grant before showing it.
+
+Every known state returns HTTP 200. Responses include the source revision, committed
+stage version, original UTC expiry, track choices and available actions. Unused lists
+are empty and absent optional fields are omitted. After reconnect, read again. The
+client must treat an unknown state as having no actionable consent. Do not cache
+responses or use them as authorization for commands.
+
+| State | What the owner can do |
+| --- | --- |
+| `INSPECTING`, `TRACK_SELECTION_REQUIRED` | Wait for inspection or select a listed stream before pricing. |
+| `AWAITING_TRANSCRIPTION_CONFIRMATION`, `INSUFFICIENT_FUNDS` | Review the frozen token price and original deadline. Confirm separately or top up and read again. |
+| `EXPIRED`, `INVALID_SOURCE` | An expired unconfirmed upload or invalid source cannot start processing. |
+| `PROCESSING_UNAVAILABLE`, `PROVIDER_UNAVAILABLE` | Distinguish a local inspection outage from a confirmed temporary provider failure. Neither implies corrupt input. |
+| `TRANSCRIBING`, `PUBLISHING`, `RECONCILIATION_PENDING` | Wait for a committed outcome. Provider output alone does not establish delivery. |
+| `CANCELLED`, `DEFINITIVE_FAILURE` | No automatic restart. Only a definitive failure within the original window shows `reuseUntil`. A new operation needs fresh consent. |
+| `DELIVERED`, `AWAITING_GENERATION_CONFIRMATION` | The retained transcript is available. Generation requires its own exact offer and explicit confirmation. |
+
+For example, Anna uploads a bilingual lecture on Monday at 14:00 UTC. After she selects
+the 1,820-second track, an illustrative rate of ten tokens per minute yields 304 tokens.
+After top-up, the offer ID, amount and Tuesday 14:00 UTC deadline remain unchanged.
+At that instant an unconfirmed offer disappears. This deadline never cancels a running
+operation or expires a delivered transcript.
+
+Read failures use `application/problem+json`. The type suffixes are `invalid-argument`
+(400), `unauthorized` (401), `access-denied` (403), `resource-not-found` (404 for
+missing and out-of-scope recordings) and `processing-failed` (503 for an unavailable
+reader, unknown schema or inconsistent evidence).
+
+Run on JDK 17 with the offline environment and disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=RecordingStatusServiceTest,RecordingStatusMvcTest,RecordingUploadMvcTest,TranscriptionAccessMySqlIntegrationTest
+```
+
+The tests exercise private polling through Spring MVC, current grants in MySQL,
+OpenAPI, expiry boundaries and redacted diagnostics. The fixture does not persist
+recordings. #309 owns progress, #308 owns the ledger and #846 proves actual delivery,
+confirmation and recovery with the recording workflow.
+
 ## Internal transcription metrics (#312)
 
 Inject `TranscriptionMetrics` into the recording workflow. For each new fact use
