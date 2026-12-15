@@ -1303,6 +1303,91 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
     }
 
+    @Test void confirmedRouteReportsDeadlineWhenTheSecondSegmentWaitsForTheSourceLock() throws Exception {
+        // 805 seconds exceed one provider request after conversion to mono 16 kHz PCM.
+        var wav = generate(List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "sine=duration=805:sample_rate=8000", "-c:a", "pcm_u8", "lecture.wav"), "lecture.wav");
+        var receipt = admissions.admitForInspection(UUID.randomUUID(), new ByteArrayInputStream(wav),
+                new Media(Format.WAV, "audio/wav"));
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var claim = confirm(receipt).claim();
+        var first = new CompletableFuture<MediaTranscriptionService.Request>();
+        var locked = new CompletableFuture<Void>();
+        fixture.plan = segment -> {
+            assertThat(segment.ordinal()).isOne();
+            return new RecordingConverter.Dispatch(UUID.randomUUID());
+        };
+        doAnswer(call -> {
+            Fixture.outsideTransaction();
+            MediaTranscriptionService.Request request = call.getArgument(0);
+            assertThat(first.complete(request)).isTrue();
+            await(locked);
+            return new MediaTranscriptionService.Result(request.invocation(),
+                    MediaTranscriptionService.DispatchState.DISPATCHED,
+                    new MediaTranscriptionService.ProviderTranscript("First part"));
+        }).when(transcription).transcribe(any());
+        var deadline = metrics.timer("recording.routing", "outcome", "DEADLINE");
+        var unavailable = metrics.timer("recording.routing", "outcome", "UNAVAILABLE");
+        long deadlines = deadline.count();
+        long outages = unavailable.count();
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var conversion = pool.submit(() -> confirmed.convert(claim));
+            var request = first.get(60, TimeUnit.SECONDS);
+            assertThat(request.chunk().ordinal()).isOne();
+            assertThat(request.deadline()).isEqualTo(START.plusSeconds(600));
+            tx.executeWithoutResult(status -> {
+                assertThat(rows.lock(anna.id(), id(receipt))).isPresent();
+                locked.complete(null);
+                awaitLock("recording_sources");
+                time(request.deadline());
+            });
+
+            var result = await(conversion);
+            verify(transcription).transcribe(request);
+            assertThat(result.parts()).singleElement().satisfies(part -> {
+                assertThat(part.request()).isEqualTo(request);
+                assertThat(part.result().outcome()).isEqualTo(new MediaTranscriptionService.ProviderTranscript("First part"));
+            });
+            assertThat(result.status()).isEqualTo(Status.DEADLINE);
+            assertThatThrownBy(result::text).isInstanceOf(IllegalStateException.class);
+            assertThat(deadline.count()).isEqualTo(deadlines + 1);
+            assertThat(unavailable.count()).isEqualTo(outages);
+            assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+        } finally {
+            locked.complete(null);
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"EXPIRED,DEADLINE", "UNAVAILABLE,UNAVAILABLE"})
+    void confirmedRouteRollsBackResolutionBeforeClassifyingItsFailure(Failure reason, Status expected)
+            throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        var wrote = new AtomicBoolean();
+        fixture.plan = segment -> {
+            assertThat(sql.update("""
+                    UPDATE recording_sources SET stage_version=stage_version+1
+                    WHERE recording_id=UUID_TO_BIN(?) AND phase='RUNNING' AND stage_version=2
+                    """, id(receipt).toString())).isOne();
+            wrote.set(true);
+            // A coincident outage must keep its own classification even at the deadline.
+            time(segment.stage().deadline());
+            throw new Rejected(reason);
+        };
+
+        var result = confirmed.convert(claim);
+
+        assertThat(wrote).isTrue();
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+        assertThat(result.status()).isEqualTo(expected);
+        assertThat(result.parts()).isEmpty();
+        verifyNoInteractions(transcription);
+    }
+
     @Test void confirmedRouteHonorsTheOriginalExecutionWindowAndRejectsOuterTransactions() throws Exception {
         var receipt = ready(false);
         var execution = confirm(receipt);

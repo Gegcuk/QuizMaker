@@ -25,8 +25,10 @@ live execution claim allows the workflow to submit that track for conversion.
    For an execution started at 13:59:59 with upload expiry at 14:00, the deadline
    is 14:09:59. At that deadline the worker cannot start another conversion.
    Under the segment locks, resolve only an exact saved part or a dispatch ID from
-   the stage plan. If resolution reaches the deadline, the converter keeps the
-   last successful part in the `DEADLINE` result and blocks any new dispatch.
+   the stage plan. If the budget expires while waiting for a segment lock, the
+   segment transaction rolls back and routing records `DEADLINE`. The converter
+   keeps earlier receipts, including a saved part returned at the deadline,
+   and blocks any new dispatch.
    The adapter still requires a separate physical dispatch permit.
 4. Preserve the returned parts and provider evidence even on failure to close the
    reader. Reconcile `UNKNOWN_ACCEPTANCE` before any further paid attempt. The

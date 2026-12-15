@@ -121,11 +121,17 @@ public class ConfirmedRecordingServiceImpl implements ConfirmedRecordingService 
         if (!route.stage().equals(segment.stage())) throw new Rejected(INVALID_EVIDENCE);
         // The converter stages through EOF before resolving any segment.
         if (!input.complete) throw new Rejected(UNAVAILABLE);
-        return transactions.run(() -> {
-            recheck(route);
-            // The converter checks its budget before sending a new dispatch and after retaining a saved part.
-            return authority.orElseThrow().resolve(route.execution(), segment);
-        });
+        try {
+            return transactions.run(() -> {
+                recheck(route);
+                // The converter checks its budget before sending a new dispatch and after retaining a saved part.
+                return authority.orElseThrow().resolve(route.execution(), segment);
+            });
+        } catch (Rejected rejected) {
+            // Translate expiry only after rollback. Earlier parts still belong to the converter.
+            if (rejected.reason() == EXPIRED) return Stop.DEADLINE;
+            throw rejected;
+        }
     }
 
     /** A partial or oversized storage read is an I/O failure, even when the prefix is decodable. */
