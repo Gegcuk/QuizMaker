@@ -22,6 +22,7 @@ import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote.Confirm
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote.Source;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteAuthority;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteAuthority.State;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteJson;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuoteService.Confirm;
 import uk.gegc.quizmaker.features.billing.domain.model.TokenTransactionType;
@@ -136,6 +137,18 @@ class TranscriptionBillingServiceImplTest {
     }
 
     @Test
+    void offerExpiresWhileWaitingForTheBalance() {
+        var command = commandFor(offer(LECTURE));
+        when(clock.instant()).thenReturn(EXPIRES.minusNanos(1));
+        ledger.onFundsLocked = () -> when(clock.instant()).thenReturn(EXPIRES);
+
+        quoteRejected(command, TranscriptionQuoteService.Failure.EXPIRED);
+        assertThat(clock.instant()).isEqualTo(EXPIRES);
+        assertThat(ledger.hold).isNull();
+        ledger.check(500, 0);
+    }
+
+    @Test
     void changedConsentConflictsEvenWhenFundsCannotCoverASecondOffer() {
         var command = commandFor(offer(LECTURE));
         var other = offer(LECTURE);
@@ -159,6 +172,24 @@ class TranscriptionBillingServiceImplTest {
         assertThat(billing.reserve(command)).isEqualTo(new Receipt(first.reservationId(), first.confirmation(), true));
         when(access.requireCreator()).thenThrow(new ForbiddenException("Transcription permission required"));
         assertThatThrownBy(() -> billing.reserve(command)).isInstanceOf(ForbiddenException.class);
+        ledger.check(196, 304, RESERVE);
+    }
+
+    @Test
+    void reservationReplayRequiresTheOriginalConfirmationInstant() {
+        var command = commandFor(offer(LECTURE));
+        var first = confirm(command);
+        var saved = first.confirmation();
+        when(clock.instant()).thenReturn(OFFERED.plusSeconds(60));
+        stage.committed = new Confirmation(saved.commandId(), saved.quote(), saved.confirmedAt().plusSeconds(1));
+
+        assertThatThrownBy(() -> billing.reserve(command)).isInstanceOfSatisfying(Rejected.class,
+                error -> assertThat(error.reason()).isEqualTo(Failure.INVALID_EVIDENCE));
+        assertThat(ledger.hold.confirmation()).isEqualTo(saved);
+        ledger.check(196, 304, RESERVE);
+
+        stage.committed = new Confirmation(saved.commandId(), saved.quote(), saved.confirmedAt());
+        assertThat(billing.reserve(command)).isEqualTo(new Receipt(first.reservationId(), saved, true));
         ledger.check(196, 304, RESERVE);
     }
 
@@ -203,6 +234,23 @@ class TranscriptionBillingServiceImplTest {
     }
 
     @Test
+    void matchingDeliveryUnderADifferentReservationIdCannotSettleTheHold() {
+        var first = confirm(commandFor(offer(LECTURE)));
+        var delivery = new Fact(first.confirmation(), Outcome.DELIVERED, 7, UUID.randomUUID());
+        // Fault injection: a valid fact is indexed under the wrong billing reference.
+        var wrongId = UUID.randomUUID();
+        stage.outcomes.put(wrongId, delivery);
+        reconcileConflict(wrongId);
+        assertThat(ledger.hold.terminal()).isNull();
+        ledger.check(196, 304, RESERVE);
+
+        stage.outcomes.put(first.reservationId(), delivery);
+        assertThat(billing.reconcile(first.reservationId())).isEqualTo(new Resolution(SETTLED, 304, false));
+        assertThat(ledger.hold.terminal()).isEqualTo(delivery);
+        ledger.check(196, 0, RESERVE, COMMIT);
+    }
+
+    @Test
     void deliveryReplayRequiresTheSameWinningVersionAndTranscript() {
         var first = confirm(commandFor(offer(LECTURE)));
         var id = first.reservationId();
@@ -214,10 +262,31 @@ class TranscriptionBillingServiceImplTest {
         reconcileConflict(id);
         stage.outcomes.put(id, new Fact(first.confirmation(), Outcome.DELIVERED, 7, UUID.randomUUID()));
         reconcileConflict(id);
-        stage.outcomes.put(id, winner);
+        stage.outcomes.put(id, new Fact(first.confirmation(), Outcome.DELIVERED, 7, winner.transcriptId()));
         assertThat(billing.reconcile(id)).isEqualTo(new Resolution(SETTLED, 304, true));
         assertThat(ledger.hold.terminal()).isEqualTo(winner);
         ledger.check(196, 0, RESERVE, COMMIT);
+    }
+
+    @Test
+    void reloadedCancellationReplaysButADifferentReleaseReasonConflicts() throws Exception {
+        var first = confirm(commandFor(offer(LECTURE)));
+        var id = first.reservationId();
+        var winner = new Fact(first.confirmation(), Outcome.CANCELLED, 7, null);
+        stage.outcomes.put(id, winner);
+        assertThat(billing.reconcile(id)).isEqualTo(new Resolution(RELEASED, 0, false));
+
+        byte[] saved = TranscriptionQuoteJson.newMapper().writeValueAsBytes(first.confirmation());
+        var restored = TranscriptionQuoteJson.restore(saved, Confirmation.class);
+        var reloaded = new Fact(restored, Outcome.CANCELLED, 7, null);
+        assertThat(reloaded).isNotSameAs(winner).isEqualTo(winner);
+        stage.outcomes.put(id, reloaded);
+        assertThat(billing.reconcile(id)).isEqualTo(new Resolution(RELEASED, 0, true));
+
+        stage.outcomes.put(id, new Fact(restored, Outcome.DEFINITIVE_FAILURE, 7, null));
+        reconcileConflict(id);
+        assertThat(ledger.hold.terminal()).isEqualTo(winner);
+        ledger.check(500, 0, RESERVE, RELEASE);
     }
 
     @ParameterizedTest
@@ -307,6 +376,7 @@ class TranscriptionBillingServiceImplTest {
         private final List<TokenTransactionType> movements = new ArrayList<>();
         private Funds funds = new Funds(500, 0);
         private Hold hold;
+        private Runnable onFundsLocked = () -> {};
 
         private Ledger(UUID owner) {
             this.owner = owner;
@@ -314,7 +384,9 @@ class TranscriptionBillingServiceImplTest {
 
         @Override
         public Optional<Funds> lockFunds(UUID owner) {
-            return this.owner.equals(owner) ? Optional.of(funds) : Optional.empty();
+            if (!this.owner.equals(owner)) return Optional.empty();
+            onFundsLocked.run();
+            return Optional.of(funds);
         }
 
         @Override

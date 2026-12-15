@@ -34,9 +34,13 @@ import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.quiz.application.generation.*;
 import uk.gegc.quizmaker.features.quiz.application.QuizService;
 import uk.gegc.quizmaker.features.quiz.application.query.QuizQueryService;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService;
+import uk.gegc.quizmaker.features.quiz.application.query.impl.SourceProgressServiceImpl;
 import uk.gegc.quizmaker.features.quiz.config.QuizJobProperties;
 import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.*;
+import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 
@@ -62,6 +66,7 @@ import static org.mockito.Mockito.*;
         ProviderUsageReconciliationServiceImpl.class,
         uk.gegc.quizmaker.features.quiz.application.impl.QuizGenerationJobServiceImpl.class,
         uk.gegc.quizmaker.features.quiz.application.query.impl.GenerationQueuePositionServiceImpl.class,
+        SourceProgressServiceImpl.class, AuthenticatedUserLookupImpl.class,
         GenerationWorkMySqlIntegrationTest.Config.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @Tag("db-serial")
@@ -106,6 +111,7 @@ class GenerationWorkMySqlIntegrationTest {
     @Autowired org.springframework.transaction.PlatformTransactionManager transactionManager;
     @Autowired MeterRegistry metrics;
     @Autowired QuizService quizService;
+    @Autowired SourceProgressService progress;
     @Autowired HikariDataSource dataSource;
     @Autowired GenerationWorkExecutor worker;
     @Autowired QuizGenerationCheckpointService checkpoints;
@@ -965,10 +971,17 @@ class GenerationWorkMySqlIntegrationTest {
             statistics.clear();
             var page = quizService.getGenerationJobs(first.getUser().getUsername(),
                     org.springframework.data.domain.PageRequest.of(0, size));
+            long afterRead = statistics.getPrepareStatementCount();
             assertThat(page.getContent()).hasSize(size).allSatisfy(status -> {
                 assertThat(status.queuePosition()).isGreaterThanOrEqualTo(2);
                 assertThat(status.jobsAhead()).isEqualTo(status.queuePosition() - 1);
+                var projected = progress.generation(status);
+                assertThat(projected.jobId().toString()).isEqualTo(status.jobId());
+                assertThat(projected.step()).isEqualTo(SourceProgress.Step.GENERATION);
+                assertThat(projected.activity()).isEqualTo(SourceProgress.Activity.QUEUED);
+                assertThat(projected.progressPercentage()).isEqualTo(status.progressPercentage());
             });
+            assertThat(statistics.getPrepareStatementCount()).isEqualTo(afterRead);
             assertThatCode(() -> new ObjectMapper().findAndRegisterModules().writeValueAsString(page)).doesNotThrowAnyException();
             counts.add(statistics.getPrepareStatementCount());
             assertThat(statistics.getCollectionFetchCount()).isZero();

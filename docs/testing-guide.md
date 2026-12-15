@@ -97,7 +97,9 @@ Run the decision tests offline on JDK 17 without MySQL.
   second lecture yields `CONFLICT` even with insufficient funds. Pending or
   uncertain publication leaves 304 reserved. Delivery settles once. Cancellation
   or definitive failure before delivery releases once. A different confirmation,
-  winning version or transcript cannot replace the original evidence.
+  winning version or transcript cannot replace the original evidence. The suite
+  also checks expiry during the balance lock wait, changed confirmation time,
+  delivery under another reservation ID and cancellation replay after JSON reload.
 
 The tests call the application services directly. An in-memory stage supplies
 the selected recording, saved consent and outcome. The repository double records
@@ -157,8 +159,51 @@ Run on JDK 17 with the offline environment and disposable MySQL.
 
 The tests exercise private polling through Spring MVC, current grants in MySQL,
 OpenAPI, expiry boundaries and redacted diagnostics. The fixture does not persist
-recordings. #309 owns progress, #308 owns the ledger and #846 proves actual delivery,
+recordings. [#309](#internal-source-progress-309) owns progress, #308 owns the ledger and #846 proves actual delivery,
 confirmation and recovery with the recording workflow.
+
+## Internal source progress (#309)
+
+Use `SourceProgressService` in `features.quiz.application.query` to report one
+step and its activity. Success applies only to that step. Keep the exact state
+for the decision shown to the owner. Read again after reconnect and check all
+command preconditions separately. The projection has no write or dispatch path.
+
+| Input | Example observation | Meaning |
+| --- | --- | --- |
+| `fetch(fetchId)` | `FETCH` / `RUNNING` | The link workflow reports `FETCHING` for a committed source revision and stage version. No URL is needed to poll. |
+| `recording(recordingId)` | `RECORDING_INTAKE` / `ACTION_REQUIRED` | Anna must select one of two audio tracks. No price is available yet. |
+| Same recording after selection | `TRANSCRIPTION` / `ACTION_REQUIRED` | A 1,820-second track at ten tokens per minute costs 304 tokens. After top-up the action changes from `TOP_UP` to `CONFIRM_TRANSCRIPTION`. The offer and Tuesday 14:00 UTC deadline stay fixed for Monday's 14:00 upload. |
+| Uncertain publication | `TRANSCRIPTION` / `RECONCILING` | The owner has no delivered reference or generation action. Wait for authoritative evidence. |
+| Delivered text and an eligible generation offer | `GENERATION_CONFIRMATION` / `ACTION_REQUIRED` | The transcript remains delivered. Anna can stop or separately confirm the exact generation price. |
+| `generation(authorizedJob)` | `GENERATION` / `RUNNING` | Pass a current owner-authorized status from `QuizQueryService` for a real job. Only this step carries percentages. Only a completed job reaches 100%. |
+
+The recording query retains [its current permission, scope, version and expiry
+checks](#recording-status-contract-296). A local outage and a provider outage both
+have activity `UNAVAILABLE`, with distinct recording states. Invalid input is
+`FAILED`. Reuse after definitive failure requires fresh consent before `reuseUntil`.
+Generation projects the supplied status without another query. Never accept a
+client-supplied status or reuse a prior authorization after reconnect.
+
+The link workflow must supply a `LinkFetchStateReader` that verifies current access
+and visibility for the active account. Version 1 binds the owner, fetch ID, scope,
+source revision and stage revision. A missing or out-of-scope resource produces
+`NOT_FOUND`. An absent reader, unsupported version or inconsistent revision causes
+a read failure (`UNAVAILABLE`), distinct from a known unavailable step. Keep the
+recording flag off until #846 supplies committed state. Neither reader is supplied
+by these projections. Existing HTTP responses and OpenAPI remain unchanged.
+
+Run offline on JDK 17 with disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=SourceProgressServiceTest,RecordingStatusServiceTest,QuizGenerationStatusTest,TranscriptionBillingServiceImplTest
+./mvnw -o test -Dtest=RecordingStatusMvcTest,GenerationWorkMySqlIntegrationTest,QuizGenerationStatusSecurityTest,TranscriptionAccessMySqlIntegrationTest,ContextTestManifestTest
+```
+
+The reader fixtures exercise mapping, repeated polls and reconstructed projections.
+The MySQL suites verify current account and grant changes, no paid effects and
+zero extra Hibernate statements for projection on pages of three and ten jobs.
+The fixtures do not establish real link retrieval, worker recovery or paid delivery.
 
 ## Internal transcription metrics (#312)
 

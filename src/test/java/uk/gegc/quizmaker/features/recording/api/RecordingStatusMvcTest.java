@@ -8,6 +8,7 @@ import ch.qos.logback.core.read.ListAppender;
 import ch.qos.logback.core.spi.FilterReply;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -25,7 +26,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.FilterChainProxy;
 import org.springframework.security.web.access.intercept.RequestMatcherDelegatingAuthorizationManager;
 import org.springframework.test.context.TestPropertySource;
@@ -39,9 +42,14 @@ import org.springframework.web.method.HandlerMethod;
 import uk.gegc.quizmaker.BaseIntegrationTest;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.billing.application.InternalBillingService;
+import uk.gegc.quizmaker.features.billing.application.TranscriptionBillingService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
+import uk.gegc.quizmaker.features.quiz.application.query.LinkFetchStateReader;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService.Failure;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.*;
@@ -66,6 +74,7 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.containsString;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
@@ -80,6 +89,17 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
     @TestConfiguration(proxyBeanMethods = false)
     static class Fixtures {
         @Bean StateFixture recordingStateReader() { return new StateFixture(); }
+        @Bean FetchFixture linkFetchStateReader() { return new FetchFixture(); }
+    }
+
+    static class FetchFixture implements LinkFetchStateReader {
+        Snapshot snapshot;
+        UUID lastActor;
+
+        @Override public Optional<Snapshot> read(UUID actorId, UUID fetchId) {
+            lastActor = actorId;
+            return Optional.ofNullable(snapshot).filter(s -> s.fetchId().equals(fetchId));
+        }
     }
 
     /** Deliberately returns the stored owner and scope even to a peer to exercise the service boundary. */
@@ -98,6 +118,8 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
     }
 
     @Autowired StateFixture stages;
+    @Autowired FetchFixture fetches;
+    @Autowired SourceProgressService progress;
     @Autowired ObjectMapper json;
     @Autowired RoleRepository roles;
     @Autowired UserRepository users;
@@ -105,6 +127,7 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
     @Autowired List<GroupedOpenApi> groups;
     @MockitoBean MediaTranscriptionService transcription;
     @MockitoBean InternalBillingService billing;
+    @MockitoBean TranscriptionBillingService transcriptionBilling;
     @MockitoBean AiQuizGenerationService generation;
 
     private final UUID id = UUID.randomUUID();
@@ -118,10 +141,17 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
     void setup() {
         stages.actors.clear();
         stages.unavailable = false;
+        fetches.snapshot = null;
+        fetches.lastActor = null;
         anna = account(RoleName.ROLE_QUIZ_CREATOR);
         uploaded = clock.instant().minusSeconds(3600).truncatedTo(ChronoUnit.SECONDS);
         source = new Source(id, revision, anna.getId(), scope, uploaded);
         commit(1, Step.INSPECTING);
+    }
+
+    @AfterEach
+    void readsNeverStartPaidWork() {
+        verifyNoInteractions(transcription, billing, transcriptionBilling, generation);
     }
 
     private User account(RoleName role) {
@@ -204,7 +234,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         assertThat(ready.at("/actions/0").asText()).isEqualTo("CONFIRM_TRANSCRIPTION");
         assertBalance(400, 1);
         assertThat(counts()).isEqualTo(before);
-        verifyNoInteractions(billing, transcription, generation);
     }
 
     private void assertBalance(long available, long version) {
@@ -230,12 +259,101 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         assertThat(result.has("reuseUntil")).isEqualTo(state == Step.DEFINITIVE_FAILURE);
         assertThat(statusFor(anna, state.name())).isEqualTo(result);
         assertThat(counts()).isEqualTo(before);
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     private List<Long> counts() {
+        // Hibernate creates these tables. The JDBC-only transcription reserve uses Flyway V185.
         return List.of("balances", "reservations", "token_transactions", "quiz_generation_jobs").stream()
                 .map(table -> jdbcTemplate.queryForObject("SELECT COUNT(*) FROM " + table, Long.class)).toList();
+    }
+
+    private void signIn(User account) {
+        var principal = org.springframework.security.core.userdetails.User.withUsername(account.getUsername())
+                .password(UUID.randomUUID().toString()).roles("USER").build();
+        var context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities()));
+        SecurityContextHolder.setContext(context);
+    }
+
+    private void deniedProgress(Failure failure, Runnable read) {
+        assertThatThrownBy(read::run).isInstanceOfSatisfying(SourceProgressService.ReadFailure.class, ex -> {
+            assertThat(ex.reason()).isEqualTo(failure);
+            assertThat(ex.getMessage()).isEqualTo(failure.name());
+            assertThat(ex.getCause()).isNull();
+        });
+    }
+
+    @Test
+    void internalProgressPollsRespectCurrentGrantsAndOwnerWithoutStartingPaidWork() {
+        var peer = account(RoleName.ROLE_QUIZ_CREATOR);
+        var transcript = UUID.randomUUID();
+        var offer = new GenerationOffer(transcript, UUID.randomUUID(), 45);
+        var before = counts();
+        var previous = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.clearContext();
+            deniedProgress(Failure.UNAUTHENTICATED, () -> progress.recording(id));
+            signIn(anna);
+            commit(7, Step.RECONCILIATION_PENDING);
+            var uncertain = progress.recording(id);
+            assertThat(uncertain.activity()).isEqualTo(SourceProgress.Activity.RECONCILING);
+            assertThat(uncertain.status().transcriptId()).isNull();
+            assertThat(uncertain.status().actions()).isEmpty();
+            commit(8, new Published(transcript, offer));
+            var awaiting = progress.recording(id);
+            assertThat(awaiting.step()).isEqualTo(SourceProgress.Step.GENERATION_CONFIRMATION);
+            assertThat(awaiting.status().actions()).containsExactly(RecordingStatus.Action.CONFIRM_GENERATION);
+            assertThat(awaiting.status().generationOffer().offerId()).isEqualTo(offer.offerId());
+            assertThat(progress.recording(id)).isEqualTo(awaiting);
+            signIn(peer);
+            deniedProgress(Failure.NOT_FOUND, () -> progress.recording(id));
+            signIn(anna);
+            stages.committed = new Snapshot(1, new Scope(scope.installationId(), UUID.randomUUID()),
+                    source, revision, 8, new Published(transcript, offer));
+            deniedProgress(Failure.NOT_FOUND, () -> progress.recording(id));
+            commit(8, new Published(transcript, offer));
+            assertThat(jdbcTemplate.update("""
+                    UPDATE user_roles SET role_id=(SELECT role_id FROM roles WHERE role_name='ROLE_USER')
+                    WHERE user_id=UUID_TO_BIN(?)
+                    """, anna.getId().toString())).isOne();
+            var delivered = progress.recording(id);
+            assertThat(delivered.status().transcriptId()).isEqualTo(transcript);
+            assertThat(delivered.status().state()).isEqualTo(RecordingStatus.State.DELIVERED);
+            assertThat(delivered.status().generationOffer()).isNull();
+            assertThat(delivered.status().actions()).isEmpty();
+            assertThat(jdbcTemplate.update("DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)",
+                    anna.getId().toString())).isOne();
+            deniedProgress(Failure.FORBIDDEN, () -> progress.recording(id));
+            assertThat(stages.actors).containsExactly(anna.getId(), anna.getId(), anna.getId(),
+                    peer.getId(), anna.getId(), anna.getId());
+            assertThat(counts()).isEqualTo(before);
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    @Test
+    void fetchProgressResolvesTheAuthenticatedAccountAgainAfterReconnectAndDeactivation() {
+        var peer = account(RoleName.ROLE_QUIZ_CREATOR);
+        var tenant = new LinkFetchStateReader.Scope(scope.installationId(), scope.organizationId());
+        fetches.snapshot = new LinkFetchStateReader.Snapshot(1, anna.getId(), tenant, tenant, revision, revision,
+                id, 3, SourceProgress.FetchState.FETCHED);
+        var previous = SecurityContextHolder.getContext();
+        try {
+            signIn(anna);
+            assertThat(progress.fetch(id).sourceRevisionId()).isEqualTo(revision);
+            assertThat(fetches.lastActor).isEqualTo(anna.getId());
+            signIn(peer);
+            deniedProgress(Failure.NOT_FOUND, () -> progress.fetch(id));
+            assertThat(fetches.lastActor).isEqualTo(peer.getId());
+            signIn(anna);
+            assertThat(jdbcTemplate.update("UPDATE users SET is_active=FALSE WHERE user_id=UUID_TO_BIN(?)",
+                    anna.getId().toString())).isOne();
+            deniedProgress(Failure.FORBIDDEN, () -> progress.fetch(id));
+            assertThat(fetches.lastActor).isEqualTo(peer.getId());
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
     }
 
     @Test
@@ -269,7 +387,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
                 403, "access-denied");
         assertThat(stages.actors).containsExactly(anna.getId(), anna.getId(), anna.getId(), anna.getId());
         assertThat(counts()).isEqualTo(before);
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     @Test
@@ -296,7 +413,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         var missing = problem(poll(anna), 404, "resource-not-found");
         assertThat(missing.path("detail")).isEqualTo(denied.path("detail"));
         assertThat(stages.actors).containsExactly(anna.getId(), other.getId(), anna.getId(), anna.getId(), anna.getId());
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     @Test
@@ -308,7 +424,6 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
         stages.unavailable = false;
         commit(2, Step.PROVIDER_UNAVAILABLE);
         statusFor(anna, "PROVIDER_UNAVAILABLE");
-        verifyNoInteractions(transcription, billing, generation);
     }
 
     @Test
