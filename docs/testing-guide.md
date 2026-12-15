@@ -1,5 +1,52 @@
 # QuizMaker Testing Guide
 
+## Recording ingestion conformance (#298)
+
+Anna selects the Russian track of a bilingual MP4 lecture. The integration
+test uses distinct tones for English and Russian. It compares the WAV samples
+available to the offline transcription port with an independent decode of
+the second audio track. An exact upload replay keeps the inspected revision.
+Only a valid confirmation, reservation and claim fixture permits conversion.
+
+Run on JDK 17 with [local FFmpeg](#internal-recording-conversion-279), the
+offline test environment and disposable MySQL. Allow temporary disk space for
+the input, staged original, decoder copy and PCM output of a full-size WAV.
+
+```sh
+./mvnw -o test '-Dtest=RecordingAdmissionMySqlIntegrationTest#ingestion*'
+./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,RecordingUploadValidationTest,RecordingUploadMvcTest,RecordingStatusServiceTest,RecordingStatusMvcTest,SourceProgressServiceTest
+```
+
+**INGESTION-CONFORMANCE** uses real admission, controlled inspection,
+selection, routing and conversion for MP3, M4A, WAV, MP4 and WebM. The
+250,000,000-byte, 120-minute WAV exercises ordered, size-bounded parts.
+Each second starts with a distinct sample. The port compares every part's
+PCM bytes against one continuous read of the original audio. Repeating the
+first twelve minutes in place of minutes 24–36 fails even with correct metadata.
+One excess byte fails admission. One excess sample at the same byte limit
+fails inspection. Neither case reaches the port. The same suite covers
+denied access, selection conflicts, stale funding and revocation.
+`RecordingUploadMvcTest` keeps text uploads working and recordings out
+of the existing document and quiz upload routes.
+
+**INGESTION-FAULT-MAPPING** checks the exact converter result and the
+owner's status and progress for each corresponding workflow snapshot.
+Both confirmed failure categories retain their distinct part outcomes.
+
+| Port outcome | Conversion | Supplied stage and expected owner state | Activity |
+| --- | --- | --- | --- |
+| Identified transcript | `COMPLETE` | `PUBLISHING` | `RUNNING` |
+| Temporary failure | `FAILED` | `PROVIDER_UNAVAILABLE` | `UNAVAILABLE` |
+| Permanent failure | `FAILED` | `DEFINITIVE_FAILURE` | `FAILED` |
+| Unknown acceptance | `UNKNOWN_ACCEPTANCE` | `RECONCILIATION_PENDING` | `RECONCILING` |
+
+Reconstructing the projections and polling again must preserve the state
+without another dispatch, a transcript reference, settlement or quiz generation.
+The test supplies private storage, scope, stage authority and the post-conversion
+snapshot. #846 owns the writer connecting conversion to committed state, real
+funding, restart recovery and retained delivery. #317 owns HTTP admission.
+These offline checks establish neither deployment capacity nor paid activation.
+
 ## Confirmed recording routing (#295)
 
 Anna selects the second audio track of a bilingual MP4 lecture. The Russian

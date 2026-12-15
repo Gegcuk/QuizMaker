@@ -4,13 +4,16 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -41,13 +44,19 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionBillingService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
+import uk.gegc.quizmaker.features.conversion.RecordingSamples;
 import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery.Track;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
+import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.features.conversion.application.RecordingConverter;
 import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Status;
 import uk.gegc.quizmaker.features.conversion.infra.AudioVideoTranscribingConverter;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress.Activity;
+import uk.gegc.quizmaker.features.quiz.application.query.impl.SourceProgressServiceImpl;
+import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus;
 import uk.gegc.quizmaker.features.recording.application.*;
 import uk.gegc.quizmaker.features.recording.application.ConfirmedRecordingService.Claim;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.*;
@@ -59,19 +68,24 @@ import uk.gegc.quizmaker.features.recording.application.RecordingRoutingAuthorit
 import uk.gegc.quizmaker.features.recording.application.RecordingRoutingAuthority.OpenReservation;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Source;
+import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Step;
 import uk.gegc.quizmaker.features.recording.application.impl.RecordingCleanupServiceImpl;
+import uk.gegc.quizmaker.features.recording.application.impl.RecordingStatusServiceImpl;
 import uk.gegc.quizmaker.features.recording.config.RecordingAdmissionProperties;
 import uk.gegc.quizmaker.features.recording.infra.repository.JdbcRecordingInspectionRepository;
 import uk.gegc.quizmaker.features.recording.infra.repository.JdbcRecordingSourceRepository;
+import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -81,11 +95,14 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -122,6 +139,8 @@ class RecordingAdmissionMySqlIntegrationTest {
     @Autowired RecordingInspectionService inspections;
     @Autowired RecordingInspectionWorker worker;
     @Autowired ConfirmedRecordingService confirmed;
+    @Autowired PreparedAudioSource prepared;
+    @Autowired AuthenticatedUserLookup users;
     @MockitoSpyBean AudioVideoTranscribingConverter converter;
     @MockitoSpyBean JdbcRecordingInspectionRepository jobs;
     @org.junit.jupiter.api.io.TempDir Path mediaRoot;
@@ -186,6 +205,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(fixture.busy).isEmpty();
         assertThat(observer().queryForObject("SELECT COUNT(*) FROM transcription_reservations", Integer.class)).isZero();
         assertThat(observer().queryForObject("SELECT COUNT(*) FROM token_transactions", Integer.class)).isZero();
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM quiz_generation_jobs", Integer.class)).isZero();
     }
 
     private void time(Instant now) { doReturn(now).when(clock).instant(); }
@@ -240,6 +260,8 @@ class RecordingAdmissionMySqlIntegrationTest {
         volatile Execution execution;
         volatile java.util.function.Function<RecordingConverter.Segment, RecordingConverter.Decision> plan;
         final Map<UUID, byte[]> objects = new ConcurrentHashMap<>();
+        // Keep full-size fixtures off the heap.
+        Path storageDirectory;
         final Set<UUID> busy = ConcurrentHashMap.newKeySet();
         final Map<UUID, Fact> facts = new ConcurrentHashMap<>();
         final AtomicInteger deletes = new AtomicInteger();
@@ -257,6 +279,7 @@ class RecordingAdmissionMySqlIntegrationTest {
             execution = null;
             plan = segment -> { throw new AssertionError("Unexpected segment"); };
             objects.clear();
+            storageDirectory = null;
             facts.clear();
             deletes.set(0);
             scope = PERSONAL;
@@ -302,6 +325,9 @@ class RecordingAdmissionMySqlIntegrationTest {
                 @Override public OutputStream create() throws IOException {
                     outsideTransaction();
                     if (refuseWrite) throw new IOException("private-object-key");
+                    if (storageDirectory != null) {
+                        return Files.newOutputStream(storageDirectory.resolve(revision.toString()), StandardOpenOption.CREATE_NEW);
+                    }
                     assertThat(objects.putIfAbsent(revision, new byte[0])).isNull();
                     return new ByteArrayOutputStream() {
                         @Override public void write(byte[] b, int off, int length) {
@@ -317,15 +343,17 @@ class RecordingAdmissionMySqlIntegrationTest {
                     };
                 }
 
-                @Override public InputStream open() {
+                @Override public InputStream open() throws IOException {
                     outsideTransaction();
                     beforeOpen.run();
+                    if (storageDirectory != null) return Files.newInputStream(storageDirectory.resolve(revision.toString()));
                     return readView.apply(objects.get(revision));
                 }
 
                 @Override public void delete() throws IOException {
                     outsideTransaction();
                     if (failDelete) throw new IOException("private-object-key");
+                    if (storageDirectory != null) Files.deleteIfExists(storageDirectory.resolve(revision.toString()));
                     if (objects.remove(revision) != null) deletes.incrementAndGet();
                     if (loseDeleteAck) throw new IOException("private-deletion-result");
                 }
@@ -1539,6 +1567,314 @@ class RecordingAdmissionMySqlIntegrationTest {
         denied(CONFLICT, () -> confirmed.convert(execution.claim()));
         assertThat(fixture.execution).isNotEqualTo(execution);
         verifyNoInteractions(converter);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MP3,audio/mpeg", "M4A,audio/mp4", "WAV,audio/wav", "MP4,video/mp4",
+            "MP4,audio/mp4", "WEBM,video/webm", "WEBM,audio/webm"})
+    void ingestionRoutesOnlyTheVerifiedSingleTrack(Format format, String mime) throws Exception {
+        byte[] body = RecordingSamples.recording(mediaRoot, format, mime.startsWith("video/"), 1);
+        var receipt = admissions.admitForInspection(UUID.randomUUID(), new ByteArrayInputStream(body),
+                new Media(format, mime));
+        assertThat(job(receipt)).isEqualTo("INSPECTING:0:free");
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(job(receipt)).isEqualTo("READY:1:free");
+        assertThat(inspections.read(id(receipt)).selectedStream()).isZero();
+        var evidence = quote(receipt, 1);
+        assertThat(evidence.media()).isEqualTo(new Media(format, mime));
+        assertThat(evidence.source().duration().ticks() * 2).isEqualTo(evidence.source().duration().ticksPerSecond());
+        verifyNoInteractions(transcription, converter);
+        var execution = confirm(receipt);
+        successfulTranscription();
+        var dispatch = UUID.randomUUID();
+        fixture.plan = segment -> new RecordingConverter.Dispatch(dispatch);
+        var result = confirmed.convert(execution.claim());
+        assertThat(result.status()).isEqualTo(Status.COMPLETE);
+        assertThat(result.text()).isEqualTo("Recorded lecture");
+        assertThat(result.parts()).singleElement().satisfies(part -> {
+            var stage = new RecordingConverter.Stage(id(receipt), receipt.source().revisionId(), format, mime,
+                    0, execution.claim().stageId(), CONFIGURATION, START.plusSeconds(600));
+            assertThat(part.segment()).isEqualTo(new RecordingConverter.Segment(stage, 1, Duration.ZERO,
+                    Duration.ofMillis(500), 16_044));
+            assertThat(part.request().invocation().dispatchId()).isEqualTo(dispatch);
+            verify(transcription).transcribe(part.request());
+        });
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    private Receipt admitWave(Path path) throws IOException {
+        try (var input = Files.newInputStream(path)) {
+            return admissions.admitForInspection(UUID.randomUUID(), input, new Media(Format.WAV, "audio/wav"));
+        }
+    }
+
+    @Test void ingestionAcceptsBothExactLimitsAndKeepsEveryPartBoundToOneExecution() throws Exception {
+        fixture.storageDirectory = Files.createDirectory(mediaRoot.resolve("storage"));
+        Path wave = mediaRoot.resolve("limit.wav");
+        int samples = 7_200 * 16_000;
+        RecordingSamples.writeWave(wave, 250_000_000, samples);
+        var receipt = admitWave(wave);
+        assertThat(receipt.bytes()).isEqualTo(250_000_000);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(quote(receipt, 1).source().duration()).isEqualTo(new AudioDuration(115_200_000, 16_000));
+        verifyNoInteractions(converter, transcription);
+
+        var execution = confirm(receipt);
+        fixture.plan = segment -> new RecordingConverter.Dispatch(UUID.randomUUID());
+        var sent = new ArrayList<MediaTranscriptionService.Request>();
+        RecordingConverter.Conversion result;
+        // Read the original PCM continuously, independent of the converter's offsets and split points.
+        try (var expected = Files.newInputStream(wave)) {
+            expected.skipNBytes(Files.size(wave) - 2L * samples);
+            doAnswer(call -> {
+                Fixture.outsideTransaction();
+                MediaTranscriptionService.Request request = call.getArgument(0);
+                sent.add(request);
+                try (var audio = prepared.open(request).orElseThrow()) {
+                    assertThat(audio.format()).isEqualTo(Format.WAV);
+                    assertPartAudio(expected, audio.stream(), request.chunk());
+                }
+                return new MediaTranscriptionService.Result(request.invocation(),
+                        MediaTranscriptionService.DispatchState.DISPATCHED,
+                        new MediaTranscriptionService.ProviderTranscript("Part " + sent.size()));
+            }).when(transcription).transcribe(any());
+            result = confirmed.convert(execution.claim());
+            assertThat(expected.read()).as("All original PCM must reach the port").isEqualTo(-1);
+        }
+        assertThat(result.status()).isEqualTo(Status.COMPLETE);
+        assertThat(result.parts()).extracting(RecordingConverter.Part::request).containsExactlyElementsOf(sent);
+        assertThat(sent).hasSizeGreaterThan(1).extracting(request -> request.invocation().dispatchId())
+                .doesNotHaveDuplicates();
+        var stage = new RecordingConverter.Stage(id(receipt), receipt.source().revisionId(), Format.WAV, "audio/wav",
+                0, execution.claim().stageId(), CONFIGURATION, START.plusSeconds(600));
+        Duration offset = Duration.ZERO;
+        int ordinal = 0;
+        for (var part : result.parts()) {
+            var segment = part.segment();
+            assertThat(segment.stage()).isEqualTo(stage);
+            ordinal++;
+            assertThat(segment.ordinal()).isEqualTo(ordinal);
+            assertThat(segment.offset()).isEqualTo(offset);
+            // Mono 16-bit PCM at 16 kHz plus the WAV header.
+            assertThat(segment.encodedBytes() - 44).isEqualTo(segment.duration().toNanos() * 32_000 / 1_000_000_000);
+            offset = offset.plus(segment.duration());
+        }
+        assertThat(offset).isEqualTo(Duration.ofMinutes(120));
+        assertThat(result.text().lines().toList()).containsExactlyElementsOf(
+                IntStream.rangeClosed(1, ordinal).mapToObj(i -> "Part " + i).toList());
+        verify(transcription, times(sent.size())).transcribe(any());
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    private static void assertPartAudio(InputStream expected, InputStream wave,
+                                        MediaTranscriptionService.AudioChunk chunk) throws IOException {
+        assertThat(chunk.encodedBytes()).isBetween(46L, 25_000_000L);
+        wave.skipNBytes(44); // Each prepared WAV has its own header.
+        byte[] original = new byte[32 * 1024];
+        byte[] actual = new byte[original.length];
+        long offset = 0;
+        int count;
+        while ((count = wave.read(actual)) != -1) {
+            int available = expected.readNBytes(original, 0, count);
+            int mismatch = Arrays.mismatch(original, 0, available, actual, 0, count);
+            if (mismatch >= 0) {
+                fail("Part %d differs from original PCM at byte %d within the part", chunk.ordinal(), offset + mismatch);
+            }
+            offset += count;
+        }
+        assertThat(offset + 44).isEqualTo(chunk.encodedBytes());
+    }
+
+    @Test void ingestionRejectsOneExcessByteOrSampleWithoutDispatchOrAnOffer() throws Exception {
+        fixture.storageDirectory = Files.createDirectory(mediaRoot.resolve("storage"));
+        Path wave = mediaRoot.resolve("limit.wav");
+        RecordingSamples.writeWave(wave, 250_000_000, 7_200 * 16_000);
+        Files.write(wave, new byte[]{1}, StandardOpenOption.APPEND);
+        denied(TOO_LARGE, () -> admitWave(wave));
+        assertThat(fixture.storageDirectory).isEmptyDirectory();
+        assertThat(slots(anna)).isZero();
+        assertThat(worker.inspect(null, 1).examined()).isZero();
+
+        RecordingSamples.writeWave(wave, 250_000_000, 7_200 * 16_000 + 1);
+        var receipt = admitWave(wave);
+        assertThat(receipt.bytes()).isEqualTo(250_000_000);
+        assertThat(job(receipt)).isEqualTo("INSPECTING:0:free");
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(stored(receipt)).isEqualTo("INVALID:1:DELETE");
+        assertThat(slots(anna)).isZero();
+        denied(CONFLICT, () -> quote(receipt, 1));
+        var rejected = project(inspections.read(id(receipt)).beforeOffer().orElseThrow());
+        assertThat(rejected.status().state()).isEqualTo(RecordingStatus.State.INVALID_SOURCE);
+        assertThat(rejected.status().actions()).isEmpty();
+        assertThat(rejected.status().tracks()).isEmpty();
+        assertThat(rejected.status().transcriptionOffer()).isNull();
+        assertThat(rejected.activity()).isEqualTo(Activity.FAILED);
+        verifyNoInteractions(converter, transcription);
+    }
+
+    @Test void ingestionRequiresCurrentAccessEvenForExactReplayAndAnAlreadySelectedTrack() throws Exception {
+        byte[] body = lecture(2);
+        var command = UUID.randomUUID();
+        SecurityContextHolder.clearContext();
+        denied(DENIED, () -> admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO));
+        assertThat(fixture.objects).isEmpty();
+        login(anna);
+        var receipt = admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var recording = id(receipt);
+        var revision = receipt.source().revisionId();
+        var boris = account();
+        login(boris);
+        assertThat(tx.execute(ignored -> access.requireReader()).userId()).isEqualTo(boris.id());
+        denied(DENIED, () -> inspections.read(recording));
+        denied(DENIED, () -> inspections.select(recording, revision, 1, 1));
+        assertThat(job(receipt)).isEqualTo("TRACK_SELECTION_REQUIRED:1:free");
+
+        login(anna);
+        inspections.select(recording, revision, 1, 1);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var execution = confirm(receipt);
+        login(anna);
+        assertThat(admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO)).isEqualTo(receipt);
+        assertThat(observer().update("DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)", anna.id().toString())).isOne();
+        denied(DENIED, () -> admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO));
+        denied(DENIED, () -> confirmed.convert(execution.claim()));
+        assertThat(fixture.objects).containsOnlyKeys(revision);
+        assertThat(job(receipt)).isEqualTo("READY:3:free");
+        assertThat(stored(receipt)).isEqualTo("RUNNING:4:KEEP");
+        verifyNoInteractions(converter, transcription);
+    }
+
+    private static final MediaTranscriptionService.ProviderTranscript TRANSCRIPT =
+            new MediaTranscriptionService.ProviderTranscript("Synthetic lecture text",
+                    new MediaTranscriptionService.ProviderProvenance("test-model", "private-dispatch-reference"));
+
+    // #846 owns the stage writer. Supply its read-side fact separately from the port's response.
+    private static Stream<Arguments> ingestionOutcomes() {
+        return Stream.of(
+                Arguments.of(TRANSCRIPT, Status.COMPLETE, Step.PUBLISHING, Activity.RUNNING),
+                Arguments.of(MediaTranscriptionService.Failure.TEMPORARY_FAILURE, Status.FAILED,
+                        Step.PROVIDER_UNAVAILABLE, Activity.UNAVAILABLE),
+                Arguments.of(MediaTranscriptionService.Failure.PERMANENT_FAILURE, Status.FAILED,
+                        Step.DEFINITIVE_FAILURE, Activity.FAILED),
+                Arguments.of(MediaTranscriptionService.UnknownAcceptance.INSTANCE, Status.UNKNOWN_ACCEPTANCE,
+                        Step.RECONCILIATION_PENDING, Activity.RECONCILING));
+    }
+
+    @ParameterizedTest(name = "{index}: {2}")
+    @MethodSource("ingestionOutcomes")
+    void ingestionPreservesTheSelectedAudioAndTypedOutcomeAcrossOwnerReads(
+            MediaTranscriptionService.Outcome outcome, Status expected, Step step, Activity activity) throws Exception {
+        var receipt = selectRussianTrack();
+        var source = receipt.source();
+        var recording = id(receipt);
+        var execution = confirm(receipt);
+        var dispatch = UUID.randomUUID();
+        fixture.plan = segment -> new RecordingConverter.Dispatch(dispatch);
+        stubRussianTranscription(outcome);
+
+        var result = confirmed.convert(execution.claim());
+        assertThat(result.status()).isEqualTo(expected);
+        assertThat(result.parts()).hasSize(1);
+        var part = result.parts().get(0);
+        var claim = execution.claim();
+        var stage = new RecordingConverter.Stage(recording, source.revisionId(), Format.MP4, "video/mp4",
+                1, claim.stageId(), CONFIGURATION, START.plusSeconds(600));
+        assertThat(part.segment()).isEqualTo(new RecordingConverter.Segment(stage, 1, Duration.ZERO,
+                Duration.ofMillis(750), 24_044));
+        assertThat(part.request().invocation().dispatchId()).isEqualTo(dispatch);
+        assertThat(part.result().outcome()).isEqualTo(outcome);
+        assertThat(part.result().dispatchState()).isEqualTo(MediaTranscriptionService.DispatchState.DISPATCHED);
+        assertThat(prepared.open(part.request())).isEmpty();
+        if (outcome instanceof MediaTranscriptionService.ProviderTranscript transcript) {
+            assertThat(result.text()).isEqualTo(transcript.text());
+        } else {
+            assertThatThrownBy(result::text).isInstanceOf(IllegalStateException.class);
+        }
+
+        login(anna);
+        assertOwnerProgress(source, step, activity, execution, dispatch);
+        assertThat(stored(receipt)).isEqualTo("RUNNING:4:KEEP");
+        verify(transcription).transcribe(part.request());
+    }
+
+    private Receipt selectRussianTrack() throws Exception {
+        byte[] body = RecordingSamples.recording(mediaRoot, Format.MP4, true, 2);
+        var command = UUID.randomUUID();
+        var receipt = admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO);
+        var source = receipt.source();
+        var recording = id(receipt);
+        assertThat(job(receipt)).isEqualTo("INSPECTING:0:free");
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        var choices = inspections.read(recording);
+        assertThat(choices.state()).isEqualTo(State.TRACK_SELECTION_REQUIRED);
+        assertThat(choices.choices()).containsExactly(new Track(0, "eng"), new Track(1, "rus"));
+        var selection = project(choices.beforeOffer().orElseThrow());
+        assertThat(selection.status().actions()).containsExactly(RecordingStatus.Action.SELECT_TRACK);
+        assertThat(selection.activity()).isEqualTo(Activity.ACTION_REQUIRED);
+        inspections.select(recording, source.revisionId(), choices.version(), 1);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(admissions.admitForInspection(command, new ByteArrayInputStream(body), VIDEO)).isEqualTo(receipt);
+        assertThat(job(receipt)).isEqualTo("READY:3:free");
+        assertThat(slots(anna)).isOne();
+        verifyNoInteractions(converter, transcription, billing, generation);
+        return receipt;
+    }
+
+    private void stubRussianTranscription(MediaTranscriptionService.Outcome outcome) throws Exception {
+        byte[] russian = generate(List.of("ffmpeg", "-nostdin", "-v", "error", "-i", "synthetic.mp4",
+                "-map", "0:a:1", "-t", "0.75", "-ac", "1", "-ar", "16000", "-f", "s16le", "selected.pcm"),
+                "selected.pcm");
+        assertThat(russian).hasSize(24_000);
+        doAnswer(call -> {
+            Fixture.outsideTransaction();
+            MediaTranscriptionService.Request request = call.getArgument(0);
+            try (var wave = prepared.open(request).orElseThrow()) {
+                assertThat(wave.format()).isEqualTo(Format.WAV);
+                assertThat(wave.chunk()).isEqualTo(request.chunk());
+                wave.stream().skipNBytes(44);
+                assertThat(wave.stream().readNBytes(russian.length + 1)).isEqualTo(russian);
+            }
+            return new MediaTranscriptionService.Result(request.invocation(),
+                    MediaTranscriptionService.DispatchState.DISPATCHED, outcome);
+        }).when(transcription).transcribe(any());
+    }
+
+    private void assertOwnerProgress(Source source, Step step, Activity activity,
+                                     Execution execution, UUID dispatch) throws IOException {
+        var snapshot = new RecordingStateReader.Snapshot(1, source.scope(), source,
+                source.revisionId(), execution.lifecycle().version() + 1, step);
+        var progress = project(snapshot);
+        assertThat(project(snapshot)).isEqualTo(progress);
+        assertThat(progress.step()).isEqualTo(SourceProgress.Step.TRANSCRIPTION);
+        assertThat(progress.activity()).isEqualTo(activity);
+        var status = progress.status();
+        assertThat(status.state().name()).isEqualTo(step.name());
+        assertThat(status.recordingId()).isEqualTo(source.recordingId());
+        assertThat(status.sourceRevisionId()).isEqualTo(source.revisionId());
+        assertThat(status.stageVersion()).isEqualTo(snapshot.stageVersion());
+        assertThat(status.expiresAt()).isEqualTo(EXPIRY);
+        assertThat(status.reuseUntil()).isEqualTo(step == Step.DEFINITIVE_FAILURE ? EXPIRY : null);
+        assertThat(status.transcriptId()).isNull();
+        assertThat(status.generationOffer()).isNull();
+        assertThat(status.transcriptionOffer()).isNull();
+        assertThat(status.actions()).isEmpty();
+        assertThat(context.getBean(ObjectMapper.class).writeValueAsString(status))
+                .doesNotContain(TRANSCRIPT.text(), TRANSCRIPT.provenance().providerRequestId(),
+                        TRANSCRIPT.provenance().reportedModel(), dispatch.toString(), execution.claim().stageId().toString(),
+                        execution.reservationId().toString(), anna.id().toString());
+    }
+
+    private SourceProgress.Recording project(RecordingStateReader.Snapshot snapshot) {
+        RecordingStateReader reader = (actor, recording) -> {
+            assertThat(actor).isEqualTo(snapshot.source().ownerId());
+            assertThat(recording).isEqualTo(snapshot.source().recordingId());
+            return Optional.of(snapshot);
+        };
+        // Reconstruct only the projections, with the transaction needed by the real grant check.
+        var status = new RecordingStatusServiceImpl(access, reader, clock);
+        var progress = new SourceProgressServiceImpl(status, null, users);
+        return tx.execute(ignored -> progress.recording(snapshot.source().recordingId()));
     }
 
     @Test void bilingualSelectionSurvivesReconnectAndChangingItInvalidatesTheOldEvidence() throws Exception {
