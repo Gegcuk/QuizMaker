@@ -41,6 +41,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.UnexpectedRollbackException;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.billing.api.dto.TransactionPageResponse;
 import uk.gegc.quizmaker.features.billing.application.*;
@@ -159,6 +160,10 @@ class TranscriptionBillingMySqlIntegrationTest {
                     command_id CHAR(36), reservation CHAR(36) UNIQUE, confirmed_at VARCHAR(40),
                     UNIQUE(owner_id, command_id))
                     """);
+            sql.execute("""
+                    CREATE TABLE fixture_commands(owner_id CHAR(36) NOT NULL, command_id CHAR(36) NOT NULL,
+                    offer CHAR(36) NOT NULL, PRIMARY KEY(owner_id, command_id))
+                    """);
         }
 
         @Override public Optional<State> forQuote(UUID recordingId) {
@@ -169,21 +174,24 @@ class TranscriptionBillingMySqlIntegrationTest {
             Offer stored = offers.get(command.offerId());
             if (!visible || stored == null || !stored.owner.name.equals(
                     SecurityContextHolder.getContext().getAuthentication().getName())) return Optional.empty();
-            var quote = stored.quote;
-            var byOffer = sql.queryForObject("""
-                    SELECT command_id,confirmed_at FROM fixture_stages WHERE offer=? FOR UPDATE
-                    """, (rs, n) -> rs.getString(1) == null ? null :
-                    new Confirmation(UUID.fromString(rs.getString(1)), quote, Instant.parse(rs.getString(2))),
-                    command.offerId().toString());
-            // A reused command carries its original offer, even when the requested recording is different.
-            var committed = sql.query("""
-                    SELECT offer, confirmed_at FROM fixture_stages WHERE owner_id=? AND command_id=?
+            String owner = stored.owner.id.toString();
+            String key = command.commandId().toString();
+            // Claim the exact key in the stage transaction. A duplicate waits without replacing the winner.
+            sql.update("""
+                    INSERT INTO fixture_commands(owner_id, command_id, offer) VALUES (?, ?, ?)
+                    ON DUPLICATE KEY UPDATE offer=offer
+                    """, owner, key, command.offerId().toString());
+            // A locking read sees the winning receipt even when this caller already has an older snapshot.
+            return sql.query("""
+                    SELECT s.offer, s.command_id, s.confirmed_at
+                    FROM fixture_commands c JOIN fixture_stages s ON s.offer=c.offer AND s.owner_id=c.owner_id
+                    WHERE c.owner_id=? AND c.command_id=? FOR UPDATE
                     """, (rs, n) -> {
                 var original = offers.get(UUID.fromString(rs.getString(1)));
-                return new Confirmation(command.commandId(), original.quote, Instant.parse(rs.getString(2)));
-            }, stored.owner.id.toString(), command.commandId().toString())
-                    .stream().findFirst().orElse(byOffer);
-            return Optional.of(new State(stored.owner.id, quote.source(), quote, committed));
+                var committed = rs.getString(2) == null ? null : new Confirmation(
+                        UUID.fromString(rs.getString(2)), original.quote, Instant.parse(rs.getString(3)));
+                return new State(stored.owner.id, stored.quote.source(), stored.quote, committed);
+            }, owner, key).stream().findFirst();
         }
 
         @Override public Fact read(UUID reservationId) {
@@ -354,7 +362,7 @@ class TranscriptionBillingMySqlIntegrationTest {
             var second = tx.execute(status -> {
                 first.set(confirm(selected));
                 var contender = pool.submit(() -> asAuthor(selected));
-                awaitLock("fixture_stages");
+                awaitLock("fixture_commands");
                 independent.set(await(pool.submit(() -> asAuthor(peer))));
                 assertThat(independent.get().replay()).isFalse();
                 funds(boris, 196, 304, "RESERVE");
@@ -472,6 +480,92 @@ class TranscriptionBillingMySqlIntegrationTest {
             pool.shutdownNow();
             assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "READ_COMMITTED, 500, true", "REPEATABLE_READ, 500, true",
+            "READ_COMMITTED, 608, true", "REPEATABLE_READ, 608, true",
+            "READ_COMMITTED, 500, false", "REPEATABLE_READ, 500, false"
+    })
+    void sameCommandForDifferentOffersWaitsForTheFirstDecisionBeforeCheckingFunds(
+            Isolation isolation, long initial, boolean commitFirst) throws Exception {
+        if (initial > 500) topUp(anna.id, initial - 500);
+        var other = offer(anna, UUID.randomUUID(), lecture.command.commandId());
+        raceConfirmations(other, isolation, initial, commitFirst, "fixture_commands");
+    }
+
+    @Test void differentCommandsForOneOfferStillSerializeOnTheStage() throws Exception {
+        var changed = new Confirm(lecture.command.recordingId(), lecture.command.offerId(), UUID.randomUUID());
+        raceConfirmations(new Offer(anna, lecture.quote, changed), Isolation.REPEATABLE_READ, 500, true, "fixture_stages");
+    }
+
+    private void raceConfirmations(Offer other, Isolation isolation, long initial, boolean commitFirst,
+                                   String lockTable) throws Exception {
+        tx.setIsolationLevel(isolation.value());
+        record Race(Receipt first, Future<Receipt> second) { }
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var race = tx.execute(status -> {
+                var first = confirm(lecture);
+                assertThat(first.replay()).isFalse();
+                var second = pool.submit(() -> tx.execute(inner -> {
+                    assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class))
+                            .isEqualTo(isolation.name().replace('_', '-'));
+                    return asAuthor(other);
+                }));
+                awaitLock(lockTable);
+                funds(anna, initial, 0);
+                if (!commitFirst) status.setRollbackOnly();
+                return new Race(first, second);
+            });
+
+            Receipt winner;
+            if (commitFirst) {
+                var rejected = Assertions.assertThrows(ExecutionException.class,
+                        () -> race.second().get(15, TimeUnit.SECONDS));
+                assertThat(rejected.getCause()).isInstanceOfSatisfying(TranscriptionQuoteService.Rejected.class,
+                        error -> assertThat(error.reason()).isEqualTo(TranscriptionQuoteService.Failure.CONFLICT));
+                winner = race.first();
+                assertQuoteConflict(other);
+            } else {
+                winner = await(race.second());
+                assertThat(winner.replay()).isFalse();
+                assertThat(winner.reservationId()).isNotEqualTo(race.first().reservationId());
+                assertQuoteConflict(lecture);
+            }
+            var selected = commitFirst ? lecture : other;
+            assertThat(winner.confirmation().quote()).isEqualTo(selected.quote);
+            assertThat(confirm(selected)).isEqualTo(new Receipt(winner.reservationId(), winner.confirmation(), true));
+            assertThat(observer().queryForObject("""
+                    SELECT reservation FROM fixture_stages WHERE owner_id=? AND command_id=?
+                    """, String.class, anna.id.toString(), lecture.command.commandId().toString()))
+                    .isEqualTo(winner.reservationId().toString());
+            funds(anna, initial - 304, 304, "RESERVE");
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void oldRepeatableReadSnapshotCannotHideACommittedCommandForAnotherOffer() {
+        var other = offer(anna, UUID.randomUUID(), lecture.command.commandId());
+        var writer = new TransactionTemplate(manager);
+        writer.setPropagationBehaviorName("PROPAGATION_REQUIRES_NEW");
+        tx.setIsolationLevel(Isolation.REPEATABLE_READ.value());
+        tx.executeWithoutResult(status -> {
+            String query = "SELECT command_id FROM fixture_stages WHERE offer=?";
+            String offerId = lecture.quote.offerId().toString();
+            assertThat(sql.queryForObject(query, String.class, offerId)).isNull();
+            writer.executeWithoutResult(inner -> assertThat(confirm(lecture).replay()).isFalse());
+            funds(anna, 196, 304, "RESERVE");
+            assertThat(sql.queryForObject(query, String.class, offerId)).isNull();
+            assertQuoteConflict(other);
+            status.setRollbackOnly();
+        });
+        assertQuoteConflict(other);
+        assertThat(confirm(lecture).replay()).isTrue();
+        funds(anna, 196, 304, "RESERVE");
     }
 
     @Test void aCommandReusedForAnotherRecordingConflictsBeforeAndAfterTopUpForTheSameOwnerOnly() {

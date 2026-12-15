@@ -13,8 +13,9 @@ an uncertain publication result releases or charges the reserve.
 
 1. The recording service supplies [the quote authority](#internal-transcription-quotes-306).
    Resolve the current owner, scope, visibility, selected revision and command under
-   the stage lock. Look up the original confirmation by owner and command ID
-   as well as by offer. Reusing the command for another offer must fail with
+   the stage lock. The #846 implementation must serialize confirmations by
+   `(ownerId, commandId)` across recordings and protect each offer through commit.
+   Reusing the command for another offer must fail with
    `CONFLICT` before checking funds. An exact retry returns the original receipt
    even after expiry. A missing or uncertain commit requires reconciliation.
 2. In the command transaction call `TranscriptionBillingService.reserve(Confirm)`.
@@ -64,6 +65,13 @@ Run on JDK 17 with the offline environment and disposable MySQL.
 ```sh
 ./mvnw -o test -Dtest=TranscriptionBillingMySqlIntegrationTest,GenerationWorkAcceptanceMySqlIntegrationTest,GenerationWorkBillingMySqlIntegrationTest,TranscriptionAccessMySqlIntegrationTest
 ```
+
+Race two 304-token offers for Anna's different recordings with the same command ID
+under both `READ COMMITTED` and `REPEATABLE READ`. While A holds the command,
+B must wait before checking the balance. If A commits, B must see its receipt
+even with an older snapshot and report `CONFLICT` at both 500 and 608 starting
+tokens. If A rolls back, B may reserve once. Another owner can use the same ID
+independently. Repeat these checks against the real recording workflow in #846.
 
 The stage fixture supplies decisions and stores the simulated command receipt
 in the caller's transaction. The balance, ledger, Flyway upgrade, locks, rollback
