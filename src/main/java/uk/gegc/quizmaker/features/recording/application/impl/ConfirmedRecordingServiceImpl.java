@@ -123,9 +123,8 @@ public class ConfirmedRecordingServiceImpl implements ConfirmedRecordingService 
         if (!input.complete) throw new Rejected(UNAVAILABLE);
         return transactions.run(() -> {
             recheck(route);
-            var decision = authority.orElseThrow().resolve(route.execution(), segment);
-            if (!clock.instant().isBefore(route.stage().deadline())) throw new Rejected(EXPIRED);
-            return decision;
+            // The converter checks its budget before sending a new dispatch and after retaining a saved part.
+            return authority.orElseThrow().resolve(route.execution(), segment);
         });
     }
 

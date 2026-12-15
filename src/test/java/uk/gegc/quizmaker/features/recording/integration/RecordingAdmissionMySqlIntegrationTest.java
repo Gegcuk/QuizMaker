@@ -1230,6 +1230,79 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(stored(receipt)).isEqualTo("RUNNING:8:KEEP");
     }
 
+    private void successfulTranscription() {
+        doAnswer(call -> {
+            Fixture.outsideTransaction();
+            MediaTranscriptionService.Request request = call.getArgument(0);
+            return new MediaTranscriptionService.Result(request.invocation(),
+                    MediaTranscriptionService.DispatchState.DISPATCHED,
+                    new MediaTranscriptionService.ProviderTranscript("Recorded lecture"));
+        }).when(transcription).transcribe(any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1,COMPLETE", "0,DEADLINE", "1,DEADLINE"})
+    void confirmedRouteKeepsTheOriginalReceiptWhenResolutionReachesTheDeadline(long nanos, Status expected)
+            throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        successfulTranscription();
+        fixture.plan = segment -> new RecordingConverter.Dispatch(UUID.randomUUID());
+        var initial = confirmed.convert(claim);
+        assertThat(initial.status()).isEqualTo(Status.COMPLETE);
+        var saved = initial.parts().get(0);
+        var resolved = new AtomicBoolean();
+        fixture.plan = segment -> {
+            assertThat(segment).isEqualTo(saved.segment());
+            assertThat(resolved.compareAndSet(false, true)).isTrue();
+            time(START.plusSeconds(600).plusNanos(nanos));
+            return saved;
+        };
+
+        var resumed = confirmed.convert(claim);
+
+        assertThat(resolved).isTrue();
+        verify(transcription).transcribe(saved.request());
+        assertThat(resumed.status()).isEqualTo(expected);
+        assertThat(resumed.parts()).containsExactly(saved);
+        if (expected == Status.DEADLINE) {
+            assertThatThrownBy(resumed::text).isInstanceOf(IllegalStateException.class);
+        } else {
+            assertThat(resumed.text()).isEqualTo(initial.text());
+        }
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1,COMPLETE", "0,DEADLINE", "1,DEADLINE"})
+    void confirmedRouteChecksTheBudgetBeforeSendingANewDispatch(long nanos, Status expected) throws Exception {
+        var receipt = ready(false);
+        var claim = confirm(receipt).claim();
+        var dispatch = new RecordingConverter.Dispatch(UUID.randomUUID());
+        var resolved = new AtomicBoolean();
+        fixture.plan = segment -> {
+            assertThat(resolved.compareAndSet(false, true)).isTrue();
+            time(START.plusSeconds(600).plusNanos(nanos));
+            return dispatch;
+        };
+        successfulTranscription();
+
+        var result = confirmed.convert(claim);
+
+        assertThat(resolved).isTrue();
+        assertThat(result.status()).isEqualTo(expected);
+        if (expected == Status.DEADLINE) {
+            verifyNoInteractions(transcription);
+            assertThat(result.parts()).isEmpty();
+        } else {
+            assertThat(result.parts()).hasSize(1);
+            var request = result.parts().get(0).request();
+            assertThat(request.invocation().dispatchId()).isEqualTo(dispatch.id());
+            verify(transcription).transcribe(request);
+        }
+        assertThat(stored(receipt)).isEqualTo("RUNNING:2:KEEP");
+    }
+
     @Test void confirmedRouteHonorsTheOriginalExecutionWindowAndRejectsOuterTransactions() throws Exception {
         var receipt = ready(false);
         var execution = confirm(receipt);
