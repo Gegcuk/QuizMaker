@@ -1,5 +1,70 @@
 # QuizMaker Testing Guide
 
+## Private recording admission (#1030)
+
+Anna uploads a lecture at 14:00 UTC on Monday without enough funds. The internal
+service returns a recording ID, exact private revision, owner, scope, original time,
+measured bytes and a Tuesday 14:00 UTC deadline. At the deadline she cannot use
+an unconfirmed original, even when physical deletion is delayed. A definitive
+failure Monday at 18:00 leaves 20 hours for a new explicit confirmation.
+
+- Set `quizmaker.recordings.admission.max-unconfirmed` to a positive integer
+  consistently on every instance. The default is three per account across scopes.
+  A writing claim occupies a slot. Pending inspection, selection, a quote and
+  insufficient funds leave it occupied. A confirmed operation releases it.
+  [Failure, invalidity and cancellation](architecture/decision-register.md#temporary-recording-originals-1030)
+  determine whether it counts again. Lowering the cap never evicts existing sources.
+- Call `RecordingAdmissionService.admit` without a surrounding transaction.
+  Supply the same command UUID and identical original bytes on retry. The caller
+  closes the input. The account and current scope come from server authorities.
+  After access checks a pending write returns `BUSY`, a changed body conflicts and
+  an exact retry recovers the historical receipt even at quota or after disposal.
+  A replay never grants access. Use `available` for current eligibility and
+  `read` for guarded inspection of the exact revision. The inspection consumer
+  must recheck the revision, authority and deadline before committing results.
+- Admission owns short READ COMMITTED transactions. Lock the account/grant,
+  current scope, quota row and source in order. Stream the original outside MySQL
+  through [the measured byte check](#measured-recording-limits-297). Compute the
+  submission digest once per incoming stream for command comparison. No stored
+  object is reread for replay or version checks. Recheck the owner and permission
+  at publication. A failed publication can only abandon a still-writing claim.
+- The stage writer must serialize on the same owner and source before locking
+  stage evidence and call `RecordingCleanupService.synchronize` in its transaction.
+  Provide the current schema-1 fact with the exact source and a monotonic version.
+  Pending starts at zero. Confirmation before expiry enters RUNNING. A provider
+  callback alone cannot establish delivery. UNKNOWN retains recovery evidence.
+  DELIVERED requires a durable, owner-readable transcript ID. Only a terminal
+  decision with recovery complete can dispose of that original early. Preserve
+  the transcript reference separately through deletion and replay.
+- Call `sweep` outside a transaction with a positive page size. Each call examines
+  at most 100 candidates. Pass the returned cursor to continue,
+  then start another pass at null. An interrupted pass can restart at null.
+  Inspect `recording.cleanup` outcomes, `recording.cleanup.backlog.sample`,
+  `recording.admission`, `recording.admission.occupied` and
+  `recording.admission.bytes`. The backlog sample is page-sized with one
+  lookahead. Repeated deferrals warrant checking storage availability and stage
+  evidence. A committed delete intent fences reuse. Repeating a delete after
+  a lost reply only targets that revision. Never infer expiry from a missing fact.
+
+V186 adds empty tables and indexes. Existing upload and billing writers need
+no backfill. Apply the migration before any new writer. Keep source metadata,
+receipts, guards and cleanup capability through rollback. Preserve private
+objects until forward recovery can establish their committed disposition.
+
+The test supplies server scope, an exclusive generation-aware storage fake and
+controlled lifecycle facts. Production needs shared private storage with crash
+fencing, a current scope resolver and an authoritative lifecycle writer before
+activation. No schedule, HTTP upload, paid processing or status flag is enabled.
+#1031 owns asynchronous inspection, #317 owns transport, #846 owns real
+confirmation and delivery races and #844 owns retained transcript erasure.
+
+Run on JDK 17 with the offline environment and disposable MySQL.
+
+```sh
+./mvnw -o test -Dtest=RecordingCapsTest,RecordingStatusServiceTest
+./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,TranscriptionAccessMySqlIntegrationTest,ContextTestManifestTest
+```
+
 ## Transcription billing (#308)
 
 For a 1,820-second lecture at an illustrative ten tokens per minute, Anna sees an

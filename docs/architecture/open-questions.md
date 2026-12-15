@@ -15,9 +15,9 @@ and definitive failure behavior are implementation inputs.
   route and enum examples were proposals. #317 owns unsupported media at admission,
   #296 and #309 project state, and #846 owns the integrated commands.
 - **Lifecycle.** #1029 covers the permission and default grant. #1030 covers private
-  originals, quota and cleanup. #1031 covers inspection and selection. Specify handling
-  of cancelled or invalid originals, quota accounting for originals retained after failure
-  and whether an owner can change an already quoted track. No extra storage window,
+  originals, quota and cleanup. The [temporary storage decisions](decision-register.md#temporary-recording-originals-1030)
+  settle cancellation, invalidity and quota after failure. #1031 covers inspection
+  and selection. Decide whether an owner can change an already quoted track. No extra storage window,
   automatic retry or free processing rate is implied.
 - **Activation.** Configure the numerical rate N. Prove race-safe expiry, confirmation,
   recovery and settlement with #306, #308 and #846. Validate real ingress and processing
