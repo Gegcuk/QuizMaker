@@ -38,6 +38,11 @@ final class RecordingMetrics {
                 .record(elapsedNanos, java.util.concurrent.TimeUnit.NANOSECONDS));
     }
 
+    void routed(String outcome, long elapsedNanos) {
+        observe(() -> registry.timer("recording.routing", "outcome", outcome)
+                .record(elapsedNanos, java.util.concurrent.TimeUnit.NANOSECONDS));
+    }
+
     private static void observe(Runnable measurement) {
         try {
             measurement.run();

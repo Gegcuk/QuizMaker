@@ -9630,7 +9630,11 @@ and the applicable tenant scope before acting.
    exact offer and expiry, then check funds and reserve once with #308. Insufficient
    funds leave the offer available until expiry. Replaying a successful confirmation
    returns the committed result. A stale or conflicting request cannot authorize work.
-4. **Transcribe and deliver.** Only a confirmed, funded stage can enter #295 routing.
+4. **Transcribe and deliver.** Only a confirmed, funded stage can enter
+   [confirmed recording routing (#295)](../testing-guide.md#confirmed-recording-routing-295).
+   The worker resolves a live claim against the original selection, reservation
+   and execution window. Recheck access after opening the private revision and
+   before resolving each part. The converter returns evidence to the workflow.
    #846 serializes dispatch, cancellation and durable publication. The ten-minute
    execution budget starts on first execution. Unknown outcomes require reconciliation.
    An unfinished cancelled or definitively failed stage releases its reservation once.
