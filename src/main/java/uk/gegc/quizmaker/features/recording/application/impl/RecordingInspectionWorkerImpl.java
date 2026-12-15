@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.recording.application.impl;
 
 import lombok.RequiredArgsConstructor;
+import org.apache.commons.io.input.BoundedInputStream;
 import org.springframework.stereotype.Service;
 import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery;
 import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery.Track;
@@ -58,6 +59,8 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
                 transactions.run(() -> {
                     Locked locked = current(key, job);
                     locks.publish(locked, result);
+                    // A blocked write can cross the lease even while the claim token is unchanged.
+                    requireLiveClaim(job);
                     return null;
                 });
                 published++;
@@ -87,7 +90,12 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
     private Locked current(Key key, Job claimed) {
         Locked locked = locks.worker(key);
         if (!claimed.equals(locked.job())) throw new Rejected(CONFLICT);
+        requireLiveClaim(claimed);
         return locked;
+    }
+
+    private void requireLiveClaim(Job claimed) {
+        if (!clock.instant().isBefore(claimed.until())) throw new Rejected(CONFLICT);
     }
 
     private Job process(Key key, Job job) {
@@ -105,7 +113,9 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
             if (tracks.isEmpty()) {
                 try (var input = guard.open()) {
                     long bytes = check(key, job);
-                    var result = discovery.discover(job.media().format(), job.media().mime(), job.until(), input);
+                    var measured = measure(input, bytes);
+                    var result = discovery.discover(job.media().format(), job.media().mime(), job.until(), measured);
+                    if (measured.getCount() != bytes) return unavailable(job);
                     if (result.failure() != null) return failed(job, tracks, null, result.failure());
                     if (result.bytes() != bytes) return unavailable(job);
                     tracks = result.tracks();
@@ -116,7 +126,9 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
             try (InputStream input = guard.open()) {
                 long bytes = check(key, job);
                 var request = new RecordingInspector.Request(job.media().format(), job.media().mime(), stream, job.until());
-                var result = inspector.inspect(request, input);
+                var measured = measure(input, bytes);
+                var result = inspector.inspect(request, measured);
+                if (measured.getCount() != bytes) return unavailable(job);
                 if (result instanceof Failure failure) return failed(job, tracks, stream, failure);
                 Verified verified = (Verified) result;
                 if (verified.measuredBytes() != bytes || verified.audioStream() != stream
@@ -130,6 +142,13 @@ public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker 
         } catch (IOException | RuntimeException unavailable) {
             return unavailable(job);
         }
+    }
+
+    // Both passes stage to EOF. Count independently of the decoder verdict, including a rejected input.
+    // One extra byte distinguishes an oversized storage read from a complete admitted revision.
+    private static BoundedInputStream measure(InputStream input, long expected) throws IOException {
+        return BoundedInputStream.builder().setInputStream(input).setMaxCount(expected + 1)
+                .setPropagateClose(false).get();
     }
 
     private long check(Key key, Job job) {

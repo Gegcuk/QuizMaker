@@ -19,20 +19,30 @@ The unconfirmed original expires at 14:00 UTC Tuesday, even after a change or re
    Pages examine at most 100 entries plus one lookahead. A new pass can start
    at null after restart. A busy object defers its item. A committed claim
    expires at the earlier of the existing local decoder deadline and the original
-   expiry. An interrupted claim can be reclaimed with a different token. Neither
-   inspection nor recovery starts the paid execution budget.
+   expiry. The deadline is exclusive. At or after `claim_until` the worker
+   cannot publish, even if the token is unchanged. If the deadline passes
+   during the writes, both versions roll back. A new claim can recover the
+   work. Neither inspection nor recovery starts the paid execution budget.
 3. Call `RecordingInspectionService.read` as the current owner. The worker checks
    the admitted account, grant, scope and version independently of a login
    session. It commits the claim before opening storage, checks again after
    opening and before publication, and holds no database locks during decoding.
    The storage guard must support reopening the same immutable generation.
    Discovery and validation use bounded separate passes on a sole track.
+   Each pass must read the admitted byte count before its verdict can be
+   trusted. A short, empty or oversized storage read results in
+   `PROCESSING_UNAVAILABLE`. Preserve the original, choice and expiry for
+   explicit retry, even if the decoder rejected the partial copy.
 4. For `TRACK_SELECTION_REQUIRED`, pass the recording ID, revision ID, observed
    version and zero-based **audio** ordinal to `select`. Language codes are
    optional hints. An absolute container stream number can identify a different
    track. A sole original track is automatic. The last remaining alternative
    after a rejection still needs explicit selection. A silent or fully invalid
-   original releases its slot and enters cleanup.
+   original releases its slot and enters cleanup. For MP4 and M4A the
+   decoder reads the track list from container headers. Packet validation
+   is specific to the chosen stream. For example, a damaged first packet
+   in Russian must leave an intact English track accessible. WebM retains
+   stream analysis for accurate Opus duration and trimming.
 5. For `PROCESSING_UNAVAILABLE`, request `retry` explicitly with the same source
    identity and observed version. Polling never requeues work. Current access,
    lifecycle and expiry take precedence over replay. The last accepted command

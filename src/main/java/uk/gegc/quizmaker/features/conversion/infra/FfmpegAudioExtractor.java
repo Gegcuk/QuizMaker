@@ -76,7 +76,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         long bytes = stage(source);
         var tracks = run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
                 "-format_whitelist", FORMATS, "-select_streams", "a", "-show_entries",
-                "stream=index:stream_tags=language", "-of", "json", "input"), report -> {
+                "stream=index:stream_tags=language", "-of", "json", "input"), Probe.CATALOG, report -> {
             // Bound untrusted tag output in memory and drain the pipe even on overflow.
             int capacity = 1 << 20;
             byte[] json = report.readNBytes(capacity + 1);
@@ -222,7 +222,7 @@ final class FfmpegAudioExtractor implements AutoCloseable {
                 "-format_whitelist", FORMATS, "-show_entries",
                 "stream=codec_type,codec_name,duration_ts,time_base,sample_rate,id,nb_frames,channels,bits_per_sample"
                         + ":stream_disposition=attached_pic:format=format_name",
-                "-of", "compact", "input").redirectOutput(report.toFile()));
+                "-of", "compact", "input").redirectOutput(report.toFile()), Probe.CATALOG, stream -> null);
         List<String> fields = Files.readAllLines(report);
         String selected = fields.stream().filter(line -> line.startsWith("stream|") && line.contains("|codec_type=audio"))
                 .skip(request.audioStream()).findFirst().orElseThrow(() -> new Stopped(INVALID_SOURCE));
@@ -419,8 +419,21 @@ final class FfmpegAudioExtractor implements AutoCloseable {
         T read(InputStream input) throws IOException;
     }
 
+    private enum Probe { CATALOG, SELECTED_AUDIO }
+
     private <T> T run(ProcessBuilder builder, Report<T> report) throws IOException, Stopped {
+        return run(builder, Probe.SELECTED_AUDIO, report);
+    }
+
+    private <T> T run(ProcessBuilder builder, Probe probe, Report<T> report) throws IOException, Stopped {
         remaining();
+        // Stream-info heuristics can decode a corrupt packet from a sibling before -select_streams
+        // or -map takes effect. ISO media declares tracks in its headers. Decode only the
+        // selected ordinal, including during packet checks and the later conversion pass.
+        // WebM still needs stream analysis for Opus sample rate and end trimming.
+        if (request.format() == Format.MP4 || request.format() == Format.M4A) {
+            builder.command().add(1, "-nofind_stream_info");
+        }
         // WebM already contains packet boundaries. Re-parsing padded Opus packets causes false
         // decoder diagnostics on FFmpeg 8. Keep timestamp filling and all demuxer/decoder checks.
         if (request.format() == Format.WEBM) {
@@ -445,6 +458,8 @@ final class FfmpegAudioExtractor implements AutoCloseable {
             // the other hand, is insufficient evidence to blame the uploaded recording.
             var diagnostics = errors.get(remaining().toNanos(), TimeUnit.NANOSECONDS);
             if (diagnostics == FfmpegDiagnostics.INVALID_INPUT) {
+                // A successful catalog with diagnostics cannot establish that every track is unusable.
+                if (probe == Probe.CATALOG && process.exitValue() == 0) throw new Stopped(UNAVAILABLE);
                 throw new Stopped(INVALID_SOURCE);
             }
             if (diagnostics != FfmpegDiagnostics.NONE || process.exitValue() != 0) {
