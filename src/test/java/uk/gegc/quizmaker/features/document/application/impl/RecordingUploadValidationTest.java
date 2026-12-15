@@ -8,6 +8,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockMultipartFile;
+import uk.gegc.quizmaker.features.conversion.RecordingSamples;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
 import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Failure;
@@ -23,9 +24,6 @@ import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.RandomAccessFile;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -34,15 +32,11 @@ import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -103,18 +97,8 @@ class RecordingUploadValidationTest {
         // The RIFF data is 120 min at 16 kHz. A valid JUNK chunk brings the file to the byte cap.
         int size = 250_000_000;
         int samples = 7_200 * 16_000;
-        int padding = size - 52 - samples * 2;
         Path source = root.resolve("lecture.wav");
-        try (var wave = new RandomAccessFile(source.toFile(), "rw")) {
-            wave.write(ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-                    .put("RIFF".getBytes(US_ASCII)).putInt(size - 8).put("WAVEfmt ".getBytes(US_ASCII))
-                    .putInt(16).putShort((short) 1).putShort((short) 1).putInt(16_000).putInt(32_000)
-                    .putShort((short) 2).putShort((short) 16).put("JUNK".getBytes(US_ASCII)).putInt(padding).array());
-            wave.seek(44 + padding);
-            wave.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-                    .put("data".getBytes(US_ASCII)).putInt(samples * 2).array());
-            wave.setLength(size);
-        }
+        RecordingSamples.writeWave(source, size, samples);
         var closedAt = new AtomicLong();
         var upload = new MockMultipartFile("file", "lecture.wav", "audio/wav", new byte[]{1}) {
             @Override public byte[] getBytes() { throw new AssertionError("Cannot buffer a recording"); }
@@ -305,37 +289,6 @@ class RecordingUploadValidationTest {
     }
 
     private byte[] recording(Format format, boolean video, int audioTracks) throws Exception {
-        var args = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-v", "error"));
-        if (video) {
-            args.addAll(List.of("-f", "lavfi", "-i", "color=s=32x32:d=0.5"));
-        }
-        for (int i = 0; i < audioTracks; i++) {
-            args.addAll(List.of("-f", "lavfi", "-i", "sine=duration=" + (i == 0 ? "0.5" : "0.75") + ":sample_rate=16000"));
-        }
-        for (int i = 0; i < audioTracks + (video ? 1 : 0); i++) {
-            args.addAll(List.of("-map", Integer.toString(i)));
-        }
-        if (video) {
-            args.addAll(List.of("-c:v", format == Format.WEBM ? "libvpx-vp9" : "mpeg4", "-threads", "1"));
-        }
-        String filename = "synthetic." + format.name().toLowerCase(Locale.ROOT);
-        if (format == Format.MP4 && audioTracks > 0) {
-            args.addAll(List.of("-metadata:s:a:0", "language=eng"));
-            if (audioTracks == 2) args.addAll(List.of("-metadata:s:a:1", "language=rus"));
-        }
-        args.add(filename);
-        var builder = new ProcessBuilder(args).directory(root.toFile())
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD);
-        builder.environment().clear();
-        Process process = builder.start();
-        try {
-            assertThat(process.waitFor(90, TimeUnit.SECONDS)).isTrue();
-            assertThat(process.exitValue()).as("Generate %s", filename).isZero();
-            return Files.readAllBytes(root.resolve(filename));
-        } finally {
-            if (process.isAlive()) {
-                process.destroyForcibly().onExit().join();
-            }
-        }
+        return RecordingSamples.recording(root, format, video, audioTracks);
     }
 }
