@@ -9610,7 +9610,10 @@ and the applicable tenant scope before acting.
    uses #294 and #297 for validation. Reject missing audio, select a single track or
    wait for the owner to choose among multiple tracks. A bilingual lecture must not
    silently default to the first language. Distinguish corrupt input from processing
-   unavailability. Reconnecting reads the latest authorized state through #296/#309.
+   unavailability. Reconnecting reads the latest authorized state through #296.
+   The [internal progress projection](../testing-guide.md#internal-source-progress-309)
+   reuses that read for #846. It groups the exact owner-visible state by step and
+   activity without adding a polling endpoint or changing the status response.
 3. **Offer and confirm.** #305 uses #306 to bind the owner, source revision, selected
    track, measured duration, rate, total and original expiry to a stable offer.
    At an illustrative ten tokens per minute, 1,820 seconds costs
@@ -9630,6 +9633,11 @@ and the applicable tenant scope before acting.
    unresolved outcomes. The private transcript follows Q90/#844. A user may stop here.
    Generation requires its own authority, exact quote and confirmation. Declining or
    failing generation leaves the paid transcript available.
+
+For progress, use the committed recording identity through delivery and the separate
+generation offer. Only an independently authorized job status can supply generation
+percentages. A completed link fetch likewise establishes only that the fetch succeeded.
+Neither polling nor reconnecting authorizes a subsequent step.
 
 ---
 
