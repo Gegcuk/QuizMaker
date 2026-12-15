@@ -1,6 +1,8 @@
 package uk.gegc.quizmaker.features.conversion.infra;
 
 import lombok.extern.slf4j.Slf4j;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery;
 import uk.gegc.quizmaker.features.conversion.application.PreparedAudioSource.Format;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps;
 import uk.gegc.quizmaker.features.conversion.application.RecordingCaps.AudioDuration;
@@ -22,7 +24,9 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -62,12 +66,43 @@ final class FfmpegAudioExtractor implements AutoCloseable {
 
     record Extraction(long measuredBytes, AudioDuration duration, long pcmFrames) { }
 
+    private long stage(InputStream source) throws IOException, Stopped, RecordingCaps.Rejected {
+        try (var output = Files.newOutputStream(directory.resolve("input"))) {
+            return caps.copy(source, output, this::checkBudget);
+        }
+    }
+
+    AudioTrackDiscovery.Result discover(InputStream source) throws IOException, Stopped, RecordingCaps.Rejected {
+        long bytes = stage(source);
+        var tracks = run(new ProcessBuilder("ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                "-format_whitelist", FORMATS, "-select_streams", "a", "-show_entries",
+                "stream=index:stream_tags=language", "-of", "json", "input"), report -> {
+            // Bound untrusted tag output in memory and drain the pipe even on overflow.
+            int capacity = 1 << 20;
+            byte[] json = report.readNBytes(capacity + 1);
+            if (json.length > capacity) {
+                report.transferTo(java.io.OutputStream.nullOutputStream());
+                throw new IOException("Oversized probe report");
+            }
+            var streams = new ObjectMapper().readTree(json).path("streams");
+            if (!streams.isArray()) throw new IOException("Missing stream report");
+            var result = new ArrayList<AudioTrackDiscovery.Track>();
+            for (var stream : streams) {
+                if (!stream.path("index").isIntegralNumber()) throw new IOException("Missing stream index");
+                String code = stream.path("tags").path("language").asText("").toLowerCase(Locale.ROOT);
+                result.add(new AudioTrackDiscovery.Track(result.size(),
+                        code.matches("[a-z]{2,3}") && !code.equals("und") ? code : null));
+            }
+            return result;
+        });
+        checkBudget();
+        if (tracks.isEmpty()) throw new Stopped(INVALID_SOURCE);
+        return new AudioTrackDiscovery.Result(tracks, bytes, null);
+    }
+
     Extraction extract(InputStream source) throws IOException, Stopped, RecordingCaps.Rejected {
         Path input = directory.resolve("input");
-        long measuredBytes;
-        try (var output = Files.newOutputStream(input)) {
-            measuredBytes = caps.copy(source, output, this::checkBudget);
-        }
+        long measuredBytes = stage(source);
 
         StreamInfo info = inspect(input);
         long maxFrames = limits.maxDuration().toSeconds() * SAMPLE_RATE;

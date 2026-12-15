@@ -1,5 +1,78 @@
 # QuizMaker Testing Guide
 
+## Asynchronous recording inspection (#1031)
+
+Anna uploads a bilingual lecture at 14:00 UTC on Monday. Only speech is used.
+Slides and other images are excluded. With no balance and no quiz creation grant,
+Anna can return, select the Russian track and review the result before payment.
+The unconfirmed original expires at 14:00 UTC Tuesday, even after a change or retry.
+
+### Internal integration
+
+1. Call `RecordingAdmissionService.admitForInspection` with a command UUID, borrowed
+   stream and declared format and MIME. #317 owns the HTTP checks. Admission
+   commits a pending inspection with the source. Exact upload retries use the
+   same command, bytes and normalized declaration. The original `admit` method
+   remains staging only. Old receipts have no implicit media declaration.
+2. Drive `RecordingInspectionWorker.inspect` independently of the request. Start
+   at a null cursor and pass each returned cursor to the next call until null.
+   Pages examine at most 100 entries plus one lookahead. A new pass can start
+   at null after restart. A busy object defers its item. A committed claim
+   expires at the earlier of the existing local decoder deadline and the original
+   expiry. An interrupted claim can be reclaimed with a different token. Neither
+   inspection nor recovery starts the paid execution budget.
+3. Call `RecordingInspectionService.read` as the current owner. The worker checks
+   the admitted account, grant, scope and version independently of a login
+   session. It commits the claim before opening storage, checks again after
+   opening and before publication, and holds no database locks during decoding.
+   The storage guard must support reopening the same immutable generation.
+   Discovery and validation use bounded separate passes on a sole track.
+4. For `TRACK_SELECTION_REQUIRED`, pass the recording ID, revision ID, observed
+   version and zero-based **audio** ordinal to `select`. Language codes are
+   optional hints. An absolute container stream number can identify a different
+   track. A sole original track is automatic. The last remaining alternative
+   after a rejection still needs explicit selection. A silent or fully invalid
+   original releases its slot and enters cleanup.
+5. For `PROCESSING_UNAVAILABLE`, request `retry` explicitly with the same source
+   identity and observed version. Polling never requeues work. Current access,
+   lifecycle and expiry take precedence over replay. The last accepted command
+   can be repeated with its original version and payload to recover current
+   progress. Changed input on that version conflicts. An earlier command cannot
+   undo a later selection.
+6. `Progress.beforeOffer()` maps pending, choice and failure states to #296.
+   `READY` means measured evidence exists. The workflow supplies its own committed
+   offer for HTTP projection. Call `forQuote` inside the writer transaction to
+   lock the current owner, source and inspection. Preserve both duration integers
+   and the returned version with the offer. #846 must recheck that version at
+   confirmation and invalidate old offers on a switch, including A to B to A.
+   [Selection decisions](architecture/decision-register.md#recording-inspection-and-selection-1031)
+   leave the original window and all charging rules intact.
+
+V187 adds an empty inspection table keyed by private revision. Apply before
+enabling the writer. There is no document backfill. Existing writers can still
+stage originals. During rollback pause inspection admission and workers and
+keep the table, receipts and objects for forward recovery. Keep cleanup for
+inspection-owned originals on a compatible version. The index supports bounded
+cursor reads even when every item is pending.
+
+Watch `recording.inspection.backlog.sample` (page plus lookahead) and
+`recording.inspection` (elapsed time by outcome). Investigate sustained
+`BUSY`, `CONFLICT` and `PROCESSING_UNAVAILABLE` separately. The probe reads
+audio indexes and language only, caps its report at 1 MiB and fails closed on
+unavailable measurements. No diagnostic text or paths are returned.
+
+Run the offline FFmpeg and disposable MySQL suites on JDK 17.
+
+```sh
+./mvnw -o test -Dtest=RecordingCapsTest,RecordingUploadValidationTest,RecordingStatusServiceTest
+./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,TranscriptionAccessMySqlIntegrationTest,RecordingStatusMvcTest
+```
+
+The tests supply storage and current scope. Activation still requires the
+production implementations, an independent worker driver, dedicated admission
+(#317), confirmed routing (#295) and integrated status, offers, capacity and
+delivery (#846). Keep the HTTP status flag disabled until the real reader exists.
+
 ## Private recording admission (#1030)
 
 Anna uploads a lecture at 14:00 UTC on Monday without enough funds. The internal
@@ -482,8 +555,10 @@ The exact-limit WAV and fractional overrun tests exercise local validation.
 The 48 kHz ALAC example produces exactly 115,200,000 frames after conversion
 to 16 kHz on FFmpeg 8.0.1. Checking only those frames would miss the extra
 source sample. The test asserts rejection before the dispatch plan runs.
-Private storage (#1030), asynchronous selection (#1031), HTTP admission (#317)
-and production capacity and settlement (#846) still require separate verification.
+[Private admission](#private-recording-admission-1030) and
+[asynchronous selection](#asynchronous-recording-inspection-1031) have separate
+internal tests. HTTP admission (#317), production capacity and settlement (#846)
+still require integrated verification.
 Existing document endpoints retain their multipart limits.
 
 ## Internal recording upload validation (#294)

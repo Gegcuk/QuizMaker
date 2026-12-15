@@ -12,6 +12,9 @@ public interface TranscriptionAccess {
      */
     UUID requireCreator();
 
+    /** Worker only. Check the active owner of a persisted recording, never an ID supplied by a client. */
+    void requireWorkerGrant(UUID storedOwner);
+
     /** Check current transcription access and independent quiz eligibility in the caller's transaction. */
     Reader requireReader();
 

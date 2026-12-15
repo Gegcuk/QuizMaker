@@ -34,6 +34,14 @@ public class AuthenticatedUserIdentityQueriesImpl implements AuthenticatedUserId
     }
 
     @Override
+    public boolean lockActiveRecordingOwner(UUID storedOwner) {
+        return read("""
+                SELECT BIN_TO_UUID(user_id) FROM users WHERE user_id=UUID_TO_BIN(?)
+                AND is_active=TRUE AND is_deleted=FALSE AND username<>'anonymous' FOR SHARE
+                """, storedOwner.toString()).isPresent();
+    }
+
+    @Override
     public boolean lockPermissionGrant(UUID userId, PermissionName permission) {
         try {
             // Restrict the join to this user's roles. Do not lock other members of a shared role.

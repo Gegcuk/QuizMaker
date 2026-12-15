@@ -1,0 +1,152 @@
+package uk.gegc.quizmaker.features.recording.application.impl;
+
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery;
+import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery.Track;
+import uk.gegc.quizmaker.features.conversion.application.RecordingInspector;
+import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Failure;
+import uk.gegc.quizmaker.features.conversion.application.RecordingInspector.Verified;
+import uk.gegc.quizmaker.features.conversion.config.RecordingLimitsProperties;
+import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Rejected;
+import uk.gegc.quizmaker.features.recording.application.RecordingInspectionWorker;
+import uk.gegc.quizmaker.features.recording.application.RecordingStorage;
+import uk.gegc.quizmaker.features.recording.application.impl.RecordingInspectionLocks.Locked;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository.Job;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository.Key;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.time.Clock;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Failure.*;
+import static uk.gegc.quizmaker.features.recording.application.RecordingInspectionService.State.*;
+
+@Service
+@RequiredArgsConstructor
+public class RecordingInspectionWorkerImpl implements RecordingInspectionWorker {
+    private final RecordingTransactions transactions;
+    private final RecordingInspectionLocks locks;
+    private final RecordingInspectionRepository inspections;
+    private final Optional<RecordingStorage> storage;
+    private final AudioTrackDiscovery discovery;
+    private final RecordingInspector inspector;
+    private final RecordingLimitsProperties limits;
+    private final RecordingMetrics metrics;
+    private final Clock clock;
+
+    @Override public Batch inspect(Cursor after, int limit) {
+        if (limit < 1 || after != null && (after.dueAt() == null || after.sequence() < 1)) {
+            throw new Rejected(INVALID_INPUT);
+        }
+        int page = Math.min(limit, 100);
+        var candidates = transactions.run(() -> inspections.due(after, clock.instant(), page + 1));
+        metrics.inspections(candidates.size());
+        int count = Math.min(page, candidates.size());
+        int published = 0;
+        for (int i = 0; i < count; i++) {
+            Key key = candidates.get(i).key();
+            long start = System.nanoTime();
+            String outcome;
+            try {
+                Job job = transactions.run(() -> claim(key));
+                Job result = process(key, job);
+                transactions.run(() -> {
+                    Locked locked = current(key, job);
+                    locks.publish(locked, result);
+                    return null;
+                });
+                published++;
+                outcome = result.state().name();
+            } catch (Rejected rejected) {
+                outcome = rejected.reason().name();
+            }
+            metrics.inspected(outcome, System.nanoTime() - start);
+        }
+        Cursor next = candidates.size() > page ? candidates.get(count - 1).cursor() : null;
+        return new Batch(next, count, published);
+    }
+
+    private Job claim(Key key) {
+        Locked locked = locks.worker(key);
+        Job job = locked.job();
+        var now = clock.instant();
+        if (job.state() != INSPECTING || job.until() != null && now.isBefore(job.until())) throw new Rejected(BUSY);
+        var expiry = locked.row().receipt().expiresAt();
+        // Independent local decoder deadline. No paid stage has started.
+        var deadline = now.plus(limits.stageBudget());
+        Job claimed = job.claim(UUID.randomUUID(), deadline.isBefore(expiry) ? deadline : expiry);
+        inspections.save(key.revision(), claimed);
+        return claimed;
+    }
+
+    private Locked current(Key key, Job claimed) {
+        Locked locked = locks.worker(key);
+        if (!claimed.equals(locked.job())) throw new Rejected(CONFLICT);
+        return locked;
+    }
+
+    private Job process(Key key, Job job) {
+        try (var guard = storage.orElseThrow().tryAcquire(key.revision()).orElse(null)) {
+            if (guard == null) {
+                // A live reader (including a superseded selection) still holds this generation.
+                transactions.run(() -> {
+                    current(key, job);
+                    inspections.save(key.revision(), job.claim(null, null));
+                    return null;
+                });
+                throw new Rejected(BUSY);
+            }
+            List<Track> tracks = job.tracks();
+            if (tracks.isEmpty()) {
+                try (var input = guard.open()) {
+                    long bytes = check(key, job);
+                    var result = discovery.discover(job.media().format(), job.media().mime(), job.until(), input);
+                    if (result.failure() != null) return failed(job, tracks, null, result.failure());
+                    if (result.bytes() != bytes) return unavailable(job);
+                    tracks = result.tracks();
+                }
+                if (tracks.size() > 1) return job.finish(TRACK_SELECTION_REQUIRED, tracks, null, null);
+            }
+            int stream = job.stream() == null ? tracks.get(0).stream() : job.stream();
+            try (InputStream input = guard.open()) {
+                long bytes = check(key, job);
+                var request = new RecordingInspector.Request(job.media().format(), job.media().mime(), stream, job.until());
+                var result = inspector.inspect(request, input);
+                if (result instanceof Failure failure) return failed(job, tracks, stream, failure);
+                Verified verified = (Verified) result;
+                if (verified.measuredBytes() != bytes || verified.audioStream() != stream
+                        || verified.format() != request.format() || !request.mime().equals(verified.mime())) {
+                    return unavailable(job);
+                }
+                return job.finish(READY, tracks, stream, verified.duration());
+            }
+        } catch (Rejected rejected) {
+            throw rejected;
+        } catch (IOException | RuntimeException unavailable) {
+            return unavailable(job);
+        }
+    }
+
+    private long check(Key key, Job job) {
+        return transactions.run(() -> current(key, job).row().receipt().bytes());
+    }
+
+    private Job failed(Job job, List<Track> tracks, Integer selected, Failure failure) {
+        return switch (failure) {
+            case INVALID_SOURCE, DURATION_LIMIT_EXCEEDED, BYTE_LIMIT_EXCEEDED, UNSUPPORTED_TYPE, INVALID_UPLOAD -> {
+                List<Track> remaining = tracks.stream().filter(t -> selected == null || t.stream() != selected).toList();
+                yield job.finish(remaining.isEmpty() ? INVALID_SOURCE : TRACK_SELECTION_REQUIRED, remaining, null, null);
+            }
+            default -> unavailable(job);
+        };
+    }
+
+    private Job unavailable(Job job) {
+        return job.finish(PROCESSING_UNAVAILABLE, job.tracks(), job.stream(), null);
+    }
+}

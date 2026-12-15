@@ -59,10 +59,13 @@ public interface RecordingStateReader {
         @Override public String toString() { return "RecordingTrack[redacted]"; }
     }
 
-    record Selection(List<Track> tracks) implements Stage {
+    record Selection(List<Track> tracks, boolean lastRemaining) implements Stage {
+        public Selection(List<Track> tracks) { this(tracks, false); }
+
         public Selection {
             tracks = List.copyOf(tracks);
-            if (tracks.size() < 2 || tracks.stream().map(Track::stream).distinct().count() != tracks.size()) {
+            if (tracks.isEmpty() || (tracks.size() == 1) != lastRemaining
+                    || tracks.stream().map(Track::stream).distinct().count() != tracks.size()) {
                 throw new IllegalArgumentException("Expected distinct audio choices");
             }
         }

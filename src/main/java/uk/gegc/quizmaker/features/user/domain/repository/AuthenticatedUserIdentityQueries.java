@@ -11,6 +11,8 @@ public interface AuthenticatedUserIdentityQueries {
 
     Optional<UUID> lockActiveAuthenticatedUserId(String username);
 
+    boolean lockActiveRecordingOwner(UUID storedOwner);
+
     /** After locking the active account, retain one current grant path until the caller completes. */
     boolean lockPermissionGrant(UUID userId, PermissionName permission);
 }
