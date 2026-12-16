@@ -42511,6 +42511,619 @@
           }
         }
       ]
+    },
+    {
+      "name": "46 Recording upload",
+      "description": "Verify media/uploadRecording (#317) with a disposable local reader. Run recording_upload.py prepare first. Use the private run directory as the working directory. Run check and cleanup afterward, including cleanup on failure.",
+      "item": [
+        {
+          "name": "Q317 01 Discover the media group",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q317Command', pm.variables.replaceIn('{{$guid}}'));",
+                  "pm.variables.unset('q317Access');",
+                  "pm.variables.unset('q317Receipt');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Discovery includes the media specification once', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const groups = pm.response.json().groups.filter(g => g.group === 'media');",
+                  "    pm.expect(groups).to.have.lengthOf(1);",
+                  "    pm.expect(groups[0].specUrl).to.equal('/v3/api-docs/media');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 02 Read the upload contract",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/media",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The private multipart command and receipt have named schemas', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const post = spec.paths['/api/v1/recordings'].post;",
+                  "    pm.expect(post.operationId).to.equal('uploadRecording');",
+                  "    pm.expect(post.security[0]).to.have.property('bearerAuth');",
+                  "    pm.expect(post.requestBody.required).to.equal(true);",
+                  "    pm.expect(post.requestBody.content['multipart/form-data'].schema.$ref).to.equal('#/components/schemas/RecordingUploadRequest');",
+                  "    const input = spec.components.schemas.RecordingUploadRequest;",
+                  "    pm.expect(input.required).to.have.members(['commandId', 'file']);",
+                  "    pm.expect(input.properties.commandId.format).to.equal('uuid');",
+                  "    pm.expect(input.properties.file.format).to.equal('binary');",
+                  "    pm.expect(post.responses['202'].content['application/json'].schema.$ref).to.equal('#/components/schemas/RecordingUploadReceipt');",
+                  "    pm.expect(spec.components.schemas.RecordingUploadReceipt.properties.bytes.maximum).to.equal(250000000);",
+                  "    for (const code of ['400', '401', '403', '409', '413', '415', '429', '503']) {",
+                  "        pm.expect(post.responses[code].content['application/problem+json'].schema.$ref).to.equal('#/components/schemas/RecordingProblem');",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 03 Reject an anonymous upload",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "commandId",
+                  "value": "{{q317Command}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "lecture.wav",
+                  "contentType": "audio/wav"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An anonymous upload requires authentication', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(401);",
+                  "    pm.expect(problem.type).to.equal('https://quizzence.com/docs/errors/unauthorized');",
+                  "    pm.expect(problem.instance).to.equal('/api/v1/recordings');",
+                  "    pm.expect(problem).not.to.have.property('recordingId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 04 Sign in the local reader",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q317Login}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const username = pm.environment.get('recordingUsername');",
+                  "const password = pm.environment.get('recordingPassword');",
+                  "if (!username || !password) {",
+                  "    pm.execution.skipRequest();",
+                  "    throw new Error('Prepare the disposable recording fixture.');",
+                  "}",
+                  "pm.variables.set('q317Login', JSON.stringify({ username, password }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.unset('q317Login');",
+                  "pm.test('The reader receives a session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const access = pm.response.json().accessToken;",
+                  "    if (typeof access !== 'string' || !access) throw new Error('Missing session credential.');",
+                  "    pm.variables.set('q317Access', access);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 05 Reject a non-UUID command",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "commandId",
+                  "value": "invalid",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "lecture.wav",
+                  "contentType": "audio/wav"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The upload requires a UUID', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(400);",
+                  "    pm.expect(problem.type).to.equal('https://quizzence.com/docs/errors/invalid-argument');",
+                  "    pm.expect(problem.instance).to.equal('/api/v1/recordings');",
+                  "    pm.expect(problem).not.to.have.property('recordingId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 06 Reject a text file",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "commandId",
+                  "value": "{{q317Command}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "unsupported.txt",
+                  "contentType": "text/plain"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The server rejects an unsupported declaration before admission', () => {",
+                  "    pm.response.to.have.status(415);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(415);",
+                  "    pm.expect(problem.type).to.equal('https://quizzence.com/docs/errors/unsupported-file-type');",
+                  "    pm.expect(problem.instance).to.equal('/api/v1/recordings');",
+                  "    pm.expect(problem).not.to.have.property('recordingId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 07 Submit the synthetic lecture",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "commandId",
+                  "value": "{{q317Command}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "lecture.wav",
+                  "contentType": "audio/wav"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Admission returns a private receipt with the original 24-hour deadline', () => {",
+                  "    pm.response.to.have.status(202);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/json/i);",
+                  "    const cache = pm.response.headers.get('Cache-Control');",
+                  "    pm.expect(cache).to.include('private');",
+                  "    pm.expect(cache).to.include('no-store');",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt).to.have.all.keys('recordingId', 'uploadedAt', 'expiresAt', 'bytes');",
+                  "    pm.expect(receipt.recordingId).to.match(/^[a-f\\d]{8}(-[a-f\\d]{4}){3}-[a-f\\d]{12}$/i);",
+                  "    pm.expect(receipt.bytes).to.equal(32044);",
+                  "    pm.expect(Date.parse(receipt.expiresAt) - Date.parse(receipt.uploadedAt)).to.equal(86400000);",
+                  "    pm.variables.set('q317Receipt', JSON.stringify(receipt));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 08 Replay the original file and command",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "commandId",
+                  "value": "{{q317Command}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "lecture.wav",
+                  "contentType": "audio/wav"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Exact replay returns the same receipt without extending expiry', () => {",
+                  "    pm.response.to.have.status(202);",
+                  "    const receipt = pm.variables.get('q317Receipt');",
+                  "    if (!receipt || JSON.stringify(pm.response.json()) !== receipt) throw new Error('The admission receipt changed.');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 09 Change bytes under the same command",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "commandId",
+                  "value": "{{q317Command}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "changed.wav",
+                  "contentType": "audio/wav"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A different recording cannot reuse the UUID', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(409);",
+                  "    pm.expect(problem.type).to.equal('https://quizzence.com/docs/errors/idempotency-conflict');",
+                  "    pm.expect(problem.instance).to.equal('/api/v1/recordings');",
+                  "    pm.expect(problem).not.to.have.property('recordingId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 10 Sign out the reader",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The reader signs out', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 11 Confirm revocation on replay",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "commandId",
+                  "value": "{{q317Command}}",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "lecture.wav",
+                  "contentType": "audio/wav"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "for (const key of ['q317Login', 'q317Access', 'q317Command', 'q317Receipt']) pm.variables.unset(key);",
+                  "pm.test('Replay still requires a live session', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(401);",
+                  "    pm.expect(problem.type).to.equal('https://quizzence.com/docs/errors/unauthorized');",
+                  "    pm.expect(problem.instance).to.equal('/api/v1/recordings');",
+                  "    pm.expect(problem).not.to.have.property('recordingId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
     }
   ]
 }

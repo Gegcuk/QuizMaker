@@ -6,6 +6,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
 import uk.gegc.quizmaker.features.recording.api.RecordingStatusController;
+import uk.gegc.quizmaker.features.recording.api.RecordingUploadController;
 import uk.gegc.quizmaker.features.recording.application.RecordingStatusService;
 
 /**
@@ -193,14 +194,17 @@ public class OpenApiGroupConfig {
 
     @Bean
     public GroupedOpenApi mediaGroup(@org.springframework.beans.factory.annotation.Value("${"
-            + RecordingStatusService.ENABLED + ":false}") String recordingStatusEnabled) {
-        var paths = "true".equalsIgnoreCase(recordingStatusEnabled)
-                ? new String[]{"/api/v1/media/**", RecordingStatusController.PATH}
-                : new String[]{"/api/v1/media/**"};
+            + RecordingStatusService.ENABLED + ":false}") String recordingStatusEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + RecordingUploadController.ENABLED + ":false}") String recordingUploadEnabled) {
+        var paths = new java.util.ArrayList<String>();
+        paths.add("/api/v1/media/**");
+        if ("true".equalsIgnoreCase(recordingUploadEnabled)) paths.add(RecordingUploadController.PATH);
+        if ("true".equalsIgnoreCase(recordingStatusEnabled)) paths.add(RecordingStatusController.PATH);
         return GroupedOpenApi.builder()
                 .group("media")
                 .displayName("Media Library")
-                .pathsToMatch(paths)
+                .pathsToMatch(paths.toArray(String[]::new))
                 .build();
     }
 

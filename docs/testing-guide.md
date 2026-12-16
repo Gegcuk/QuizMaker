@@ -1,5 +1,61 @@
 # QuizMaker Testing Guide
 
+## Recording upload (#317)
+
+Anna sends a bilingual lecture with zero available tokens and no quiz creation
+grant. With `quizmaker.recordings.upload-enabled=true`, the `media` operation
+`uploadRecording` accepts an authenticated `POST /api/v1/recordings` with exactly
+two multipart parts and no query parameters.
+
+| Part | Example | Rule |
+| --- | --- | --- |
+| `commandId` | `f74cb0ab-bb48-490d-afb7-c50c6b0ef71e` | UUID text. Generate once per new submission. |
+| `file` | `lecture.mp4`, `video/mp4` | Nonempty file with a matching [bare MIME and suffix](#recording-mime-configuration-282). |
+
+Resolve the owner, scope and current `TRANSCRIPTION_CREATE` on the server.
+The 202 receipt contains `recordingId`, `uploadedAt`, `expiresAt` and `bytes`.
+The original deadline is 24 hours after admission. A lost response on web or
+iOS requires the same UUID, file bytes and normalized format/MIME. The server
+returns the historical receipt even at quota or after disposal. Replaying it
+grants no access to the original and never extends expiry. The separate status
+route remains independently controlled. No offline admission is available.
+
+| HTTP | Client action |
+| --- | --- |
+| 400 / 415 | Correct the form or unsupported declaration. A later [inspection failure](#asynchronous-recording-inspection-1031) belongs to the owner's progress. |
+| 401 / 403 | Sign in or resolve permission and scope before resubmission. |
+| 409 | For `recording-upload-busy`, repeat the exact submission later. For `idempotency-conflict`, recover the original request or start an intentionally different command. |
+| 413 | Check both the 250,000,000-byte file and 250,065,536-byte request limits. |
+| 429 | Wait for an unconfirmed slot to become available. The initial limit is three per account. |
+| 503 | The commit may have succeeded. Reuse the original UUID and file. |
+
+Run on JDK 17 with offline providers, FFmpeg and disposable MySQL.
+
+```sh
+./mvnw -o test '-Dtest=RecordingAdmissionMySqlIntegrationTest#httpAdmission*'
+./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,RecordingUploadMvcTest,RecordingStatusMvcTest,RecordingMimePropertiesTest,RecordingUploadValidationTest
+```
+
+The HTTP cases use embedded Tomcat, real authentication, Flyway, MySQL and
+controlled inspection. Only the recording servlet has the larger limits.
+Servlet parts spool to disk and the admission service streams the original
+outside database transactions. Budget space for concurrent proxy buffers,
+temporary parts and private objects. Track request statuses separately from
+the [admission metrics](#private-recording-admission-1030). A 415 never enters
+the storage service. Check 503s against storage availability and recovery
+outcomes before resubmitting. Keep request bodies, names and identifiers
+out of logs and metric labels.
+
+**Activation.** Leave the switch off until V184, V186 and V187 are present,
+shared private storage, current scope, cleanup, inspection scheduling and
+owner status are operational, and #846 is ready. Apply the exact-location
+limit and 413 problem response from `server/local/nginx.conf` to the deployment
+gateway with its existing upstream and trusted proxy headers. Preserve the
+ordinary 150 MiB default. Prove exact size with multipart overhead, one byte
+over, ordinary document limits and concurrent capacity through the actual
+ingress before exposure. Disabling upload removes the route and its discovery
+entry. Keep workers and cleanup running for already accepted sources.
+
 ## Recording ingestion conformance (#298)
 
 Anna selects the Russian track of a bilingual MP4 lecture. The integration

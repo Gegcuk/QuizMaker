@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
@@ -42,6 +44,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
+import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionBillingService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
 import uk.gegc.quizmaker.features.conversion.RecordingSamples;
@@ -77,6 +80,11 @@ import uk.gegc.quizmaker.features.recording.infra.repository.JdbcRecordingSource
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 
 import java.io.*;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpRequest.BodyPublishers;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -110,7 +118,9 @@ import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionCon
 import static uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Failure.*;
 import static uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Outcome.*;
 
-@SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.jpa.hibernate.ddl-auto=validate",
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"quizmaker.recordings.upload-enabled=true", "server.address=127.0.0.1",
+        "spring.flyway.enabled=true", "spring.jpa.hibernate.ddl-auto=validate",
         "stripe.price-small=", "stripe.price-medium=", "stripe.price-large="})
 @Tag("db-serial")
 @ActiveProfiles("test")
@@ -2477,5 +2487,325 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(stored(source)).isEqualTo("PENDING:0:KEEP");
         assertThat(worker.inspect(null, 1).published()).isOne();
         assertThat(job(source)).isEqualTo("READY:1:free");
+    }
+
+    @LocalServerPort int port;
+    @Autowired AuthSessionService sessions;
+    @Autowired ObjectMapper json;
+
+    private static final String UPLOAD = "/api/v1/recordings";
+    private static final String BOUNDARY = "QuizMakerRecording317";
+
+    private String authorization() {
+        return sessions.issueTokens(SecurityContextHolder.getContext().getAuthentication()).accessToken();
+    }
+
+    private HttpResponse<String> send(String path, String token, String command, String fileName,
+                                      String type, HttpRequest.BodyPublisher content) throws Exception {
+        String prefix = "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"commandId\"\r\n\r\n"
+                + command + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
+                + fileName + "\"\r\nContent-Type: " + type + "\r\n\r\n";
+        var body = BodyPublishers.concat(BodyPublishers.ofString(prefix), content,
+                BodyPublishers.ofString("\r\n--" + BOUNDARY + "--\r\n"));
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .timeout(Duration.ofSeconds(100))
+                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY).POST(body);
+        if (token != null) request.header("Authorization", "Bearer " + token);
+        return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private JsonNode expect(HttpResponse<String> response, int status) throws Exception {
+        assertThat(response.statusCode()).isEqualTo(status);
+        assertThat(response.headers().firstValue("Content-Type").orElseThrow())
+                .startsWith(status == 202 ? "application/json" : "application/problem+json");
+        var result = json.readTree(response.body());
+        if (status != 202) assertThat(result.path("status").asInt()).isEqualTo(status);
+        return result;
+    }
+
+    @Test void httpAdmissionQueuesOnePrivateInspectionEvenWhenTheResponseIsLost() throws Exception {
+        var command = UUID.randomUUID().toString();
+        // Issue and validate a real session against the wall clock used by the JWT parser.
+        var uploaded = Instant.now();
+        time(uploaded);
+        var token = authorization();
+        assertThat(sessions.authenticateAccessToken(token)).isNotNull();
+        assertThat(tx.execute(status -> access.requireReader()).quizCreator()).isFalse();
+        sql.update("INSERT INTO balances(user_id,version) VALUES(UUID_TO_BIN(?),0)", anna.id.toString());
+        var bytes = lecture(2);
+        var content = BodyPublishers.ofByteArray(bytes);
+        var first = send(UPLOAD, token, command, "private-lecture.mp4", "video/mp4", content);
+        var receipt = expect(first, 202);
+        assertThat(first.headers().firstValue("Cache-Control").orElseThrow()).contains("private", "no-store");
+        assertThat(receipt.size()).isEqualTo(4);
+        var id = UUID.fromString(receipt.path("recordingId").asText());
+        assertThat(receipt.path("bytes").asLong()).isEqualTo(bytes.length);
+        assertThat(Instant.parse(receipt.path("uploadedAt").asText())).isEqualTo(uploaded);
+        assertThat(Instant.parse(receipt.path("expiresAt").asText())).isEqualTo(uploaded.plusSeconds(86400));
+        assertThat(inspections.read(id).state()).isEqualTo(State.INSPECTING);
+        assertThat(job(admissions.available(id))).isEqualTo("INSPECTING:0:free");
+        assertThat(expect(send(UPLOAD, token, command, "private-lecture.mp4", "video/mp4", content), 202))
+                .isEqualTo(receipt);
+        assertThat(slots(anna)).isOne();
+        assertThat(fixture.objects).hasSize(1);
+        verifyNoInteractions(converter, transcription);
+    }
+
+    private HttpResponse<String> upload(String token, String command, byte[] bytes) throws Exception {
+        return send(UPLOAD, token, command, "private-lecture.mp4", "video/mp4", BodyPublishers.ofByteArray(bytes));
+    }
+
+    private int queued() {
+        return observer().queryForObject("SELECT COUNT(*) FROM recording_inspections", Integer.class);
+    }
+
+    @Test void httpAdmissionValidatesTheDeclarationAndShapeBeforeStaging() throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        var command = UUID.randomUUID().toString();
+        var input = BodyPublishers.ofByteArray(BODY);
+        var wrongType = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + UPLOAD))
+                .header("Content-Type", "audio/wav").header("Authorization", "Bearer " + token).POST(input).build();
+        var unsupported = expect(HttpClient.newHttpClient().send(wrongType, HttpResponse.BodyHandlers.ofString()), 415);
+        assertThat(unsupported.path("type").asText()).endsWith("/unsupported-file-type");
+        expect(upload(null, command, BODY), 401);
+        expect(upload(token, "not-a-uuid", BODY), 400);
+        expect(upload(token, command, new byte[0]), 400);
+        expect(send(UPLOAD + "?ownerId=" + account().id(), token, command, "x.mp4", "video/mp4", input), 400);
+        for (var field : List.of("ownerId", "organizationId", "commandId", "file")) {
+            String extra = command + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\""
+                    + field + "\"\r\n\r\n" + UUID.randomUUID();
+            expect(upload(token, extra, BODY), 400);
+        }
+        for (var type : List.of("text/plain", "audio/mpeg", "video/*", "video/mp4; codecs=avc1")) {
+            var response = send(UPLOAD, token, command, "private-name.mp4", type, input);
+            var problem = expect(response, 415);
+            assertThat(problem.path("type").asText()).endsWith("/unsupported-file-type");
+            assertThat(problem.path("instance").asText()).isEqualTo(UPLOAD);
+            assertThat(response.body()).doesNotContain("private-name", type, command, "private-lecture");
+        }
+        expect(send(UPLOAD, token, command, "private-name.exe", "video/mp4", input), 415);
+        assertThat(queued()).isZero();
+        assertThat(slots(anna)).isZero();
+        assertThat(fixture.objects).isEmpty();
+        verifyNoInteractions(converter, transcription);
+
+        // A declared MP4 with malformed content is an asynchronous invalidity, never a retroactive 415.
+        var accepted = expect(upload(token, command, BODY), 202);
+        var id = UUID.fromString(accepted.path("recordingId").asText());
+        assertThat(inspections.read(id).state()).isEqualTo(State.INSPECTING);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(inspections.read(id).state()).isEqualTo(State.INVALID_SOURCE);
+        assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(accepted);
+        assertThat(queued()).isOne();
+        verifyNoInteractions(converter, transcription);
+    }
+
+    @Test void httpAdmissionEnforcesCurrentAuthorityAndDistinguishesRetriesAtQuota() throws Exception {
+        var now = Instant.now();
+        time(now);
+        var token = authorization();
+        var command = UUID.randomUUID().toString();
+        var first = expect(upload(token, command, BODY), 202);
+        for (int i = 1; i < 3; i++) expect(upload(token, UUID.randomUUID().toString(), BODY), 202);
+        assertThat(expect(upload(token, UUID.randomUUID().toString(), BODY), 429).path("type").asText())
+                .endsWith("/recording-limit-reached");
+        assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(first);
+        assertThat(expect(upload(token, command, new byte[]{1, 2}), 409).path("type").asText())
+                .endsWith("/idempotency-conflict");
+        expect(send(UPLOAD, token, command, "x.mp4", "audio/mp4", BodyPublishers.ofByteArray(BODY)), 409);
+        fixture.scope = new Scope(PERSONAL.installationId(), UUID.randomUUID());
+        expect(upload(token, command, BODY), 403);
+        fixture.scope = PERSONAL;
+        time(now.plusSeconds(86400));
+        assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(first);
+        time(now);
+        assertThat(observer().update("DELETE FROM user_roles WHERE user_id=UUID_TO_BIN(?)", anna.id.toString())).isOne();
+        assertThat(sessions.authenticateAccessToken(token)).isNotNull();
+        expect(upload(token, command, BODY), 403);
+        expect(upload(token, UUID.randomUUID().toString(), BODY), 403);
+        assertThat(slots(anna)).isEqualTo(3);
+        assertThat(queued()).isEqualTo(3);
+        assertThat(fixture.objects).hasSize(3);
+        verifyNoInteractions(converter, transcription);
+    }
+
+    @Test void httpAdmissionRejectsAnInFlightDuplicateAndRecoversAfterFailedPublication() throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        var command = UUID.randomUUID().toString();
+        var busy = new AtomicBoolean();
+        fixture.beforeClose = () -> {
+            try {
+                assertThat(expect(upload(token, command, BODY), 409).path("type").asText()).endsWith("/recording-upload-busy");
+                busy.set(true);
+            } catch (Exception error) {
+                throw new AssertionError(error);
+            }
+        };
+        var reached = new AtomicBoolean();
+        doAnswer(call -> {
+            call.callRealMethod();
+            reached.set(true);
+            throw new IllegalStateException("private-enqueue-failure");
+        }).doCallRealMethod().when(jobs).enqueue(any(), any());
+        var failed = upload(token, command, BODY);
+        expect(failed, 503);
+        assertThat(failed.body()).doesNotContain("private-enqueue-failure", command);
+        assertThat(busy).isTrue();
+        assertThat(reached).isTrue();
+        assertThat(queued()).isZero();
+        assertThat(slots(anna)).isZero();
+        assertThat(fixture.objects).isEmpty();
+        fixture.beforeClose = () -> {};
+        var receipt = expect(upload(token, command, BODY), 202);
+        assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(receipt);
+        assertThat(queued()).isOne();
+        assertThat(slots(anna)).isOne();
+        assertThat(fixture.objects).hasSize(1);
+    }
+
+    @Test void httpAdmissionStreamsTheExactFileLimitAndRejectsOneExtraByte() throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        fixture.storageDirectory = Files.createDirectory(mediaRoot.resolve("storage"));
+        Path wave = mediaRoot.resolve("limit.wav");
+        RecordingSamples.writeWave(wave, 250_000_000, 7_200 * 16_000);
+        var command = UUID.randomUUID().toString();
+        // The regular servlet still enforces the test profile's original 10 MiB request ceiling.
+        var notes = mediaRoot.resolve("notes.txt");
+        try (var file = new RandomAccessFile(notes.toFile(), "rw")) {
+            file.setLength(10 * 1024 * 1024);
+        }
+        // Stream without Content-Length so the old servlet reaches its limit while reading.
+        // Early header rejection can reset an in-flight client before it sees the 413 body.
+        var document = send("/api/documents/upload", token, command, "notes.txt", "text/plain",
+                BodyPublishers.fromPublisher(BodyPublishers.ofFile(notes)));
+        assertThat(document.statusCode()).isEqualTo(413);
+        assertThat(json.readTree(document.body()).path("type").asText()).endsWith("/document-size-limit-exceeded");
+        var body = BodyPublishers.ofFile(wave);
+        var receipt = expect(send(UPLOAD, token, command, "limit.wav", "audio/wav", body), 202);
+        assertThat(receipt.path("bytes").asLong()).isEqualTo(250_000_000);
+        var id = UUID.fromString(receipt.path("recordingId").asText());
+        var source = admissions.available(id).source();
+        assertThat(Files.size(fixture.storageDirectory.resolve(source.revisionId().toString()))).isEqualTo(250_000_000);
+        var excess = BodyPublishers.concat(BodyPublishers.ofFile(wave), BodyPublishers.ofByteArray(new byte[]{1}));
+        var problem = expect(send(UPLOAD, token, UUID.randomUUID().toString(), "limit.wav", "audio/wav", excess), 413);
+        assertThat(problem.path("type").asText()).endsWith("/recording-size-limit-exceeded");
+        assertThat(queued()).isOne();
+        assertThat(slots(anna)).isOne();
+        assertThat(fixture.storageDirectory.toFile().list()).containsExactly(source.revisionId().toString());
+        verifyNoInteractions(converter, transcription);
+    }
+
+    @Test void httpAdmissionPublishesOnlyInMediaAndValidatesExamples() throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        var matcher = new org.springframework.util.AntPathMatcher();
+        assertThat(context.getBeansOfType(org.springdoc.core.models.GroupedOpenApi.class).values().stream()
+                .filter(g -> g.getPathsToMatch().stream().anyMatch(pattern -> matcher.match(pattern, UPLOAD)))
+                .map(org.springdoc.core.models.GroupedOpenApi::getGroup)).containsExactly("media");
+        var summary = document("/api/v1/api-summary", token);
+        assertThat(summary.path("groups").findValuesAsText("specUrl")).contains("/v3/api-docs/media");
+        assertThat(summary.toString()).contains("upload private recordings").doesNotContain("read private recording status");
+        for (String path : List.of("/v3/api-docs/media", "/v3/api-docs")) {
+            var spec = document(path, token);
+            var operation = spec.path("paths").path(UPLOAD).path("post");
+            assertThat(operation.path("operationId").asText()).isEqualTo("uploadRecording");
+            assertThat(operation.at("/security/0").has("bearerAuth")).isTrue();
+            assertThat(operation.at("/requestBody/required").asBoolean()).isTrue();
+            assertThat(operation.at("/requestBody/content/multipart~1form-data/schema/$ref").asText())
+                    .isEqualTo("#/components/schemas/RecordingUploadRequest");
+            var input = spec.at("/components/schemas/RecordingUploadRequest");
+            assertThat(input.path("required")).extracting(JsonNode::asText).containsExactlyInAnyOrder("commandId", "file");
+            assertThat(input.at("/properties/commandId/format").asText()).isEqualTo("uuid");
+            assertThat(input.at("/properties/file/format").asText()).isEqualTo("binary");
+            var ok = operation.at("/responses/202/content/application~1json");
+            assertThat(ok.at("/schema/$ref").asText()).isEqualTo("#/components/schemas/RecordingUploadReceipt");
+            var receipt = json.treeToValue(ok.path("example"),
+                    uk.gegc.quizmaker.features.recording.api.RecordingUploadController.RecordingUploadReceipt.class);
+            assertThat(receipt.expiresAt()).isEqualTo(receipt.uploadedAt().plusSeconds(86400));
+            assertThat(receipt.bytes()).isEqualTo(200_000_000);
+            assertThat(json.readTree(json.writeValueAsBytes(receipt))).isEqualTo(ok.path("example"));
+            for (String code : List.of("400", "401", "403", "409", "413", "415", "429", "503")) {
+                var error = operation.at("/responses/" + code + "/content/application~1problem+json");
+                assertThat(error.at("/schema/$ref").asText()).isEqualTo("#/components/schemas/RecordingProblem");
+                if (code.equals("415")) {
+                    var example = json.treeToValue(error.path("example"),
+                            uk.gegc.quizmaker.features.recording.api.RecordingStatusController.RecordingProblem.class);
+                    assertThat(example.status()).isEqualTo(415);
+                    assertThat(example.type().toString()).endsWith("/unsupported-file-type");
+                    assertThat(example.instance().toString()).isEqualTo(UPLOAD);
+                }
+            }
+        }
+    }
+
+    private JsonNode document(String path, String token) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .header("Authorization", "Bearer " + token).GET().build();
+        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        return json.readTree(response.body());
+    }
+
+    @Test void httpAdmissionLogsSafeMvcOutcomesForSuccessReplayAndFailure() throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        var command = UUID.randomUUID().toString();
+        var loggers = Stream.of("org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor",
+                "org.springframework.web.method.HandlerMethod",
+                "org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver",
+                "uk.gegc.quizmaker.features.recording.api")
+                .map(name -> (Logger) LoggerFactory.getLogger(name)).toList();
+        var levels = loggers.stream().map(Logger::getLevel).toList();
+        var additive = loggers.stream().map(Logger::isAdditive).toList();
+        var captured = new ListAppender<ILoggingEvent>();
+        captured.start();
+        loggers.forEach(log -> { log.setAdditive(false); log.addAppender(captured); log.setLevel(Level.TRACE); });
+        try {
+            expect(send(UPLOAD + "?commandId=private-query", token, command, "private-filename.mp4", "video/mp4",
+                    BodyPublishers.ofByteArray(BODY)), 400);
+            var actual = expect(upload(token, command, BODY), 202);
+            assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(actual);
+            expect(send(UPLOAD, token, command, "private-filename.mp4", "private/mime", BodyPublishers.ofByteArray(BODY)), 415);
+            fixture.refuseWrite = true;
+            expect(upload(token, UUID.randomUUID().toString(), BODY), 503);
+            var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(messages.stream().filter(message -> message.contains("Writing [RecordingUploadReceipt[redacted]]"))
+                    .count()).isEqualTo(2);
+            assertThat(messages.stream().anyMatch(message -> message.contains("Completed 415"))).isTrue();
+            assertThat(messages.stream().anyMatch(message -> message.contains("Completed 503"))).isTrue();
+            for (String value : List.of(command, actual.path("recordingId").asText(), "private-filename", "private/mime",
+                    "private-query", "private-lecture", "private-object-key", token)) {
+                assertThat(messages.stream().anyMatch(message -> message.contains(value))).isFalse();
+            }
+        } finally {
+            for (int i = 0; i < loggers.size(); i++) {
+                var logger = loggers.get(i);
+                logger.detachAppender(captured);
+                logger.setAdditive(additive.get(i));
+                logger.setLevel(levels.get(i));
+            }
+            captured.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MP3,audio/mpeg", "M4A,audio/mp4", "MP4,video/mp4", "WEBM,video/webm", "WAV,audio/wav"})
+    void httpAdmissionAcceptsTheSupportedDeclarations(Format format, String mime) throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        var bytes = RecordingSamples.recording(mediaRoot, format, format == Format.MP4 || format == Format.WEBM, 1);
+        var command = UUID.randomUUID().toString();
+        var ok = expect(send(UPLOAD, token, command, "lecture." + format, mime, BodyPublishers.ofByteArray(bytes)), 202);
+        var id = UUID.fromString(ok.path("recordingId").asText());
+        assertThat(inspections.read(id).state()).isEqualTo(State.INSPECTING);
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(inspections.read(id).state()).isEqualTo(State.READY);
+        assertThat(expect(send(UPLOAD, token, command, "lecture." + format, mime, BodyPublishers.ofByteArray(bytes)), 202))
+                .isEqualTo(ok);
+        assertThat(inspections.read(id).state()).isEqualTo(State.READY);
+        verifyNoInteractions(converter, transcription);
     }
 }

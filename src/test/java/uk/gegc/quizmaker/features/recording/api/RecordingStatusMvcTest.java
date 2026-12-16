@@ -430,15 +430,19 @@ class RecordingStatusMvcTest extends BaseIntegrationTest {
     void disabledByDefaultIncludingDiscoveryAndTheReaderRequirement() {
         new ApplicationContextRunner().withUserConfiguration(RecordingStatusController.class,
                 RecordingStatusServiceImpl.class, RecordingRequestPrivacy.class, RecordingStatusErrorHandler.class,
+                RecordingUploadController.class, RecordingUploadTransport.class, RecordingUploadErrorHandler.class,
                 OpenApiGroupConfig.class, ApiDocumentationService.class).run(context -> {
             assertThat(context).doesNotHaveBean(RecordingStatusController.class)
                     .doesNotHaveBean(RecordingStatusService.class)
                     .doesNotHaveBean(RecordingRequestPrivacy.class)
-                    .doesNotHaveBean(RecordingStatusErrorHandler.class);
+                    .doesNotHaveBean(RecordingStatusErrorHandler.class)
+                    .doesNotHaveBean(RecordingUploadController.class)
+                    .doesNotHaveBean(RecordingUploadTransport.class)
+                    .doesNotHaveBean(RecordingUploadErrorHandler.class);
             assertThat(context.getBean("mediaGroup", GroupedOpenApi.class).getPathsToMatch())
                     .containsExactly("/api/v1/media/**");
             assertThat(context.getBean(ApiDocumentationService.class).buildSummary().groups())
-                    .noneMatch(group -> group.description().contains("recording status"));
+                    .noneMatch(group -> group.description().contains("recording"));
         });
     }
 

@@ -9599,7 +9599,11 @@ check verifies the matching resource and action and holds the grant through
 completion. Use the returned account ID to verify ownership, the exact revision
 and the applicable tenant scope before acting.
 
-1. **Admit a private upload.** Resolve the authenticated owner and `TRANSCRIPTION_CREATE`
+1. **Admit a private upload.** [POST /api/v1/recordings](../testing-guide.md#recording-upload-317)
+   accepts a file and command UUID in the multipart body. Its 202 response is
+   the original admission receipt even if inspection has since finished.
+   The upload switch is independent of the status switch. Both default to off.
+   Resolve the authenticated owner and `TRANSCRIPTION_CREATE`
    (#1029), initially granted to all registered users independently of `QUIZ_CREATE`.
    Enforce the declared type at admission (#317), the measured file limits (#297)
    and the configurable initial limit of three simultaneous unconfirmed recordings

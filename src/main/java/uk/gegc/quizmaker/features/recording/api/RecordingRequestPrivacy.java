@@ -10,9 +10,11 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.LoggerFactory;
 import org.slf4j.Marker;
 import org.slf4j.helpers.MessageFormatter;
+import org.springframework.boot.autoconfigure.condition.AnyNestedCondition;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.web.util.ServletRequestPathUtils;
@@ -20,11 +22,22 @@ import org.springframework.web.util.pattern.PathPattern;
 import org.springframework.web.util.pattern.PathPatternParser;
 import uk.gegc.quizmaker.features.recording.application.RecordingStatusService;
 
-/** Scope redaction before authentication and DispatcherServlet log the request, including on denied reads. */
+/** Scope redaction before authentication and DispatcherServlet, including rejected upload query strings. */
 @Configuration(proxyBeanMethods = false)
-@ConditionalOnProperty(name = RecordingStatusService.ENABLED, havingValue = "true")
+@Conditional(RecordingRequestPrivacy.Enabled.class)
 class RecordingRequestPrivacy {
     private static final PathPattern PATH = PathPatternParser.defaultInstance.parse(RecordingStatusController.PATH);
+    private static final PathPattern UPLOAD = PathPatternParser.defaultInstance.parse(RecordingUploadController.PATH);
+
+    static class Enabled extends AnyNestedCondition {
+        Enabled() { super(ConfigurationPhase.PARSE_CONFIGURATION); }
+
+        @ConditionalOnProperty(name = RecordingStatusService.ENABLED, havingValue = "true")
+        static class Status { }
+
+        @ConditionalOnProperty(name = RecordingUploadController.ENABLED, havingValue = "true")
+        static class Upload { }
+    }
 
     @Bean(initMethod = "register", destroyMethod = "unregister")
     RecordingLogs recordingLogs() { return new RecordingLogs(); }
@@ -55,7 +68,9 @@ class RecordingRequestPrivacy {
     private static PathPattern.PathMatchInfo match(HttpServletRequest request) {
         var previous = request.getAttribute(ServletRequestPathUtils.PATH_ATTRIBUTE);
         try {
-            return PATH.matchAndExtract(ServletRequestPathUtils.parseAndCache(request).pathWithinApplication());
+            var path = ServletRequestPathUtils.parseAndCache(request).pathWithinApplication();
+            var status = PATH.matchAndExtract(path);
+            return status != null ? status : UPLOAD.matchAndExtract(path);
         } catch (IllegalArgumentException malformed) {
             return null; // Leave malformed paths to the firewall.
         } finally {
@@ -69,6 +84,7 @@ class RecordingRequestPrivacy {
         boolean appearsIn(String logger, String text) {
             if (text == null) return false;
             if (text.contains(uri)) return true;
+            if (id == null) return text.contains(RecordingUploadController.PATH);
             // Security logs the decoded path without the context prefix. Never match a short
             // malformed segment against unrelated security diagnostics.
             boolean securityId = logger.startsWith("org.springframework.security.") && id.length() == UUID_TEXT_LENGTH;

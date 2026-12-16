@@ -60,7 +60,7 @@ public class DocumentValidationServiceImpl implements DocumentValidationService 
             if (file == null || file.isEmpty()) {
                 return Failure.INVALID_UPLOAD;
             }
-            Format format = recordingFormat(file.getOriginalFilename());
+            Format format = RecordingMimeProperties.declaredFormat(file.getOriginalFilename());
             String declared = file.getContentType();
             if (!recordingMime.allows(format, declared)) {
                 return Failure.UNSUPPORTED_TYPE;
@@ -74,19 +74,6 @@ public class DocumentValidationServiceImpl implements DocumentValidationService 
             // Multipart and filesystem exceptions may contain private filenames and paths.
             return Failure.UNAVAILABLE;
         }
-    }
-
-    private static Format recordingFormat(String filename) {
-        if (filename == null || filename.indexOf('\0') >= 0) {
-            return null;
-        }
-        String name = filename.strip().toLowerCase(Locale.ROOT);
-        for (Format format : Format.values()) {
-            if (name.endsWith("." + format.name().toLowerCase(Locale.ROOT))) {
-                return format;
-            }
-        }
-        return null;
     }
 
     @Override
