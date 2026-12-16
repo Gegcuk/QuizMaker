@@ -27,9 +27,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestion;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionRequest;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionResponse;
+import uk.gegc.quizmaker.features.ai.application.AiProviderTaskScheduler;
 import uk.gegc.quizmaker.features.ai.application.ChunkGenerationBuffer;
 import uk.gegc.quizmaker.features.ai.application.GenerationDeadlineExceededException;
 import uk.gegc.quizmaker.features.ai.application.PromptTemplateService;
+import uk.gegc.quizmaker.features.ai.application.ProviderDeadline;
 import uk.gegc.quizmaker.features.ai.application.StructuredAiClient;
 import uk.gegc.quizmaker.features.ai.infra.parser.QuestionResponseParser;
 import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
@@ -65,6 +67,8 @@ import uk.gegc.quizmaker.shared.exception.AIResponseParseException;
 import uk.gegc.quizmaker.shared.exception.AiServiceException;
 import uk.gegc.quizmaker.shared.testing.DirectAiProviderTaskScheduler;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,7 +76,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -595,6 +602,97 @@ class AiQuizGenerationFailureScenariosTest {
         assertThat(buffer.freeze()).extracting(Question::getQuestionText)
                 .containsExactly("Original question A", "Original question B");
         verify(structuredAiClient, times(3)).generateQuestions(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"equal", "larger", "disjoint", "deadline"})
+    void choosesOneAttemptAgainstEarlierSourceIndexesRegardlessOfCompletionOrder(String scenario) throws Exception {
+        var fixture = prepareFixture(5, 9);
+        var request = new GenerateQuizFromDocumentRequest(fixture.document().getId(),
+                QuizScope.SPECIFIC_CHUNKS, List.of(5, 8), null, null, "Overlapping chapters",
+                null, fixture.request().questionsPerType(), Difficulty.MEDIUM, 2, null, List.of());
+        var tasks = new LinkedBlockingQueue<Runnable>();
+        AiProviderTaskScheduler scheduler = new AiProviderTaskScheduler() {
+            @Override
+            public <T> CompletableFuture<T> submit(Supplier<T> task) {
+                return CompletableFuture.supplyAsync(task, tasks::add);
+            }
+        };
+        var generator = new AiQuizGenerationServiceImpl(chatClient, documentRepository, promptTemplateService,
+                questionResponseParser, jobRepository, userRepository, objectMapper, eventPublisher, rateLimitConfig,
+                internalBillingService, transactionTemplate, structuredAiClient, new QuestionContentShuffler(objectMapper),
+                new QuestionContentValidationServiceImpl(new QuestionHandlerFactory(List.of(new McqSingleHandler()))),
+                providerUsageService, scheduler);
+        Clock clock = mock(Clock.class);
+        Instant start = Instant.parse("2026-10-20T12:00:00Z");
+        Instant cutoff = start.plusSeconds(300);
+        when(clock.instant()).thenReturn(start);
+        boolean deadline = scenario.equals("deadline");
+        List<String> calls = new ArrayList<>();
+        when(structuredAiClient.generateQuestions(any())).thenAnswer(call -> {
+            StructuredQuestionRequest prompt = call.getArgument(0);
+            int index = prompt.getChunkIndex();
+            int count = prompt.getQuestionCount();
+            calls.add(index + "/" + count);
+            if (count < 5) return overlappingBatch(count == 1 ? "A" : "AB", 0);
+            if (index == 5) return overlappingBatch("ABCDE", 0);
+            long attempt = calls.stream().filter("8/5"::equals).count();
+            if (attempt == 1) return overlappingBatch(switch (scenario) {
+                case "larger" -> "FGHI";
+                case "disjoint" -> "FGJA";
+                default -> "FGHA";
+            }, 0);
+            if (attempt == 2) {
+                if (scenario.equals("larger")) return overlappingBatch("FGHAB", 0);
+                return overlappingBatch("FGHI", deadline ? 0 : 1);
+            }
+            when(clock.instant()).thenReturn(cutoff);
+            return overlappingBatch("JKLMN", 0);
+        });
+
+        var running = CompletableFuture.runAsync(() -> ProviderDeadline.within(new ProviderDeadline(cutoff, clock), () -> {
+            generator.generateQuizFromDocumentAsync(fixture.job(), request);
+            return null;
+        }));
+        // Both submissions must be available before either task runs. Finish section 8 first
+        // except at the deadline, where section 8 must be interrupted after its second response.
+        var five = tasks.poll(5, TimeUnit.SECONDS);
+        var eight = tasks.poll(5, TimeUnit.SECONDS);
+        assertThat(five).isNotNull();
+        assertThat(eight).isNotNull();
+        if (deadline) {
+            five.run();
+            eight.run();
+        } else {
+            eight.run();
+            five.run();
+        }
+        running.get(5, TimeUnit.SECONDS);
+
+        assertThat(calls).containsExactlyElementsOf(deadline
+                ? List.of("5/5", "8/5", "8/5", "8/5")
+                : List.of("8/5", "8/5", "5/5", "5/1", "8/1"));
+        var coverage = ArgumentCaptor.forClass(QuizGenerationCoverageReconciledEvent.class);
+        verify(eventPublisher).publishEvent(coverage.capture());
+        var result = coverage.getValue().getCoverage();
+        assertThat(result.outcome()).isEqualTo(GenerationCoverageOutcome.PARTIAL);
+        assertThat(result.acceptedTotal()).isEqualTo(9);
+        assertThat(result.missingTotal()).isOne();
+        assertThat(result.discardedTotal()).isEqualTo(deadline ? 0 : 2);
+        var completed = ArgumentCaptor.forClass(QuizGenerationCompletedEvent.class);
+        verify(eventPublisher).publishEvent(completed.capture());
+        var bySource = completed.getValue().getChunkQuestions();
+        assertThat(bySource).containsOnlyKeys(5, 8);
+        assertThat(bySource.get(5)).extracting(Question::getQuestionText)
+                .containsExactly("Question A", "Question B", "Question C", "Question D", "Question E");
+        assertThat(bySource.get(8)).extracting(Question::getQuestionText)
+                .containsExactly("Question F", "Question G", "Question H", "Question I");
+        verify(internalBillingService, never()).release(any(), anyString(), anyString(), anyString());
+    }
+
+    private StructuredQuestionResponse overlappingBatch(String letters, int rejected) {
+        return StructuredQuestionResponse.builder().rejectedItems(rejected).schemaValid(rejected == 0)
+                .questions(letters.chars().mapToObj(letter -> candidate("Question " + (char) letter)).toList()).build();
     }
 
     @Test

@@ -252,11 +252,9 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 throw new AiServiceException("Failed to generate any questions for job " + jobId + ". All generation attempts failed.");
             }
 
-            GenerationCoveragePolicy.Decision initialCoverage = GenerationCoveragePolicy.evaluate(
-                    requestedByType,
-                    request.difficulty(),
-                    chunkQuestions
-            );
+            GenerationCoveragePolicy.Decision initialCoverage = GenerationCoveragePolicy.selectAttemptsAndEvaluate(
+                    requestedByType, request.difficulty(), chunkQuestions, buffers);
+            buffers.clear(); // Release unselected attempts before redistribution.
             Map<QuestionType, Integer> missingTypes = initialCoverage.missingByType();
 
             if (!missingTypes.isEmpty() && !ProviderDeadline.isExpired()) {

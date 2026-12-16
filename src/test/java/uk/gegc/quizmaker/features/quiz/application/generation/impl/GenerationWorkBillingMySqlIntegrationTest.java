@@ -526,9 +526,18 @@ class GenerationWorkBillingMySqlIntegrationTest {
     @ParameterizedTest
     @ValueSource(ints = {8, 9, 10})
     void selectedMixedOutputSurvivesRecoveryAndSettlesOnlyAcceptedTypes(int target) {
+        verifySelectedOutput(target, false);
+    }
+
+    @Test
+    void overlappingChaptersKeepTheGloballyUsefulRetryThroughRecoveryAndSettlement() {
+        verifySelectedOutput(9, true);
+    }
+
+    private void verifySelectedOutput(int target, boolean overlapping) {
         flags.setBilling(true);
         var job = fixture(true);
-        var model = new SelectedSourcesModel(target);
+        var model = new SelectedSourcesModel(target, overlapping);
         var client = ChatClient.create(model);
         var templates = new PromptTemplateServiceImpl(new DefaultResourceLoader());
         var limits = new AiRateLimitConfig();
@@ -543,8 +552,13 @@ class GenerationWorkBillingMySqlIntegrationTest {
         work.claim(job.getId()).orElseThrow();
         clock.advance(120);
         new GenerationWorkExecutorImpl(work, generator, mapper, clock, new SimpleMeterRegistry()).execute(job.getId());
-        assertThat(model.sources).containsExactlyInAnyOrder(5, 8, 5, 8);
-        assertThat(model.counts).containsExactly(5, 5, 2, target == 8 ? 2 : 1);
+        if (overlapping) {
+            assertThat(model.sources).containsExactlyInAnyOrder(5, 8, 8, 5, 8);
+            assertThat(model.counts).containsExactly(5, 5, 5, 1, 1);
+        } else {
+            assertThat(model.sources).containsExactlyInAnyOrder(5, 8, 5, 8);
+            assertThat(model.counts).containsExactly(5, 5, 2, target == 8 ? 2 : 1);
+        }
         var decision = coverage.findByJobIds(List.of(job.getId())).get(job.getId());
         assertThat(decision.acceptedTotal()).isEqualTo(target);
         assertThat(decision.missingTotal()).isEqualTo(10 - target);
@@ -563,6 +577,11 @@ class GenerationWorkBillingMySqlIntegrationTest {
                 : GenerationCoverageOutcome.COMPLETE);
         var persisted = checkpoints.getRequired(job.getId()).chunkQuestions();
         assertThat(persisted).containsOnlyKeys(5, 8);
+        if (overlapping) {
+            assertThat(persisted.get(5)).hasSize(5);
+            assertThat(persisted.get(8)).hasSize(4).extracting(Question::getQuestionText)
+                    .anyMatch(stem -> stem.endsWith("раздел 8, пример 3"));
+        }
         persisted.forEach((index, questions) -> assertThat(questions).extracting(Question::getQuestionText)
                 .allMatch(stem -> stem.contains("раздел " + index)));
         assertThat(quizzes.findByCreatorId(job.getUser().getId())).isEmpty();
@@ -571,7 +590,7 @@ class GenerationWorkBillingMySqlIntegrationTest {
         facade.recoverStalledQuizGenerationFinalizations();
         worker.execute(job.getId());
         verifyNoInteractions(ai);
-        assertThat(model.counts).hasSize(4);
+        assertThat(model.counts).hasSize(overlapping ? 5 : 4);
         assertThat(checkpoints.exists(job.getId())).isFalse();
         var completed = jobs.findById(job.getId()).orElseThrow();
         assertThat(completed.getStatus()).isEqualTo(GenerationStatus.COMPLETED);
@@ -598,20 +617,28 @@ class GenerationWorkBillingMySqlIntegrationTest {
         final List<Integer> sources = new ArrayList<>();
         final List<Integer> counts = new ArrayList<>();
 
-        SelectedSourcesModel(int target) { remainingReplacements = target - 8; }
+        final boolean overlapping;
+
+        SelectedSourcesModel(int target, boolean overlapping) {
+            this.overlapping = overlapping;
+            remainingReplacements = overlapping ? 0 : target - 8;
+        }
 
         @Override
         public ChatResponse call(Prompt prompt) {
             String user = prompt.getInstructions().stream().filter(UserMessage.class::isInstance)
                     .map(message -> ((UserMessage) message).getText()).findFirst().orElseThrow();
             int source = user.contains("SELECTED_5") ? 5 : user.contains("SELECTED_8") ? 8 : -1;
+            boolean shortFirstAttempt = overlapping && source == 8 && !sources.contains(8);
             sources.add(source);
             int count = user.contains("exactly 5 TRUE_FALSE") ? 5 : user.contains("exactly 2 TRUE_FALSE") ? 2
                     : user.contains("exactly 1 TRUE_FALSE") ? 1 : -1;
             counts.add(count);
             var response = mapper.createObjectNode();
             var questions = response.putArray("questions");
-            for (int i = 0; i < count; i++) {
+            // The first response for section 8 repeats one question from section 5.
+            // Its retry contributes four distinct questions and one invalid explanation.
+            for (int i = 0; i < (shortFirstAttempt ? 4 : count); i++) {
                 boolean replacement = count < 5 && i == 0 && remainingReplacements > 0;
                 if (replacement) remainingReplacements--;
                 int number = count == 5 ? i : replacement ? 5 : 0;
@@ -619,7 +646,9 @@ class GenerationWorkBillingMySqlIntegrationTest {
                         .put("questionText", "Земля движется вокруг Солнца по орбите, раздел " + source + ", пример " + number)
                         .put("hint", "1995").put("explanation", "Земля движется вокруг Солнца по эллиптической орбите.").put("confidence", 0.70);
                 item.putObject("content").put("answer", true);
-                if (count == 5 && i == 4) {
+                if (shortFirstAttempt && i == 3) {
+                    item.put("questionText", "Земля движется вокруг Солнца по орбите, раздел 5, пример 0");
+                } else if (count == 5 && i == 4 && (!overlapping || source == 8)) {
                     item.put("questionText", "Отклонённый вопрос о движении Земли, раздел " + source);
                     if (source == 5) item.put("unexpected", true);
                     else item.put("explanation", "The Earth travels around the Sun in an elliptical orbit once a year.");

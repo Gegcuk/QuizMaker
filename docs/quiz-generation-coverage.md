@@ -139,12 +139,16 @@ content rules. Valid items keep their order. If one item in ten has a numeric hi
 questions survive and the worker seeks one replacement when eligible. A response with zero usable
 items follows existing failure and fallback rules. Zero usable output cannot publish a quiz.
 
-When the provider returns fewer items than requested and a retry occurs, the worker keeps the
-single attempt with the most distinct usable questions for that chunk and type. The earlier attempt
-wins a tie. During redistribution only questions new to the job improve the result. The worker never
-combines repeated attempts. For example, nine usable questions from the first request for ten survive
-a mixed second response containing only one usable question. The worker then requests one replacement
-when eligible. The same selection applies at the deadline.
+Chunks can finish in parallel. The worker keeps validated attempts in memory until coverage
+reconciliation, subject to the existing dispatch budget and deadline. It visits original chunk
+indexes in ascending order. For each question type it selects the single attempt that adds the
+most distinct usable questions to those already selected. The earlier attempt wins a tie.
+Questions from unselected attempts remain eligible in later chunks. The worker never combines
+retries or revisits choices for earlier chunks. Redistribution scores attempts against the
+questions already accepted for the job. At the deadline only previously validated output competes.
+
+For example, nine usable questions from the first request for ten survive a mixed second response
+containing only one usable question. The worker then requests one replacement when eligible.
 
 The prompt asks the model to ground questions in the selected material. A well-formed answer in the
 right language can still be factually wrong. These checks do not independently verify claims against
@@ -186,9 +190,14 @@ invalid items, duplicates and outstanding counts without including question or s
 ### Selected chunks and recovery
 
 Anna selects sections 5 and 8 of an English document and asks for five Russian true/false questions
-from each. Eight unique questions pass. The next eligible section returns one new question and
-one duplicate. The worker asks the other eligible section for just one more. Only selected sources
-can supply replacements. Checkpoints retain keys 5 and 8 through recovery and quiz assembly.
+from each. Section 5 yields A–E. Section 8 first yields F, G, H and A. Its retry yields F, G, H,
+I and one invalid item. Both attempts have four usable questions, but the retry adds four new
+questions because section 5 already supplied A. Even if section 8 finishes first, the worker
+keeps F–I and seeks one replacement. Duplicate-only replacements leave nine accepted questions.
+
+If the initial selection yields eight unique questions, the next eligible section might return
+one new question and one duplicate. The worker asks the other eligible section for just one more.
+Only selected sources can supply replacements. Checkpoints retain keys 5 and 8 through recovery and quiz assembly.
 The [provider limits and deadline](runbooks/ai-provider-execution.md) still apply.
 
 With eight accepted questions, the job fails and releases the reservation. Nine can complete as
