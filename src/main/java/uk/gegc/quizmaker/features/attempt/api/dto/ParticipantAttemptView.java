@@ -6,6 +6,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import uk.gegc.quizmaker.features.attempt.domain.model.response.ItemFeedback;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantViewDisclosureReader.ContentVisibility;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantViewMediaReader.Availability;
 import uk.gegc.quizmaker.features.attempt.domain.model.AttemptStatus;
@@ -14,7 +15,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycl
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
-@Schema(name = "ParticipantAttemptView", description = "Versioned participant projection. Protected categories occur only inside result after committed release and current authorization. No subject IDs or private provenance. UTC times; no pagination, filtering or sorting.")
+@Schema(name = "ParticipantAttemptView", description = "Versioned participant projection. Terminal categories require committed release. Active practice items may carry separately authorized feedback after acceptance. No subject IDs or private provenance. UTC times; no pagination, filtering or sorting.")
 public record ParticipantAttemptView(
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED) Representation representation,
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "1", maximum = "1") int schemaVersion,
@@ -136,7 +137,15 @@ public record ParticipantAttemptView(
                                AttemptFormResponse.TrueFalse.class, AttemptFormResponse.FillGap.class, AttemptFormResponse.Ordering.class, AttemptFormResponse.Open.class, AttemptFormResponse.Matching.class, AttemptFormResponse.Compliance.class, AttemptFormResponse.Hotspot.class})
                        AttemptFormResponse.Content content,
                        @Schema(description = "Top-level attachment when applicable. For HOTSPOT the image is in content.image.") Image image,
-                       @Schema(description = "True only for a question shown in its original language in a captured mixed-language attempt.") Boolean originalLanguageFallback) {
+                       @Schema(description = "True only for a question shown in its original language in a captured mixed-language attempt.") Boolean originalLanguageFallback,
+                       @Schema(description = "Present for enabled active personal practice only.") Practice practice) {
+        public Item(UUID id, int position, QuestionType type, String questionText, AttemptFormResponse.Content content,
+                    Image image, Boolean originalLanguageFallback) {
+            this(id, position, type, questionText, content, image, originalLanguageFallback, null);
+        }
+        public Item withPractice(Practice value) {
+            return new Item(id, position, type, questionText, content, image, originalLanguageFallback, value);
+        }
         public Item(UUID id, int position, QuestionType type, String questionText, AttemptFormResponse.Content content, Image image) {
             this(id, position, type, questionText, content, image, null);
         }
@@ -148,6 +157,14 @@ public record ParticipantAttemptView(
 
         @Override public String toString() { return "ParticipantAttemptItem[type=" + type + "]"; }
     }
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @Schema(name = "ParticipantPracticeState", description = "Only visible items. The server rechecks every action. No hint text is embedded.")
+    public record Practice(boolean locked,
+            @Schema(description = "True when the participant can answer this item through at least one enabled route. Batch submission requires ALL_AT_ONCE.")
+            boolean canAnswer, boolean canRequestHint, boolean hintUsed, ItemFeedback feedback) {
+        @Override public String toString() { return "ParticipantPracticeState"; }
+    }
+
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @Schema(name = "ParticipantAttemptImage", description = "Current display availability of the original bound image. UNAVAILABLE/RESTRICTED have no URL. Never changes answers, grades, identity or clocks.")
     public record Image(@Schema(requiredMode = Schema.RequiredMode.REQUIRED) Availability availability,

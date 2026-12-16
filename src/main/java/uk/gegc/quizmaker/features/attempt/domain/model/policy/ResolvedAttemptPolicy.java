@@ -181,6 +181,9 @@ public record ResolvedAttemptPolicy(
 
     public record HintPolicy(HintMode mode, HintSource source) {
         public HintPolicy { present(mode, source); }
+        public boolean permitsAuthoredHint(String text) {
+            return mode == HintMode.ON_REQUEST && source == HintSource.AUTHORED && text != null && !text.isBlank();
+        }
     }
 
     /** Overall attempt clocks only; no section clock, pause, grace or implicit duration. */

@@ -145,13 +145,15 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
 @DataJpaTest(showSql = false)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test-mysql")
-@TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true"})
+@TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true",
+        "quizmaker.attempts.practice-feedback-enabled=true"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
         OfflinePackageServiceImpl.class, JdbcOfflinePackageStore.class, AesGcmOfflinePackageCrypto.class,
         AttemptReadFactsServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class,
-        ResponseAcceptanceServiceImpl.class,
+        ResponseAcceptanceServiceImpl.class, PracticeFeedback.class, PracticeHintServiceImpl.class,
+        uk.gegc.quizmaker.features.attempt.infra.repository.JdbcPracticeFeedbackRepository.class,
         JdbcAcceptedResponseRepository.class, JdbcBranchingRepository.class,
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcNavigationRepository.class, QuizRevisionPublicationServiceImpl.class, JdbcQuizPublicationRepository.class, JdbcQuizRevisionRepository.class,
         JdbcQuestionSourceScopeRepository.class, PublicationContent.class, RetainedImageServiceImpl.class,
@@ -373,6 +375,7 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired AttemptReadFactsService readFacts;
     @Autowired AcceptedResponseRepository acceptedResponses;
     @Autowired ResponseAcceptanceService responseAcceptance;
+    @Autowired PracticeHintService hints;
     @Autowired AttemptAccessService attemptAccess;
     @Autowired PracticeLanguageProjection languageProjection;
     @Autowired ExecutionTraceService trace;
@@ -381,7 +384,7 @@ class AttemptStartMySqlIntegrationTest {
     static final ObjectMapper JSON = new ObjectMapper();
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_accepted_response", "attempt_assignment_start_binding", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+    static final List<String> TARGET_TABLES = List.of("attempt_practice_feedback", "attempt_accepted_response", "attempt_assignment_start_binding", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     StartDataSource observer() { return (StartDataSource) source; }
@@ -1472,6 +1475,32 @@ class AttemptStartMySqlIntegrationTest {
     private int stopAudits(UUID resource, String operation) {
         return sql.queryForObject("SELECT COUNT(*) FROM execution_audit_fact WHERE resource_id=UUID_TO_BIN(?) AND operation=?",
                 Integer.class, resource.toString(), operation);
+    }
+
+    @Test void practiceDoesNotExposeHintsOrImmediateGradesToAnAuthorTakingAnAssignment() {
+        grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var question = draft(QuestionType.TRUE_FALSE);
+        tx.executeWithoutResult(status -> questions.findById(question).orElseThrow().setHint("Private authored hint"));
+        var revision = publish(0, List.of(question));
+        binding.bind(quizId, revision);
+        var assignment = publishAssignment(revision, ownerId, personal(), new Availability(null, null), null);
+        var attempt = starts.startAssignment(assignmentCommand(assignment, "assigned")).attemptId();
+        var facts = tx.execute(status -> readFacts.read(attempt, AttemptReadFactsService.Purpose.ACCEPT_RESPONSE));
+        var item = facts.form().items().get(0).id();
+        assertThat(facts.visible(item)).isTrue();
+        assertThat(facts.revision().items().get(0).question().hint()).isEqualTo("Private authored hint");
+        var before = count("attempt_trace_event");
+        var request = new PracticeHintService.Command(attempt, item, 1, CommandReceipt.Key.from("assigned-hint"));
+        assertThatThrownBy(() -> hints.request(request))
+                .isInstanceOfSatisfying(uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException.class,
+                        failure -> assertThat(failure.reason().name()).isEqualTo("NOT_FOUND"));
+        assertThat(count("attempt_trace_event")).isEqualTo(before);
+        var answer = new ResponseAcceptanceService.Command(attempt, item, 1, CommandReceipt.Key.from("assigned-answer"),
+                QuestionType.TRUE_FALSE, JSON.createObjectNode().put("answer", true));
+        assertThat(responseAcceptance.accept(answer).feedback()).isNull();
+        assertThat(responseAcceptance.accept(answer).feedback()).isNull();
+        assertThat(count("attempt_accepted_response")).isOne();
+        assertThat(count("attempt_practice_feedback")).isZero();
     }
 
     private AssignmentParticipant assignmentParticipant() {
@@ -3073,10 +3102,15 @@ class AttemptStartMySqlIntegrationTest {
         var item = before.form().items().stream().filter(candidate -> candidate.sourceItemId().equals(source))
                 .findFirst().orElseThrow().id();
         assertThat(before.visible(item)).isTrue();
-        var accepted = responseAcceptance.accept(new ResponseAcceptanceService.Command(started.attemptId(), item,
+        var answer = new ResponseAcceptanceService.Command(started.attemptId(), item,
                 started.stateVersion(), CommandReceipt.Key.from("offline-visibility-answer"), QuestionType.TRUE_FALSE,
-                JSON.createObjectNode().put("answer", true)));
+                JSON.createObjectNode().put("answer", true));
+        var accepted = responseAcceptance.accept(answer);
         assertThat(accepted.replayed()).isFalse();
+        assertThat(accepted.feedback().score()).isOne();
+        var replay = responseAcceptance.accept(answer);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.feedback()).isEqualTo(allowAcceptedRevisit ? accepted.feedback() : null);
         var after = tx.execute(status -> readFacts.read(started.attemptId(), AttemptReadFactsService.Purpose.ACTIVE_DELIVERY));
         assertThat(after.access().stateVersion()).isGreaterThan(issued.header().issuedStateVersion());
         assertThat(after.visible(item)).isEqualTo(allowAcceptedRevisit);

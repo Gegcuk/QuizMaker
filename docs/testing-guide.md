@@ -5017,6 +5017,25 @@ restore Docker and run `cleanup --output <run-resource-directory>` against the p
 containers and anonymous volumes. Never use a global prune for recovery.
 
 
+## Online personal practice (#605)
+
+Use the offline JDK 17 environment and disposable MySQL described above. Start with
+`ResponseAcceptanceActivationTest`, `ResponseAcceptanceOpenApiTest` and
+`ParticipantAttemptViewOpenApiContractTest` for the disabled defaults, strict hint request,
+typed keys, withheld categories and replay examples. Run the following suites on the
+same isolated setup before the four-worker full verification.
+
+```bash
+./mvnw -o test -Dtest=ResponseAcceptanceMySqlIntegrationTest,AttemptStartMySqlIntegrationTest,ParticipantAttemptViewMySqlIntegrationTest,LegacyCompatibilityHttpIntegrationTest
+```
+
+The internal #600 start feeds real hint, acceptance and participant reads. The tests cover
+both owner and full editor, all five #701 families, mixed and rejected batches, current
+permissions, assignment exclusion, saved navigation, lost commits and real lock waits.
+The three-attempt control compares serialized reconnect and replay SELECT counts for one
+and twenty accepted items. V190 preserves older command identities. Historical answers
+remain locked without a new score. #609 repeats the learner journey through public start.
+
 ## Authoritative response writes and atomic batch (#629 / #907)
 
 Use `ResponseAcceptanceMySqlIntegrationTest` for the real single/batch commands, five response

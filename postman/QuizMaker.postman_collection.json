@@ -44154,6 +44154,545 @@
           }
         }
       ]
+    },
+    {
+      "name": "48 Practice hints and feedback",
+      "description": "#605 | attempts-v2 | One new internal practice start per run. Request an authored hint, accept an answer, retry lost acknowledgements and resume a mixed batch with optional MCQ flags and an explicit ordering key. The local fixture owns setup and cleanup.",
+      "item": [
+        {
+          "name": "Q605 01 Discover the attempts group",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Q605 02 Read practice contracts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/attempts-v2",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Q605 03 Sign in as the quiz owner",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q605Login}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 04 Read the unopened questions",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Q605 05 Request the authored hint",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-hint"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/hints",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"formItemId\":\"{{q605First}}\",\"expectedStateVersion\":{{q605Initial}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 06 Replay the identical hint request",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-hint"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/hints",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"formItemId\":\"{{q605First}}\",\"expectedStateVersion\":{{q605Initial}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 07 Reconnect before answering",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Q605 08 Accept the wrong answer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-answer"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/responses",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"formItemId\":\"{{q605First}}\",\"expectedStateVersion\":{{q605Initial}},\"response\":{\"type\":\"TRUE_FALSE\",\"answer\":false}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 09 Replay the original acceptance",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-answer"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/responses",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"formItemId\":\"{{q605First}}\",\"expectedStateVersion\":{{q605Initial}},\"response\":{\"type\":\"TRUE_FALSE\",\"answer\":false}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 10 Change the answer under the same key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-answer"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/responses",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"formItemId\":\"{{q605First}}\",\"expectedStateVersion\":{{q605Initial}},\"response\":{\"type\":\"TRUE_FALSE\",\"answer\":true}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 11 Request another hint after locking",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-later"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/hints",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"formItemId\":\"{{q605First}}\",\"expectedStateVersion\":{{q605Next}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 12 Reopen the locked question",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Q605 13 Submit a mixed batch in reverse order",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-batch"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/responses/batch",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedStateVersion\": {{q605Next}},\n  \"responses\": [\n    {\"formItemId\":\"{{q605Ordering}}\",\"response\":{\"type\":\"ORDERING\",\"orderedItemIds\":{{q605Steps}}}},\n    {\"formItemId\":\"{{q605Multi}}\",\"response\":{\"type\":\"MCQ_MULTI\",\"selectedOptionIds\":{{q605Primitives}}}},\n    {\"formItemId\":\"{{q605Choice}}\",\"response\":{\"type\":\"MCQ_SINGLE\",\"selectedOptionId\":\"{{q605Runtime}}\"}},\n    {\"formItemId\":\"{{q605Third}}\",\"response\":{\"type\":\"TRUE_FALSE\",\"answer\":false}},\n    {\"formItemId\":\"{{q605Second}}\",\"response\":{\"type\":\"TRUE_FALSE\",\"answer\":true}}\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 14 Replay the identical batch",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q605Run}}-batch"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}/responses/batch",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedStateVersion\": {{q605Next}},\n  \"responses\": [\n    {\"formItemId\":\"{{q605Ordering}}\",\"response\":{\"type\":\"ORDERING\",\"orderedItemIds\":{{q605Steps}}}},\n    {\"formItemId\":\"{{q605Multi}}\",\"response\":{\"type\":\"MCQ_MULTI\",\"selectedOptionIds\":{{q605Primitives}}}},\n    {\"formItemId\":\"{{q605Choice}}\",\"response\":{\"type\":\"MCQ_SINGLE\",\"selectedOptionId\":\"{{q605Runtime}}\"}},\n    {\"formItemId\":\"{{q605Third}}\",\"response\":{\"type\":\"TRUE_FALSE\",\"answer\":false}},\n    {\"formItemId\":\"{{q605Second}}\",\"response\":{\"type\":\"TRUE_FALSE\",\"answer\":true}}\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Q605 15 Reconnect without releasing a total",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{practiceAttempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Q605 16 Sign out and clear transient data",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q605Jwt}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const v = pm.variables, step = Number(pm.info.requestName.split(' ')[1]);",
+              "if (step === 1) v.set('q605Run', v.replaceIn('{{$guid}}'));",
+              "if (step === 3) {",
+              "    v.set('q605Login', JSON.stringify({username: pm.environment.get('practiceOwner'), password: pm.environment.get('practicePassword')}));",
+              "}",
+              "if (step > 3 && !v.get('q605Jwt')) {",
+              "    pm.execution.skipRequest();",
+              "    throw new Error('Start with a fresh practice fixture and run the complete folder.');",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const v = pm.variables, step = Number(pm.info.requestName.split(' ')[1]);",
+              "const expected = step === 16 ? 204 : [10, 11].includes(step) ? 409 : 200;",
+              "pm.test('The documented status is returned', () => pm.response.to.have.status(expected));",
+              "if (step >= 4 && step <= 15) {",
+              "    pm.test('Practice responses are never cached', () => pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store'));",
+              "}",
+              "const itemNames = ['First','Second','Third','Choice','Multi','Ordering'];",
+              "function grade(value, index) {",
+              "    const correct = index !== 0 && index !== 2;",
+              "    let solution = {kind:'BOOLEAN', answer:true};",
+              "    if (index === 3) solution = {kind:'OPTIONS', optionIds:[v.get('q605Runtime')]};",
+              "    if (index === 4) solution = {kind:'OPTIONS', optionIds:JSON.parse(v.get('q605Primitives'))};",
+              "    if (index === 5) solution = {kind:'ORDERED_ITEMS', itemIds:JSON.parse(v.get('q605Steps'))};",
+              "    pm.expect(value.correctness).to.equal(correct);",
+              "    pm.expect(value.score).to.equal(correct ? 1 : 0);",
+              "    pm.expect(value.possible).to.equal(1);",
+              "    pm.expect(value.correctAnswer).to.deep.equal(solution);",
+              "    pm.expect(value.explanation).to.be.a('string').and.not.empty;",
+              "}",
+              "if (step === 16) {",
+              "    for (const suffix of ['Run','Login','Jwt',...itemNames,'Runtime','Primitives','Steps','Initial','Next','Single','Batch']) v.unset('q605' + suffix);",
+              "} else if (pm.response.code === expected) {",
+              "    const data = pm.response.json();",
+              "    if (step === 1) pm.test('The summary advertises attempts-v2', () => {",
+              "        pm.expect(data.groups.some(g => g.specUrl === '/v3/api-docs/attempts-v2')).to.be.true;",
+              "    });",
+              "    if (step === 2) pm.test('The four v2 operations expose typed practice fields', () => {",
+              "        const root = '/api/v2/attempts/{attemptId}', schemas = data.components.schemas;",
+              "        pm.expect(data.paths[root].get.operationId).to.equal('readParticipantAttempt');",
+              "        for (const [suffix, id] of [['/hints','requestPracticeHint'],['/responses','acceptAttemptResponse'],['/responses/batch','acceptAttemptResponseBatch']]) {",
+              "            const op = data.paths[root + suffix].post;",
+              "            pm.expect(op.operationId).to.equal(id);",
+              "            pm.expect(op.parameters.some(p => p.name === 'Idempotency-Key' && p.required)).to.be.true;",
+              "            pm.expect(op.responses).to.include.keys('200','404','409');",
+              "        }",
+              "        pm.expect(schemas.ParticipantPracticeState.properties.canAnswer.description).to.include('ALL_AT_ONCE');",
+              "        pm.expect(schemas.PracticeHintRequest.required).to.include.members(['expectedStateVersion','formItemId']);",
+              "        for (const name of ['AcceptedResponseAcknowledgement','AcceptedBatchResponse','ParticipantPracticeState'])",
+              "            pm.expect(schemas[name].properties.feedback.$ref).to.equal('#/components/schemas/PracticeItemFeedback');",
+              "    });",
+              "    if (step === 3) {",
+              "        v.unset('q605Login');",
+              "        pm.test('The owner starts an authenticated session', () => pm.expect(Boolean(data.accessToken)).to.be.true);",
+              "        if (data.accessToken) v.set('q605Jwt', data.accessToken);",
+              "    }",
+              "    if ([4,7,12,15].includes(step)) {",
+              "        if (step === 4) {",
+              "            v.set('q605Initial', data.stateVersion);",
+              "            itemNames.forEach((name,i) => v.set('q605'+name, data.items[i].id));",
+              "            const optionId = (options, text) => options.find(o => o.text === text).id;",
+              "            const choices = data.items[3].content.options, multi = data.items[4].content.options;",
+              "            const steps = data.items[5].content.items;",
+              "            v.set('q605Runtime', optionId(choices, 'JVM'));",
+              "            v.set('q605Primitives', JSON.stringify(['int','boolean'].map(text => optionId(multi, text))));",
+              "            const order = ['Write Java source','Compile source to bytecode','Execute bytecode in the JVM'];",
+              "            v.set('q605Steps', JSON.stringify(order.map(text => optionId(steps, text))));",
+              "            pm.test('The displayed steps differ from the solution and choices hide correctness', () => {",
+              "                pm.expect(steps.map(s => s.text)).to.deep.equal(order.slice().reverse());",
+              "                [...choices, ...multi].forEach(option => pm.expect(option).not.to.have.property('correct'));",
+              "            });",
+              "        }",
+              "        pm.test('The attempt retains its saved form and withholds terminal results', () => {",
+              "            pm.expect(data.attemptId).to.equal(pm.environment.get('practiceAttempt'));",
+              "            pm.expect(data.execution).to.equal('IN_PROGRESS');",
+              "            pm.expect(data).not.to.have.property('result');",
+              "            pm.expect(data.items.map(i => i.id)).to.deep.equal(itemNames.map(n => v.get('q605'+n)));",
+              "        });",
+              "        pm.test('Only accepted items disclose answers and the hint flag survives reconnect', () => {",
+              "            const first = data.items[0].practice;",
+              "            pm.expect(first.hintUsed).to.equal(step !== 4);",
+              "            pm.expect(first.canRequestHint).to.equal(step < 12);",
+              "            data.items.forEach((item,i) => {",
+              "                const locked = step === 15 || (step === 12 && i === 0);",
+              "                pm.expect(item.practice.locked).to.equal(locked);",
+              "                pm.expect(item.practice.canAnswer).to.equal(!locked);",
+              "                if (locked) grade(item.practice.feedback, i);",
+              "                else pm.expect(item.practice).not.to.have.property('feedback');",
+              "            });",
+              "        });",
+              "    }",
+              "    if ([5,6].includes(step)) pm.test('The hint reveals no grade and preserves the version', () => {",
+              "        pm.expect(data).to.have.all.keys('attemptId','formItemId','stateVersion','hint','replayed');",
+              "        pm.expect(data.formItemId).to.equal(v.get('q605First'));",
+              "        pm.expect(data.hint).to.equal('The city is on the Seine.');",
+              "        pm.expect(data.replayed).to.equal(step === 6);",
+              "        pm.expect(data.stateVersion).to.equal(v.get('q605Initial'));",
+              "    });",
+              "    if ([8,9].includes(step)) {",
+              "        if (step === 8) {",
+              "            v.set('q605Next',data.stateVersion);",
+              "            v.set('q605Single',data.acceptedResponseId);",
+              "        }",
+              "        pm.test('The original immutable wrong answer earns zero and survives replay', () => {",
+              "            pm.expect(data.acceptedResponseId).to.be.a('string').and.equal(v.get('q605Single'));",
+              "            pm.expect(data.stateVersion).to.equal(v.get('q605Next'));",
+              "            pm.expect(data.replayed).to.equal(step === 9);",
+              "            grade(data.feedback, 0);",
+              "            pm.expect(data.feedback.explanation).to.equal('Paris is the capital of France.');",
+              "        });",
+              "    }",
+              "    if ([10,11].includes(step)) pm.test('A conflict returns a problem without protected content', () => {",
+              "        pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+              "        pm.expect(data.status).to.equal(409);",
+              "        for (const key of ['hint','feedback','correctAnswer','explanation']) pm.expect(data).not.to.have.property(key);",
+              "    });",
+              "    if ([13,14].includes(step)) {",
+              "        if (step === 13) v.set('q605Batch', JSON.stringify([data.stateVersion, data.responses]));",
+              "        pm.test('The mixed batch preserves form order, grades and original identities', () => {",
+              "            pm.expect(data.replayed).to.equal(step === 14);",
+              "            pm.expect([data.stateVersion, data.responses]).to.deep.equal(JSON.parse(v.get('q605Batch')));",
+              "            pm.expect(data.responses.map(row => row.formItemId)).to.deep.equal(itemNames.slice(1).map(name => v.get('q605'+name)));",
+              "            data.responses.forEach((row, i) => grade(row.feedback, i + 1));",
+              "        });",
+              "    }",
+              "}"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

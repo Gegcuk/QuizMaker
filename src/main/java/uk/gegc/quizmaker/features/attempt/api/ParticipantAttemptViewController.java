@@ -40,6 +40,7 @@ public class ParticipantAttemptViewController {
             + "Section progress and its clock can be returned without questions. With readbackItemId the view returns exactly one previously delivered, accepted item from a closed section if the saved policy permits it. "
             + "Closed-item readback is read-only and omits the working position, answers and feedback. Unopened, unaccepted, undelivered and inaccessible item IDs return 404. "
             + "When branching is enabled, branchProgress contains only the committed delivered path. An authorized translated practice view can include its captured language choices and mark questions displayed in their original language. "
+            + "Enabled personal practice exposes item locks, allowed actions and hint use. Only accepted items may return permitted feedback. "
             + "Item accessibility metadata follows the visibility of its enclosing item. Section accessibility metadata identifies delivered or readback content by a stable instruction code and the visible sectionId. "
             + "When HOTSPOT presentation is enabled, visible items return the original optional descriptions and stable region geometry. A released review retains permitted content if its original image is temporarily unavailable. "
             + "Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access. "
@@ -57,6 +58,17 @@ public class ParticipantAttemptViewController {
                              "legacyStatus":"IN_PROGRESS","timing":"UNTIMED","contentVisibility":"VISIBLE","items":[{"id":"50000000-0000-0000-0000-000000000001",
                              "position":0,"type":"TRUE_FALSE","questionText":"Water is a liquid at room temperature.","content":{"kind":"TRUE_FALSE"}}],
                              "allowedActions":["VIEW_ATTEMPT"]}
+                            """),
+                        @ExampleObject(name = "activePractice", value = """
+                            {"representation":"POLICY_DRIVEN","schemaVersion":1,"attemptId":"10000000-0000-0000-0000-000000000001",
+                             "quizId":"20000000-0000-0000-0000-000000000001","quizRevisionId":"30000000-0000-0000-0000-000000000001",
+                             "formId":"40000000-0000-0000-0000-000000000001","stateVersion":2,"policyVersion":1,
+                             "execution":"IN_PROGRESS","answerCollection":"IN_PROGRESS","startedAt":"2026-11-06T12:00:00Z",
+                             "timing":"UNTIMED","contentVisibility":"VISIBLE","items":[{"id":"50000000-0000-0000-0000-000000000001",
+                             "position":0,"type":"TRUE_FALSE","questionText":"Paris is the capital of France.","content":{"kind":"TRUE_FALSE"},
+                             "practice":{"locked":true,"canAnswer":false,"canRequestHint":false,"hintUsed":true,
+                             "feedback":{"correctness":false,"score":0,"possible":1,"correctAnswer":{"kind":"BOOLEAN","answer":true}}}}],
+                             "allowedActions":["VIEW_ATTEMPT","SUBMIT_ATTEMPT"]}
                             """),
                         @ExampleObject(name = "voluntarySubmission", value = """
                             {"representation":"POLICY_DRIVEN","schemaVersion":1,"attemptId":"10000000-0000-0000-0000-000000000001",

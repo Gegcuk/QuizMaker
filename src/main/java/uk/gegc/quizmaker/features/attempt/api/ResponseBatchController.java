@@ -32,12 +32,13 @@ public class ResponseBatchController {
                     "Expected state version and exact Idempotency-Key follow single-response acceptance. Request order is part of identity; result/errors use saved form order. " +
                     "At most 500 items, 5 MiB UTF-8 JSON and 32 KiB per text, subject to stricter family limits (100 elements, 10000 characters). " +
                     "Duplicates, unknown items or any invalid answer reject the entire batch; accepted answers cannot be replaced. " +
-                    "No completion, grading, feedback, automatic retry or offline mutation. Retry an unknown outcome with exactly the same command. " +
+                    "Enabled practice may return per-item feedback. No completion, final result, automatic retry or offline mutation. Retry an unknown outcome with exactly the same command. " +
                     "Identical replay rechecks current authority and returns original IDs/version. Disabled by default; legacy /answers/batch remains unchanged.",
             security = @SecurityRequirement(name = "bearerAuth"))
     @ApiResponse(responseCode = "200", description = "All responses committed or identical replay", content = @Content(schema = @Schema(implementation = ResponseBatchAcknowledgement.class),
             examples = @ExampleObject(value = """
-            {"attemptId":"00000000-0000-0000-0000-000000000001","responses":[{"formItemId":"00000000-0000-0000-0000-000000000002","acceptedResponseId":"00000000-0000-0000-0000-000000000003"}],"stateVersion":2,"replayed":false}
+            {"attemptId":"00000000-0000-0000-0000-000000000001","responses":[{"formItemId":"00000000-0000-0000-0000-000000000002","acceptedResponseId":"00000000-0000-0000-0000-000000000003",
+              "feedback":{"correctness":true,"score":1,"possible":1,"correctAnswer":{"kind":"BOOLEAN","answer":true}}}],"stateVersion":2,"replayed":false}
             """)))
     @ApiResponse(responseCode = "400", description = "Malformed JSON/header/request", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ResponseBatchProblem.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ResponseBatchProblem.class)))

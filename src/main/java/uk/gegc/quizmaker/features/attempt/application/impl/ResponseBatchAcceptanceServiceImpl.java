@@ -41,10 +41,22 @@ public class ResponseBatchAcceptanceServiceImpl implements ResponseBatchAcceptan
     private final TransactionTemplate write;
     private final TransactionTemplate read;
 
+    private final PracticeFeedback practice;
+
     public ResponseBatchAcceptanceServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
             AttemptReadFactsService facts, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
             CommandReceiptService receipts, ExecutionTraceService trace, ResponseBatchResultRepository results,
             Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions) {
+        this(identity, access, facts, lifecycle, answers, receipts, trace, results, clock, metrics, transactions, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ResponseBatchAcceptanceServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
+            AttemptReadFactsService facts, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
+            CommandReceiptService receipts, ExecutionTraceService trace, ResponseBatchResultRepository results,
+            Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions,
+            @org.springframework.lang.Nullable PracticeFeedback practice) {
+        this.practice = practice;
         this.identity = identity; this.access = access; this.facts = facts; this.lifecycle = lifecycle;
         this.answers = answers; this.receipts = receipts; this.trace = trace; this.results = results;
         this.clock = clock; this.metrics = metrics; write = AttemptTransactions.readCommitted(transactions);
@@ -57,6 +69,8 @@ public class ResponseBatchAcceptanceServiceImpl implements ResponseBatchAcceptan
         class Invocation {
             RuntimeException failure;
             boolean entered, finished;
+            AttemptAccessService.Access authorization;
+            Map<UUID, ItemFeedback> feedback = Map.of();
             <T> T checked(Supplier<T> work) {
                 try { return work.get(); }
                 catch (RuntimeException error) {
@@ -93,8 +107,8 @@ public class ResponseBatchAcceptanceServiceImpl implements ResponseBatchAcceptan
                     receipt = receipts.execute(request, () -> call.checked(() -> {
                         require(answers.lockOwnBinding(subject.userId(), command.attemptId()), NOT_FOUND);
                         lifecycle.lock(command.attemptId());
-                        return access.requireAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER);
-                    }), id -> call.checked(() -> acceptFresh(command, items, id, receivedAt)));
+                        return call.authorization = access.requireAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER);
+                    }), id -> call.checked(() -> acceptFresh(command, items, id, receivedAt, value -> call.feedback = value)));
                 } catch (ReceiptException failure) {
                     if (call.failure != null && (failure.reason() == ReceiptException.Reason.ACCESS_DENIED
                             || failure.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;
@@ -103,7 +117,17 @@ public class ResponseBatchAcceptanceServiceImpl implements ResponseBatchAcceptan
                 var ack = receipt.receipt().acknowledgement();
                 require(ack.resultId().equals(receipt.receipt().id()), CORRUPT);
                 var saved = results.read(ack.resultId(), ack.attemptId(), ack.stateVersion());
-                var value = new BatchResult(saved.attemptId(), saved.responses(), saved.stateVersion(), receipt.replayed());
+                var projected = saved.responses();
+                if (practice != null) {
+                    require(command.attemptId().equals(ack.attemptId()), CORRUPT);
+                    if (receipt.replayed() && !call.authorization.lifecycle().state().terminal()) {
+                        call.feedback = practice.replay(command.attemptId(), projected, ack.resultId(), true,
+                                () -> facts.read(command.attemptId(), AttemptReadFactsService.Purpose.ACCEPT_RESPONSE));
+                    }
+                    projected = projected.stream().map(item -> new AcceptedItem(item.formItemId(), item.acceptedResponseId(),
+                            call.feedback.get(item.formItemId()))).toList();
+                }
+                var value = new BatchResult(saved.attemptId(), projected, saved.stateVersion(), receipt.replayed());
                 call.finished = true; return value;
             }); });
             outcome = result.replayed() ? "replayed" : "accepted"; return result;
@@ -124,7 +148,8 @@ public class ResponseBatchAcceptanceServiceImpl implements ResponseBatchAcceptan
     }
 
     private CommandReceipt.Acknowledgement acceptFresh(BatchCommand command, List<BatchItem> input, UUID commandId,
-                                                       java.time.Instant receivedAt) {
+                                                       java.time.Instant receivedAt,
+                                                       java.util.function.Consumer<Map<UUID, ItemFeedback>> feedback) {
         var saved = facts.read(command.attemptId(), AttemptReadFactsService.Purpose.ACCEPT_RESPONSE, receivedAt);
         require(saved.policy().delivery().mode() == DeliveryMode.ALL_AT_ONCE, CONFLICT);
         ParticipantFormProjector.project(saved.form(), saved.revision(), saved.order(), saved.contracts());
@@ -183,6 +208,7 @@ public class ResponseBatchAcceptanceServiceImpl implements ResponseBatchAcceptan
             current = written.state();
         }
         var result = new BatchResult(command.attemptId(), acknowledgements, current.rowVersion(), false);
+        if (practice != null) feedback.accept(practice.capture(saved, prepared, acknowledgements));
         results.insert(commandId, result);
         return new CommandReceipt.Acknowledgement(1, command.attemptId(), commandId, result.stateVersion());
     }

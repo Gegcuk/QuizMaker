@@ -117,6 +117,9 @@ class ResolvedAttemptPolicyTest {
         input.submission = submission(false, false, requireAllAnswers, true);
         var policy = input.build();
         assertThat(policy.hints().mode()).isEqualTo(hint);
+        assertThat(policy.hints().permitsAuthoredHint("On the Seine")).isEqualTo(hint == HintMode.ON_REQUEST);
+        assertThat(policy.hints().permitsAuthoredHint(null)).isFalse();
+        assertThat(policy.hints().permitsAuthoredHint("  ")).isFalse();
         assertThat(policy.answerOrdering().mode()).isEqualTo(order);
         assertThat(policy.results().passThresholdBasisPoints()).isEqualTo(threshold);
         assertThat(policy.submission().requireAllAnswers()).isEqualTo(requireAllAnswers);

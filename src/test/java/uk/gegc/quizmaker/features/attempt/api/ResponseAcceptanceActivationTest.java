@@ -15,7 +15,9 @@ class ResponseAcceptanceActivationTest {
             .withBean(uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService.class,
                     () -> mock(uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService.class))
             .withBean(com.fasterxml.jackson.databind.ObjectMapper.class, com.fasterxml.jackson.databind.ObjectMapper::new)
-            .withUserConfiguration(ResponseAcceptanceController.class, ResponseBatchController.class, ResponseBatchJsonConfig.class);
+            .withBean(uk.gegc.quizmaker.features.attempt.application.PracticeHintService.class,
+                    () -> mock(uk.gegc.quizmaker.features.attempt.application.PracticeHintService.class))
+            .withUserConfiguration(PracticeHintController.class, ResponseAcceptanceJsonConfig.class, ResponseAcceptanceController.class, ResponseBatchController.class, ResponseBatchJsonConfig.class);
 
     @Test void absentOrFalseGateDoesNotRegisterTheEndpoint() {
         runner.run(context -> assertThat(context).doesNotHaveBean(ResponseAcceptanceController.class));
@@ -29,6 +31,14 @@ class ResponseAcceptanceActivationTest {
         runner.withPropertyValues("quizmaker.attempts.response-acceptance-enabled=true")
                 .run(context -> assertThat(context).hasSingleBean(ResponseAcceptanceController.class));
     }
+    @Test void hintsRequireExplicitActivationAndDoNotEnableOtherOperations() {
+        runner.withPropertyValues("quizmaker.attempts.response-acceptance-enabled=true")
+                .run(context -> assertThat(context).doesNotHaveBean(PracticeHintController.class));
+        runner.withPropertyValues("quizmaker.attempts.practice-feedback-enabled=true")
+                .run(context -> assertThat(context).hasSingleBean(PracticeHintController.class)
+                        .hasSingleBean(ResponseAcceptanceJsonConfig.class).doesNotHaveBean(ResponseAcceptanceController.class));
+    }
+
     @Test void batchRequiresItsOwnExplicitGate() {
         runner.withPropertyValues("quizmaker.attempts.response-acceptance-enabled=true").run(context ->
                 assertThat(context).hasSingleBean(ResponseAcceptanceController.class).doesNotHaveBean(ResponseBatchController.class));

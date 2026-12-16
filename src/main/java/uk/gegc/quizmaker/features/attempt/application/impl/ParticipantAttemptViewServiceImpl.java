@@ -16,6 +16,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.compatibility.LegacyCompatibility;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.Route;
@@ -39,10 +40,13 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
     private final MeterRegistry metrics;
     private final java.time.Clock clock;
     private final boolean responsesEnabled;
+    private final boolean batchResponsesEnabled;
     private final boolean submissionEnabled;
     private final PracticeLanguageProjection languages;
     private final SectionParticipantView sectionView;
     private final AttemptSubmissionRepository submissions;
+
+    private final PracticeFeedback practice;
 
     public ParticipantAttemptViewServiceImpl(AuthenticatedSubjectResolver identity, AttemptViewRouteRepository routes,
             AttemptReadFactsService facts, ParticipantViewDisclosureReader disclosure,
@@ -51,9 +55,24 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
             PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView,
             AttemptSubmissionRepository submissions) {
+        this(identity, routes, facts, disclosure, media, manager, metrics, clock, responsesEnabled, false, submissionEnabled, languages, sectionView, submissions, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ParticipantAttemptViewServiceImpl(AuthenticatedSubjectResolver identity, AttemptViewRouteRepository routes,
+            AttemptReadFactsService facts, ParticipantViewDisclosureReader disclosure,
+            ParticipantViewMediaReader media, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock,
+            @Value("${quizmaker.attempts.response-acceptance-enabled:false}") boolean responsesEnabled,
+            @Value("${quizmaker.attempts.response-batch-enabled:false}") boolean batchResponsesEnabled,
+            @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
+            PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView,
+            AttemptSubmissionRepository submissions,
+            @Nullable PracticeFeedback practice) {
+        this.practice = practice;
         this.identity = identity; this.routes = routes; this.facts = facts;
         this.disclosure = disclosure; this.media = media; this.metrics = metrics; this.clock = clock;
         this.responsesEnabled = responsesEnabled;
+        this.batchResponsesEnabled = batchResponsesEnabled;
         this.submissionEnabled = submissionEnabled;
         this.languages = languages;
         this.sectionView = sectionView;
@@ -147,6 +166,11 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             } else {
                 items = ParticipantViewItems.response(attemptId, saved, projected, currentMedia, localized.form(), localized.originalItems());
             }
+            if (practice != null && purpose == Purpose.DETAILS) {
+                boolean answerRouteEnabled = responsesEnabled
+                        || (batchResponsesEnabled && saved.policy().delivery().mode() == DeliveryMode.ALL_AT_ONCE);
+                items = practice.resume(saved, items, answerRouteEnabled, localized.texts());
+            }
             language = localized.language();
             result = localized.result();
         }
@@ -157,6 +181,9 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
                 && saved.navigation().items().stream().anyMatch(saved.navigation()::readable))
             actions.add(AttemptCommands.Type.NAVIGATE_TO_ITEM);
         if (saved.oneAtATime()) actions = new ArrayList<>(CurrentItemDelivery.actions(saved));
+        if (items != null && !items.isEmpty() && items.stream().allMatch(item ->
+                item.practice() != null && !item.practice().canAnswer()))
+            actions.remove(AttemptCommands.Type.SUBMIT_ANSWER);
         var timingDetails = ParticipantAttemptTiming.from(saved.timing(), clock.instant());
         boolean timingOpen = timingDetails == null
                 || !timingDetails.expired() && !timingDetails.serverTime().isBefore(timingDetails.startedAt());
