@@ -147,7 +147,7 @@ public final class PracticeFeedback {
     }
 
     List<ParticipantAttemptView.Item> resume(Facts saved, List<ParticipantAttemptView.Item> visible,
-                                             boolean responsesEnabled, Map<UUID, Map<Key, String>> texts) {
+                                             boolean answerRouteEnabled, Map<UUID, Map<Key, String>> texts) {
         if (visible.isEmpty() || !eligible(saved)) return visible;
         var questions = questions(saved);
         var ids = visible.stream().map(ParticipantAttemptView.Item::id).collect(Collectors.toSet());
@@ -159,7 +159,7 @@ public final class PracticeFeedback {
             var row = accepted.get(item.id());
             var feedback = row == null || row.grade() == null ? null : restore(saved, q, row, texts);
             boolean open = row == null && saved.access().canCreateAttempt() && saved.navigation().answerable(item.id());
-            return item.withPractice(new ParticipantAttemptView.Practice(row != null, open && responsesEnabled,
+            return item.withPractice(new ParticipantAttemptView.Practice(row != null, open && answerRouteEnabled,
                     open && authored(saved, q), used.contains(item.id()), feedback));
         }).toList();
     }
@@ -195,21 +195,27 @@ public final class PracticeFeedback {
         return switch (q.type()) {
             case MCQ_SINGLE, MCQ_MULTI -> {
                 var ids = new ArrayList<UUID>();
-                for (var option : content.required("options"))
-                    if (option.required("correct").booleanValue()) ids.add(keys.get(option.required("id").asText()));
+                for (var option : content.required("options")) {
+                    if (!option.path("correct").asBoolean()) continue;
+                    var id = keys.get(option.path("id").asText());
+                    require(id != null, CORRUPT);
+                    ids.add(id);
+                }
                 require(!ids.isEmpty(), CORRUPT);
                 yield new ItemFeedback.Options(ids);
             }
             case TRUE_FALSE -> new ItemFeedback.Truth(content.required("answer").booleanValue());
             case ORDERING -> {
-                var ids = new ArrayList<UUID>();
-                if (content.has("correctOrder")) {
-                    for (var value : content.required("correctOrder")) ids.add(keys.get(value.asText()));
-                } else {
-                    for (var value : content.required("items")) ids.add(keys.get(value.required("id").asText()));
+                var explicit = content.get("correctOrder");
+                var order = explicit == null ? content.path("items") : explicit;
+                require(order.isArray() && !order.isEmpty() && order.size() == keys.size(), CORRUPT);
+                var ids = new LinkedHashSet<UUID>();
+                for (var entry : order) {
+                    var key = explicit == null ? entry.path("id") : entry;
+                    var id = keys.get(key.asText());
+                    require(id != null && ids.add(id), CORRUPT);
                 }
-                require(!ids.isEmpty(), CORRUPT);
-                yield new ItemFeedback.Ordering(ids);
+                yield new ItemFeedback.Ordering(List.copyOf(ids));
             }
             case FILL_GAP -> {
                 var gaps = new ArrayList<ItemFeedback.Gap>();

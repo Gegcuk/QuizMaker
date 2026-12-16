@@ -109,13 +109,23 @@ def seed():
     owner = state['users']['author_a']
     group = next(s for s in sets if s['key'] == 'java-basics')
     group['quiz']['title'] = 'Local practice ' + str(uuid.uuid4())
-    binary = next(q['request'] for q in group['questions'] if q['request']['type'] == 'TRUE_FALSE')
+    by_type = {q['request']['type']: q['request'] for q in group['questions']}
+    binary = by_type['TRUE_FALSE']
+    for kind in ('MCQ_SINGLE', 'MCQ_MULTI'):
+        for option in by_type[kind]['content']['options']:
+            if option.get('correct') is False:
+                del option['correct']
+    # Display the steps backwards while preserving the original explicit solution.
+    by_type['ORDERING']['content']['items'].reverse()
     group['questions'] = [
         {'key': 'capital', 'request': {**binary, 'questionText': 'Paris is the capital of France.',
             'hint': 'The city is on the Seine.', 'explanation': 'Paris is the capital of France.'}},
         {'key': 'string', 'request': binary},
         {'key': 'number', 'request': {**binary, 'questionText': 'Two is an even number.',
-            'explanation': 'Two is divisible by two.'}}]
+            'explanation': 'Two is divisible by two.'}},
+        {'key': 'runtime', 'request': by_type['MCQ_SINGLE']},
+        {'key': 'primitives', 'request': by_type['MCQ_MULTI']},
+        {'key': 'lifecycle', 'request': by_type['ORDERING']}]
     token = local.login(owner)
     try:
         local.seed_set(group, state, token)
@@ -147,8 +157,8 @@ def check():
                (SELECT COUNT(*) FROM attempt_practice_feedback),
                (SELECT COUNT(*) FROM attempt_submission);
         """, catalog)
-    local.require(result == ['1\t3\t3\t0'], 'Unexpected durable practice outcome.')
-    print('One hint use, three answers, three item scores and no terminal submission.')
+    local.require(result == ['1\t6\t6\t0'], 'Unexpected durable practice outcome.')
+    print('One hint use, six answers, six item scores and no terminal submission.')
 
 
 def cleanup():

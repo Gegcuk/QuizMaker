@@ -4976,6 +4976,11 @@ item rolls back the entire batch.
 The #701 families use `OPTIONS` with stable option UUIDs for both choice types, `BOOLEAN`
 with `answer`, `GAPS` with `answers` keyed by numeric `gapId`, or `ORDERED_ITEMS` with
 ordered `itemIds`. Missing explanations and withheld categories are omitted independently.
+An omitted MCQ `correct` flag has the same meaning as `false` in scoring and feedback.
+The ordering solution uses `correctOrder` when supplied and authored item order otherwise.
+Every saved option must occur exactly once. A corrupt solution fails acceptance with
+`RESPONSE_CORRUPT` (500) and rolls back the entire command. Replay and reconnect also
+withhold a corrupt solution and leave historical grades intact.
 Hint and explanation text follow the captured language selection. There is no running total.
 
 After a timeout, resend the **same key, body and original expected version** online. Exact
@@ -4983,7 +4988,9 @@ replay preserves the acknowledgement version and IDs with `replayed: true`. Acti
 items can recover their hint or feedback. Changed input conflicts (409). Reload
 `GET /api/v2/attempts/{attemptId}` for the current version before the next command.
 Visible items expose `practice.locked`, `canAnswer`, `canRequestHint`, `hintUsed` and optional
-`feedback` inside `practice`. Reconnect restores Anna's locked 0/1 and hint use without
+`feedback` inside `practice`. An open item requires current write access and a permitted
+navigation position. For such an item, either single submission or an enabled batch route
+with `ALL_AT_ONCE` makes `canAnswer` true. Reconnect restores Anna's locked 0/1 and hint use without
 resubmission or rescoring. Accepted-revisit rules and the current position still apply.
 Unanswered items expose no solutions. Terminal views follow #555/#556.
 

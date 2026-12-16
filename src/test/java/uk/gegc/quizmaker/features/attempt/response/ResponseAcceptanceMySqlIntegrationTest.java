@@ -32,6 +32,7 @@ import org.springframework.boot.autoconfigure.validation.ValidationAutoConfigura
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.*;
@@ -292,7 +293,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
     static final List<String> TARGET_TABLES = List.of("attempt_practice_feedback", "attempt_response_batch_result", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
-            "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
+            "attempt_navigation", "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     AcceptanceDataSource observer() { return (AcceptanceDataSource) source; }
     TransactionTemplate tx;
@@ -1509,6 +1510,157 @@ class ResponseAcceptanceMySqlIntegrationTest {
         assertThat(batches.acceptBatch(new BatchCommand(started.attemptId(),1,request.key(),invalid)).responses()).hasSize(5);
     }
 
+    private UUID practiceWithSecondQuestion(QuestionType type, ObjectNode content) {
+        var first = draft(QuestionType.TRUE_FALSE);
+        var second = draft(type);
+        tx.executeWithoutResult(status -> questions.findById(second).orElseThrow().setContent(content.toString()));
+        var revision = publish(0, List.of(first, second));
+        binding.bind(quizId, revision);
+        return starts.start(command(revision, AnswerOrder.AUTHORED, "start")).attemptId();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MCQ_SINGLE,false", "MCQ_SINGLE,true", "MCQ_MULTI,false", "MCQ_MULTI,true"})
+    void practiceOptionalCorrectFlagMatchesScoringOnAcceptanceReplayAndResume(QuestionType type, boolean batched) {
+        var content = (ObjectNode) QuestionContracts.example(type, QuestionContracts.View.AUTHOR);
+        int distractor = type == QuestionType.MCQ_SINGLE ? 1 : 2;
+        assertThat(((ObjectNode) content.path("options").get(distractor)).remove("correct").booleanValue()).isFalse();
+        var attempt = practiceWithSecondQuestion(type, content);
+        var items = delivery.read(attempt).form().items();
+        var item = items.get(1);
+        var options = ((ParticipantContent.Choices) item.content()).options();
+        var expected = new ItemFeedback.Options(options.stream().limit(distractor).map(o -> o.id()).toList());
+        var input = stableInput(item);
+        if (type == QuestionType.MCQ_MULTI) input.withArray("selectedOptionIds").add(options.get(1).id().toString());
+        var key = CommandReceipt.Key.from("optional-correct");
+        ItemFeedback feedback;
+        if (batched) {
+            var first = items.get(0);
+            var request = new BatchCommand(attempt, 1, key, List.of(new BatchItem(item.id(), type, input),
+                    new BatchItem(first.id(), first.type(), stableInput(first))));
+            var result = batches.acceptBatch(request);
+            feedback = result.responses().get(1).feedback();
+            var replay = freshBatch().acceptBatch(request);
+            assertThat(replay.replayed()).isTrue();
+            assertThat(replay.responses()).isEqualTo(result.responses());
+        } else {
+            var request = new ResponseAcceptanceService.Command(attempt, item.id(), 1, key, type, input);
+            var result = responses.accept(request);
+            feedback = result.feedback();
+            var replay = recreated().accept(request);
+            assertThat(replay.replayed()).isTrue();
+            assertThat(replay.acceptedResponseId()).isEqualTo(result.acceptedResponseId());
+            assertThat(replay.feedback()).isEqualTo(feedback);
+        }
+        assertThat(feedback.correctAnswer()).isEqualTo(expected);
+        assertThat(feedback.correctness()).isTrue();
+        assertThat(feedback.score()).isOne();
+        assertThat(views.read(attempt).items().get(1).practice().feedback()).isEqualTo(feedback);
+        assertThat(count("attempt_practice_feedback")).isEqualTo(batched ? 2 : 1);
+    }
+
+    @Test void practiceOrderingPreservesTheExplicitPermutationOnReplayAndResume() {
+        var content = (ObjectNode) QuestionContracts.example(QuestionType.ORDERING, QuestionContracts.View.AUTHOR);
+        content.putArray("correctOrder").add(2).add(1);
+        var attempt = practiceWithSecondQuestion(QuestionType.ORDERING, content);
+        var item = delivery.read(attempt).form().items().get(1);
+        var options = ((ParticipantContent.Ordering) item.content()).items();
+        var request = answer(attempt, item, 1, "order");
+        var feedback = responses.accept(request).feedback();
+        assertThat(feedback.correctness()).isFalse();
+        assertThat(feedback.correctAnswer()).isEqualTo(new ItemFeedback.Ordering(List.of(options.get(1).id(), options.get(0).id())));
+        assertThat(recreated().accept(request).feedback()).isEqualTo(feedback);
+        assertThat(views.read(attempt).items().get(1).practice().feedback()).isEqualTo(feedback);
+    }
+
+    @Test void practiceOrderingRejectsCorruptHistoryWithoutRewritingTheAcceptedGrade() throws Exception {
+        var attempt = starts.start(command(prepared(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var item = delivery.read(attempt).form().items().get(4);
+        var request = answer(attempt, item, 1, "accepted-order");
+        var accepted = responses.accept(request);
+        assertThat(accepted.feedback().score()).isOne();
+        var before = targetSnapshot();
+        // Simulate a pre-fix revision that already has a committed grade and receipt.
+        assertThat(sql.update("""
+                UPDATE question_revisions q JOIN attempt_accepted_response r ON r.question_revision_id=q.id
+                SET q.content=JSON_SET(q.content, '$.correctOrder', JSON_ARRAY(1,1))
+                WHERE r.id=UUID_TO_BIN(?)
+                """, accepted.acceptedResponseId().toString())).isOne();
+        rejected(request, "CORRUPT");
+        concurrencyMvc().perform(get("/api/v2/attempts/" + attempt))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.detail").value("Saved form is unavailable"))
+                .andExpect(jsonPath("$..feedback").doesNotExist())
+                .andExpect(jsonPath("$..correctAnswer").doesNotExist());
+        assertThat(targetSnapshot()).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"[1,1]", "[1]", "[1,99998]"})
+    void practiceInvalidOrderRollsBackSingleAndMixedBatchWithoutFeedback(String order) throws Exception {
+        var content = (ObjectNode) QuestionContracts.example(QuestionType.ORDERING, QuestionContracts.View.AUTHOR);
+        content.set("correctOrder", json.readTree(order));
+        var attempt = practiceWithSecondQuestion(QuestionType.ORDERING, content);
+        var items = delivery.read(attempt).form().items();
+        var mvc = concurrencyMvc();
+        var before = targetSnapshot();
+        for (boolean batched : List.of(false, true)) {
+            var body = json.createObjectNode().put("expectedStateVersion", 1);
+            var answers = batched ? body.putArray("responses") : null;
+            for (var item : batched ? items : items.subList(1, 2)) {
+                var entry = batched ? answers.addObject() : body;
+                entry.put("formItemId", item.id().toString()).set("response", stableInput(item).put("type", item.type().name()));
+            }
+            var writes = new AtomicInteger();
+            observer().afterSql = (statement, connection) -> {
+                if (statement.startsWith("INSERT INTO attempt_accepted_response")) writes.incrementAndGet();
+            };
+            mvc.perform(post("/api/v2/attempts/" + attempt + "/responses" + (batched ? "/batch" : ""))
+                            .header("Idempotency-Key", batched ? "bad-batch" : "bad-single")
+                            .contentType("application/json").content(body.toString()))
+                    .andExpect(status().isInternalServerError())
+                    .andExpect(jsonPath("$.code").value("RESPONSE_CORRUPT"))
+                    .andExpect(jsonPath("$..feedback").doesNotExist())
+                    .andExpect(jsonPath("$..correctAnswer").doesNotExist());
+            assertThat(writes.get()).isEqualTo(batched ? 2 : 1);
+            assertThat(targetSnapshot()).isEqualTo(before);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,ALL_AT_ONCE,false", "false,true,ALL_AT_ONCE,true",
+            "false,true,ONE_AT_A_TIME,false", "true,false,ONE_AT_A_TIME,true"})
+    void practiceAnswerRoutesRespectIndependentGatesAndSavedDelivery(boolean single, boolean batch,
+                                                                    DeliveryMode mode, boolean canAnswer) {
+        var start = command(prepared(), AnswerOrder.AUTHORED, "start");
+        if (mode == DeliveryMode.ONE_AT_A_TIME)
+            start = new AttemptStartService.Command(start.version(), quizId, start.content(), start.publicationVersion(),
+                    start.key(), start.preset(), start.context(), start.legacyMode(), start.answerOrder(), true,
+                    new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, true, true)), mode);
+        var attempt = starts.start(start).attemptId();
+        new ApplicationContextRunner().withParent(context)
+                .withPropertyValues("quizmaker.attempts.response-acceptance-enabled=" + single,
+                        "quizmaker.attempts.response-batch-enabled=" + batch,
+                        "quizmaker.attempts.participant-view-enabled=true")
+                .withUserConfiguration(ParticipantAttemptViewServiceImpl.class)
+                .run(child -> {
+                    var mvc = concurrencyMvc(child.getBean(ParticipantAttemptViewServiceImpl.class));
+                    var path = "/api/v2/attempts/" + attempt;
+                    mvc.perform(get(path)).andExpect(status().isOk())
+                            .andExpect(jsonPath("$.items[0].practice.locked").value(false))
+                            .andExpect(jsonPath("$.items[0].practice.canAnswer").value(canAnswer));
+                    if (batch && mode == DeliveryMode.ALL_AT_ONCE) {
+                        var items = delivery.read(attempt).form().items();
+                        httpOperation(mvc, "batch", attempt, items.subList(0, 1), "batch-only");
+                        mvc.perform(get(path)).andExpect(status().isOk())
+                                .andExpect(jsonPath("$.items[0].practice.locked").value(true))
+                                .andExpect(jsonPath("$.items[0].practice.canAnswer").value(false))
+                                .andExpect(jsonPath("$.items[0].practice.feedback.score").value(1))
+                                .andExpect(jsonPath("$.items[1].practice.canAnswer").value(true));
+                    }
+                });
+    }
+
     private UUID withHints() {
         var ids = FAMILIES.stream().map(this::draft).toList();
         tx.executeWithoutResult(status -> {
@@ -2095,6 +2247,10 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     private org.springframework.test.web.servlet.MockMvc concurrencyMvc() {
+        return concurrencyMvc(views);
+    }
+
+    private org.springframework.test.web.servlet.MockMvc concurrencyMvc(ParticipantAttemptViewService reader) {
         var converter = new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter();
         var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>(List.of(converter));
         new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig().extendMessageConverters(converters);
@@ -2103,10 +2259,11 @@ class ResponseAcceptanceMySqlIntegrationTest {
                 new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceController(responses, json, java.util.Optional.empty(), validator, java.util.Optional.empty()),
                 new uk.gegc.quizmaker.features.attempt.api.ResponseBatchController(batches, json),
                 new uk.gegc.quizmaker.features.attempt.api.PracticeHintController(hints),
-                new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController(views, Optional.empty()),
+                new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController(reader, Optional.empty()),
                 new uk.gegc.quizmaker.features.attempt.api.AttemptFormController(delivery))
                 .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceErrorHandler(),
                         new uk.gegc.quizmaker.features.attempt.api.ResponseBatchErrorHandler(),
+                        new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewErrorHandler(),
                         new uk.gegc.quizmaker.features.attempt.api.AttemptDeliveryErrorHandler())
                 .setMessageConverters(converters.toArray(org.springframework.http.converter.HttpMessageConverter[]::new)).build();
     }

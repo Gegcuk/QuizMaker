@@ -159,7 +159,9 @@ public record ParticipantAttemptView(
     }
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @Schema(name = "ParticipantPracticeState", description = "Only visible items. The server rechecks every action. No hint text is embedded.")
-    public record Practice(boolean locked, boolean canAnswer, boolean canRequestHint, boolean hintUsed, ItemFeedback feedback) {
+    public record Practice(boolean locked,
+            @Schema(description = "True when the participant can answer this item through at least one enabled route. Batch submission requires ALL_AT_ONCE.")
+            boolean canAnswer, boolean canRequestHint, boolean hintUsed, ItemFeedback feedback) {
         @Override public String toString() { return "ParticipantPracticeState"; }
     }
 

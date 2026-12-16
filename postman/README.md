@@ -605,8 +605,10 @@ retained variable values and Runner logs. Keep private environment values local.
 The folder discovers `attempts-v2`, checks `requestPracticeHint`, `acceptAttemptResponse`,
 `acceptAttemptResponseBatch` and `readParticipantAttempt`, then signs out. Replays keep the
 same body and key. A changed answer or another hint on a locked item returns 409.
-The mixed batch returns feedback in form order. Reconnect restores each grade while the
-total remains withheld.
+The mixed batch returns feedback in form order. Both choice questions omit `correct`
+on distractors. The ordering question displays its three steps in reverse order. The
+scenario checks the exact option IDs and solution order on acceptance, replay and
+reconnect. All six item grades are restored while the total remains withheld.
 
 ```bash
 python3 -B postman/fixtures/practice_feedback.py check "$run_dir"

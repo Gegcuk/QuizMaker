@@ -295,6 +295,8 @@ public class ParticipantAttemptViewOpenApiContractTest {
                     "translatedPractice", "releasedPractice", "sectionedCase");
             assertThat(examples.at("/activePractice/value/items/0/practice/feedback/score").intValue()).isZero();
             assertThat(examples.at("/activePractice/value/items/0/practice/feedback/correctAnswer/answer").asBoolean()).isTrue();
+            assertThat(schemas.path("ParticipantPracticeState").at("/properties/canAnswer/description").asText())
+                    .contains("enabled route", "ALL_AT_ONCE");
             assertThat(examples.at("/sectionedCase/value/section/accessibility/instruction").asText()).isEqualTo("SECTION_CONTENT");
             for (var example : examples) assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), example.path("value"), 0)).as("Example %s", example).isTrue();
             var attemptView = schemas.path("ParticipantAttemptView");
