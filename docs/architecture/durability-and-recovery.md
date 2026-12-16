@@ -173,14 +173,21 @@ extend** independently of the restored copy.
   example a separately retained stream of committed changes with verified positions.
   For an object operation, preserve intent before acting and reconcile the exact
   generation after an uncertain reply. Never treat intent alone as completed erasure.
-- Establish a trusted end position from the surviving
-  fenced writer or independently durable commit history. Match installation,
-  database lineage, family, version, scope and the snapshot's starting position.
-  Verify the whole interval through that end, including a positively attested empty
-  interval. An exporter can lag. If no independent source can close the gap, even a
-  valid older export leaves access blocked. Never infer completeness from its last row.
-- Apply only the authorized action on the captured versions. Commit database changes
-  with replay progress. If interrupted, resume from the last committed position.
+- Obtain an authenticated checkpoint from the fenced surviving writer or independent
+  commit history. Bind the installation, family, scope, schema, database lineage,
+  snapshot position and required end position to the exact ordered deletion facts,
+  including each target version and original erasure time. Match the snapshot's
+  trusted identity and verify every position after its starting point through the
+  required end. Even an empty interval needs positive evidence. Two valid exports
+  of equal length can describe different deletions. A checksum supplied only by
+  the exporter cannot establish which history to apply. Block access on any gap.
+- Resolve each stable resource ID across all its versions within the authorized
+  scope. Remove exactly one matching version. An older, newer, mixed or duplicate
+  version blocks the affected scope without changing any row. If the ID is absent,
+  require verified absence in that snapshot or a committed replay checkpoint for
+  the same action and history. Otherwise keep the scope closed for reconciliation.
+  Commit database changes with replay progress. If interrupted, resume from the
+  last committed position.
   Never let a restored checkpoint override later evidence. Verify all relevant
   representations, including derived copies and caches. Keep a changed binding or
   uncertain scope closed pending reconciliation. Apply the [family rules](retention-and-erasure.md#command-and-progress)
@@ -208,6 +215,8 @@ local family test can proceed independently of the infrastructure decision.
 | Uncertain payment, duplicate delivery or changed facts | Billing checks `SettlementResult` against the recovered marker and ledger. The same event yields `DUPLICATE_EVENT`, another verified paid event for that settled session yields `ALREADY_SETTLED`. An eligible rolled-back settlement can return `CREDITED` once. A new event with mismatched payment facts cannot credit. Reconcile unavailable provider evidence through the existing checkout flow. |
 | OUTCOME-02, stale backup after erasure | #699 verifies Anna's erased practice stays absent after two replays. Her exam and another owner's history survive. #844 verifies exact source versions. #1058 checks subsequent backup exclusion, the unchanged deadline and actual removal from the older copy. |
 | RESTORE-EVIDENCE, absent, truncated, stale or foreign coverage | Operations and each family withhold restored access. Fail after mutation before checkpoint commit. Fresh reads after rollback and restart must show no false completion. Restore the independently retained evidence and retry. An authorized unaffected record becomes readable only after the checks pass. |
+| RESTORE-EVIDENCE, two valid one-action exports | The operator swaps the exports while keeping the independent checkpoint. Reject another lineage, a different snapshot interval, a changed target or a shifted erasure time. The original deadline is unchanged. |
+| OUTCOME-02, ambiguous versions | #699 restores a snapshot before an edit, one with a newer version and one with duplicate rows. Each blocks access without removing either version. Verify exact removal, independently proven absence and a committed repeat separately. |
 | Missing original, unknown version or wrong authority | Media and Attempts verify the exact retained version. Withhold certification on mismatch. Exercise direct, list, resume, replay and review paths as applicable. Require server-resolved identity, scoped permission, ownership, organization, visibility and release independently. Test a permitted wrong owner and a grant in another organization. |
 
 Reuse [ResponseAcceptanceMySqlIntegrationTest](../testing-guide.md#authoritative-response-writes-and-atomic-batch-629--907)
@@ -308,63 +317,106 @@ cluster [(True, True), (True, True)]
 
 ### OUTCOME-02 and RESTORE-EVIDENCE
 
-The old snapshot has both acknowledged facts and two personal histories. In this
-fixture one history is eligible for erasure. The surviving writer supplies the
-trusted end position. A separate export includes a journal and coverage statement.
-The recovery function receives only surviving files. A digest binds the tiny
-synthetic journal to its coverage statement. The exercise assumes a trusted writer
-and authenticated statements. A real installation must prove those assumptions,
-including after losing the primary. Never hash document content for this.
+The snapshot predates the erasure of one practice. The model treats `writer-position`
+as authenticated evidence from the surviving writer, separate from the replaceable
+`journal` and `coverage` export. The writer records the digest of the tiny ordered
+deletion facts at commit. The snapshot inventory can also prove that a resource was
+created later. Recovery reads only surviving files. The model assumes authenticated
+snapshot metadata and atomic replay checkpoints. A real installation must prove
+these assumptions and the freshness of the independent evidence after primary loss.
+No document bytes enter the digest.
 
 ```pycon
 >>> import json
+>>> import re
 >>> from datetime import datetime, timedelta
 >>> from hashlib import sha256
 >>> from pathlib import Path
 >>> from tempfile import TemporaryDirectory
->>> def capture(survivor, erase=True):
+>>> def resource(ref):
+...     match = re.fullmatch(r"(practice-[1-9][0-9]*)@[1-9][0-9]*", ref)
+...     if not match:
+...         raise ValueError("ambiguous practice reference")
+...     return match[1]
+>>> def capture(survivor, erase=True, *, lineage="history-a", start=40,
+...             target="practice-1@2", when="2026-12-01T16:00:00+00:00", created_later=False):
 ...     with TemporaryDirectory() as server:
 ...         primary = Path(server) / "working"
 ...         db = lose_writer("managed", both)[0]
-...         db.update(scope="site-a/core/v1", history=["practice-1@2", "practice-2@1"], image="diagram@3")
+...         db.update(scope="site-a/core/v1", lineage=lineage, start=start,
+...                   history=["practice-1@2", "practice-2@1"], image="diagram@3")
+...         if created_later:
+...             db["history"].remove(target)
+...         inventory = {resource(ref) for ref in db["history"]}
 ...         (survivor / "diagram@3").write_bytes(b"synthetic original")
 ...         primary.write_bytes(json.dumps(db).encode())
 ...         (survivor / "snapshot").write_bytes(primary.read_bytes())
 ...         actions = []
 ...         if erase:
-...             target = db["history"].pop(0)
-...             actions.append([1, target, "2026-12-01T16:00:00+00:00"])
+...             if created_later:
+...                 db["history"].append(target)
+...             db["history"].remove(target)
+...             actions.append([start + 1, target, when])
 ...             primary.write_bytes(json.dumps(db).encode())
-...         (survivor / "writer-position").write_text(str(len(actions)), encoding="ascii")
-...         data = json.dumps(actions).encode()
-...         (survivor / "journal").write_bytes(data)
-...         proof = [db["scope"], 0, len(actions), sha256(data).hexdigest()]
-...         (survivor / "coverage").write_bytes(json.dumps(proof).encode())
+...         interval = [db["scope"], lineage, start, start + len(actions)]
+...         committed = json.dumps(actions).encode()
+...         witness = dict(interval=interval, digest=sha256(committed).hexdigest(),
+...                        absent=[resource(target)] if resource(target) not in inventory else [])
+...         (survivor / "writer-position").write_bytes(json.dumps(witness).encode())
+...         (survivor / "journal").write_bytes(committed)
+...         (survivor / "coverage").write_bytes(json.dumps(interval).encode())
 ...     assert not primary.exists()
+
+```
+
+The example commits a single interval at a time. Its replay checkpoint covers
+that exact interval and digest. Reading a different version never authorizes its
+removal. All checks run on a private copy before any recovered state is returned.
+
+```pycon
 >>> def restore(survivor):
 ...     try:
 ...         db = json.loads((survivor / "snapshot").read_bytes())
 ...         data = (survivor / "journal").read_bytes()
-...         scope, start, end, digest = json.loads((survivor / "coverage").read_bytes())
-...         required = int((survivor / "writer-position").read_bytes())
-...         if scope != db["scope"] or (scope, start) != ("site-a/core/v1", 0):
+...         interval = json.loads((survivor / "coverage").read_bytes())
+...         witness = json.loads((survivor / "writer-position").read_bytes())
+...         scope, lineage, start, end = interval
+...         if interval != witness["interval"] or scope != "site-a/core/v1":
 ...             return "blocked"
-...         if sha256(data).hexdigest() != digest:
+...         if (scope, lineage, start) != (db["scope"], db["lineage"], db["start"]):
+...             return "blocked"
+...         digest = sha256(data).hexdigest()
+...         if digest != witness["digest"]:
 ...             return "blocked"
 ...         actions = json.loads(data)
-...         if end != required or len(actions) != end:
+...         if len(actions) != end - start:
+...             return "blocked"
+...         checkpoint = [interval, digest]
+...         repeated = db.get("replayed") == checkpoint
+...         if "replayed" in db and not repeated:
+...             return "blocked"
+...         by_id = {resource(ref): ref for ref in db["history"]}
+...         if len(by_id) != len(db["history"]):
 ...             return "blocked"
 ...         deadlines = {}
-...         for expected, (position, target, when) in enumerate(actions, 1):
+...         for expected, (position, target, when) in enumerate(actions, start + 1):
 ...             if position != expected:
 ...                 return "blocked"
-...             if target in db["history"]:
+...             key = resource(target)
+...             absent = key in witness["absent"]
+...             if key in by_id:
+...                 if by_id[key] != target or repeated or absent:
+...                     return "blocked"
 ...                 db["history"].remove(target)
+...             elif not (repeated or absent):
+...                 return "blocked"
 ...             deadlines[target] = datetime.fromisoformat(when) + timedelta(days=30)
 ...         if not all(observed(db)) or db["image"] != "diagram@3":
 ...             return "blocked"
 ...         if (survivor / "diagram@3").read_bytes() != b"synthetic original":
 ...             return "blocked"
+...         if actions:
+...             db["replayed"] = checkpoint
 ...         return db, deadlines
 ...     except (OSError, ValueError, TypeError, KeyError, IndexError):
 ...         return "blocked"
@@ -388,7 +440,8 @@ including after losing the primary. Never hash document content for this.
 ...         saved.replace(root / name)
 ...     assert restore(root) == (recovered, deadlines)
 ...     for change in (dict(image="diagram@4"), dict(scope="site-b/core/v1"),
-...                    dict(scope="site-a/core/v2"), dict(answers=[]), dict(available=20)):
+...                    dict(scope="site-a/core/v2"), dict(lineage="history-b"),
+...                    dict(start=39), dict(answers=[]), dict(available=20)):
 ...         snapshot.write_bytes(json.dumps(dict(old, **change)).encode())
 ...         assert restore(root) == "blocked"
 ...     snapshot.write_bytes(json.dumps(old).encode())
@@ -414,5 +467,80 @@ including after losing the primary. Never hash document content for this.
 
 The empty interval keeps both histories on its own timeline. Substituting that
 internally consistent export on the timeline with a committed deletion fails
-against the surviving writer's position. Only the [installation rehearsal](#recovery-procedure-and-installation-rehearsal)
+against the surviving writer's position.
+
+#### Two valid exports with one deletion each
+
+Both histories must restore successfully on their own. Replace only the journal
+and coverage statement. Even a matching lineage and interval cannot authorize
+deleting the other practice or moving the deadline from 31 December to 7 January.
+
+```pycon
+>>> def swap_export(**changes):
+...     with TemporaryDirectory() as tmp:
+...         original, donor = Path(tmp) / "original", Path(tmp) / "donor"
+...         original.mkdir()
+...         donor.mkdir()
+...         capture(original)
+...         capture(donor, **changes)
+...         for folder in (original, donor):
+...             assert len(json.loads((folder / "journal").read_bytes())) == 1
+...             assert restore(folder) != "blocked"
+...         assert restore(original)[1]["practice-1@2"].isoformat() == "2026-12-31T16:00:00+00:00"
+...         donor_db, limits = restore(donor)
+...         if "target" in changes:
+...             assert donor_db["history"] == ["practice-1@2"]
+...         if "when" in changes:
+...             assert limits["practice-1@2"].isoformat() == "2027-01-07T16:00:00+00:00"
+...         for name in ("coverage", "journal"):
+...             (original / name).write_bytes((donor / name).read_bytes())
+...         return restore(original)
+>>> swap_export(lineage="history-b", target="practice-2@1")
+'blocked'
+>>> swap_export(lineage="history-b")
+'blocked'
+>>> swap_export(start=41)
+'blocked'
+>>> swap_export(target="practice-2@1")
+'blocked'
+>>> swap_export(when="2026-12-08T16:00:00+00:00")
+'blocked'
+
+```
+
+#### Exact version and replay
+
+Anna erased `practice-1@2`. The second practice must survive. An empty lookup
+alone cannot distinguish an incomplete snapshot from a prior successful replay.
+The last control captures a complete snapshot before the first practice existed.
+
+```pycon
+>>> def check_versions(root):
+...     capture(root)
+...     snapshot = root / "snapshot"
+...     old = json.loads(snapshot.read_bytes())
+...     applied, deadlines = restore(root)
+...     assert applied["history"] == ["practice-2@1"]
+...     for versions in ([], ["practice-1@1"], ["practice-1@3"],
+...                      ["practice-1@2", "practice-1@2"], ["practice-1@2", "practice-1@3"]):
+...         candidate = dict(old, history=versions + ["practice-2@1"])
+...         snapshot.write_bytes(json.dumps(candidate).encode())
+...         assert restore(root) == "blocked"
+...         assert json.loads(snapshot.read_bytes()) == candidate
+...     snapshot.write_bytes(json.dumps(applied).encode())
+...     assert restore(root) == (applied, deadlines)
+...     wrong = dict(applied, replayed=[applied["replayed"][0], "different-digest"])
+...     snapshot.write_bytes(json.dumps(wrong).encode())
+...     assert restore(root) == "blocked"
+...     snapshot.write_bytes(json.dumps(dict(old, replayed=applied["replayed"])).encode())
+...     assert restore(root) == "blocked"
+...     capture(root, created_later=True)
+...     assert json.loads(snapshot.read_bytes())["history"] == ["practice-2@1"]
+...     assert restore(root) == (applied, deadlines)
+>>> with TemporaryDirectory() as independent:
+...     check_versions(Path(independent))
+
+```
+
+Only the [installation rehearsal](#recovery-procedure-and-installation-rehearsal)
 can establish actual commit durability and protected application reads.
