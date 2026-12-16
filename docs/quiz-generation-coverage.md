@@ -129,13 +129,22 @@ Redistribution still runs for the resulting shortfall. Only newly distinct, runt
 
 ## Validating generated questions
 
-Both schema delivery modes use the same server-generated schema for local checks. Unreadable JSON,
-duplicate keys, trailing JSON and an invalid outer object yield no candidates. With a valid envelope,
+Both schema delivery modes use the same server-generated schema for local checks. The server accepts
+a plain JSON object or one enclosed by paired Markdown fences, optionally marked `json`. Only space,
+tab, carriage return and line feed may surround the object or fences. Unpaired fences, other control
+characters, duplicate keys, trailing content and invalid envelopes yield no candidates. With a valid envelope,
 the server checks each item separately against the question schema, requested type and difficulty.
 It also checks output language, finite numeric confidence (at least 0.70 and at most 1) and runtime
 content rules. Valid items keep their order. If one item in ten has a numeric hint, the nine usable
 questions survive and the worker seeks one replacement when eligible. A response with zero usable
 items follows existing failure and fallback rules. Zero usable output cannot publish a quiz.
+
+When the provider returns fewer items than requested and a retry occurs, the worker keeps the
+single attempt with the most distinct usable questions for that chunk and type. The earlier attempt
+wins a tie. During redistribution only questions new to the job improve the result. The worker never
+combines repeated attempts. For example, nine usable questions from the first request for ten survive
+a mixed second response containing only one usable question. The worker then requests one replacement
+when eligible. The same selection applies at the deadline.
 
 The prompt asks the model to ground questions in the selected material. A well-formed answer in the
 right language can still be factually wrong. These checks do not independently verify claims against

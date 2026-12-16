@@ -66,7 +66,6 @@ import java.util.*;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -433,7 +432,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
     ) {
         String language = GenerationLanguagePolicy.requireSupportedOrDefault(targetLanguage);
 
-        ChunkGenerationBuffer resultBuffer = ChunkGenerationBuffer.currentSubmission();
+        ChunkGenerationBuffer resultBuffer = Optional.ofNullable(ChunkGenerationBuffer.currentSubmission())
+                .orElseGet(ChunkGenerationBuffer::new);
         return aiProviderTaskScheduler.submit(GenerationWorkerContext.propagate(() -> {
             List<Question> allQuestions = new ArrayList<>();
             List<String> chunkErrors = new ArrayList<>();
@@ -469,9 +469,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                                     chunk.getChunkIndex(),
                                     jobId,
                                     language,
-                                    candidates -> {
-                                        if (resultBuffer != null) resultBuffer.record(questionType, candidates);
-                                    }
+                                    resultBuffer
                             );
                             
                             if (!questions.isEmpty()) {
@@ -751,7 +749,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             String targetLanguage
     ) {
         return generateQuestionsByTypeWithFallbacks(chunkContent, questionType, questionCount, difficulty,
-                chunkIndex, jobId, targetLanguage, questions -> { });
+                chunkIndex, jobId, targetLanguage, new ChunkGenerationBuffer());
     }
 
     private List<Question> generateQuestionsByTypeWithFallbacks(
@@ -762,7 +760,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             Integer chunkIndex,
             UUID jobId,
             String targetLanguage,
-            Consumer<List<Question>> candidates
+            ChunkGenerationBuffer candidates
     ) {
         String language = GenerationLanguagePolicy.requireSupportedOrDefault(targetLanguage);
         ProviderAttemptBudget providerAttemptBudget =
@@ -796,21 +794,20 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                         providerAttemptBudget
                 );
                 List<Question> questions = batch.questions();
-                candidates.accept(questions);
-                // A mixed response has usable output. Only the unique deficit needs redistribution.
-                if (batch.mixed()) return questions;
+                candidates.record(questionType, questions);
+                // A mixed response ends normal retries, but an earlier attempt may be more useful.
+                if (batch.mixed()) return candidates.bestFor(questionType);
                 if (questions.size() >= questionCount) {
                     updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " generated successfully");
-                    return questions;
+                    return candidates.bestFor(questionType);
                 } else {
                     log.warn("Strategy 1 (normal) attempt {} generated only {}/{} questions for {} chunk {}", 
                             attempt, questions.size(), questionCount, questionType, chunkIndex);
-                    // If we got some questions but not enough, and this is the last attempt, return what we have
                     if (attempt == normalAttempts && !questions.isEmpty()) {
-                        log.info("Strategy 1 (normal) returning partial result: {}/{} questions for {} chunk {}", 
-                                questions.size(), questionCount, questionType, chunkIndex);
-                        updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " partial success (" + questions.size() + "/" + questionCount + ")");
-                        return questions;
+                        List<Question> best = candidates.bestFor(questionType);
+                        updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType
+                                + " partial success (" + best.size() + "/" + questionCount + ")");
+                        return best;
                     }
                 }
             } catch (GenerationDeadlineExceededException exception) {
@@ -868,12 +865,12 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                             providerAttemptBudget
                     );
                     List<Question> questions = batch.questions();
-                    candidates.accept(questions);
+                    candidates.record(questionType, questions);
                     if (!questions.isEmpty()) {
                         log.info("Strategy 2 (reduced count) succeeded on attempt {}: {}/{} questions for {} chunk {}", 
                                 attempt, questions.size(), questionCount, questionType, chunkIndex);
                         updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " reduced count success");
-                        return questions;
+                        return candidates.bestFor(questionType);
                     }
                 } catch (GenerationDeadlineExceededException exception) {
                     throw exception;
@@ -902,6 +899,9 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
 
         ProviderDeadline.check();
         throwIfJobCancelled(jobId);
+        // An exhausted dispatch budget or later failed attempts cannot invalidate earlier output.
+        List<Question> best = candidates.bestFor(questionType);
+        if (!best.isEmpty()) return best;
         log.error("All same-contract generation strategies failed for {} questions of type {} in chunk {}",
                 questionCount, questionType, chunkIndex);
         updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " generation failed completely");
@@ -972,7 +972,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
 
                 try {
                     int countToTry = Math.min(neededCount - acceptedCount, 2); // Max 2 per chunk
-                    ChunkGenerationBuffer resultBuffer = new ChunkGenerationBuffer();
+                    ChunkGenerationBuffer resultBuffer = new ChunkGenerationBuffer(seen);
                     try {
                         List<Question> questions = generateQuestionsByTypeWithFallbacks(
                                 chunk.getContent(),
@@ -982,7 +982,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                                 chunk.getChunkIndex(),
                                 jobId,
                                 language,
-                                candidates -> resultBuffer.record(missingType, candidates)
+                                resultBuffer
                         );
                         resultBuffer.complete(questions);
                     } catch (GenerationDeadlineExceededException exception) {

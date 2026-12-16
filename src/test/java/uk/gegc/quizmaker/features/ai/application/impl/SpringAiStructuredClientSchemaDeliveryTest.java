@@ -8,6 +8,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -234,6 +235,29 @@ class SpringAiStructuredClientSchemaDeliveryTest {
         assertThatThrownBy(() -> client(model, objectMapper, registry, SchemaDeliveryMode.OPENAI_STRICT)
                 .generateQuestions(request(QuestionType.TRUE_FALSE)))
                 .isInstanceOf(AiServiceException.class).hasMessageNotContaining("PRIVATE").hasNoCause();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "%s```", "```%s", "```json\n%s", "%s\0", "\0%s", "%s\013", "\013%s",
+            "```json\n%s\0\n```", "```\n\013%s\n```", "%s trailing text"
+    })
+    void rejectsUnpairedFencesAndIllegalJsonWhitespace(String wrapper) throws Exception {
+        var model = new RecordingModel(wrapper.formatted(validResponse(QuestionType.TRUE_FALSE)));
+        assertThatThrownBy(() -> client(model, objectMapper, registry, SchemaDeliveryMode.OPENAI_STRICT)
+                .generateQuestions(request(QuestionType.TRUE_FALSE)))
+                .isInstanceOf(AiServiceException.class).hasNoCause();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"%s", "```\n%s\n```", "```json\r\n%s\r\n```"})
+    void acceptsOnlyJsonWhitespaceAroundPlainOrPairedOutput(String wrapper) throws Exception {
+        String whitespace = " \t\r\n";
+        var model = new RecordingModel(whitespace + wrapper.formatted(whitespace
+                + validResponse(QuestionType.TRUE_FALSE) + whitespace) + whitespace);
+        assertThat(client(model, objectMapper, registry, SchemaDeliveryMode.OPENAI_STRICT)
+                .generateQuestions(request(QuestionType.TRUE_FALSE)).getQuestions()).hasSize(1);
+        assertThat(model.prompts).hasSize(1);
     }
 
     private SpringAiStructuredClient client(RecordingModel model, ObjectMapper mapper,

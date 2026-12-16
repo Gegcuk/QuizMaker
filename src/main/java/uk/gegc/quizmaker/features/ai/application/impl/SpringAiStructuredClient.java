@@ -380,7 +380,7 @@ public class SpringAiStructuredClient implements StructuredAiClient {
                     totalTokens);
         }
 
-        if (rawResponse == null || rawResponse.trim().isEmpty()) {
+        if (rawResponse == null || rawResponse.isBlank()) {
             throw new AiServiceException("Empty response received from AI service");
         }
 
@@ -691,26 +691,24 @@ public class SpringAiStructuredClient implements StructuredAiClient {
         }
     }
     
-    /**
-     * Clean JSON response by removing markdown code blocks
-     */
     private String cleanJsonResponse(String response) {
-        String cleaned = response.trim();
-        
-        // Remove markdown code blocks (```json ... ``` or ``` ... ```)
-        if (cleaned.startsWith("```json")) {
-            cleaned = cleaned.substring(7);
-        } else if (cleaned.startsWith("```")) {
-            cleaned = cleaned.substring(3);
-        }
-        
-        if (cleaned.endsWith("```")) {
-            cleaned = cleaned.substring(0, cleaned.length() - 3);
-        }
-        
-        return cleaned.trim();
+        String cleaned = stripJsonWhitespace(response);
+        // Leave unmatched fences and any other trailing content for the strict JSON reader.
+        if (!cleaned.startsWith("```") || !cleaned.endsWith("```")) return cleaned;
+        int start = cleaned.startsWith("```json") ? 7 : 3;
+        int end = cleaned.length() - 3;
+        return start < end ? stripJsonWhitespace(cleaned.substring(start, end)) : cleaned;
     }
-    
+
+    private static String stripJsonWhitespace(String value) {
+        // JSON permits only space, horizontal tab, carriage return and line feed.
+        int start = 0;
+        int end = value.length();
+        while (start < end && " \t\r\n".indexOf(value.charAt(start)) >= 0) start++;
+        while (end > start && " \t\r\n".indexOf(value.charAt(end - 1)) >= 0) end--;
+        return value.substring(start, end);
+    }
+
     /**
      * Validate request before processing
      */
