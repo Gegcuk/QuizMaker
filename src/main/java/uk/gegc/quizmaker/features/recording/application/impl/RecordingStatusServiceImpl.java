@@ -44,8 +44,8 @@ public class RecordingStatusServiceImpl implements RecordingStatusService {
                     || !source.scope().equals(snapshot.currentScope())) {
                 throw new ReadFailure(Failure.NOT_FOUND);
             }
-            recovery.requireCurrent(snapshot);
-            var result = project(snapshot, actor.quizCreator(), clock.instant());
+            boolean removed = recovery.requireCurrentAndCheckRemoval(snapshot);
+            var result = project(snapshot, actor.quizCreator(), clock.instant(), removed);
             log.debug("Recording status outcome={}", result.state());
             return result;
         } catch (UnauthorizedException denied) {
@@ -60,7 +60,7 @@ public class RecordingStatusServiceImpl implements RecordingStatusService {
         }
     }
 
-    private RecordingStatus project(Snapshot snapshot, boolean quizCreator, Instant now) {
+    private RecordingStatus project(Snapshot snapshot, boolean quizCreator, Instant now, boolean removed) {
         Source source = snapshot.source();
         if (snapshot.schemaVersion() != 1 || snapshot.stageVersion() < 0
                 || !source.revisionId().equals(snapshot.stageRevisionId()) || now.isBefore(source.uploadedAt())) {
@@ -113,7 +113,7 @@ public class RecordingStatusServiceImpl implements RecordingStatusService {
                     yield State.EXPIRED;
                 }
                 case DEFINITIVE_FAILURE -> {
-                    if (!expired) reuseUntil = expiry;
+                    if (!expired && !removed) reuseUntil = expiry;
                     yield State.DEFINITIVE_FAILURE;
                 }
                 case INVALID_SOURCE -> State.INVALID_SOURCE;

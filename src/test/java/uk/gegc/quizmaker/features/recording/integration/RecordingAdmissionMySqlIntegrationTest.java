@@ -71,6 +71,7 @@ import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Stat
 import uk.gegc.quizmaker.features.conversion.infra.AudioVideoTranscribingConverter;
 import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress;
 import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress.Activity;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService;
 import uk.gegc.quizmaker.features.quiz.application.query.impl.SourceProgressServiceImpl;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus;
 import uk.gegc.quizmaker.features.recording.application.*;
@@ -536,14 +537,7 @@ class RecordingAdmissionMySqlIntegrationTest {
 
             fixture.reset();
             fixture.storageDirectory = store;
-            sql.update("DELETE FROM recording_removals");
-            sql.update("DELETE FROM recording_sources");
-            String columns = "seq,recording_id,revision_id,owner_id,installation_id,organization_id,command_id," +
-                    "uploaded_at,byte_count,submission_digest,stage_version,phase,recovery_required,transcript_id,disposal";
-            sql.update("INSERT INTO recording_sources (" + columns + ") SELECT " + columns + " FROM saved_recordings");
-            columns = "seq,revision_id,media_format,mime,stage_version,state,tracks,selected_stream,ticks,ticks_per_second," +
-                    "command_version,command_stream,claim_id,claim_until";
-            sql.update("INSERT INTO recording_inspections (" + columns + ") SELECT " + columns + " FROM saved_inspections");
+            restoreSavedRecordings();
             assertThat(stored(first)).isEqualTo("PENDING:1:KEEP");
             assertThat(job(first)).isEqualTo("READY:1:free");
             denied(UNAVAILABLE, () -> admissions.available(id(first)));
@@ -555,7 +549,7 @@ class RecordingAdmissionMySqlIntegrationTest {
             denied(UNAVAILABLE, () -> upload(command));
             denied(UNAVAILABLE, this::upload);
             var stale = new RecordingStateReader.Snapshot(1, PERSONAL, first.source(), audio, 1, Step.INSPECTING);
-            assertThatThrownBy(() -> project(stale)).isInstanceOf(uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService.ReadFailure.class);
+            assertStatusUnavailable(stale);
             assertThat(slots(anna)).isEqualTo(3);
             assertThat(replayAfterRestart(window, 1, store)).isFalse();
             assertThat(stored(first)).isEqualTo("CANCELLED:2:GONE");
@@ -575,13 +569,103 @@ class RecordingAdmissionMySqlIntegrationTest {
             var delivered = new RecordingStateReader.Snapshot(1, PERSONAL, later.source(), later.source().revisionId(),
                     2, new RecordingStateReader.Published(transcript, null));
             assertThat(project(delivered).status().transcriptId()).isEqualTo(transcript);
-            assertThatThrownBy(() -> project(stale)).isInstanceOf(uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService.ReadFailure.class);
+            assertStatusUnavailable(stale);
             assertThat(admissions.read(id(other), other.source().revisionId(), InputStream::readAllBytes)).isEqualTo(BODY);
             assertThat(upload(command)).isEqualTo(later);
             assertThat(slots(anna)).isOne();
             assertThat(recovery.progress(key(first))).isEqualTo(new RecordingRecoveryService.Progress(
                     RecordingRecoveryService.State.COMPLETE, RecordingRecoveryService.State.COMPLETE,
                     RecordingRecoveryService.State.PENDING, originalTime, originalTime.plus(Duration.ofDays(30))));
+        } finally {
+            sql.execute("DROP TABLE saved_inspections, saved_recordings");
+        }
+    }
+
+    private void restoreSavedRecordings() {
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        String columns = "seq,recording_id,revision_id,owner_id,installation_id,organization_id,command_id," +
+                "uploaded_at,byte_count,submission_digest,stage_version,phase,recovery_required,transcript_id,disposal";
+        sql.update("INSERT INTO recording_sources (" + columns + ") SELECT " + columns + " FROM saved_recordings");
+        columns = "seq,revision_id,media_format,mime,stage_version,state,tracks,selected_stream,ticks,ticks_per_second," +
+                "command_version,command_stream,claim_id,claim_until";
+        sql.update("INSERT INTO recording_inspections (" + columns + ") SELECT " + columns + " FROM saved_inspections");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CANCELLED,5,CANCELLED,CLOSED", "INVALID,5,INVALID_SOURCE,INVALID_SOURCE",
+            "DELIVERED,5,DELIVERED,CLOSED", "FAILED,3,DEFINITIVE_FAILURE,EXPIRED", "FAILED,5,DEFINITIVE_FAILURE,EXPIRED"})
+    void replayFromTechnicalFailurePreservesTheFinalOutcomeAndReopensIntake(
+            Outcome outcome, long version, RecordingStatus.State status, State inspection) throws Exception {
+        var receipt = ready(false);
+        UUID recording = id(receipt);
+        UUID revision = receipt.source().revisionId();
+        stage(receipt, 2, RUNNING, false, null);
+        time(START.plusSeconds(600));
+        stage(receipt, 3, FAILED, false, null);
+        var saved = fixture.facts.get(recording);
+        var failure = new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 3,
+                Step.DEFINITIVE_FAILURE);
+        assertThat(admissions.available(recording)).isEqualTo(receipt);
+        assertThat(project(failure).status().reuseUntil()).isEqualTo(EXPIRY);
+        var store = Files.createDirectory(mediaRoot.resolve("failed-backup"));
+        Path audio = Files.write(store.resolve(revision.toString()), fixture.objects.get(revision));
+        sql.execute("CREATE TABLE saved_recordings AS SELECT * FROM recording_sources");
+        sql.execute("CREATE TABLE saved_inspections AS SELECT * FROM recording_inspections");
+        try {
+            UUID transcript = outcome == DELIVERED ? UUID.randomUUID() : null;
+            if (version > saved.version()) {
+                time(START.plusSeconds(1800));
+                stage(receipt, 4, RUNNING, false, null);
+                stage(receipt, version, outcome, false, transcript);
+            }
+            if (outcome == FAILED) time(EXPIRY);
+            assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+            RecordingStateReader.Stage terminal = switch (outcome) {
+                case FAILED -> Step.DEFINITIVE_FAILURE;
+                case CANCELLED -> Step.CANCELLED;
+                case INVALID -> Step.INVALID_SOURCE;
+                case DELIVERED -> new RecordingStateReader.Published(transcript, null);
+                default -> throw new AssertionError(outcome);
+            };
+            var current = new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, version, terminal);
+            var expected = project(current).status();
+            assertThat(expected.state()).isEqualTo(status);
+            assertThat(expected.transcriptId()).isEqualTo(transcript);
+            assertThat(expected.reuseUntil()).isNull();
+            assertThat(expected.actions()).isEmpty();
+            var window = history.certify(anna.id, PERSONAL, List.of(new RecordingRecoveryFixture.Saved(
+                    saved, 1L, Copy.INCLUDED)));
+            fixture.reset();
+            fixture.storageDirectory = store;
+            restoreSavedRecordings();
+            assertThat(stored(receipt)).isEqualTo("FAILED:3:KEEP");
+            assertThat(job(receipt)).isEqualTo("READY:1:free");
+            denied(UNAVAILABLE, this::upload);
+            int before = auditCount();
+            for (int attempt = 0; attempt < 2; attempt++) {
+                assertThat(replayAfterRestart(window, 1, store)).isTrue();
+                assertThat(audio).doesNotExist();
+                assertThat(auditCount()).isEqualTo(before + 1);
+                assertThat(stored(receipt)).isEqualTo(outcome + ":" + version + ":GONE");
+                assertThat(job(receipt)).isEqualTo(inspection + ":" + version + ":free");
+                assertThat(rows.occupied(anna.id, clock.instant(), 3)).isZero();
+                denied(outcome == FAILED ? EXPIRED : DENIED, () -> admissions.available(recording));
+                assertThat(project(current).status()).isEqualTo(expected);
+                if (version != saved.version()) assertStatusUnavailable(failure);
+            }
+            if (outcome == FAILED) {
+                assertStatusUnavailable(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 2,
+                        Step.DEFINITIVE_FAILURE));
+                assertStatusUnavailable(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, version,
+                        Step.EXPIRED));
+                // A clock correction cannot reopen a generation whose removal already committed.
+                time(EXPIRY.minusNanos(1));
+                assertThat(project(current).status()).isEqualTo(expected);
+                denied(DENIED, () -> admissions.available(recording));
+                time(EXPIRY);
+            }
+            assertThat(upload().source().recordingId()).isNotEqualTo(recording);
         } finally {
             sql.execute("DROP TABLE saved_inspections, saved_recordings");
         }
@@ -813,6 +897,10 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(stored(receipt)).isEqualTo("PENDING:1:GONE");
         assertThat(job(receipt)).isEqualTo("EXPIRED:1:free");
         assertThat(inspections.read(id(receipt)).state()).isEqualTo(State.EXPIRED);
+        assertThat(project(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 1, Step.EXPIRED))
+                .status().state()).isEqualTo(RecordingStatus.State.EXPIRED);
+        assertStatusUnavailable(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 1,
+                Step.DEFINITIVE_FAILURE));
         denied(EXPIRED, () -> admissions.available(id(receipt)));
         assertThat(recovery.progress(key(receipt)).erasedAt()).isEqualTo(EXPIRY);
         assertThat(fixture.deletes).hasValue(0);
@@ -2709,6 +2797,11 @@ class RecordingAdmissionMySqlIntegrationTest {
                 .doesNotContain(TRANSCRIPT.text(), TRANSCRIPT.provenance().providerRequestId(),
                         TRANSCRIPT.provenance().reportedModel(), dispatch.toString(), execution.claim().stageId().toString(),
                         execution.reservationId().toString(), anna.id().toString());
+    }
+
+    private void assertStatusUnavailable(RecordingStateReader.Snapshot snapshot) {
+        assertThatThrownBy(() -> project(snapshot)).isInstanceOfSatisfying(SourceProgressService.ReadFailure.class,
+                failure -> assertThat(failure.reason()).isEqualTo(SourceProgressService.Failure.UNAVAILABLE));
     }
 
     private SourceProgress.Recording project(RecordingStateReader.Snapshot snapshot) {

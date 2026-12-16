@@ -63,7 +63,7 @@ public class RecordingRecoveryServiceImpl implements RecordingRecoveryService {
         if (RecordingTransactions.safe(() -> readiness(owner, scope)) == PENDING) throw new Rejected(UNAVAILABLE);
     }
 
-    @Override public void requireCurrent(Snapshot snapshot) {
+    @Override public boolean requireCurrentAndCheckRemoval(Snapshot snapshot) {
         Source source = snapshot.source();
         State state = RecordingTransactions.safe(() -> readiness(source.ownerId(), source.scope()));
         if (state == PENDING) throw new Rejected(UNAVAILABLE);
@@ -77,11 +77,14 @@ public class RecordingRecoveryServiceImpl implements RecordingRecoveryService {
                             && row.fact().transcriptId().equals(published.transcriptId());
                     case CANCELLED -> snapshot.stage() == Step.CANCELLED;
                     case INVALID -> snapshot.stage() == Step.INVALID_SOURCE;
-                    case FAILED, PENDING -> snapshot.stage() == Step.EXPIRED;
+                    case FAILED -> snapshot.stage() == Step.DEFINITIVE_FAILURE;
+                    case PENDING -> snapshot.stage() == Step.EXPIRED;
                     default -> false;
                 });
+                return true;
             }
         }
+        return false;
     }
 
     @Override public Progress progress(Key key) {

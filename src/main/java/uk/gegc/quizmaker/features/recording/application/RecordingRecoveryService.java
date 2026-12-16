@@ -8,7 +8,8 @@ import java.util.UUID;
 public interface RecordingRecoveryService {
     /** Called under the authorized transaction. Null scope means all account scopes for quota. */
     void requireReady(UUID owner, RecordingStateReader.Scope scope);
-    void requireCurrent(RecordingStateReader.Snapshot snapshot);
+    /** Validate the restored stage. Return true if disposal already prevents reuse. */
+    boolean requireCurrentAndCheckRemoval(RecordingStateReader.Snapshot snapshot);
     boolean replay(UUID owner, UUID restoreId, int limit);
     Progress progress(Key key);
 

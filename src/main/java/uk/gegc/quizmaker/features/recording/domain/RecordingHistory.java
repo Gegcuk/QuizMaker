@@ -130,11 +130,21 @@ public final class RecordingHistory {
                             && entry.inspectionVersion() <= saved.version())
                         && switch (saved.outcome()) {
                             case PENDING -> true;
-                            case FAILED -> terminal.outcome() == FAILED || terminal.outcome() == DELIVERED;
+                            case FAILED -> followsFailure(saved, terminal);
                             case RUNNING, UNKNOWN -> false;
                             default -> saved.outcome() == terminal.outcome()
                                     && Objects.equals(saved.transcriptId(), terminal.transcriptId());
                         });
+    }
+
+    private static boolean followsFailure(Fact saved, Fact terminal) {
+        // The snapshot can predate a new confirmation. A different outcome requires
+        // two strictly increasing versions, first RUNNING and then the final result.
+        return switch (terminal.outcome()) {
+            case FAILED -> true;
+            case CANCELLED, INVALID, DELIVERED -> terminal.version() - saved.version() >= 2;
+            default -> false;
+        };
     }
 
     public static String link(Window window, long position, Entry entry) {

@@ -6,8 +6,12 @@ import org.junit.jupiter.params.provider.EnumSource;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Rejected;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Fact;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Outcome;
+import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Copy;
+import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Entry;
 import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Intent;
+import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Removal;
 import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Submission;
+import uk.gegc.quizmaker.features.recording.application.RecordingRestoreContext.Window;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Source;
 
@@ -41,6 +45,34 @@ class RecordingHistoryTest {
         reject(new Intent(new Fact(1, source, 1, RUNNING, false, null), 1, 0, expiry, submission));
         reject(new Intent(new Fact(1, source, 1, DELIVERED, false, null), 1, 0, expiry, submission));
         reject(new Intent(new Fact(1, source, 1, INVALID, false, UUID.randomUUID()), 1, 0, expiry, submission));
+    }
+
+    @ParameterizedTest @EnumSource(value = Outcome.class, names = {"CANCELLED", "INVALID", "DELIVERED"})
+    void aDifferentOutcomeAfterFailureRequiresRoomForAConfirmedRetry(Outcome outcome) {
+        var saved = new Fact(1, source, 3, FAILED, false, null);
+        UUID transcript = outcome == DELIVERED ? UUID.randomUUID() : null;
+        rejectHistory(saved, new Fact(1, source, 4, outcome, false, transcript));
+        rejectHistory(new Fact(1, source, 3, FAILED, true, null),
+                new Fact(1, source, 5, outcome, false, transcript));
+    }
+
+    @Test void aFailedRecordingCannotReturnToUnconfirmedOrChangeRevision() {
+        var saved = new Fact(1, source, 3, FAILED, false, null);
+        rejectHistory(saved, new Fact(1, source, 5, PENDING, false, null));
+        var other = new Source(source.recordingId(), UUID.randomUUID(), source.ownerId(), source.scope(), source.uploadedAt());
+        rejectHistory(saved, new Fact(1, other, 5, CANCELLED, false, null));
+    }
+
+    private void rejectHistory(Fact saved, Fact terminal) {
+        var removal = new Removal(new Intent(terminal, 1, 0, expiry, submission), expiry);
+        var entry = new Entry(removal, saved, null, Copy.INCLUDED, RecordingHistory.END);
+        var manifest = new Window(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                source.ownerId(), source.scope(), 0, 1, RecordingHistory.END);
+        // A matching link cannot make an impossible lifecycle valid.
+        var window = new Window(manifest.restoreId(), manifest.snapshot(), manifest.lineage(), manifest.owner(),
+                manifest.scope(), 0, 1, RecordingHistory.link(manifest, 1, entry));
+        assertThatThrownBy(() -> RecordingHistory.verify(window, 1, window.root(), entry))
+                .isInstanceOfSatisfying(Rejected.class, e -> assertThat(e.reason()).isEqualTo(INVALID_EVIDENCE));
     }
 
     private void reject(Intent intent) {

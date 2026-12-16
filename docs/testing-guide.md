@@ -381,9 +381,17 @@ If the database snapshot predates admission, check the owner and command
 for collisions before file removal. Recreate only the terminal GONE receipt
 and, where applicable, a finished inspection. An exact retry returns the
 original 202 receipt, even at quota. Changed bytes or a changed declaration
-return 409. An invalid video reports INVALID_SOURCE. Expired work reports
-EXPIRED. Cancelled and delivered originals use the internal CLOSED state.
+return 409. The inspection ends in INVALID_SOURCE for an invalid video,
+EXPIRED for an expired original, or CLOSED for cancellation or delivery.
 All three states leave the inspection queue, including after repeated replay.
+
+For a FAILED snapshot, a later cancellation, invalid result or delivery
+requires room for two version advances, one for the new confirmation
+(RUNNING) and one for its result. If the original expires with the failure
+still current, its processing status stays DEFINITIVE_FAILURE with no
+reuseUntil. Only expired PENDING work reports EXPIRED to the owner.
+Compare the status before restore and after two replay calls, then verify
+that the owner can upload a different recording.
 
 **Evidence and rollout.** The MySQL tests restore a committed pre-removal
 snapshot and files, reopen the worker with fresh Spring contexts and consume
