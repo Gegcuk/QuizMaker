@@ -11,7 +11,7 @@ import java.util.UUID;
 @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
 @Schema(
         name = "AnswerSubmissionRequest",
-        description = "Payload for submitting an answer to a specific question"
+        description = "Submit a v1 answer. Preferences only narrow eligible feedback after acceptance. Null or absent preferences default to false."
 )
 public record AnswerSubmissionRequest(
         @Schema(
@@ -31,19 +31,22 @@ public record AnswerSubmissionRequest(
         JsonNode response,
 
         @Schema(
-                description = "Include whether the submitted answer is correct (isCorrect field) in the response. Defaults to false.",
+                deprecated = true, defaultValue = "false", types = {"boolean", "null"},
+                description = "Request isCorrect for this accepted answer.",
                 example = "false"
         )
         Boolean includeCorrectness,
 
         @Schema(
-                description = "Include the correct answer information (correctAnswer field) in the response. Defaults to false.",
+                deprecated = true, defaultValue = "false", types = {"boolean", "null"},
+                description = "Request correctAnswer for this accepted item.",
                 example = "false"
         )
         Boolean includeCorrectAnswer,
 
         @Schema(
-                description = "Include the answer explanation (explanation field) in the response. Defaults to false.",
+                deprecated = true, defaultValue = "false", types = {"boolean", "null"},
+                description = "Request the authored explanation if available.",
                 example = "false"
         )
         Boolean includeExplanation

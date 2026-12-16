@@ -26,6 +26,9 @@ import org.springframework.util.AntPathMatcher;
 
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
 import uk.gegc.quizmaker.features.attempt.api.AttemptController;
+import uk.gegc.quizmaker.features.attempt.api.LegacyFeedbackExamples;
+import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenApiContractTest;
+import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.document.application.DocumentProcessingService;
 import uk.gegc.quizmaker.features.document.application.DocumentValidationService;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
@@ -48,6 +51,7 @@ import uk.gegc.quizmaker.features.quiz.application.ShareLinkService;
 import uk.gegc.quizmaker.features.quiz.application.imports.QuizImportService;
 import uk.gegc.quizmaker.features.quiz.config.QuizImportProperties;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizStatus;
+import uk.gegc.quizmaker.features.quiz.domain.model.ShareLinkScope;
 import uk.gegc.quizmaker.features.quiz.domain.model.Visibility;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizGenerationJobRepository;
@@ -58,23 +62,29 @@ import uk.gegc.quizmaker.shared.api.docs.ApiDiscoveryController;
 import uk.gegc.quizmaker.shared.api.docs.ApiDocumentationService;
 import uk.gegc.quizmaker.shared.config.OpenApiConfig;
 import uk.gegc.quizmaker.shared.config.OpenApiGroupConfig;
+import uk.gegc.quizmaker.shared.exception.RateLimitExceededException;
 import uk.gegc.quizmaker.shared.rate_limit.RateLimitService;
 import uk.gegc.quizmaker.shared.util.TrustedProxyUtil;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -215,6 +225,137 @@ class QuizOpenApiContractTest {
         var summary = objectMapper.readTree(mockMvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         assertThat(summary.path("groups").findValuesAsText("specUrl")).contains("/v3/api-docs/quizzes");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"400", "429"})
+    @WithMockUser
+    void sharedAnswerErrorsDescribeCookieAndRetryRequirements(String code) throws Exception {
+        for (String url : List.of("/v3/api-docs/quizzes", "/v3/api-docs")) {
+            var spec = specification(url);
+            for (String suffix : List.of("/answers", "/answers/batch")) {
+                var response = spec.path("paths").path("/api/v1/quizzes/shared/attempts/{attemptId}" + suffix)
+                        .path("post").path("responses").path(code);
+                assertThat(response.at("/content/application~1problem+json/schema/$ref").asText())
+                        .as("%s %s %s", url, suffix, code).isEqualTo("#/components/schemas/ProblemDetail");
+                if (code.equals("400")) {
+                    assertThat(response.path("description").asText()).contains("missing", "share_token", "cookie", "contract version");
+                } else {
+                    var retry = response.at("/headers/Retry-After");
+                    assertThat(retry.path("required").asBoolean()).isTrue();
+                    assertThat(retry.path("description").asText()).contains("seconds");
+                    assertThat(retry.at("/schema/type").asText()).isEqualTo("integer");
+                    assertThat(retry.at("/schema/minimum").asInt()).isOne();
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @WithMockUser
+    void sharedAnswerRateLimitReturnsDelayBeforeSubmitting(boolean batch) throws Exception {
+        UUID attemptId = UUID.randomUUID();
+        String token = "a".repeat(43);
+        var link = new ShareLinkDto(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                ShareLinkScope.QUIZ_ATTEMPT_START, null, false, null, Instant.now());
+        when(shareLinkCookieManager.getShareLinkToken(any())).thenReturn(Optional.of(token));
+        when(shareLinkService.validateToken(token)).thenReturn(link);
+        when(attemptService.getAttemptQuizId(attemptId)).thenReturn(link.quizId());
+        when(attemptService.getAttemptShareLinkId(attemptId)).thenReturn(link.id());
+        when(trustedProxyUtil.getClientIp(any())).thenReturn("192.0.2.1");
+        when(shareLinkService.hashToken(token)).thenReturn("link-hash");
+        doThrow(new RateLimitExceededException("Too many requests", 10))
+                .when(rateLimitService).checkRateLimit("share-link-answer", "192.0.2.1|link-hash", 60);
+
+        mockMvc.perform(post("/api/v1/quizzes/shared/attempts/{attemptId}/answers" + (batch ? "/batch" : ""), attemptId)
+                        .with(csrf()).contentType("application/json")
+                        .content(batch ? LegacyFeedbackExamples.MIXED_REQUEST : LegacyFeedbackExamples.COMPACT_REQUEST))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(header().string("Retry-After", "10"))
+                .andExpect(jsonPath("$.status").value(429))
+                .andExpect(jsonPath("$.retryAfterSeconds").value(10));
+        verify(attemptService, never()).submitAnswer(any(), any(), any());
+        verify(attemptService, never()).submitBatch(any(), any(), any());
+    }
+
+    @Test
+    @WithMockUser
+    void legacyFeedbackPreferencesAndExamplesMatchEachOwningGroupAndTheFullDocument() throws Exception {
+        var full = specification("/v3/api-docs");
+        for (String group : List.of("attempts", "quizzes")) {
+            String prefix = group.equals("attempts") ? "/api/v1/attempts/" : "/api/v1/quizzes/shared/attempts/";
+            var grouped = specification("/v3/api-docs/" + group);
+            for (var spec : List.of(grouped, full)) {
+                var request = spec.at("/components/schemas/AnswerSubmissionRequest");
+                for (String preference : List.of("includeCorrectness", "includeCorrectAnswer", "includeExplanation")) {
+                    var property = request.path("properties").path(preference);
+                    assertThat(property.path("deprecated").booleanValue()).as(preference).isTrue();
+                    assertThat(property.path("default")).isEqualTo(objectMapper.getNodeFactory().booleanNode(false));
+                    assertThat(property.path("type")).extracting(JsonNode::asText).containsExactlyInAnyOrder("boolean", "null");
+                }
+                assertThat(request.path("required")).extracting(JsonNode::asText).containsExactlyInAnyOrder("questionId", "response");
+                assertThat(spec.at("/components/schemas/AnswerSubmissionDto/required")).extracting(JsonNode::asText)
+                        .containsExactlyInAnyOrder("answerId", "questionId", "answeredAt", "contractVersion", "correctAnswerAvailability");
+                for (boolean batch : List.of(false, true)) {
+                    String path = prefix + "{attemptId}/answers" + (batch ? "/batch" : "");
+                    var op = spec.path("paths").path(path).path("post");
+                    assertThat(groups.stream().filter(g -> g.getPathsToMatch().stream()
+                            .anyMatch(pattern -> new AntPathMatcher().match(pattern, path)))
+                            .map(GroupedOpenApi::getGroup).toList()).containsExactly(group);
+                    for (String error : List.of("400", "404", "409", "422")) {
+                        assertThat(op.at("/responses/" + error + "/content/application~1problem+json/schema/$ref").asText())
+                                .as("%s %s", path, error).isEqualTo("#/components/schemas/ProblemDetail");
+                    }
+                    var input = op.at("/requestBody/content/application~1json");
+                    var result = op.at("/responses/200/content/application~1json");
+                    assertThat(input.at("/schema/$ref").asText()).endsWith(batch ? "/BatchAnswerSubmissionRequest" : "/AnswerSubmissionRequest");
+                    assertThat(result.at(batch ? "/schema/items/$ref" : "/schema/$ref").asText()).endsWith("/AnswerSubmissionDto");
+                    for (String example : batch ? List.of("mixed") : List.of("compact", "correctness", "full")) {
+                        for (var media : List.of(input, result)) {
+                            var value = media.path("examples").path(example).path("value");
+                            assertThat(ParticipantAttemptViewOpenApiContractTest.matchesFormSchema(spec, media.path("schema"), value, 0))
+                                    .as("%s %s", path, example).isTrue();
+                        }
+                        var payload = input.path("examples").path(example).path("value");
+                        var value = result.path("examples").path(example).path("value");
+                        if (batch) {
+                            assertThat(payload.path("answers")).hasSize(2);
+                            assertReceiptExample(payload.at("/answers/0"), value.get(0));
+                            assertReceiptExample(payload.at("/answers/1"), value.get(1));
+                            assertThat(value).hasSize(2);
+                            assertThat(value.get(0).has("isCorrect")).isFalse();
+                            assertThat(value.get(1).has("correctAnswer")).isTrue();
+                        } else {
+                            assertReceiptExample(payload, value);
+                            assertThat(value.has("isCorrect")).isEqualTo(!example.equals("compact"));
+                            assertThat(value.has("correctAnswer")).isEqualTo(example.equals("full"));
+                            assertThat(value.has("explanation")).isEqualTo(example.equals("full"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void assertReceiptExample(JsonNode request, JsonNode receipt) {
+        QuestionContracts.validate(QuestionType.TRUE_FALSE, QuestionContracts.View.RESPONSE, request.path("response"));
+        assertThat(receipt.path("questionId")).isEqualTo(request.path("questionId"));
+        boolean correct = request.at("/response/answer").booleanValue();
+        assertThat(receipt.path("score").asDouble(-1)).isEqualTo(correct ? 1.0 : 0.0);
+        assertThat(receipt.has("isCorrect")).isEqualTo(request.path("includeCorrectness").asBoolean());
+        if (receipt.has("isCorrect")) assertThat(receipt.path("isCorrect").booleanValue()).isEqualTo(correct);
+        assertThat(receipt.has("explanation")).isEqualTo(request.path("includeExplanation").asBoolean());
+        boolean solution = request.path("includeCorrectAnswer").asBoolean();
+        assertThat(receipt.has("correctAnswer")).isEqualTo(solution);
+        assertThat(receipt.path("correctAnswerAvailability").asText()).isEqualTo(solution ? "AVAILABLE" : "NOT_INCLUDED");
+        if (solution) QuestionContracts.validate(QuestionType.TRUE_FALSE, QuestionContracts.View.CORRECT, receipt.path("correctAnswer"));
+    }
+
+    private JsonNode specification(String url) throws Exception {
+        return objectMapper.readTree(mockMvc.perform(get(url)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
     }
 
     @Test

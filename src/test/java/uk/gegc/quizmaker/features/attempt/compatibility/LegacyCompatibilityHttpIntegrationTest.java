@@ -12,6 +12,8 @@ import org.springframework.boot.autoconfigure.orm.jpa.HibernatePropertiesCustomi
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
@@ -275,7 +277,9 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
         mockMvc.perform(post("/api/v1/attempts/{id}/answers/batch", id).with(user(f.username()))
                         .contentType("application/json").content(json.writeValueAsBytes(java.util.Map.of("answers", List.of(first, second)))))
                 .andExpect(status().isUnprocessableEntity())
-                .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$..answerId").isEmpty()).andExpect(jsonPath("$..isCorrect").isEmpty())
+                .andExpect(jsonPath("$..correctAnswer").isEmpty()).andExpect(jsonPath("$..explanation").isEmpty());
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM answers WHERE attempt_id=UUID_TO_BIN(?)",
                 Integer.class, id.toString())).isZero();
         assertThat(attempts.submitAnswer(f.username(), id, first).isCorrect()).isTrue();
@@ -367,6 +371,265 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
         }
     }
 
+    private enum Feedback { OMITTED, NONE, CORRECTNESS, FULL }
+
+    @ParameterizedTest
+    @EnumSource(QuestionType.class)
+    void feedbackPreferencesPreserveCommittedGradingAndReviewForEveryFamily(QuestionType type) throws Exception {
+        Fixture f = fixture(type);
+        for (boolean correct : List.of(true, false)) {
+            JsonNode response = correct ? QuestionContracts.example(type, QuestionContracts.View.RESPONSE) : wrongAnswer(type);
+            for (Feedback choice : Feedback.values()) {
+                UUID id = start(f, "ALL_AT_ONCE");
+                String path = "/api/v1/attempts/" + id;
+                var current = read(get(path + "/current-question").with(user(f.username())));
+                assertSafeQuestion(current.path("question"), type);
+                assertThat(current.path("questionNumber").asInt()).isOne();
+                assertThat(current.at("/question/hint").asText()).isEqualTo("Synthetic hint");
+
+                var payload = submission(f.question(), response, choice);
+                var accepted = read(post(path + "/answers").with(user(f.username()))
+                        .contentType("application/json").content(json.writeValueAsBytes(payload)));
+                assertFeedback(accepted, f.question(), type, choice, correct);
+                assertThat(accepted.has("nextQuestion")).isFalse();
+                mockMvc.perform(get(path + "/answer-key").with(user(f.username())))
+                        .andExpect(status().isConflict()).andExpect(jsonPath("$.answers").doesNotExist());
+                mockMvc.perform(post(path + "/answers").with(user(f.username())).contentType("application/json")
+                                .content(json.writeValueAsBytes(submission(f.question(), response, Feedback.FULL))))
+                        .andExpect(status().isUnprocessableEntity()).andExpect(jsonPath("$.correctAnswer").doesNotExist());
+                assertStored(id, accepted, correct, 1);
+
+                var result = read(post(path + "/complete").with(user(f.username())));
+                assertThat(result.path("totalScore").asDouble(-1)).isEqualTo(correct ? 1.0 : 0.0);
+                assertThat(result.path("correctCount").asInt(-1)).isEqualTo(correct ? 1 : 0);
+                var review = read(get(path + "/review").with(user(f.username()))).at("/answers/0");
+                assertThat(review.path("userResponse")).isEqualTo(response);
+                assertThat(review.path("isCorrect")).isEqualTo(json.valueToTree(correct));
+                assertThat(review.path("correctAnswer")).isEqualTo(QuestionContracts.example(type, QuestionContracts.View.CORRECT));
+                assertThat(review.path("explanation").asText()).isEqualTo("Synthetic explanation");
+                assertThat(review.path("questionText").asText()).isEqualTo("Original synthetic question");
+                var key = read(get(path + "/answer-key").with(user(f.username()))).at("/answers/0");
+                assertThat(key.has("userResponse")).isFalse();
+                assertThat(key.path("responseAvailability").asText()).isEqualTo("NOT_INCLUDED");
+                assertThat(key.path("correctAnswer")).isEqualTo(review.path("correctAnswer"));
+                assertThat(key.path("explanation")).isEqualTo(review.path("explanation"));
+            }
+        }
+    }
+
+    private UUID addBooleanQuestion(Fixture f) {
+        return new TransactionTemplate(transactions).execute(status -> {
+            var question = new Question();
+            question.setType(QuestionType.TRUE_FALSE);
+            question.setDifficulty(Difficulty.EASY);
+            question.setQuestionText("Second synthetic question");
+            question.setExplanation("Synthetic explanation");
+            question.setContent(QuestionContracts.example(QuestionType.TRUE_FALSE, QuestionContracts.View.AUTHOR).toString());
+            question.getQuizId().add(entityManager.find(Quiz.class, f.quiz()));
+            entityManager.persist(question);
+            return question.getId();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nullBatchItemRejectsTheWholeBatchAndAllowsCorrection(boolean shared) throws Exception {
+        var f = fixture(QuestionType.TRUE_FALSE);
+        var second = addBooleanQuestion(f);
+        String token = shared ? shareLinks.createShareLink(f.quiz(), f.owner(),
+                new CreateShareLinkRequest(ShareLinkScope.QUIZ_ATTEMPT_START, null, false)).token() : null;
+        var actor = shared ? cookieActor(token) : user(f.username());
+        UUID id = startTwoQuestions(f, token, AttemptMode.ALL_AT_ONCE);
+        String path = (shared ? "/api/v1/quizzes/shared/attempts/" : "/api/v1/attempts/") + id + "/answers/batch";
+        var batch = json.createObjectNode();
+        var answers = batch.putArray("answers");
+        var yes = QuestionContracts.example(QuestionType.TRUE_FALSE, QuestionContracts.View.RESPONSE);
+        answers.add(submission(f.question(), yes, Feedback.FULL)).addNull();
+
+        mockMvc.perform(post(path).with(actor).contentType("application/json").content(json.writeValueAsBytes(batch)))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.fieldErrors[0].field").value("answers[1]"))
+                .andExpect(jsonPath("$..answerId").doesNotExist())
+                .andExpect(jsonPath("$..correctAnswer").doesNotExist());
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM answers WHERE attempt_id=UUID_TO_BIN(?)",
+                    Integer.class, id.toString())).isZero();
+            assertThat(jdbcTemplate.queryForObject("SELECT status FROM attempts WHERE id=UUID_TO_BIN(?)",
+                    String.class, id.toString())).isEqualTo("IN_PROGRESS");
+        });
+
+        answers.set(1, submission(second, wrongAnswer(QuestionType.TRUE_FALSE), Feedback.OMITTED));
+        var receipts = read(post(path).with(actor).contentType("application/json").content(json.writeValueAsBytes(batch)));
+        assertThat(receipts).hasSize(2);
+        assertFeedback(receipts.get(0), f.question(), QuestionType.TRUE_FALSE, Feedback.FULL, true);
+        assertFeedback(receipts.get(1), second, QuestionType.TRUE_FALSE, Feedback.OMITTED, false);
+        assertStored(id, receipts.get(0), true, 2);
+        assertStored(id, receipts.get(1), false, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sequentialProgressAndMixedBatchesUseOnlyTheCurrentItemsPreferences(boolean shared) throws Exception {
+        var f = fixture(QuestionType.TRUE_FALSE);
+        var second = addBooleanQuestion(f);
+        String token = shared ? shareLinks.createShareLink(f.quiz(), f.owner(),
+                new CreateShareLinkRequest(ShareLinkScope.QUIZ_ATTEMPT_START, null, false)).token() : null;
+        var actor = shared ? cookieActor(token) : user(f.username());
+        var prefix = shared ? "/api/v1/quizzes/shared/attempts/" : "/api/v1/attempts/";
+        var yes = QuestionContracts.example(QuestionType.TRUE_FALSE, QuestionContracts.View.RESPONSE);
+        var no = wrongAnswer(QuestionType.TRUE_FALSE);
+        for (Feedback choice : Feedback.values()) {
+            UUID id = startTwoQuestions(f, token, AttemptMode.ONE_BY_ONE);
+            String path = prefix + id;
+            var current = read(get(path + "/current-question").with(actor));
+            var firstId = UUID.fromString(current.at("/question/id").asText());
+            var nextId = firstId.equals(f.question()) ? second : f.question();
+            var receipt = read(post(path + "/answers").with(actor).contentType("application/json")
+                    .content(json.writeValueAsBytes(submission(firstId, no, choice))));
+            assertFeedback(receipt, firstId, QuestionType.TRUE_FALSE, choice, false);
+            assertStored(id, receipt, false, 1);
+            assertSafeQuestion(receipt.path("nextQuestion"), QuestionType.TRUE_FALSE);
+            assertThat(receipt.at("/nextQuestion/id").asText()).isEqualTo(nextId.toString());
+            var resumed = read(get(path + "/current-question").with(actor));
+            assertThat(resumed.path("questionNumber").asInt()).isEqualTo(2);
+            assertThat(resumed.path("question")).isEqualTo(receipt.path("nextQuestion"));
+        }
+
+        UUID id = startTwoQuestions(f, token, AttemptMode.ALL_AT_ONCE);
+        String path = prefix + id;
+        var batch = json.createObjectNode();
+        batch.putArray("answers").add(submission(f.question(), yes, Feedback.OMITTED))
+                .add(submission(second, no, Feedback.FULL));
+        var receipts = read(post(path + "/answers/batch").with(actor).contentType("application/json")
+                .content(json.writeValueAsBytes(batch)));
+        assertThat(receipts).hasSize(2);
+        assertFeedback(receipts.get(0), f.question(), QuestionType.TRUE_FALSE, Feedback.OMITTED, true);
+        assertFeedback(receipts.get(1), second, QuestionType.TRUE_FALSE, Feedback.FULL, false);
+        assertStored(id, receipts.get(0), true, 2);
+        assertStored(id, receipts.get(1), false, 2);
+        var completed = read(post(path + "/complete").with(actor));
+        assertThat(completed.path("totalScore").asDouble()).isEqualTo(1.0);
+        assertThat(completed.path("correctCount").asInt()).isOne();
+    }
+
+    private RequestPostProcessor cookieActor(String token) throws Exception {
+        var cookie = mockMvc.perform(get("/api/v1/quizzes/shared/{token}", token))
+                .andExpect(status().isOk()).andExpect(cookie().exists("share_token"))
+                .andReturn().getResponse().getCookie("share_token");
+        return request -> {
+            request.setCookies(cookie);
+            return request;
+        };
+    }
+
+    private UUID startTwoQuestions(Fixture f, String token, AttemptMode mode) throws Exception {
+        var start = token == null ? post("/api/v1/attempts/quizzes/{quiz}", f.quiz()).with(user(f.username()))
+                : post("/api/v1/quizzes/shared/{token}/attempts", token);
+        var raw = mockMvc.perform(start.contentType("application/json")
+                        .content(json.writeValueAsBytes(json.createObjectNode().put("mode", mode.name()))))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.totalQuestions").value(2))
+                .andReturn().getResponse().getContentAsByteArray();
+        return UUID.fromString(json.readTree(raw).path("attemptId").asText());
+    }
+
+    @Test void missingExplanationDoesNotSuppressOtherFeedbackAndReviewRequiresTheOwner() throws Exception {
+        var f = fixture(QuestionType.TRUE_FALSE);
+        var other = fixture(QuestionType.TRUE_FALSE);
+        new TransactionTemplate(transactions).executeWithoutResult(status ->
+                entityManager.find(Question.class, f.question()).setExplanation(null));
+        String path = "/api/v1/attempts/" + start(f, "ALL_AT_ONCE");
+        var answer = submission(f.question(), wrongAnswer(QuestionType.TRUE_FALSE), Feedback.FULL);
+        var receipt = read(post(path + "/answers").with(user(f.username())).contentType("application/json")
+                .content(json.writeValueAsBytes(answer)));
+        assertThat(receipt.has("explanation")).isFalse();
+        assertThat(receipt.path("isCorrect")).isEqualTo(json.valueToTree(false));
+        assertThat(receipt.at("/correctAnswer/answer").asBoolean()).isTrue();
+        read(post(path + "/complete").with(user(f.username())));
+        for (String suffix : List.of("/review", "/answer-key")) {
+            mockMvc.perform(get(path + suffix).with(user(other.username())))
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.answers").doesNotExist());
+            var item = read(get(path + suffix).with(user(f.username()))).at("/answers/0");
+            assertThat(item.has("explanation")).isFalse();
+            assertThat(item.path("correctAnswer")).isEqualTo(receipt.path("correctAnswer"));
+        }
+    }
+
+    private JsonNode wrongAnswer(QuestionType type) {
+        var answer = json.createObjectNode();
+        switch (type) {
+            case MCQ_SINGLE -> answer.put("selectedOptionId", "b");
+            case MCQ_MULTI -> answer.putArray("selectedOptionIds").add("c");
+            case TRUE_FALSE -> answer.put("answer", false);
+            case OPEN -> answer.put("answer", "London");
+            case FILL_GAP -> answer.putArray("answers").addObject().put("gapId", 1).put("answer", "London");
+            case ORDERING -> answer.putArray("orderedItemIds").add(2).add(1);
+            case HOTSPOT -> answer.put("selectedRegionId", 1);
+            case MATCHING -> answer.putArray("matches").addObject().put("leftId", 1).put("rightId", 11);
+            case COMPLIANCE -> answer.putArray("selectedStatementIds").add(2);
+        }
+        return answer;
+    }
+
+    private JsonNode submission(UUID question, JsonNode response, Feedback choice) {
+        var request = json.createObjectNode().put("questionId", question.toString());
+        request.set("response", response);
+        if (choice != Feedback.OMITTED) {
+            request.put("includeCorrectness", choice != Feedback.NONE);
+            request.put("includeCorrectAnswer", choice == Feedback.FULL);
+            request.put("includeExplanation", choice == Feedback.FULL);
+        }
+        return request;
+    }
+
+    private void assertSafeQuestion(JsonNode question, QuestionType type) {
+        assertThat(question.path("type").asText()).isEqualTo(type.name());
+        assertThat(question.path("contentAvailability").asText()).isEqualTo("AVAILABLE");
+        QuestionContracts.validate(type, QuestionContracts.View.SAFE, question.path("safeContent"));
+        for (String field : List.of("isCorrect", "score", "correctAnswer", "explanation")) {
+            assertThat(question.has(field)).as(field).isFalse();
+        }
+    }
+
+    private void assertFeedback(JsonNode item, UUID question, QuestionType type, Feedback choice, boolean correct) {
+        assertThat(item.path("questionId").asText()).isEqualTo(question.toString());
+        assertThat(item.path("answeredAt").asText()).isNotBlank();
+        assertThat(item.path("contractVersion").asInt()).isOne();
+        assertThat(item.path("score").asDouble(-1)).isEqualTo(correct ? 1.0 : 0.0);
+        if (choice == Feedback.CORRECTNESS || choice == Feedback.FULL) {
+            assertThat(item.path("isCorrect")).isEqualTo(json.valueToTree(correct));
+        } else {
+            assertThat(item.has("isCorrect")).isFalse();
+        }
+        if (choice == Feedback.FULL) {
+            assertThat(item.path("correctAnswer")).isEqualTo(QuestionContracts.example(type, QuestionContracts.View.CORRECT));
+            assertThat(item.path("correctAnswerAvailability").asText()).isEqualTo("AVAILABLE");
+            assertThat(item.path("explanation").asText()).isEqualTo("Synthetic explanation");
+        } else {
+            assertThat(item.has("correctAnswer")).isFalse();
+            assertThat(item.has("explanation")).isFalse();
+            assertThat(item.path("correctAnswerAvailability").asText()).isEqualTo("NOT_INCLUDED");
+        }
+    }
+
+    private void assertStored(UUID attempt, JsonNode accepted, boolean correct, int count) {
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM answers WHERE attempt_id=UUID_TO_BIN(?)",
+                    Integer.class, attempt.toString())).isEqualTo(count);
+            assertThat(jdbcTemplate.queryForObject("""
+                    SELECT COUNT(*) FROM answers a JOIN attempts t ON t.id=a.attempt_id
+                    WHERE t.id=UUID_TO_BIN(?) AND t.status='IN_PROGRESS' AND a.id=UUID_TO_BIN(?)
+                      AND a.question_id=UUID_TO_BIN(?) AND a.is_correct=? AND a.score=?
+                    """, Integer.class, attempt.toString(), accepted.path("answerId").asText(),
+                    accepted.path("questionId").asText(), correct, correct ? 1.0 : 0.0)).isOne();
+        });
+    }
+
+    private JsonNode read(MockHttpServletRequestBuilder request) throws Exception {
+        return json.readTree(mockMvc.perform(request).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+    }
+
     private UUID start(Fixture fixture, String mode) throws Exception {
         String raw = mockMvc.perform(post("/api/v1/attempts/quizzes/{quiz}", fixture.quiz()).with(user(fixture.username()))
                         .contentType("application/json").content(json.writeValueAsBytes(json.createObjectNode().put("mode", mode))))
@@ -391,6 +654,7 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
             quiz.setTimerDuration(1); quiz.setIsDeleted(false); entityManager.persist(quiz);
             var question = new Question(); question.setType(type); question.setDifficulty(Difficulty.EASY);
             question.setQuestionText("Original synthetic question"); question.setExplanation("Synthetic explanation");
+            question.setHint("Synthetic hint");
             question.setContent(QuestionContracts.example(type, QuestionContracts.View.AUTHOR).toString());
             question.getQuizId().add(quiz); entityManager.persist(question); entityManager.flush();
             return new Fixture(owner.getUsername(), owner.getId(), quiz.getId(), question.getId());

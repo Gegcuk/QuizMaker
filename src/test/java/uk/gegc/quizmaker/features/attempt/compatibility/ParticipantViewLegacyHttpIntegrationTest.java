@@ -142,6 +142,44 @@ class ParticipantViewLegacyHttpIntegrationTest extends BaseIntegrationTest {
         attempts.resumeAttempt(f.username(), id); assertDetails(f, id, 0);
     }
 
+    @Test void enabledTargetReadsLeaveEachV1PreferenceIndependentAndPreserveMissingHistoricalScores() throws Exception {
+        var f = fixture(QuestionType.TRUE_FALSE, 1);
+        var questionId = f.questions().get(0);
+        for (String preference : List.of("none", "includeCorrectAnswer", "includeExplanation")) {
+            var id = attempts.startAttempt(f.username(), f.quiz(), AttemptMode.ALL_AT_ONCE).attemptId();
+            String path = "/api/v1/attempts/" + id;
+            var payload = json.createObjectNode().put("questionId", questionId.toString())
+                    .putNull("includeCorrectness").putNull("includeCorrectAnswer").putNull("includeExplanation");
+            payload.putObject("response").put("answer", true);
+            if (!preference.equals("none")) payload.put(preference, true);
+
+            var body = mockMvc.perform(post(path + "/answers").with(user(f.username()))
+                            .contentType("application/json").content(json.writeValueAsBytes(payload)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.score").value(1.0))
+                    .andReturn().getResponse().getContentAsByteArray();
+            var receipt = json.readTree(body);
+            assertThat(receipt.has("isCorrect")).isFalse();
+            assertThat(receipt.has("correctAnswer")).isEqualTo(preference.equals("includeCorrectAnswer"));
+            assertThat(receipt.has("explanation")).isEqualTo(preference.equals("includeExplanation"));
+            mockMvc.perform(get(path).with(user(f.username())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.answers[0].answerId").value(receipt.path("answerId").asText()))
+                    .andExpect(jsonPath("$.answers[0].score").value(1.0))
+                    .andExpect(jsonPath("$.answers[0].correctAnswerAvailability").value("NOT_INCLUDED"));
+            mockMvc.perform(get("/api/v2/attempts/{id}", id).with(user(f.username())))
+                    .andExpect(status().isNotFound()).andExpect(jsonPath("$.items").doesNotExist());
+            assertThat(attempts.completeAttempt(f.username(), id).totalScore()).isEqualTo(1.0);
+
+            // V108 retains a nullable score alongside mandatory correctness. Keep the original answer and its grade.
+            assertThat(jdbcTemplate.update("UPDATE answers SET score=NULL WHERE id=UUID_TO_BIN(?)",
+                    receipt.path("answerId").asText())).isOne();
+            mockMvc.perform(get(path).with(user(f.username())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.answers[0].answerId").value(receipt.path("answerId").asText()))
+                    .andExpect(jsonPath("$.answers[0].isCorrect").value(true))
+                    .andExpect(jsonPath("$.answers[0].score").doesNotHaveJsonPath())
+                    .andExpect(jsonPath("$.policyVersion").doesNotHaveJsonPath());
+        }
+    }
+
     @Test void enabledV2RejectsLegacyIdsWhileV1KeepsItsRealReviewAndAnswerKey() throws Exception {
         var f = fixture(QuestionType.TRUE_FALSE, 1);
         var id = attempts.startAttempt(f.username(), f.quiz(), AttemptMode.ALL_AT_ONCE).attemptId();

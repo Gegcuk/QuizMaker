@@ -90,6 +90,7 @@ computer's localhost.
 | `39 Live current question` | Issue #1003 reads a pinned question discovered from the participant snapshot and checks foreign grants, stale versions, and the saved deadline |
 | `40 Individual Live scoring recovery` | Issue #1005 checks a score released by the worker before exact HTTP replay |
 | `41 Individual Live event streaming` | Issue #1006 reads a committed SSE notification, checks subscription denial, and recovers from an event gap |
+| `47 Legacy practice feedback` | Issue #690 checks optional v1 feedback, atomic batches, scoring, review and answer keys using the prepared Java basics quiz |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -580,6 +581,28 @@ The scenario clears its temporary login and access values and can run again imme
 An empty page is valid for an account without recording charges. This read-only
 billing scenario creates no reservation or payment. The [MySQL integration suite](../docs/testing-guide.md#transcription-billing-308)
 checks a populated page against real transcription movements.
+
+## Legacy practice feedback (#690)
+
+Run **47 Legacy practice feedback** as a single folder with one iteration and
+the same unshared local `accessFixtureData` value as **20 Quizzes and attempts**.
+Disable cookies, redirects, saved responses, retained variables and Runner logs.
+Use the private Java basics fixture with its original five questions.
+
+The 24 requests check discovery and the live `attempts` and `quizzes`
+specifications, including the `429` response and `Retry-After` header for shared
+submissions. The scenario starts a fresh `ALL_AT_ONCE` attempt. A wrong answer
+returns explicit `false` without the solution. Duplicates return `422`. A null
+batch item and shared submissions without a cookie return `400`. A fresh read
+confirms only the first answer was accepted. The corrected batch mixes compact
+and full feedback. Completion counts each answer once. Default review includes
+the submitted responses and the answer key excludes them.
+
+Cleanup checks the owner, quiz, attempt ID, start time and first accepted
+answer before deleting the run's attempt. The initial start timestamp can have
+finer precision than the stored second. Subsequent reads must agree exactly.
+The scenario verifies deletion through a fresh GET and signs out. The prepared
+quiz and questions remain in place.
 
 ## Private recording upload (#317)
 

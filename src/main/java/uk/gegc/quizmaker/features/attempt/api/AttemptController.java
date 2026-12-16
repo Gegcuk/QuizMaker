@@ -257,41 +257,41 @@ public class AttemptController {
     }
 
     @Operation(
-            summary = "Submit a single answer", 
-            description = """
-                    Submit an answer to a specific question within an attempt. 
-                    The request body includes optional flags:
-                    - includeCorrectness: include whether the answer is correct (isCorrect field)
-                    - includeCorrectAnswer: include the correct answer information (correctAnswer field)
-                    - includeExplanation: include the explanation of the correct answer (explanation field)
-                    By default, all optional fields are excluded for security reasons.
-                    """
+            summary = "Submit a single answer",
+            description = "Requires the authenticated attempt owner. " + LegacyFeedbackExamples.SINGLE
     )
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "Answer submission result",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = AnswerSubmissionDto.class)
-                    )
-            ),
-            @ApiResponse(responseCode = "400", description = "Validation error",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "422", description = "Attempt has timed out or is not in progress. Expiry is persisted before this response; an operation exactly at the deadline is on time.",
-                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class),
-                    examples = @ExampleObject(name = "expired", value = "{\"type\":\"https://quizzence.com/docs/errors/illegal-state\",\"title\":\"Illegal State\",\"status\":422,\"detail\":\"Attempt has timed out\"}"))),
+            @ApiResponse(responseCode = "200", description = "Accepted practice feedback",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = AnswerSubmissionDto.class),
+                            examples = {
+                                    @ExampleObject(name = "compact", value = LegacyFeedbackExamples.COMPACT),
+                                    @ExampleObject(name = "correctness", value = LegacyFeedbackExamples.CORRECTNESS),
+                                    @ExampleObject(name = "full", value = LegacyFeedbackExamples.FULL)})),
+            @ApiResponse(responseCode = "400", description = "Invalid request",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "401", description = "Authentication required",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "403", description = "Attempt belongs to another participant",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "404", description = "Attempt or question not found",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "422", description = "The attempt has timed out, is inactive, or the question was already answered or submitted out of sequence. Expiry is persisted before this response; an operation exactly at the deadline is on time.",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class),
+                    examples = @ExampleObject(name = "expired", value = "{\"type\":\"https://quizzence.com/docs/errors/illegal-state\",\"title\":\"Illegal State\",\"status\":422,\"detail\":\"Attempt has timed out\"}")))
     })
     @PostMapping("/{attemptId}/answers")
     public ResponseEntity<AnswerSubmissionDto> submitAnswer(
             @Parameter(description = "UUID of the attempt", required = true)
             @PathVariable UUID attemptId,
 
-            @io.swagger.v3.oas.annotations.parameters.RequestBody(
-                    description = "Answer submission payload with optional flags for response content",
-                    required = true,
-                    content = @Content(schema = @Schema(implementation = AnswerSubmissionRequest.class))
-            )
+            @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = AnswerSubmissionRequest.class),
+                            examples = {
+                                    @ExampleObject(name = "compact", value = LegacyFeedbackExamples.COMPACT_REQUEST),
+                                    @ExampleObject(name = "correctness", value = LegacyFeedbackExamples.CORRECTNESS_REQUEST),
+                                    @ExampleObject(name = "full", value = LegacyFeedbackExamples.FULL_REQUEST)}))
             @RequestBody @Valid AnswerSubmissionRequest request,
 
             Authentication authentication
@@ -302,37 +302,36 @@ public class AttemptController {
     }
 
     @Operation(
-            summary = "Submit batch of answers", 
-            description = """
-                    Submit multiple answers at once (only for ALL_AT_ONCE mode).
-                    Each answer in the batch can have its own includeCorrectness, includeCorrectAnswer, and includeExplanation flags.
-                    By default, all optional fields are excluded for security reasons.
-                    """
+            summary = "Submit batch of answers",
+            description = "Requires the authenticated attempt owner. " + LegacyFeedbackExamples.BATCH
     )
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "Batch answers submitted",
-                    content = @Content(
-                            mediaType = "application/json",
-                            array = @ArraySchema(schema = @Schema(implementation = AnswerSubmissionDto.class))
-                    )
-            ),
-            @ApiResponse(responseCode = "400", description = "Validation error",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "404", description = "Attempt not found",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "409", description = "Invalid attempt mode or duplicate answers",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+            @ApiResponse(responseCode = "200", description = "Accepted practice feedback",
+                    content = @Content(mediaType = "application/json", array = @ArraySchema(schema = @Schema(implementation = AnswerSubmissionDto.class)),
+                            examples = {
+                                    @ExampleObject(name = "mixed", value = LegacyFeedbackExamples.MIXED)})),
+            @ApiResponse(responseCode = "400", description = "Invalid request",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "401", description = "Authentication required",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "403", description = "Attempt belongs to another participant",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "404", description = "Attempt or question not found",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "422", description = "Attempt is not in progress, mode is not ALL_AT_ONCE or a question was already answered. No partial acceptance.",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     })
     @PostMapping("/{attemptId}/answers/batch")
     public ResponseEntity<List<AnswerSubmissionDto>> submitBatch(
             @Parameter(description = "UUID of the attempt", required = true)
             @PathVariable UUID attemptId,
 
-            @io.swagger.v3.oas.annotations.parameters.RequestBody(
-                    description = "Batch answer submission payload. Each answer can have its own includeCorrectness and includeCorrectAnswer flags.",
-                    required = true,
-                    content = @Content(schema = @Schema(implementation = BatchAnswerSubmissionRequest.class))
-            )
+            @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = BatchAnswerSubmissionRequest.class),
+                            examples = {
+                                    @ExampleObject(name = "mixed", value = LegacyFeedbackExamples.MIXED_REQUEST)}))
             @RequestBody @Valid BatchAnswerSubmissionRequest request,
 
             Authentication authentication
@@ -466,27 +465,23 @@ public class AttemptController {
         return ResponseEntity.ok(questions);
     }
 
-    @Operation(summary = "Get attempt review", description = "Read the authenticated owner's completed legacy attempt review. Include parameters retain their existing legacy semantics. New policy-driven reviews use the v2 API. Online only; no pagination, sorting or idempotency key.")
+    @Operation(summary = "Get attempt review", description = "Read the authenticated owner's completed legacy attempt review. All three review preferences default to true, independently of submission. Excluding correct answers also hides explanations. New policy-driven reviews use the v2 API. Online only; no pagination, sorting or idempotency key.")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Attempt review returned",
                     content = @Content(
                             mediaType = "application/json",
                             schema = @Schema(implementation = AttemptReviewDto.class),
-                            examples = @ExampleObject(name = "legacyReview", value = """
-                                    {"attemptId":"10000000-0000-0000-0000-000000000001","quizId":"20000000-0000-0000-0000-000000000001",
-                                     "userId":"30000000-0000-0000-0000-000000000001","startedAt":"2026-11-06T12:00:00Z",
-                                     "completedAt":"2026-11-06T12:10:00Z","totalScore":1.0,"correctCount":1,"totalQuestions":1,"answers":[]}
-                                    """)
+                            examples = @ExampleObject(name = "legacyReview", value = LegacyFeedbackExamples.REVIEW)
                     )
             ),
             @ApiResponse(responseCode = "403", description = "Forbidden - User does not own the attempt",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "404", description = "Attempt not found",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "409", description = "Conflict - Attempt is not completed yet",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "400", description = "Invalid attempt identifier", content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "400", description = "Invalid attempt identifier", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     })
     @io.swagger.v3.oas.annotations.security.SecurityRequirement(name = "bearerAuth")
     @GetMapping("/{attemptId}/review")
@@ -528,27 +523,23 @@ public class AttemptController {
         return ResponseEntity.ok(review);
     }
 
-    @Operation(summary = "Get attempt answer key", description = "Read the authenticated owner's completed legacy answer key without submitted answers. New policy-driven answer keys use the v2 API. Online only; no pagination, sorting or idempotency key.")
+    @Operation(summary = "Get attempt answer key", description = "Read the authenticated owner's completed legacy answer key without submitted answers. Includes question context, correct answers and available explanations. New policy-driven answer keys use the v2 API. Online only; no pagination, sorting or idempotency key.")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Answer key returned",
                     content = @Content(
                             mediaType = "application/json",
                             schema = @Schema(implementation = AttemptReviewDto.class),
-                            examples = @ExampleObject(name = "legacyReview", value = """
-                                    {"attemptId":"10000000-0000-0000-0000-000000000001","quizId":"20000000-0000-0000-0000-000000000001",
-                                     "userId":"30000000-0000-0000-0000-000000000001","startedAt":"2026-11-06T12:00:00Z",
-                                     "completedAt":"2026-11-06T12:10:00Z","totalScore":1.0,"correctCount":1,"totalQuestions":1,"answers":[]}
-                                    """)
+                            examples = @ExampleObject(name = "legacyReview", value = LegacyFeedbackExamples.KEY)
                     )
             ),
             @ApiResponse(responseCode = "403", description = "Forbidden - User does not own the attempt",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "404", description = "Attempt not found",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "409", description = "Conflict - Attempt is not completed yet",
-                    content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "400", description = "Invalid attempt identifier", content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-            @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "400", description = "Invalid attempt identifier", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+            @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     })
     @io.swagger.v3.oas.annotations.security.SecurityRequirement(name = "bearerAuth")
     @GetMapping("/{attemptId}/answer-key")
