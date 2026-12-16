@@ -503,7 +503,7 @@ The architecture must be capable of expressing the following scenarios without c
 
 ### Scenario A: approved free-practice target
 
-A learner opens their own quiz and chooses practice.
+A learner opens a quiz they own or can fully edit, including its questions and correct answers, and chooses practice.
 
 The system:
 
@@ -4908,7 +4908,8 @@ The command serializes on the attempt lifecycle before shared content/access rea
 row, lifecycle version, `ANSWER_SUBMITTED` trace and receipt acknowledgement commit together.
 Identical retries return the original accepted-response reference and version; stale versions,
 changed same-key input and a new key for an already accepted item cannot overwrite evidence.
-The acknowledgement exposes only `attemptId`, `acceptedResponseId`, `stateVersion`, `replayed`.
+The acknowledgement retains `attemptId`, `acceptedResponseId`, `stateVersion` and `replayed`.
+Enabled personal practice can also supply per-item `feedback` under #605.
 Both success and errors use `Cache-Control: no-store`; errors are bounded RFC 7807 bodies:
 400 malformed input/key, 401 unauthenticated, 404 inaccessible attempt/item, 409 conflict/stale/
 inactive/busy/expired, 422 invalid response/unsupported contract, 500 corrupt saved evidence,
@@ -4923,6 +4924,78 @@ whole-attempt completion, editable conversion or batch submission. Those composi
 with #603, #555/#556, #529, #834 and #629; #609 owns initial-flow activation. Legacy `/answers`
 and immediate practice feedback stay unchanged. Before browser activation, the deployment CORS
 allowlist must permit `Idempotency-Key`; this issue does not alter the existing security config.
+
+### Online hints and immediate practice feedback (#605)
+
+The `attempts-v2` group adds `requestPracticeHint` when
+`quizmaker.attempts.practice-feedback-enabled=true` (default false). The single-answer, batch
+and participant-view adapters retain their own gates. Public start and client activation
+remain with #609. The internal #600 start binds the participant, revision, form and policy.
+This interaction requires active, untimed, flat personal practice with ALL selection and
+immutable acceptance. An assignment binding excludes the attempt even for a quiz author
+and even if the assignment uses the same preset. Drafts, offline packages and client
+preferences grant no disclosure. Formal release remains separate.
+
+Commands require the authenticated participant, current ownership or full editing authority
+on this quiz and `ATTEMPT_CREATE`. Reading the participant view requires the same scope and
+`ATTEMPT_READ`. A read-only participant cannot request hints or submit answers. Every retry
+rechecks authority before consulting the receipt. Responses use `Cache-Control: no-store`.
+
+For example, Anna opens a question about the capital of France. Before answering she sends
+`POST /api/v2/attempts/{attemptId}/hints` with a fresh `Idempotency-Key` and the saved item ID.
+
+```json
+{"formItemId":"00000000-0000-0000-0000-000000000002","expectedStateVersion":1}
+```
+
+The response includes `attemptId`, `formItemId`, `stateVersion: 1`, `replayed: false` and
+`hint: "The city is on the Seine."`. Only the bound authored hint is available. It costs
+zero points and leaves the answer version unchanged. A new command on a locked item conflicts.
+Missing, disabled and inaccessible hints return a generic 404 without usage evidence.
+
+Anna submits London with another key via `POST /api/v2/attempts/{attemptId}/responses`.
+The acknowledgement includes the saved option ID for Paris. A correct answer earns 1/1
+even after the hint. The same feedback object appears on each accepted item of
+`POST /api/v2/attempts/{attemptId}/responses/batch` in saved form order. One invalid
+item rolls back the entire batch.
+
+```json
+{
+  "attemptId":"00000000-0000-0000-0000-000000000001",
+  "acceptedResponseId":"00000000-0000-0000-0000-000000000003",
+  "stateVersion":2,
+  "replayed":false,
+  "feedback":{
+    "correctness":false,"score":0,"possible":1,
+    "correctAnswer":{"kind":"OPTIONS","optionIds":["00000000-0000-0000-0000-000000000004"]},
+    "explanation":"Paris is the capital of France."
+  }
+}
+```
+
+The #701 families use `OPTIONS` with stable option UUIDs for both choice types, `BOOLEAN`
+with `answer`, `GAPS` with `answers` keyed by numeric `gapId`, or `ORDERED_ITEMS` with
+ordered `itemIds`. Missing explanations and withheld categories are omitted independently.
+Hint and explanation text follow the captured language selection. There is no running total.
+
+After a timeout, resend the **same key, body and original expected version** online. Exact
+replay preserves the acknowledgement version and IDs with `replayed: true`. Active, permitted
+items can recover their hint or feedback. Changed input conflicts (409). Reload
+`GET /api/v2/attempts/{attemptId}` for the current version before the next command.
+Visible items expose `practice.locked`, `canAnswer`, `canRequestHint`, `hintUsed` and optional
+`feedback` inside `practice`. Reconnect restores Anna's locked 0/1 and hint use without
+resubmission or rescoring. Accepted-revisit rules and the current position still apply.
+Unanswered items expose no solutions. Terminal views follow #555/#556.
+
+The commands share the existing READ_COMMITTED lifecycle lock. V190 extends the receipt
+and trace vocabularies and indexes hint lookup by attempt, event type and item. A delivered
+`HINT_REQUESTED` event uses the receipt ID and the stream's policy/form binding. The accepted
+response owns item identity and uniqueness. Its optional `attempt_practice_feedback` row
+stores the policy reference, frozen scoring contract and binary points. Receipts retain
+IDs only. These changes commit with the command and trace. Receipt expiry does not erase
+the underlying evidence. No historical scores or hint uses are inferred. Roll out V190
+and compatible readers before enabling writers. To suspend disclosure, disable the gate
+and retain committed rows for a forward fix. Existing retention and erasure ownership applies.
 
 ### Dark atomic terminal submission (#529)
 

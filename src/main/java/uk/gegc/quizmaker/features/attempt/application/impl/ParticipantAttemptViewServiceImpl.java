@@ -44,6 +44,8 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
     private final SectionParticipantView sectionView;
     private final AttemptSubmissionRepository submissions;
 
+    private final PracticeFeedback practice;
+
     public ParticipantAttemptViewServiceImpl(AuthenticatedSubjectResolver identity, AttemptViewRouteRepository routes,
             AttemptReadFactsService facts, ParticipantViewDisclosureReader disclosure,
             ParticipantViewMediaReader media, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock,
@@ -51,6 +53,19 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
             PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView,
             AttemptSubmissionRepository submissions) {
+        this(identity, routes, facts, disclosure, media, manager, metrics, clock, responsesEnabled, submissionEnabled, languages, sectionView, submissions, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ParticipantAttemptViewServiceImpl(AuthenticatedSubjectResolver identity, AttemptViewRouteRepository routes,
+            AttemptReadFactsService facts, ParticipantViewDisclosureReader disclosure,
+            ParticipantViewMediaReader media, PlatformTransactionManager manager, MeterRegistry metrics, java.time.Clock clock,
+            @Value("${quizmaker.attempts.response-acceptance-enabled:false}") boolean responsesEnabled,
+            @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
+            PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView,
+            AttemptSubmissionRepository submissions,
+            @Nullable PracticeFeedback practice) {
+        this.practice = practice;
         this.identity = identity; this.routes = routes; this.facts = facts;
         this.disclosure = disclosure; this.media = media; this.metrics = metrics; this.clock = clock;
         this.responsesEnabled = responsesEnabled;
@@ -147,6 +162,8 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             } else {
                 items = ParticipantViewItems.response(attemptId, saved, projected, currentMedia, localized.form(), localized.originalItems());
             }
+            if (practice != null && purpose == Purpose.DETAILS)
+                items = practice.resume(saved, items, responsesEnabled, localized.texts());
             language = localized.language();
             result = localized.result();
         }
@@ -157,6 +174,9 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
                 && saved.navigation().items().stream().anyMatch(saved.navigation()::readable))
             actions.add(AttemptCommands.Type.NAVIGATE_TO_ITEM);
         if (saved.oneAtATime()) actions = new ArrayList<>(CurrentItemDelivery.actions(saved));
+        if (items != null && !items.isEmpty() && items.stream().allMatch(item ->
+                item.practice() != null && !item.practice().canAnswer()))
+            actions.remove(AttemptCommands.Type.SUBMIT_ANSWER);
         var timingDetails = ParticipantAttemptTiming.from(saved.timing(), clock.instant());
         boolean timingOpen = timingDetails == null
                 || !timingDetails.expired() && !timingDetails.serverTime().isBefore(timingDetails.startedAt());

@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.response;
 import uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService;
 import uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseBatch.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.response.ItemFeedback;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseBatchException;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm;
@@ -77,6 +78,8 @@ import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException.Reason.*;
 
@@ -86,7 +89,9 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @DataJpaTest(showSql = false)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test-mysql")
-@TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=validate", "spring.flyway.enabled=true"})
+@TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=validate", "spring.flyway.enabled=true",
+        "quizmaker.attempts.practice-feedback-enabled=true", "quizmaker.attempts.participant-view-enabled=true",
+        "quizmaker.attempts.response-acceptance-enabled=true"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
@@ -100,6 +105,14 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         FixedFormMaterializerImpl.class, FormOptionOrderServiceImpl.class,
         JdbcFixedFormRepository.class, JdbcFormOptionOrderRepository.class,
         ResponseAcceptanceServiceImpl.class, JdbcAcceptedResponseRepository.class,
+        PracticeFeedback.class, PracticeHintServiceImpl.class, JdbcPracticeFeedbackRepository.class,
+        ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class, InitialParticipantViewDisclosureReader.class,
+        InitialParticipantViewMediaReader.class, JdbcAttemptSubmissionRepository.class,
+        SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class,
+        uk.gegc.quizmaker.features.result.application.impl.ParticipantResultServiceImpl.class,
+        uk.gegc.quizmaker.features.result.application.impl.ResultDisclosureServiceImpl.class,
+        uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository.class,
+        uk.gegc.quizmaker.features.result.infra.repository.JdbcResultReleaseRepository.class,
         AttemptReadFactsServiceImpl.class, AttemptDeliveryServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcUngradedActivityRepository.class, AttemptStartServiceImpl.class, uk.gegc.quizmaker.features.attempt.application.impl.AttemptTimingServiceImpl.class, uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptTimingRepository.class, AttemptAllowanceServiceImpl.class, JdbcAttemptAllowanceRepository.class, RetakeEligibilityServiceImpl.class, PublicationAttemptEntryReader.class, QuizPracticeSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         AuthenticatedSubjectResolverImpl.class, AuthenticatedUserLookupImpl.class,
         AttemptPresetServiceImpl.class, AttemptPolicyResolverImpl.class, PolicySnapshotServiceImpl.class,
@@ -114,6 +127,9 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         ResponseAcceptanceMySqlIntegrationTest.Config.class})
 class ResponseAcceptanceMySqlIntegrationTest {
     @Autowired ResponseBatchAcceptanceService batches;
+    @Autowired ParticipantAttemptViewService views;
+    @Autowired(required = false) PracticeHintService hints;
+    @Autowired(required = false) PracticeFeedback practice;
     @ParameterizedTest @ValueSource(ints = {-1, 1, 4, 8, 2})
     void incompatibleCallersRejectAtEveryEntryBeforeIdentityOrDomainSql(int isolation) {
         var revision = prepared();
@@ -125,9 +141,10 @@ class ResponseAcceptanceMySqlIntegrationTest {
                 () -> starts.start(command(revision, AnswerOrder.AUTHORED, "rejected-start")),
                 () -> responses.accept(answer),
                 () -> batches.acceptBatch(batchRequest),
+                () -> hints.request(hint(start.attemptId(), answer.formItemId(), 1, "rc-hint")),
                 () -> delivery.read(start.attemptId()),
                 () -> context.getBean(AttemptReadFactsService.class).read(start.attemptId(), AttemptReadFactsService.Purpose.ACCEPT_RESPONSE));
-        for (var entry : isolation == 2 ? entries.subList(0, 3) : entries) {
+        for (var entry : isolation == 2 ? entries.subList(0, 4) : entries) {
             var outer = new TransactionTemplate(manager); outer.setIsolationLevel(isolation); outer.setReadOnly(isolation == 2);
             outer.executeWithoutResult(status -> {
                 if (isolation != 2) assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isNotEqualTo("READ-COMMITTED");
@@ -274,7 +291,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
     @Autowired SimpleMeterRegistry metrics;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_response_batch_result", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+    static final List<String> TARGET_TABLES = List.of("attempt_practice_feedback", "attempt_response_batch_result", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     AcceptanceDataSource observer() { return (AcceptanceDataSource) source; }
@@ -341,7 +358,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
                 "FROM attempt_accepted_response WHERE form_item_id=UUID_TO_BIN(?)", String.class, choice.id().toString())).isEqualTo(expectedKey);
     }
 
-    @ParameterizedTest @ValueSource(strings = {"answer", "lifecycle", "trace", "receipt"})
+    @ParameterizedTest @ValueSource(strings = {"answer", "feedback", "lifecycle", "trace", "receipt"})
     void failureAfterRealWriteRollsBackEveryEffectAndSameCommandCanSucceed(String checkpoint) {
         var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "start"));
         var request = answer(started.attemptId(), delivery.read(started.attemptId()).form().items().get(2), 1, "answer");
@@ -349,6 +366,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
         observer().afterSql = (statement, connection) -> {
             boolean selected = switch (checkpoint) {
                 case "answer" -> statement.startsWith("INSERT INTO attempt_accepted_response");
+                case "feedback" -> statement.stripLeading().startsWith("INSERT INTO attempt_practice_feedback");
                 case "lifecycle" -> statement.stripLeading().startsWith("UPDATE attempt_lifecycle_state");
                 case "trace" -> statement.stripLeading().startsWith("INSERT INTO attempt_trace_event");
                 case "receipt" -> statement.stripLeading().startsWith("UPDATE attempt_command_receipt");
@@ -649,12 +667,14 @@ class ResponseAcceptanceMySqlIntegrationTest {
         reporter.publishEntry("acceptance-selects-three-parents-1-vs-20-items", measured.toString());
     }
 
-    private ResponseAcceptanceService recreated() {
+    private ResponseAcceptanceService recreated() { return recreated(practice); }
+
+    private ResponseAcceptanceService recreated(PracticeFeedback feedback) {
         return new ResponseAcceptanceServiceImpl(context.getBean(AuthenticatedSubjectResolver.class), access,
                 context.getBean(AttemptReadFactsService.class), lifecycle,
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.class),
                 new CommandReceiptServiceImpl(context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.CommandReceiptRepository.class),
-                        manager, context.getBean(Clock.class), metrics), context.getBean(ExecutionTraceService.class), context.getBean(Clock.class), metrics, manager);
+                        manager, context.getBean(Clock.class), metrics), context.getBean(ExecutionTraceService.class), context.getBean(Clock.class), metrics, manager, feedback);
     }
 
     @Test void httpUsesRealAcceptanceAndCannotChangeOrMoveAnAcceptedAnswer() throws Exception {
@@ -931,7 +951,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.class),
                 context.getBean(CommandReceiptService.class), context.getBean(ExecutionTraceService.class),
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.ResponseBatchResultRepository.class),
-                context.getBean(Clock.class), metrics, manager);
+                context.getBean(Clock.class), metrics, manager, practice);
     }
 
     @ParameterizedTest @CsvSource({"false,false,false","false,false,true","false,true,false","false,true,true",
@@ -1018,7 +1038,9 @@ class ResponseAcceptanceMySqlIntegrationTest {
                     if(replay) {
                         var result=context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.ResponseBatchResultRepository.class)
                                 .read(receipt,started.attemptId(),original.stateVersion());
-                        assertThat(result.responses()).isEqualTo(original.responses());
+                        // The #907 projection retains identifiers only, even with immediate feedback enabled.
+                        assertThat(result.responses()).containsExactlyElementsOf(original.responses().stream()
+                                .map(row -> new AcceptedItem(row.formItemId(), row.acceptedResponseId())).toList());
                     } else {
                         var references=context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.class)
                                 .references(started.attemptId());
@@ -1159,10 +1181,12 @@ class ResponseAcceptanceMySqlIntegrationTest {
         final ch.qos.logback.classic.Logger root=(ch.qos.logback.classic.Logger)org.slf4j.LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
         final ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> events=new ch.qos.logback.core.read.ListAppender<>();
         final Map<ch.qos.logback.classic.Logger,ch.qos.logback.classic.Level> levels=new HashMap<>();
-        TransactionLogs() {
+        TransactionLogs(String... additional) {
             events.start(); root.addAppender(events);
-            for(String name:List.of("org.springframework.transaction","org.springframework.orm.jpa.JpaTransactionManager",
-                    "uk.gegc.quizmaker.shared.transaction.SafeJpaTransactionManager")) {
+            var names = new ArrayList<>(List.of("org.springframework.transaction","org.springframework.orm.jpa.JpaTransactionManager",
+                    "uk.gegc.quizmaker.shared.transaction.SafeJpaTransactionManager"));
+            names.addAll(List.of(additional));
+            for(String name : names) {
                 var logger=(ch.qos.logback.classic.Logger)org.slf4j.LoggerFactory.getLogger(name);
                 levels.put(logger,logger.getLevel()); logger.setLevel(ch.qos.logback.classic.Level.TRACE);
             }
@@ -1198,7 +1222,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
         assertThat(targetSnapshot()).isEqualTo(committed);
     }
 
-    @ParameterizedTest @ValueSource(strings={"answer", "lifecycle", "trace", "projection", "receipt"})
+    @ParameterizedTest @ValueSource(strings={"answer", "feedback", "lifecycle", "trace", "projection", "receipt"})
     void batchRollbackReachesRealWritesAndSameCommandCanSucceed(String checkpoint) {
         var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "batch-rollback-start"));
         var request = batch(started.attemptId(), delivery.read(started.attemptId()).form().items(), 1, "batch-rollback");
@@ -1208,6 +1232,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
                 case "answer" -> statement.startsWith("INSERT INTO attempt_accepted_response") && inserts.incrementAndGet()==2;
                 case "lifecycle" -> statement.stripLeading().startsWith("UPDATE attempt_lifecycle_state");
                 case "trace" -> statement.stripLeading().startsWith("INSERT INTO attempt_trace_event");
+                case "feedback" -> statement.stripLeading().startsWith("INSERT INTO attempt_practice_feedback") && inserts.incrementAndGet()==2;
                 case "projection" -> statement.stripLeading().startsWith("INSERT INTO attempt_response_batch_result");
                 default -> statement.stripLeading().startsWith("UPDATE attempt_command_receipt");
             };
@@ -1342,6 +1367,8 @@ class ResponseAcceptanceMySqlIntegrationTest {
     @Test void batchSourceRelationshipReadsStayBoundedAcrossThreeAttemptsAndDifferentBatchSizes(org.junit.jupiter.api.TestReporter reporter) {
         var revision=publish(0, java.util.stream.IntStream.range(0,20).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList()); binding.bind(quizId,revision);
         var measured = new ArrayList<Long>();
+        var resume = new ArrayList<Integer>();
+        var replay = new ArrayList<Integer>();
         for (int size : List.of(1,20)) {
             var startsForSize = new ArrayList<AttemptStartService.Result>();
             for (int p=0;p<3;p++) { if(p>0) quizId=newQuiz();
@@ -1352,10 +1379,24 @@ class ResponseAcceptanceMySqlIntegrationTest {
             var requests=startsForSize.stream().map(start -> batch(start.attemptId(),delivery.read(start.attemptId()).form().items().subList(0,size),1,"batch-read-"+start.attemptId())).toList();
             observer().reset(); requests.forEach(batches::acceptBatch);
             measured.add(observer().selects.stream().filter(q -> q.contains("quiz_revision") || q.contains("question_revision") || q.contains("attempt_form")).count());
+            observer().reset();
+            for (var request : requests) {
+                var items = views.read(request.attemptId()).items();
+                assertThat(items.stream().filter(item -> item.practice().locked()).count()).isEqualTo(size);
+                assertThat(json.valueToTree(items).findValues("feedback")).hasSize(size);
+            }
+            resume.add(observer().selects.size());
+            observer().reset();
+            for (var request : requests) assertThat(batches.acceptBatch(request).responses())
+                    .hasSize(size).allSatisfy(item -> assertThat(item.feedback()).isNotNull());
+            replay.add(observer().selects.size());
             // Use a fresh quiz for the next set; never rebuild an active form or fabricate another learner's authority.
             quizId=newQuiz(); revision=publish(0,java.util.stream.IntStream.range(0,20).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList()); binding.bind(quizId,revision);
         }
         assertThat(measured.get(0)).isPositive(); assertThat(measured.get(1)).isEqualTo(measured.get(0));
+        assertThat(resume.get(0)).isPositive().isEqualTo(resume.get(1));
+        assertThat(replay.get(0)).isPositive().isEqualTo(replay.get(1));
+        System.out.println("Practice SELECTs for three parents, 1 vs 20 answers, resume=" + resume + ", replay=" + replay);
         reporter.publishEntry("batch-source-selects-three-parents-1-vs-20",measured.toString());
         System.out.println("batch-source-selects-three-parents-1-vs-20="+measured);
     }
@@ -1466,6 +1507,373 @@ class ResponseAcceptanceMySqlIntegrationTest {
         assertThat(targetSnapshot()).isEqualTo(before);
         text.put("answer",boundary);
         assertThat(batches.acceptBatch(new BatchCommand(started.attemptId(),1,request.key(),invalid)).responses()).hasSize(5);
+    }
+
+    private UUID withHints() {
+        var ids = FAMILIES.stream().map(this::draft).toList();
+        tx.executeWithoutResult(status -> {
+            for (int index = 0; index < ids.size(); index++) {
+                var q = questions.findById(ids.get(index)).orElseThrow();
+                if (index != 4) q.setHint("On the Seine");
+                if (index == 1) q.setExplanation(null);
+            }
+        });
+        var revision = publish(0, ids);
+        binding.bind(quizId, revision);
+        return revision;
+    }
+
+    private static PracticeHintService.Command hint(UUID attempt, UUID item, long version, String key) {
+        return new PracticeHintService.Command(attempt, item, version, CommandReceipt.Key.from(key));
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void practiceHintAndImmediateFeedbackSurviveReconnectForOwnerAndEditor(boolean editor) {
+        var revision = withHints();
+        UUID actor = ownerId;
+        if (editor) {
+            var name = "practice-editor-" + UUID.randomUUID().toString().substring(0, 8);
+            actor = user(name, false);
+            grant(actor, "ATTEMPT_READ", "ATTEMPT_CREATE", "QUESTION_UPDATE", "QUESTION_ADMIN");
+            authenticate(name);
+        }
+        var attempt = starts.start(command(revision, AnswerOrder.AUTHORED, "start")).attemptId();
+        var items = delivery.read(attempt).form().items();
+        var city = items.get(0);
+        var before = views.read(attempt);
+        assertThat(before.items().get(0).practice().canRequestHint()).isTrue();
+        assertThat(before.items().get(4).practice().canRequestHint()).isFalse();
+        assertThat(before.items()).allSatisfy(item -> assertThat(item.practice().feedback()).isNull());
+        var request = hint(attempt, city.id(), 1, "hint");
+        var first = hints.request(request);
+        assertThat(first.hint()).isEqualTo("On the Seine");
+        assertThat(first.replayed()).isFalse();
+        assertThat(hints.request(request).replayed()).isTrue();
+        assertThat(views.read(attempt).items().get(0).practice().hintUsed()).isTrue();
+        var options = ((ParticipantContent.Choices)city.content()).options();
+        var wrong = new ResponseAcceptanceService.Command(attempt, city.id(), 1, CommandReceipt.Key.from("answer"),
+                city.type(), json.createObjectNode().put("selectedOptionId", options.get(1).id().toString()));
+        var result = responses.accept(wrong);
+        var feedback = result.feedback();
+        assertThat(feedback.correctness()).isFalse();
+        assertThat(feedback.score()).isZero();
+        assertThat(feedback.possible()).isOne();
+        assertThat(feedback.explanation()).isEqualTo("protected-explanation");
+        assertThat(feedback.correctAnswer()).isEqualTo(new ItemFeedback.Options(List.of(options.get(0).id())));
+        var snapshot = targetSnapshot();
+        var replay = recreated().accept(wrong);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.acceptedResponseId()).isEqualTo(result.acceptedResponseId());
+        assertThat(replay.stateVersion()).isEqualTo(2);
+        assertThat(replay.feedback()).isEqualTo(feedback);
+        assertThat(hints.request(request).stateVersion()).isOne();
+        rejected(answer(attempt, city, 1, "answer"), "CONFLICT");
+        assertHintRejected(hint(attempt, city.id(), 2, "another-hint"), "CONFLICT");
+        assertHintRejected(hint(attempt, items.get(1).id(), 2, "hint"), "CONFLICT");
+        assertHintRejected(hint(attempt, items.get(4).id(), 2, "absent"), "NOT_FOUND");
+        var resumed = views.read(attempt);
+        assertThat(resumed.result()).isNull();
+        var locked = resumed.items().get(0).practice();
+        assertThat(locked.feedback()).isEqualTo(feedback);
+        assertThat(locked.locked()).isTrue();
+        assertThat(locked.hintUsed()).isTrue();
+        assertThat(locked.canRequestHint()).isFalse();
+        assertThat(locked.canAnswer()).isFalse();
+        assertThat(resumed.items().get(1).practice().feedback()).isNull();
+        assertThat(targetSnapshot()).isEqualTo(snapshot);
+        assertThat(count("attempt_practice_feedback")).isOne();
+        assertThat(count("attempt_trace_event")).isEqualTo(4);
+        revoke(actor, editor ? "QUESTION_UPDATE" : "ATTEMPT_CREATE");
+        assertHintRejected(request, "NOT_FOUND");
+        rejected(wrong, "NOT_FOUND");
+        if (editor) assertThatThrownBy(() -> views.read(attempt)).isInstanceOf(
+                uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.class);
+        assertThat(targetSnapshot()).isEqualTo(snapshot);
+    }
+
+    private void assertHintRejected(PracticeHintService.Command command, String reason) {
+        assertThatThrownBy(() -> hints.request(command)).isInstanceOfSatisfying(ResponseAcceptanceException.class,
+                error -> assertThat(error.reason().name()).isEqualTo(reason)).hasNoCause();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void practiceBatchScoresEveryFamilyAndReplaysOnlyCommittedFeedback(boolean correct) {
+        var attempt = starts.start(command(withHints(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var items = delivery.read(attempt).form().items();
+        hints.request(hint(attempt, items.get(0).id(), 1, "hint"));
+        var input = new ArrayList<BatchItem>();
+        for (var item : items) {
+            var value = stableInput(item);
+            switch (item.type()) {
+                case MCQ_SINGLE -> {
+                    var options = ((ParticipantContent.Choices)item.content()).options();
+                    value.put("selectedOptionId", options.get(correct ? 0 : 1).id().toString());
+                }
+                case MCQ_MULTI -> {
+                    var options = ((ParticipantContent.Choices)item.content()).options();
+                    if (correct) value.withArray("selectedOptionIds").add(options.get(1).id().toString());
+                }
+                case TRUE_FALSE -> value.put("answer", correct);
+                case FILL_GAP -> value.putArray("answers").addObject().put("gapId", 1).put("answer", correct ? "Paris" : "London");
+                case ORDERING -> {
+                    var order = ((ParticipantContent.Ordering)item.content()).items();
+                    value.putArray("orderedItemIds").add(order.get(correct ? 0 : 1).id().toString())
+                            .add(order.get(correct ? 1 : 0).id().toString());
+                }
+                default -> throw new AssertionError();
+            }
+            input.add(new BatchItem(item.id(), item.type(), value));
+        }
+        Collections.reverse(input);
+        var command = new BatchCommand(attempt, 1, CommandReceipt.Key.from("batch"), input);
+        var result = batches.acceptBatch(command);
+        assertThat(result.responses()).hasSize(5).allSatisfy(row -> {
+            assertThat(row.feedback().correctness()).isEqualTo(correct);
+            assertThat(row.feedback().score()).isEqualTo(correct ? 1 : 0);
+            assertThat(row.feedback().possible()).isOne();
+        });
+        assertThat(result.responses().get(1).feedback().explanation()).isNull();
+        assertThat(result.responses().get(2).feedback().correctAnswer()).isEqualTo(new ItemFeedback.Truth(true));
+        assertThat(result.responses().get(3).feedback().correctAnswer()).isEqualTo(new ItemFeedback.Gaps(List.of(new ItemFeedback.Gap(1, "Paris"))));
+        assertThat(result.responses().get(4).feedback().correctAnswer()).isEqualTo(new ItemFeedback.Ordering(
+                ((ParticipantContent.Ordering)items.get(4).content()).items().stream().map(o -> o.id()).toList()));
+        var snapshot = targetSnapshot();
+        assertThat(freshBatch().acceptBatch(command).responses()).isEqualTo(result.responses());
+        var view = views.read(attempt);
+        assertThat(view.result()).isNull();
+        assertThat(view.items()).extracting(item -> item.practice().feedback()).containsExactlyElementsOf(
+                result.responses().stream().map(AcceptedItem::feedback).toList());
+        assertThat(targetSnapshot()).isEqualTo(snapshot);
+        assertThat(count("attempt_practice_feedback")).isEqualTo(5);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void practiceHintCommitUncertaintyReconcilesOneUse(boolean committed) {
+        var attempt = starts.start(command(withHints(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var request = hint(attempt, delivery.read(attempt).form().items().get(0).id(), 1, "hint");
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("UPDATE attempt_command_receipt") && reached.compareAndSet(false, true)) {
+                if (committed) observer().failAfterCommit.set(true); else observer().failBeforeCommit.set(true);
+            }
+        };
+        assertHintRejected(request, "UNKNOWN_OUTCOME");
+        observer().reset();
+        assertThat(reached).isTrue();
+        assertThat(count("attempt_trace_event")).isEqualTo(committed ? 3 : 2);
+        assertThat(hints.request(request).replayed()).isEqualTo(committed);
+        assertThat(count("attempt_trace_event")).isEqualTo(3);
+        assertThat(count("attempt_command_receipt")).isEqualTo(2);
+        assertThat(views.read(attempt).items().get(0).practice().hintUsed()).isTrue();
+    }
+
+    @Test void practiceHintFollowsCallerRollbackAndCaughtFailureMarksRollbackOnly() {
+        var attempt = starts.start(command(withHints(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var request = hint(attempt, delivery.read(attempt).form().items().get(0).id(), 1, "hint");
+        var before = targetSnapshot();
+        var counter = metrics.counter("quizmaker.attempt.hint", "outcome", "delivered");
+        var initial = counter.count();
+        tx.executeWithoutResult(status -> {
+            assertThat(hints.request(request).replayed()).isFalse();
+            assertThat(counter.count()).isEqualTo(initial);
+            assertThat(views.read(attempt).items().get(0).practice().hintUsed()).isTrue();
+            status.setRollbackOnly();
+        });
+        assertThat(targetSnapshot()).isEqualTo(before);
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_trace_event") && reached.compareAndSet(false, true))
+                throw new SQLException("private-hint-marker", "HY000");
+        };
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> {
+            assertThatThrownBy(() -> hints.request(request)).isInstanceOf(ResponseAcceptanceException.class)
+                    .hasNoCause().hasMessageNotContaining("private-hint-marker");
+        })).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
+        observer().reset();
+        assertThat(reached).isTrue();
+        assertThat(targetSnapshot()).isEqualTo(before);
+        assertThat(counter.count()).isEqualTo(initial);
+        assertThat(hints.request(request).replayed()).isFalse();
+        assertThat(counter.count()).isEqualTo(initial + 1);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void practiceHintAndAnswerSerializeInCommittedOrder(boolean hintFirst) throws Exception {
+        var attempt = starts.start(command(withHints(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var item = delivery.read(attempt).form().items().get(0);
+        var request = hint(attempt, item.id(), 1, "hint");
+        var response = answer(attempt, item, 1, "answer");
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var second = tx.execute(status -> {
+                if (hintFirst) hints.request(request); else responses.accept(response);
+                var waiting = worker.submit(() -> {
+                    authenticate(username);
+                    try {
+                        if (hintFirst) assertThat(responses.accept(response).feedback().score()).isOne();
+                        else assertHintRejected(request, "STALE");
+                    } finally { SecurityContextHolder.clearContext(); }
+                });
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                        assertThat(admin.queryForObject("""
+                                SELECT COUNT(*) FROM performance_schema.data_locks
+                                WHERE OBJECT_SCHEMA=? AND OBJECT_NAME='attempt_lifecycle_state' AND LOCK_STATUS='WAITING'
+                                """, Integer.class, SCHEMA)).isPositive());
+                return waiting;
+            });
+            second.get(10, TimeUnit.SECONDS);
+        } finally { worker.shutdownNow(); }
+        var state = views.read(attempt).items().get(0).practice();
+        assertThat(state.hintUsed()).isEqualTo(hintFirst);
+        assertThat(state.feedback().score()).isOne();
+        assertThat(count("attempt_trace_event")).isEqualTo(hintFirst ? 4 : 3);
+        assertThat(count("attempt_command_receipt")).isEqualTo(hintFirst ? 3 : 2);
+        assertThat(count("attempt_accepted_response")).isOne();
+        assertThat(count("attempt_practice_feedback")).isOne();
+    }
+
+    @Test void practiceHttpHintAcceptanceAndResumeUseOnlyAuthorizedFieldsAndPrivateBindings() throws Exception {
+        var attempt = starts.start(command(withHints(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var items = delivery.read(attempt).form().items();
+        var item = items.get(2);
+        var mvc = concurrencyMvc();
+        String path = "/api/v2/attempts/" + attempt;
+        var body = json.createObjectNode().put("expectedStateVersion", 1).put("formItemId", item.id().toString());
+        var request = post(path + "/hints").contentType("application/json").content(body.toString())
+                .header("Idempotency-Key", "private-hint-key");
+        body.putObject("response").put("type", "TRUE_FALSE").put("answer", false);
+        var submit = post(path + "/responses").contentType("application/json").content(body.toString())
+                .header("Idempotency-Key", "private-answer-key");
+        var before = targetSnapshot();
+        var other = "practice-" + UUID.randomUUID().toString().substring(0, 8);
+        grant(user(other, false), "ATTEMPT_READ", "ATTEMPT_CREATE", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate(other);
+        var denied = mvc.perform(request).andExpect(status().isNotFound()).andReturn().getResponse().getContentAsString();
+        assertThat(denied).doesNotContain("On the Seine", "hintUsed", "feedback", "protected-explanation");
+        authenticate(username);
+        assertThat(targetSnapshot()).isEqualTo(before);
+        revoke(ownerId, "ATTEMPT_READ");
+        try (var logs = new TransactionLogs("org.springframework.jdbc.core.StatementCreatorUtils",
+                "org.springframework.web.servlet.mvc.method.annotation")) {
+            for (boolean replay : List.of(false, true)) {
+                var hintBody = mvc.perform(request).andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                        .andExpect(jsonPath("$.replayed").value(replay)).andExpect(jsonPath("$.hint").value("On the Seine"))
+                        .andReturn().getResponse().getContentAsString();
+                assertThat(hintBody).doesNotContain("feedback", "correctAnswer", "score", "explanation");
+                mvc.perform(submit).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(replay))
+                        .andExpect(jsonPath("$.feedback.correctness").value(false)).andExpect(jsonPath("$.feedback.score").value(0))
+                        .andExpect(jsonPath("$.feedback.correctAnswer.kind").value("BOOLEAN"))
+                        .andExpect(jsonPath("$.feedback.correctAnswer.answer").value(true))
+                        .andExpect(jsonPath("$.feedback.explanation").value("protected-explanation"));
+            }
+            assertThat(logs.events.list).anyMatch(e -> e.getLoggerName().endsWith("StatementCreatorUtils")
+                    && e.getFormattedMessage().contains("index 5") && e.getFormattedMessage().contains("[private SQL text]"));
+            assertThat(logs.rendered()).contains("PracticeHintAcknowledgement", "AcceptedResponseAcknowledgement")
+                    .doesNotContain("On the Seine", "private-hint-key", "private-answer-key", "protected-explanation");
+        }
+        assertThatThrownBy(() -> views.read(attempt)).isInstanceOf(
+                uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.class);
+        grant(ownerId, "ATTEMPT_READ");
+        revoke(ownerId, "ATTEMPT_CREATE");
+        mvc.perform(get(path)).andExpect(status().isOk()).andExpect(jsonPath("$.items[2].practice.hintUsed").value(true))
+                .andExpect(jsonPath("$.items[2].practice.feedback.score").value(0))
+                .andExpect(jsonPath("$.items[0].practice.canRequestHint").value(false))
+                .andExpect(jsonPath("$.items[0].practice.canAnswer").value(false))
+                .andExpect(jsonPath("$.items[0].practice.feedback").doesNotExist())
+                .andExpect(jsonPath("$.result").doesNotExist());
+        mvc.perform(request).andExpect(status().isNotFound());
+    }
+
+    @Test void practiceMixedBatchDisclosesOnlyItsAcceptedItemsAndObservesTheOuterCommit() {
+        var attempt = starts.start(command(withHints(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var items = delivery.read(attempt).form().items();
+        var request = batch(attempt, items.subList(0, 2), 1, "mixed");
+        var counter = metrics.counter("quizmaker.attempt.practice.feedback", "outcome", "captured");
+        double before = counter.count();
+        tx.executeWithoutResult(status -> {
+            assertThat(batches.acceptBatch(request).responses()).extracting(row -> row.feedback().score()).containsExactly(1, 0);
+            assertThat(counter.count()).isEqualTo(before);
+            status.setRollbackOnly();
+        });
+        assertThat(counter.count()).isEqualTo(before);
+        assertThat(count("attempt_practice_feedback")).isZero();
+        assertThat(batches.acceptBatch(request).responses()).extracting(row -> row.feedback().score()).containsExactly(1, 0);
+        assertThat(counter.count()).isEqualTo(before + 2);
+        var resumed = views.read(attempt);
+        assertThat(resumed.items().get(2).practice().feedback()).isNull();
+        assertThat(resumed.items().get(2).practice().canAnswer()).isTrue();
+        assertThat(count("attempt_practice_feedback")).isEqualTo(2);
+    }
+
+    @Test void practiceUpgradePreservesPriorReceiptsAndNeverBackfillsOldAnswers() {
+        var attempt = starts.start(command(withHints(), AnswerOrder.AUTHORED, "start")).attemptId();
+        var request = answer(attempt, delivery.read(attempt).form().items().get(0), 1, "old-answer");
+        var original = recreated(null).accept(request);
+        assertThat(original.feedback()).isNull();
+        var before = targetSnapshot();
+        var replay = responses.accept(request);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.acceptedResponseId()).isEqualTo(original.acceptedResponseId());
+        assertThat(replay.feedback()).isNull();
+        var item = views.read(attempt).items().get(0).practice();
+        assertThat(item.locked()).isTrue();
+        assertThat(item.feedback()).isNull();
+        assertThat(targetSnapshot()).isEqualTo(before);
+
+        // Exercise the vocabulary change on populated pre-upgrade rows in a separate catalog.
+        String previous = SCHEMA + "_old";
+        admin.execute("CREATE DATABASE " + previous + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        try {
+            var flyway = org.flywaydb.core.Flyway.configure().dataSource(admin.getDataSource())
+                    .defaultSchema(previous).locations("classpath:db/migration");
+            flyway.target("189").load().migrate();
+            for (var table : List.of("users", "attempt_lifecycle_state", "attempt_command_receipt"))
+                admin.update("INSERT INTO " + previous + "." + table + " SELECT * FROM " + SCHEMA + "." + table);
+            String select = "SELECT CONCAT(HEX(id),operation,HEX(result_id),state_version) FROM "
+                    + previous + ".attempt_command_receipt ORDER BY id";
+            var receipts = admin.queryForList(select, String.class);
+            assertThat(receipts).hasSize(2);
+            assertThat(flyway.target("190").load().migrate().migrationsExecuted).isOne();
+            assertThat(admin.queryForList(select, String.class)).isEqualTo(receipts);
+            assertThat(admin.queryForObject("SELECT COUNT(*) FROM " + previous + ".attempt_practice_feedback", Long.class)).isZero();
+        } finally { admin.execute("DROP DATABASE " + previous); }
+    }
+
+    @Test void practiceHintDoesNotBlockAnEditorAnsweringOnTheSameRevision() throws Exception {
+        var revision = withHints();
+        var attempt = starts.start(command(revision, AnswerOrder.AUTHORED, "start")).attemptId();
+        var item = delivery.read(attempt).form().items().get(0);
+        var name = "practice-" + UUID.randomUUID().toString().substring(0, 8);
+        grant(user(name, false), "ATTEMPT_CREATE", "ATTEMPT_READ", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate(name);
+        var peer = starts.start(command(revision, AnswerOrder.AUTHORED, "peer")).attemptId();
+        var response = answer(peer, delivery.read(peer).form().items().get(0), 1, "peer-answer");
+        authenticate(username);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var held = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var holder = worker.submit(() -> {
+                authenticate(username);
+                try {
+                    tx.executeWithoutResult(status -> {
+                        hints.request(hint(attempt, item.id(), 1, "held"));
+                        held.countDown();
+                        await(release);
+                    });
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            try {
+                assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+                authenticate(name);
+                assertThat(responses.accept(response).feedback().score()).isOne();
+                assertThat(count("attempt_practice_feedback")).isOne();
+                assertThat(count("attempt_trace_event")).isEqualTo(5);
+                assertThat(holder.isDone()).isFalse();
+            } finally { release.countDown(); }
+            holder.get(10, TimeUnit.SECONDS);
+            assertThat(count("attempt_trace_event")).isEqualTo(6);
+        } finally { worker.shutdownNow(); }
     }
 
     private UUID prepared() {
@@ -1694,6 +2102,8 @@ class ResponseAcceptanceMySqlIntegrationTest {
         return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
                 new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceController(responses, json, java.util.Optional.empty(), validator, java.util.Optional.empty()),
                 new uk.gegc.quizmaker.features.attempt.api.ResponseBatchController(batches, json),
+                new uk.gegc.quizmaker.features.attempt.api.PracticeHintController(hints),
+                new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController(views, Optional.empty()),
                 new uk.gegc.quizmaker.features.attempt.api.AttemptFormController(delivery))
                 .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceErrorHandler(),
                         new uk.gegc.quizmaker.features.attempt.api.ResponseBatchErrorHandler(),

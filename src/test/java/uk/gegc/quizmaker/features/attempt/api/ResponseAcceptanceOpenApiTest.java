@@ -22,6 +22,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptFormResponse;
 import uk.gegc.quizmaker.features.attempt.application.AttemptDeliveryService;
+import uk.gegc.quizmaker.features.attempt.application.PracticeHintService;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.ParticipantForm;
@@ -42,8 +43,8 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@WebMvcTest(controllers = {ResponseAcceptanceController.class, ResponseBatchController.class, ApiDiscoveryController.class})
-@TestPropertySource(properties = {"quizmaker.attempts.response-acceptance-enabled=true", "quizmaker.attempts.response-batch-enabled=true"})
+@WebMvcTest(controllers = {PracticeHintController.class, ResponseAcceptanceController.class, ResponseBatchController.class, ApiDiscoveryController.class})
+@TestPropertySource(properties = {"quizmaker.attempts.practice-feedback-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true", "quizmaker.attempts.response-batch-enabled=true"})
 @Import({SecurityConfig.class, ResponseBatchErrorHandler.class, ResponseBatchJsonConfig.class, ResponseAcceptanceErrorHandler.class, ResponseAcceptanceJsonConfig.class, OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
         ResponseAcceptanceOpenApiTest.DocConfig.class})
@@ -51,6 +52,7 @@ class ResponseAcceptanceOpenApiTest {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableConfigurationProperties(SpringDocConfigProperties.class)
     static class DocConfig { }
+    @MockitoBean PracticeHintService hints;
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired List<org.springdoc.core.models.GroupedOpenApi> groups;
@@ -75,6 +77,45 @@ class ResponseAcceptanceOpenApiTest {
     private static final String BATCH_BODY = """
             {"expectedStateVersion":1,"responses":[{"formItemId":"00000000-0000-0000-0000-000000000002","response":{"type":"TRUE_FALSE","answer":true}}]}
             """;
+
+    private static final String HINT = "/api/v2/attempts/{attemptId}/hints";
+    private static final String HINT_BODY = """
+            {"formItemId":"00000000-0000-0000-0000-000000000002","expectedStateVersion":1}
+            """;
+
+    @Test void hintRequiresAuthentication() throws Exception {
+        mvc.perform(post(HINT, UUID.randomUUID()).contentType("application/json").header("Idempotency-Key", "hint").content(HINT_BODY))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(hints);
+    }
+
+    @Test @WithMockUser void hintReturnsOnlyAuthoredTextAndBoundedReceipt() throws Exception {
+        var attempt = UUID.randomUUID();
+        var item = UUID.fromString("00000000-0000-0000-0000-000000000002");
+        var command = new PracticeHintService.Command(attempt, item, 1,
+                uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key.from("hint"));
+        when(hints.request(command)).thenReturn(new PracticeHintService.Result(attempt, item, 1, true, "On the Seine"));
+        var result = mvc.perform(post(HINT, attempt).header("Idempotency-Key","hint").contentType("application/json").content(HINT_BODY))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.hint").value("On the Seine")).andExpect(jsonPath("$.replayed").value(true))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(result).fieldNames()).toIterable()
+                .containsExactlyInAnyOrder("attemptId", "formItemId", "stateVersion", "replayed", "hint");
+        verify(hints).request(command);
+    }
+
+    @Test @WithMockUser void invalidHintsCannotReachTheService() throws Exception {
+        for (var invalid : List.of("{}", HINT_BODY + "{}", HINT_BODY.replace(":1", ":0"),
+                HINT_BODY.replace(":1", ":1.2"), HINT_BODY.replace(":1", ":1,\"override\":true"),
+                HINT_BODY.replace(":1", ":1,\"expectedStateVersion\":2"))) {
+            mvc.perform(post(HINT, UUID.randomUUID()).header("Idempotency-Key","hint").contentType("application/json").content(invalid))
+                    .andExpect(status().isBadRequest()).andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(content().contentTypeCompatibleWith("application/problem+json"));
+        }
+        mvc.perform(post(HINT, UUID.randomUUID()).contentType("application/json").content(HINT_BODY))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(hints);
+    }
 
     @Test @WithMockUser void batchHasTypedAcknowledgementAndUsesOnlyTheNewCommand() throws Exception {
         var attempt=UUID.randomUUID(); var item=UUID.fromString("00000000-0000-0000-0000-000000000002"); var accepted=UUID.randomUUID();
@@ -359,6 +400,18 @@ class ResponseAcceptanceOpenApiTest {
             var operation = spec.path("paths").path(PATH).path("post");
             assertThat(operation.path("tags")).isEqualTo(json.valueToTree(List.of("Policy-driven Attempts")));
             var schemas = spec.at("/components/schemas");
+            var hint = spec.path("paths").path(HINT).path("post");
+            assertThat(hint.path("operationId").asText()).isEqualTo("requestPracticeHint");
+            assertThat(hint.at("/security/0/bearerAuth").isArray()).isTrue();
+            for (var code : List.of("400","401","404","409","422","500","503"))
+                assertThat(hint.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/ProblemDetail");
+            for (var part : List.of("/requestBody", "/responses/200")) {
+                var media = hint.at(part + "/content/application~1json");
+                assertThat(matchesFormSchema(spec, media.path("schema"), media.path("example"), 0)).isTrue();
+            }
+            assertThat(schemas.at("/PracticeItemFeedback/properties/correctAnswer/oneOf")).hasSize(4);
+            for (var example : operation.at("/responses/200/content/application~1json/examples"))
+                assertThat(matchesFormSchema(spec, schemas.path("AcceptedResponseAcknowledgement"), example.path("value"), 0)).isTrue();
             assertThat(operation.path("operationId").asText()).isEqualTo("acceptAttemptResponse");
             assertThat(operation.path("security").get(0).has("bearerAuth")).isTrue();
             assertThat(operation.at("/requestBody/content/application~1json/schema/$ref").asText()).isEqualTo("#/components/schemas/AcceptResponseRequest");

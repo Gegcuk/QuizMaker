@@ -91,6 +91,7 @@ computer's localhost.
 | `40 Individual Live scoring recovery` | Issue #1005 checks a score released by the worker before exact HTTP replay |
 | `41 Individual Live event streaming` | Issue #1006 reads a committed SSE notification, checks subscription denial, and recovers from an event gap |
 | `47 Legacy practice feedback` | Issue #690 checks optional v1 feedback, atomic batches, scoring, review and answer keys using the prepared Java basics quiz |
+| `48 Practice hints and feedback` | Issue #605 covers v2 authored hints, single and mixed batch feedback, replay, locks and reconnect in a disposable local catalog |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -581,6 +582,39 @@ The scenario clears its temporary login and access values and can run again imme
 An empty page is valid for an account without recording charges. This read-only
 billing scenario creates no reservation or payment. The [MySQL integration suite](../docs/testing-guide.md#transcription-billing-308)
 checks a populated page against real transcription movements.
+
+## Practice hints and feedback (#605)
+
+Reserve the idle local Docker stack and use the verified JDK 17 backend JAR in `target`.
+This fixture temporarily mounts it on the dedicated localhost app with an isolated MySQL
+catalog and the four practice adapters enabled. It compares the container JAR with the
+verified artifact. Keep the original local image and volumes in place.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-605-postman-XXXXXX)
+python3 -B postman/fixtures/practice_feedback.py prepare "$run_dir"
+python3 -B postman/fixtures/practice_feedback.py seed "$run_dir"
+```
+
+The fixture publishes a synthetic private quiz over HTTP and starts a personal attempt via
+the internal #600 service. Public start belongs to #609. Use `runner.private.json` from
+the scratch directory as the unshared local environment for one complete iteration of
+**48 Practice hints and feedback**. Disable redirects, cookies, persisted responses,
+retained variable values and Runner logs. Keep private environment values local.
+
+The folder discovers `attempts-v2`, checks `requestPracticeHint`, `acceptAttemptResponse`,
+`acceptAttemptResponseBatch` and `readParticipantAttempt`, then signs out. Replays keep the
+same body and key. A changed answer or another hint on a locked item returns 409.
+The mixed batch returns feedback in form order. Reconnect restores each grade while the
+total remains withheld.
+
+```bash
+python3 -B postman/fixtures/practice_feedback.py check "$run_dir"
+python3 -B postman/fixtures/practice_feedback.py cleanup "$run_dir"
+```
+
+Run cleanup even after a failed iteration. It restores the original localhost application
+and verifies removal of the disposable catalog. Use a fresh directory and fixture for each run.
 
 ## Legacy practice feedback (#690)
 

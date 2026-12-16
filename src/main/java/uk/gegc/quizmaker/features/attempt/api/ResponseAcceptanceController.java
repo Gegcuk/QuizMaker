@@ -52,14 +52,17 @@ public class ResponseAcceptanceController {
                     "the original acceptance/version after current authorization; changed key input or a second answer conflicts. Reuse the exact " +
                     "request after an unknown outcome. No automatic retries or partial writes. The five baseline response families, OPEN and MATCHING; arrays at most 100, " +
                     "strings at most 10000 characters and normalized response JSON at most 65536 UTF-8 bytes. Empty multi-choice/order/gap arrays retain v1 validation semantics. " +
-                    "No grading/feedback is performed here. Legacy /answers remains unchanged. Disabled by default pending #609 activation.",
+                    "Enabled personal practice may include feedback after acceptance. No final result is released. Legacy /answers remains unchanged. Disabled by default pending #609 activation.",
             parameters = @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true,
                     description = "Exact opaque command identity; do not reuse for different input", schema = @Schema(type = "string")),
             security = @SecurityRequirement(name = "bearerAuth"))
     @ApiResponse(responseCode = "200", description = "Committed acceptance or identical replay", content = @Content(
-            schema = @Schema(implementation = AcceptedResponseAcknowledgement.class), examples = @ExampleObject(value = """
+            schema = @Schema(implementation = AcceptedResponseAcknowledgement.class), examples = {@ExampleObject(name = "withheld", value = """
             {"attemptId":"00000000-0000-0000-0000-000000000001","acceptedResponseId":"00000000-0000-0000-0000-000000000003","stateVersion":2,"replayed":false}
-            """)))
+            """), @ExampleObject(name = "practiceReplay", value = """
+            {"attemptId":"00000000-0000-0000-0000-000000000001","acceptedResponseId":"00000000-0000-0000-0000-000000000003","stateVersion":2,"replayed":true,
+             "feedback":{"correctness":true,"score":1,"possible":1,"correctAnswer":{"kind":"BOOLEAN","answer":true},"explanation":"Paris is the capital of France."}}
+            """)}))
     @ApiResponse(responseCode = "400", description = "Malformed request or key", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "404", description = "Absent, foreign, legacy or inaccessible attempt/item", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))

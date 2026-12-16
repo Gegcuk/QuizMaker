@@ -12,6 +12,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Opt-in diagnostic, not a Surefire *Test. Run its method explicitly on an isolated MySQL server.
  * Reuses real publication/start/acceptance; no timing thresholds or remote providers.
  */
+@org.springframework.test.context.TestPropertySource(properties = "quizmaker.attempts.practice-feedback-enabled=false")
 class ResponseWriteCostProbe extends ResponseAcceptanceMySqlIntegrationTest {
     @ParameterizedTest @CsvSource({"100,false", "250,false", "500,false", "100,true", "250,true", "500,true"})
     void measureWriteCost(int size, boolean batch) throws Exception {

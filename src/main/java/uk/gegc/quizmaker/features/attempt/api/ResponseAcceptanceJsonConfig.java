@@ -25,7 +25,7 @@ import uk.gegc.quizmaker.features.attempt.api.SectionProgressController.SubmitSe
 
 /** Strict parsing for this new contract only; legacy JSON coercion remains unchanged. */
 @Configuration(proxyBeanMethods = false)
-@ConditionalOnExpression("${quizmaker.attempts.response-acceptance-enabled:false} or ${quizmaker.attempts.draft-commands-enabled:false} or ${quizmaker.attempts.navigation-commands-enabled:false} or ${quizmaker.attempts.branch-participant-enabled:false} or ${quizmaker.attempts.section-commands-enabled:false}")
+@ConditionalOnExpression("${quizmaker.attempts.practice-feedback-enabled:false} or ${quizmaker.attempts.response-acceptance-enabled:false} or ${quizmaker.attempts.draft-commands-enabled:false} or ${quizmaker.attempts.navigation-commands-enabled:false} or ${quizmaker.attempts.branch-participant-enabled:false} or ${quizmaker.attempts.section-commands-enabled:false}")
 public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
     public static final class InvalidRequest extends RuntimeException {
         public InvalidRequest() { super("Invalid response request"); }
@@ -59,7 +59,7 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
             // Sanitize at the parser boundary, before HandlerMethod can log argument-resolution failures.
             converters.add(0, new MappingJackson2HttpMessageConverter(strict) {
                 @Override protected ObjectReader customizeReader(ObjectReader reader, JavaType type) {
-                    if (type.hasRawClass(SaveDraftRequest.class)) {
+                    if (type.hasRawClass(SaveDraftRequest.class) || type.hasRawClass(PracticeHintController.PracticeHintRequest.class)) {
                         return reader.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
                                 DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
                     }
@@ -88,7 +88,7 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
     }
 
     private static boolean strictRequest(Type type) {
-        return type == AcceptResponseRequest.class || type == SaveDraftRequest.class || type == NavigationRequest.class
+        return type == PracticeHintController.PracticeHintRequest.class || type == AcceptResponseRequest.class || type == SaveDraftRequest.class || type == NavigationRequest.class
                 || type == NextAttemptItemRequest.class || type == BranchAdvanceRequest.class
                 || type == SubmitSectionRequest.class || type == ContinueSectionRequest.class;
     }

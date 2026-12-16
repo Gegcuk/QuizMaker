@@ -15,6 +15,8 @@ import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
+import uk.gegc.quizmaker.features.attempt.domain.model.response.ItemFeedback;
+import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseBatch.AcceptedItem;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import static uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException.Reason.*;
@@ -33,9 +35,20 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
     private final Clock clock;
     private final MeterRegistry metrics;
 
+    private final PracticeFeedback practice;
+
     public ResponseAcceptanceServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
             AttemptReadFactsService facts, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
             CommandReceiptService receipts, ExecutionTraceService trace, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager) {
+        this(identity, access, facts, lifecycle, answers, receipts, trace, clock, metrics, manager, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ResponseAcceptanceServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
+            AttemptReadFactsService facts, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
+            CommandReceiptService receipts, ExecutionTraceService trace, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
+            @org.springframework.lang.Nullable PracticeFeedback practice) {
+        this.practice = practice;
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.identity = identity; this.access = access; this.facts = facts; this.lifecycle = lifecycle;
         this.answers = answers; this.receipts = receipts; this.trace = trace; this.clock = clock; this.metrics = metrics;
@@ -62,6 +75,8 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
                     c.formItemId(), c.expectedStateVersion(), c.key(), CanonicalCommandInput.fingerprint(1, input));
             class Invocation {
                 ResponseAcceptanceException failure;
+                AttemptAccessService.Access authorization;
+                ItemFeedback feedback;
                 <T> T checked(Supplier<T> work) {
                     try { return work.get(); }
                     catch (RuntimeException rejected) { failure = AttemptCommandFailures.translate(rejected); throw failure; }
@@ -74,9 +89,20 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
                     require(answers.lockOwnBinding(subject.userId(), c.attemptId()), NOT_FOUND);
                     // Serialize before shared access/content reads; no shared-to-exclusive upgrade race.
                     lifecycle.lock(c.attemptId());
-                    return branch ? access.requireBranchAccess(c.attemptId(), AttemptAccessService.Operation.ANSWER)
+                    return call.authorization = branch ? access.requireBranchAccess(c.attemptId(), AttemptAccessService.Operation.ANSWER)
                             : access.requireAccess(c.attemptId(), AttemptAccessService.Operation.ANSWER);
-                }), id -> call.checked(() -> acceptFresh(c, stable, id, receivedAt, branch)));
+                }), id -> call.checked(() -> acceptFresh(c, stable, id, receivedAt, branch, value -> call.feedback = value)),
+                        stored -> call.checked(() -> {
+                            if (!branch && practice != null && !call.authorization.lifecycle().state().terminal()) {
+                                var ack = stored.acknowledgement();
+                                require(c.attemptId().equals(ack.attemptId()), CORRUPT);
+                                var item = new AcceptedItem(c.formItemId(), ack.resultId());
+                                call.feedback = practice.replay(c.attemptId(), List.of(item), stored.id(), false,
+                                        () -> facts.read(c.attemptId(), AttemptReadFactsService.Purpose.ACCEPT_RESPONSE))
+                                        .get(c.formItemId());
+                            }
+                            return null;
+                        }));
             } catch (ReceiptException failure) {
                 if (call.failure != null && (failure.reason() == ReceiptException.Reason.ACCESS_DENIED
                         || failure.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;
@@ -84,7 +110,7 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
             }
             var ack = result.receipt().acknowledgement();
             outcome = result.replayed() ? "replayed" : "accepted";
-            return new Result(ack.attemptId(), ack.resultId(), ack.stateVersion(), result.replayed());
+            return new Result(ack.attemptId(), ack.resultId(), ack.stateVersion(), result.replayed(), call.feedback);
         } catch (RuntimeException failure) {
             var safe = AttemptCommandFailures.translate(failure); outcome = AttemptCommandFailures.outcome(safe); throw safe;
         } finally {
@@ -120,11 +146,17 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
         }
     }
 
-    private CommandReceipt.Acknowledgement acceptFresh(Command c, ObjectNode stable, UUID commandId, Instant receivedAt, boolean branch) {
+    private CommandReceipt.Acknowledgement acceptFresh(Command c, ObjectNode stable, UUID commandId, Instant receivedAt, boolean branch,
+                                                      java.util.function.Consumer<ItemFeedback> feedback) {
         var saved = readAnswerFacts(c, receivedAt, branch);
         var prepared = AcceptedResponseWork.prepare(saved, c.formItemId(), c.type(), stable,
                 c.expectedStateVersion(), commandId, () -> answers.exists(c.attemptId(), c.formItemId()));
-        return AcceptedResponseWork.persist(prepared, saved, saved.access().lifecycle(), commandId, answers, lifecycle, trace, clock).acknowledgement();
+        var ack = AcceptedResponseWork.persist(prepared, saved, saved.access().lifecycle(), commandId, answers, lifecycle, trace, clock).acknowledgement();
+        if (!branch && practice != null) {
+            var item = new AcceptedItem(c.formItemId(), ack.resultId());
+            feedback.accept(practice.capture(saved, List.of(prepared), List.of(item)).get(c.formItemId()));
+        }
+        return ack;
     }
 
     private AttemptReadFactsService.Facts readAnswerFacts(Command c, Instant receivedAt, boolean branch) {

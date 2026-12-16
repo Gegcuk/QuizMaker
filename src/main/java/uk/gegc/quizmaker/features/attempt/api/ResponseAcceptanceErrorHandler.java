@@ -13,7 +13,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.shared.api.problem.*;
 
-@RestControllerAdvice(assignableTypes = ResponseAcceptanceController.class)
+@RestControllerAdvice(assignableTypes = {ResponseAcceptanceController.class, PracticeHintController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class ResponseAcceptanceErrorHandler {
     @ExceptionHandler(ResponseAcceptanceException.class)

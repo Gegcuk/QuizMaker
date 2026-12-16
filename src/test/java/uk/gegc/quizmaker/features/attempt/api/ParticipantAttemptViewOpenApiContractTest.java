@@ -291,8 +291,10 @@ public class ParticipantAttemptViewOpenApiContractTest {
             });
             var examples = op.at("/responses/200/content/application~1json/examples");
             assertThat(examples.fieldNames()).toIterable().containsExactlyInAnyOrder(
-                    "policyDriven", "voluntarySubmission", "systemExpiry", "timedFoundation", "branching",
+                    "policyDriven", "activePractice", "voluntarySubmission", "systemExpiry", "timedFoundation", "branching",
                     "translatedPractice", "releasedPractice", "sectionedCase");
+            assertThat(examples.at("/activePractice/value/items/0/practice/feedback/score").intValue()).isZero();
+            assertThat(examples.at("/activePractice/value/items/0/practice/feedback/correctAnswer/answer").asBoolean()).isTrue();
             assertThat(examples.at("/sectionedCase/value/section/accessibility/instruction").asText()).isEqualTo("SECTION_CONTENT");
             for (var example : examples) assertThat(matchesFormSchema(spec, schemas.path("ParticipantAttemptView"), example.path("value"), 0)).as("Example %s", example).isTrue();
             var attemptView = schemas.path("ParticipantAttemptView");

@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessExcep
 import uk.gegc.quizmaker.features.attempt.domain.model.form.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException;
+import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
@@ -60,6 +61,9 @@ final class AttemptReadFailures {
                 case UNAVAILABLE -> UNAVAILABLE; case UNSUPPORTED -> UNSUPPORTED; case CLOSED -> INACTIVE;
                 default -> CORRUPT;
             });
+        if (failure instanceof ResponseAcceptanceException feedback)
+            return new AttemptDeliveryException(feedback.reason() == ResponseAcceptanceException.Reason.UNSUPPORTED
+                    ? UNSUPPORTED : CORRUPT);
         if (failure instanceof PolicySnapshotException snapshot) return new AttemptDeliveryException(switch (snapshot.reason()) {
             case PERSISTENCE_UNAVAILABLE -> UNAVAILABLE;
             case UNSUPPORTED_VERSION, UNSUPPORTED_HASH_ALGORITHM -> UNSUPPORTED;

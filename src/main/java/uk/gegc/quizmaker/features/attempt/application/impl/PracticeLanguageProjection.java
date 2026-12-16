@@ -31,11 +31,13 @@ public class PracticeLanguageProjection {
     }
 
     record Localized(ParticipantAttemptView.PracticeLanguage language, ParticipantForm form,
-                     Set<UUID> originalItems, ParticipantResultView result) { }
+                     Set<UUID> originalItems, ParticipantResultView result, Map<UUID, Map<Key, String>> texts) {
+        @Override public String toString() { return "Localized"; }
+    }
 
     Localized apply(AttemptReadFactsService.Facts saved, ParticipantForm permitted, ParticipantResultView result) {
         var state = languages.state(saved.access().attemptId()).orElse(null);
-        if (state == null) return new Localized(null, permitted, Set.of(), result);
+        if (state == null) return new Localized(null, permitted, Set.of(), result, Map.of());
 
         var language = state.current().language();
         var choice = new ParticipantAttemptView.PracticeLanguage(language, state.current().version(),
@@ -49,32 +51,14 @@ public class PracticeLanguageProjection {
                 item -> item.id(), item -> revisions.get(item.sourceItemId())));
         var visible = permitted.items().stream().map(item -> byItem.get(item.id())).collect(Collectors.toSet());
         if (visible.contains(null)) throw corrupt();
-        var bindings = new HashMap<UUID, PracticeLanguageRepository.Question>();
-        var ids = new HashSet<UUID>();
-        for (var binding : languages.questions(saved.access().attemptId(), language, visible)) {
-            if (bindings.putIfAbsent(binding.revisionId(), binding) != null) throw corrupt();
-            if (binding.translationVersionId() != null) ids.add(binding.translationVersionId());
-        }
-        if (!bindings.keySet().equals(visible)) throw corrupt();
-
-        var material = translations.captured(ids).stream().collect(Collectors.toMap(
-                row -> row.version().id(), row -> row));
-        if (!material.keySet().equals(ids)) throw corrupt();
-        var texts = new HashMap<UUID, Map<Key, String>>();
+        var texts = captured(saved, state, visible);
         var originalItems = new HashSet<UUID>();
         var projected = permitted.items().stream().map(item -> {
-            var binding = bindings.get(byItem.get(item.id()));
-            if (binding.translationVersionId() == null) {
-                if (!state.options().get(language)) throw corrupt();
+            var fields = texts.get(byItem.get(item.id()));
+            if (fields == null) {
                 originalItems.add(item.id());
                 return item;
             }
-            var translation = material.get(binding.translationVersionId());
-            if (!translation.questionRevisionId().equals(binding.revisionId())
-                    || !translation.version().language().equals(language)
-                    || translation.version().material().status() != Status.COMPLETE) throw corrupt();
-            var fields = texts.computeIfAbsent(binding.revisionId(), id -> translation.version().material().fields()
-                    .stream().collect(Collectors.toMap(Field::key, Field::text)));
             return new ParticipantForm.Item(item.id(), item.position(), item.type(),
                     required(fields, new Key(QUESTION_TEXT, null, null)), content(item.content(), fields));
         }).toList();
@@ -91,7 +75,41 @@ public class PracticeLanguageProjection {
                     result.totalScore(), result.reviewAvailable(), localized);
         }
         return new Localized(choice, new ParticipantForm(permitted.id(), permitted.schemaVersion(), projected),
-                Set.copyOf(originalItems), result);
+                Set.copyOf(originalItems), result, texts);
+    }
+
+    Map<UUID, Map<Key, String>> captured(AttemptReadFactsService.Facts saved, Set<UUID> visible) {
+        return languages.state(saved.access().attemptId()).map(state -> captured(saved, state, visible)).orElseGet(Map::of);
+    }
+
+    private Map<UUID, Map<Key, String>> captured(AttemptReadFactsService.Facts saved,
+            PracticeLanguageRepository.State state, Set<UUID> visible) {
+        var language = state.current().language();
+        var bindings = new HashMap<UUID, PracticeLanguageRepository.Question>();
+        var ids = new HashSet<UUID>();
+        for (var binding : languages.questions(saved.access().attemptId(), language, visible)) {
+            if (bindings.putIfAbsent(binding.revisionId(), binding) != null) throw corrupt();
+            if (binding.translationVersionId() != null) ids.add(binding.translationVersionId());
+        }
+        if (!bindings.keySet().equals(visible)) throw corrupt();
+
+        var material = translations.captured(ids).stream().collect(Collectors.toMap(
+                row -> row.version().id(), row -> row));
+        if (!material.keySet().equals(ids)) throw corrupt();
+        var texts = new HashMap<UUID, Map<Key, String>>();
+        for (var binding : bindings.values()) {
+            if (binding.translationVersionId() == null) {
+                if (!Boolean.TRUE.equals(state.options().get(language))) throw corrupt();
+                continue;
+            }
+            var translation = material.get(binding.translationVersionId());
+            if (!translation.questionRevisionId().equals(binding.revisionId())
+                    || !translation.version().language().equals(language)
+                    || translation.version().material().status() != Status.COMPLETE) throw corrupt();
+            texts.put(binding.revisionId(), translation.version().material().fields()
+                    .stream().collect(Collectors.toMap(Field::key, Field::text)));
+        }
+        return texts;
     }
 
     private static ParticipantContent content(ParticipantContent source, Map<Key, String> fields) {
@@ -123,7 +141,7 @@ public class PracticeLanguageProjection {
         return source == null || source.isBlank() ? source : required(fields, new Key(ITEM_TEXT, optionId, null));
     }
 
-    private static String required(Map<Key, String> fields, Key key) {
+    static String required(Map<Key, String> fields, Key key) {
         var value = fields.get(key);
         if (value == null || value.isBlank()) throw corrupt();
         return value;

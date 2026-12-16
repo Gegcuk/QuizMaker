@@ -26,7 +26,7 @@ public final class CommandReceipt {
 
     /** Write operations that own receipts, independent of any public allowed-actions enum. */
     public enum Operation { START, NAVIGATE_TO_ITEM, SUBMIT_ANSWER, SUBMIT_ATTEMPT, SAVE_DRAFT, DELETE_DRAFT,
-        SUBMIT_SECTION, CONTINUE_SECTION }
+        SUBMIT_SECTION, CONTINUE_SECTION, REQUEST_HINT }
 
     /** Internal bound for the future Idempotency-Key transport; exact, case-sensitive, never trimmed. */
     public record Key(String digest) {
