@@ -417,11 +417,8 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void sequentialProgressAndMixedBatchesUseOnlyTheCurrentItemsPreferences(boolean shared) throws Exception {
-        var f = fixture(QuestionType.TRUE_FALSE);
-        var second = new TransactionTemplate(transactions).execute(status -> {
+    private UUID addBooleanQuestion(Fixture f) {
+        return new TransactionTemplate(transactions).execute(status -> {
             var question = new Question();
             question.setType(QuestionType.TRUE_FALSE);
             question.setDifficulty(Difficulty.EASY);
@@ -432,6 +429,51 @@ class LegacyCompatibilityHttpIntegrationTest extends BaseIntegrationTest {
             entityManager.persist(question);
             return question.getId();
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nullBatchItemRejectsTheWholeBatchAndAllowsCorrection(boolean shared) throws Exception {
+        var f = fixture(QuestionType.TRUE_FALSE);
+        var second = addBooleanQuestion(f);
+        String token = shared ? shareLinks.createShareLink(f.quiz(), f.owner(),
+                new CreateShareLinkRequest(ShareLinkScope.QUIZ_ATTEMPT_START, null, false)).token() : null;
+        var actor = shared ? cookieActor(token) : user(f.username());
+        UUID id = startTwoQuestions(f, token, AttemptMode.ALL_AT_ONCE);
+        String path = (shared ? "/api/v1/quizzes/shared/attempts/" : "/api/v1/attempts/") + id + "/answers/batch";
+        var batch = json.createObjectNode();
+        var answers = batch.putArray("answers");
+        var yes = QuestionContracts.example(QuestionType.TRUE_FALSE, QuestionContracts.View.RESPONSE);
+        answers.add(submission(f.question(), yes, Feedback.FULL)).addNull();
+
+        mockMvc.perform(post(path).with(actor).contentType("application/json").content(json.writeValueAsBytes(batch)))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.fieldErrors[0].field").value("answers[1]"))
+                .andExpect(jsonPath("$..answerId").doesNotExist())
+                .andExpect(jsonPath("$..correctAnswer").doesNotExist());
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM answers WHERE attempt_id=UUID_TO_BIN(?)",
+                    Integer.class, id.toString())).isZero();
+            assertThat(jdbcTemplate.queryForObject("SELECT status FROM attempts WHERE id=UUID_TO_BIN(?)",
+                    String.class, id.toString())).isEqualTo("IN_PROGRESS");
+        });
+
+        answers.set(1, submission(second, wrongAnswer(QuestionType.TRUE_FALSE), Feedback.OMITTED));
+        var receipts = read(post(path).with(actor).contentType("application/json").content(json.writeValueAsBytes(batch)));
+        assertThat(receipts).hasSize(2);
+        assertFeedback(receipts.get(0), f.question(), QuestionType.TRUE_FALSE, Feedback.FULL, true);
+        assertFeedback(receipts.get(1), second, QuestionType.TRUE_FALSE, Feedback.OMITTED, false);
+        assertStored(id, receipts.get(0), true, 2);
+        assertStored(id, receipts.get(1), false, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sequentialProgressAndMixedBatchesUseOnlyTheCurrentItemsPreferences(boolean shared) throws Exception {
+        var f = fixture(QuestionType.TRUE_FALSE);
+        var second = addBooleanQuestion(f);
         String token = shared ? shareLinks.createShareLink(f.quiz(), f.owner(),
                 new CreateShareLinkRequest(ShareLinkScope.QUIZ_ATTEMPT_START, null, false)).token() : null;
         var actor = shared ? cookieActor(token) : user(f.username());

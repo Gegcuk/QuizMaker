@@ -69,8 +69,10 @@ public final class QuestionContractsOpenApiCustomizer implements GlobalOpenApiCu
             if (!(path.startsWith("/api/v1/questions") || path.startsWith("/api/v1/attempts")
                     || path.contains("/shared/"))) return;
             item.readOperationsMap().forEach((method, operation) -> {
-                // These requests already describe their validation independently of v1 family envelopes.
+                // These operations document their own validation and conflict responses.
                 if (operation.getResponses() == null || "saveQuestionTranslationVersion".equals(operation.getOperationId())
+                        || "submitAnonymousAnswer".equals(operation.getOperationId())
+                        || "submitAnonymousAnswersBatch".equals(operation.getOperationId())
                         || "bulkUpdateQuestions".equals(operation.getOperationId())
                         || "bulkDeleteQuestions".equals(operation.getOperationId())) return;
                 if (method != io.swagger.v3.oas.models.PathItem.HttpMethod.GET) {

@@ -9192,8 +9192,11 @@ attempt the accepted answer earns one point, stays locked and advances the same 
 `includeCorrectAnswer` and `includeExplanation` are independent. Absent values are omitted.
 Only the accepted item receives feedback. A `ONE_BY_ONE` next question stays safe.
 The `attempts` and shared `quizzes` operations apply the same rules, including per-item
-selection in atomic `ALL_AT_ONCE` batches. A duplicate or unsupported batch mode returns
-`422` without partial feedback. Unavailable required question content can return `409`.
+selection in atomic `ALL_AT_ONCE` batches. A null item rejects the whole batch with
+`400`. Correct it and resubmit the batch on the same attempt. A duplicate or unsupported
+batch mode returns `422` without partial feedback. Unavailable required question content
+can return `409`. Shared submissions require a valid `share_token` cookie. A missing or
+malformed cookie returns `400`. On `429`, wait the number of seconds in `Retry-After`.
 After interruption, reconnect through the original attempt API. Resubmission cannot
 change a locked answer or select a different receipt.
 

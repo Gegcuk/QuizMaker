@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.quiz.api;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
 import io.swagger.v3.oas.annotations.media.ExampleObject;
@@ -324,11 +325,15 @@ public class ShareLinkController {
                                 @ExampleObject(name = "compact", value = LegacyFeedbackExamples.COMPACT),
                                 @ExampleObject(name = "correctness", value = LegacyFeedbackExamples.CORRECTNESS),
                                 @ExampleObject(name = "full", value = LegacyFeedbackExamples.FULL)})),
-        @ApiResponse(responseCode = "400", description = "Invalid request or missing share token",
+        @ApiResponse(responseCode = "400", description = "Invalid question data, unsupported contract version, or missing or malformed share_token cookie",
                 content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
         @ApiResponse(responseCode = "404", description = "Attempt, share link or question not found",
                 content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable",
+        @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable. No partial write.",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "429", description = "Shared answer rate limit exceeded. No answers accepted.",
+                headers = @Header(name = "Retry-After", required = true, description = "Wait this many whole seconds before retrying",
+                        schema = @Schema(type = "integer", format = "int64", minimum = "1")),
                 content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
         @ApiResponse(responseCode = "422", description = "The attempt has timed out, is inactive, or the question was already answered or submitted out of sequence. Expiry remains persisted after rejection.",
             content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class),
@@ -380,11 +385,15 @@ public class ShareLinkController {
                 content = @Content(mediaType = "application/json", array = @ArraySchema(schema = @Schema(implementation = AnswerSubmissionDto.class)),
                         examples = {
                                 @ExampleObject(name = "mixed", value = LegacyFeedbackExamples.MIXED)})),
-        @ApiResponse(responseCode = "400", description = "Invalid request or missing share token",
+        @ApiResponse(responseCode = "400", description = "Invalid question data, unsupported contract version, or missing or malformed share_token cookie",
                 content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
         @ApiResponse(responseCode = "404", description = "Attempt, share link or question not found",
                 content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable",
+        @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable. No partial write.",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "429", description = "Shared answer rate limit exceeded. No answers accepted.",
+                headers = @Header(name = "Retry-After", required = true, description = "Wait this many whole seconds before retrying",
+                        schema = @Schema(type = "integer", format = "int64", minimum = "1")),
                 content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
         @ApiResponse(responseCode = "422", description = "Attempt is not in progress, mode is not ALL_AT_ONCE or a question was already answered. No partial acceptance.",
                 content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))

@@ -43229,7 +43229,7 @@
     },
     {
       "name": "47 Legacy practice feedback",
-      "description": "#690. Verify v1 submitAnswer, submitBatch, getAttemptReview and getAttemptAnswerKey in attempts. Use the local prepared Java basics quiz. Each run owns one new attempt and deletes it after checking the returned identity and start time.",
+      "description": "#690. Verify v1 submitAnswer, submitBatch, getAttemptReview and getAttemptAnswerKey in attempts, plus the cookie and rate limit contracts of submitAnonymousAnswer and submitAnonymousAnswersBatch in quizzes. Use the local prepared Java basics quiz. Each run owns one new attempt and deletes it after checking the returned identity and start time.",
       "item": [
         {
           "name": "Q690 01 Discover the public contracts",
@@ -43262,6 +43262,26 @@
               }
             ],
             "url": "{{baseUrl}}/v3/api-docs/attempts",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 02a Check shared submission errors and retry delay",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes",
             "auth": {
               "type": "noauth"
             }
@@ -43573,6 +43593,112 @@
           }
         },
         {
+          "name": "Q690 11a Reject a null item before accepting any answers",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/answers/batch",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"answers\": [\n    {\n      \"questionId\": \"{{q690Multi}}\",\n      \"response\": {\n        \"selectedOptionIds\": [\n          \"a\",\n          \"b\"\n        ]\n      }\n    },\n    null,\n    {\n      \"questionId\": \"{{q690Gap}}\",\n      \"response\": {\n        \"answers\": [\n          {\n            \"gapId\": 1,\n            \"answer\": \"class\"\n          }\n        ]\n      },\n      \"includeCorrectness\": false,\n      \"includeCorrectAnswer\": false,\n      \"includeExplanation\": false\n    },\n    {\n      \"questionId\": \"{{q690Order}}\",\n      \"response\": {\n        \"orderedItemIds\": [\n          1,\n          2,\n          3\n        ]\n      },\n      \"includeCorrectness\": true\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 11b Reject a shared answer without a cookie",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/shared/attempts/{{q690Attempt}}/answers",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"questionId\": \"{{q690Multi}}\",\n  \"response\": {\n    \"selectedOptionIds\": [\n      \"a\",\n      \"b\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 11c Reject a shared batch without a cookie",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/shared/attempts/{{q690Attempt}}/answers/batch",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"answers\": [\n    {\n      \"questionId\": \"{{q690Multi}}\",\n      \"response\": {\n        \"selectedOptionIds\": [\n          \"a\",\n          \"b\"\n        ]\n      }\n    },\n    {\n      \"questionId\": \"{{q690Single}}\",\n      \"response\": {\n        \"selectedOptionId\": \"a\"\n      },\n      \"includeCorrectness\": true,\n      \"includeCorrectAnswer\": true,\n      \"includeExplanation\": true\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
           "name": "Q690 12 Reconnect to the single accepted answer",
           "request": {
             "method": "GET",
@@ -43837,6 +43963,7 @@
             "exec": [
               "const v = pm.variables;",
               "const step = pm.info.requestName.split(' ')[1];",
+              "const number = parseInt(step, 10);",
               "if (step === '01') {",
               "    v.set('q690State', {run: v.replaceIn('{{$guid}}')});",
               "    ['Token', 'Attempt', 'Quiz', 'Single', 'Multi', 'Boolean', 'Gap', 'Order'].forEach(k => v.unset('q690' + k));",
@@ -43860,9 +43987,9 @@
               "    v.set('q690State', state);",
               "    v.set('q690Login', JSON.stringify({username: config.authorUsername, password: config.authorPassword}));",
               "}",
-              "if (+step >= 4 && !v.get('q690Token')) stop('Start a fresh authenticated run.');",
-              "if (+step >= 7 && +step < 99 && (!state.ready || state.quiz !== v.get('q690Quiz'))) stop('Prepared quiz was not confirmed.');",
-              "if (+step >= 8 && +step < 99 && (!state.attempt || state.attempt !== v.get('q690Attempt'))) stop('No run attempt to operate on.');",
+              "if (number >= 4 && !v.get('q690Token')) stop('Start a fresh authenticated run.');",
+              "if (number >= 7 && number < 99 && (!state.ready || state.quiz !== v.get('q690Quiz'))) stop('Prepared quiz was not confirmed.');",
+              "if (number >= 8 && number < 99 && (!state.attempt || state.attempt !== v.get('q690Attempt'))) stop('No run attempt to operate on.');",
               "if (step === '91' && state.deleteMarker !== state.run + ':' + state.attempt) stop('Deletion requires a successful ownership check.');"
             ]
           }
@@ -43875,7 +44002,7 @@
               "const v = pm.variables;",
               "const step = pm.info.requestName.split(' ')[1];",
               "const state = v.get('q690State');",
-              "const expected = {'07':201, '08':409, '10':422, '11':422, '91':204, '92':404, '99':204}[step] || 200;",
+              "const expected = {'07':201, '08':409, '10':422, '11':422, '11a':400, '11b':400, '11c':400, '91':204, '92':404, '99':204}[step] || 200;",
               "const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;",
               "function requireThat(condition, reason) {",
               "    if (!condition) throw new Error(reason);",
@@ -43916,9 +44043,28 @@
               "        const single = body.paths[path + 'answers'].post;",
               "        const batch = body.paths[path + 'answers/batch'].post;",
               "        requireThat(single.operationId === 'submitAnswer' && batch.operationId === 'submitBatch' && batch.responses['422'], 'Single and batch submission contracts are required');",
+              "        const items = body.components.schemas.BatchAnswerSubmissionRequest.properties.answers.items;",
+              "        requireThat(batch.responses['400'] && items.$ref === '#/components/schemas/AnswerSubmissionRequest', 'Expected non-null answer items and a validation response');",
               "        const review = body.paths[path + 'review'].get;",
               "        requireThat(review.operationId === 'getAttemptReview' && body.paths[path + 'answer-key'].get.operationId === 'getAttemptAnswerKey', 'Review and key contracts are required');",
               "        ['includeCorrectAnswers', 'includeUserAnswers', 'includeQuestionContext'].forEach(k => pm.expect(review.parameters.find(p => p.name === k).schema.default).to.equal(true));",
+              "        break;",
+              "    case '02a':",
+              "        const shared = '/api/v1/quizzes/shared/attempts/{attemptId}/answers';",
+              "        [['', 'submitAnonymousAnswer'], ['/batch', 'submitAnonymousAnswersBatch']].forEach(([suffix, id]) => {",
+              "            const operation = body.paths[shared + suffix].post;",
+              "            requireThat(operation.operationId === id, 'Expected shared submission ' + id);",
+              "            const errors = operation.responses;",
+              "            ['400', '429'].forEach(code => {",
+              "                const problem = errors[code].content['application/problem+json'];",
+              "                requireThat(problem.schema.$ref === '#/components/schemas/ProblemDetail', id + ' must document ProblemDetail for ' + code);",
+              "            });",
+              "            const description = errors['400'].description;",
+              "            requireThat(description.includes('missing') && description.includes('share_token') && description.includes('cookie'), 'Expected missing share cookie guidance');",
+              "            const delay = errors['429'].headers['Retry-After'];",
+              "            requireThat(delay.required && delay.schema.type === 'integer' && delay.schema.minimum === 1 &&",
+              "                delay.description.includes('seconds'), 'Expected a positive retry delay in seconds');",
+              "        });",
               "        break;",
               "    case '03':",
               "        requireThat(typeof body.accessToken === 'string' && body.accessToken.length > 0, 'Login must create an access token');",
@@ -43964,7 +44110,7 @@
               "        break;",
               "    case '12':",
               "        ownership(body);",
-              "        requireThat(body.status === 'IN_PROGRESS' && body.answers.length === 1 && body.answers[0].answerId === state.firstId && body.answers[0].score === state.points, 'Duplicate and rejected batch must preserve the original answer alone');",
+              "        requireThat(body.status === 'IN_PROGRESS' && body.answers.length === 1 && body.answers[0].answerId === state.firstId && body.answers[0].score === state.points, 'Rejected submissions must preserve the original answer alone');",
               "        break;",
               "    case '13':",
               "        requireThat(body.length === 4, 'Expected four receipts in request order');",
@@ -43999,7 +44145,7 @@
               "});",
               "v.unset('q690Login');",
               "v.set('q690State', state);",
-              "if (!ok && +step < 90) pm.execution.setNextRequest(state.attempt ? 'Q690 90 Confirm run ownership' : v.get('q690Token') ? 'Q690 99 Sign out' : null);",
+              "if (!ok && parseInt(step, 10) < 90) pm.execution.setNextRequest(state.attempt ? 'Q690 90 Confirm run ownership' : v.get('q690Token') ? 'Q690 99 Sign out' : null);",
               "if (!ok && step === '90') pm.execution.setNextRequest('Q690 99 Sign out');",
               "if (step === '99' || (!ok && !v.get('q690Token'))) {",
               "    ['State','Token','Attempt','Quiz','Single','Multi','Boolean','Gap','Order'].forEach(k => v.unset('q690' + k));",

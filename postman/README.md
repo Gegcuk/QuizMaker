@@ -589,12 +589,14 @@ the same unshared local `accessFixtureData` value as **20 Quizzes and attempts**
 Disable cookies, redirects, saved responses, retained variables and Runner logs.
 Use the private Java basics fixture with its original five questions.
 
-The 20 requests check discovery and the live `attempts` specification, then
-start a fresh `ALL_AT_ONCE` attempt. A wrong answer returns explicit `false`
-without the solution. A duplicate and a rejected batch leave one accepted
-answer. The next batch mixes compact and full feedback. Completion counts each
-answer once. Default review includes the submitted responses and the answer
-key excludes them.
+The 24 requests check discovery and the live `attempts` and `quizzes`
+specifications, including the `429` response and `Retry-After` header for shared
+submissions. The scenario starts a fresh `ALL_AT_ONCE` attempt. A wrong answer
+returns explicit `false` without the solution. Duplicates return `422`. A null
+batch item and shared submissions without a cookie return `400`. A fresh read
+confirms only the first answer was accepted. The corrected batch mixes compact
+and full feedback. Completion counts each answer once. Default review includes
+the submitted responses and the answer key excludes them.
 
 Cleanup checks the owner, quiz, attempt ID, start time and first accepted
 answer before deleting the run's attempt. The initial start timestamp can have
