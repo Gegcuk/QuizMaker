@@ -5,12 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionRequest;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionResponse;
 import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.shared.exception.AIResponseParseException;
-
-import java.lang.reflect.Method;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -315,7 +314,7 @@ class SpringAiStructuredClientResponseParsingTest {
                 {
                   "questions": [
                     {
-                      "questionText": "Test",
+                      "questionText": "Test question",
                       "type": "TRUE_FALSE",
                       "difficulty": "EASY",
                       "content": {"answer": true},
@@ -349,13 +348,15 @@ class SpringAiStructuredClientResponseParsingTest {
             {
               "questions": [
                 {
-                  "questionText": "Test",
+                  "questionText": "Test question",
                   "type": "MCQ_SINGLE",
                   "difficulty": "EASY",
                   "content": {
                     "options": [
                       {"id": "a", "text": "Option 1", "correct": false},
-                      {"id": "b", "text": "Option 2", "correct": true}
+                      {"id": "b", "text": "Option 2", "correct": true},
+                      {"id": "c", "text": "Option 3", "correct": false},
+                      {"id": "d", "text": "Option 4", "correct": false}
                     ]
                   },
                   "hint": "Test hint",
@@ -383,24 +384,9 @@ class SpringAiStructuredClientResponseParsingTest {
     
     // ====== Helper Method ======
     
-    /**
-     * Invoke private parseStructuredResponse method via reflection.
-     * Unwraps InvocationTargetException to get the actual exception.
-     */
     private StructuredQuestionResponse invokeParseStructuredResponse(
             String rawResponse, QuestionType expectedType, JsonNode schema) throws Exception {
-        Method method = SpringAiStructuredClient.class.getDeclaredMethod(
-                "parseStructuredResponse", String.class, QuestionType.class, JsonNode.class);
-        method.setAccessible(true);
-        try {
-            return (StructuredQuestionResponse) method.invoke(client, rawResponse, expectedType, schema);
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            // Unwrap the actual exception
-            Throwable cause = e.getCause();
-            if (cause instanceof Exception) {
-                throw (Exception) cause;
-            }
-            throw e;
-        }
+        return client.parseStructuredResponse(rawResponse,
+                StructuredQuestionRequest.builder().questionType(expectedType).build(), schema);
     }
 }

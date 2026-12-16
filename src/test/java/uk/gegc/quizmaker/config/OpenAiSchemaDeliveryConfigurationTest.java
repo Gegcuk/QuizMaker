@@ -29,6 +29,7 @@ import uk.gegc.quizmaker.features.ai.application.SchemaDeliveryMode;
 import uk.gegc.quizmaker.features.ai.application.StructuredAiClient;
 import uk.gegc.quizmaker.features.ai.application.impl.PromptTemplateServiceImpl;
 import uk.gegc.quizmaker.features.ai.application.impl.SpringAiStructuredClient;
+import uk.gegc.quizmaker.features.ai.infra.language.OptimaizeOutputLanguageDetector;
 import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
@@ -171,7 +172,8 @@ class OpenAiSchemaDeliveryConfigurationTest {
         AiRateLimitConfig rateLimitConfig = new AiRateLimitConfig();
         rateLimitConfig.setMaxRetries(1);
         return new ApplicationContextRunner()
-                .withUserConfiguration(OpenAiConfig.class, SpringAiStructuredClient.class)
+                .withUserConfiguration(OpenAiConfig.class, SpringAiStructuredClient.class,
+                        OptimaizeOutputLanguageDetector.class)
                 .withBean(ChatModel.class, () -> model)
                 .withBean(ObjectMapper.class, () -> mapper)
                 .withBean(QuestionSchemaRegistry.class, () -> new QuestionSchemaRegistry(mapper))

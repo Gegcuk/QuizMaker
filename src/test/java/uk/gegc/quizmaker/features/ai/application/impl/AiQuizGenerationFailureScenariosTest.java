@@ -16,6 +16,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestion;
+import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionRequest;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionResponse;
 import uk.gegc.quizmaker.features.ai.application.PromptTemplateService;
 import uk.gegc.quizmaker.features.ai.application.StructuredAiClient;
@@ -462,6 +463,85 @@ class AiQuizGenerationFailureScenariosTest {
                 );
         verify(internalBillingService, never()).release(
                 eq(fixture.reservationId()), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void oneRejectedItemPreservesTheOtherNineAndRequestsOnlyOneReplacement() {
+        var fixture = prepareFixture(10);
+        var retained = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(index -> candidate("Retained question " + index)).toList();
+        when(structuredAiClient.generateQuestions(any())).thenReturn(
+                StructuredQuestionResponse.builder().questions(retained).rejectedItems(1).schemaValid(false).build(),
+                StructuredQuestionResponse.builder().questions(List.of(candidate("Replacement question"))).build());
+
+        service.generateQuizFromDocumentAsync(fixture.job(), fixture.request());
+
+        var requests = ArgumentCaptor.forClass(StructuredQuestionRequest.class);
+        verify(structuredAiClient, times(2)).generateQuestions(requests.capture());
+        assertThat(requests.getAllValues()).extracting(StructuredQuestionRequest::getQuestionCount)
+                .containsExactly(10, 1);
+        var completed = ArgumentCaptor.forClass(QuizGenerationCompletedEvent.class);
+        verify(eventPublisher).publishEvent(completed.capture());
+        assertThat(completed.getValue().getAllQuestions()).extracting(Question::getQuestionText)
+                .containsExactly("Retained question 0", "Retained question 1", "Retained question 2",
+                        "Retained question 3", "Retained question 4", "Retained question 5",
+                        "Retained question 6", "Retained question 7", "Retained question 8", "Replacement question");
+    }
+
+    private StructuredQuestion candidate(String stem) {
+        return StructuredQuestion.builder().questionText(stem).type(QuestionType.MCQ_SINGLE)
+                .difficulty(Difficulty.MEDIUM).hint("Use the supplied facts.").explanation("The first option is correct.")
+                .content("""
+                        {"options":[{"id":"a","text":"First","correct":true},
+                        {"id":"b","text":"Second","correct":false},{"id":"c","text":"Third","correct":false},
+                        {"id":"d","text":"Fourth","correct":false}]}
+                        """).confidence(0.95).build();
+    }
+
+    @Test
+    void ambiguousSourceIndexesCannotOverwriteWorkOrPublishAQuiz() {
+        var fixture = prepareFixture(5, 2);
+        fixture.document().getChunks().get(1).setChunkIndex(0);
+        assertThatThrownBy(() -> service.generateQuizFromDocumentAsync(fixture.job(), fixture.request()))
+                .hasMessageContaining("ambiguous source chunk index");
+        verifyNoInteractions(structuredAiClient, eventPublisher);
+        assertThat(fixture.job().getBillingState()).isEqualTo(BillingState.RELEASED);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"5,8", "0,1"})
+    void redistributeOnlyTheUniqueDeficitFromSelectedChunks(int first, int second) {
+        Fixture fixture = prepareFixture(5, 9);
+        fixture.document().getChunks().forEach(chunk ->
+                chunk.setContent("Source " + chunk.getChunkIndex() + " " + "x".repeat(250)));
+        var request = new GenerateQuizFromDocumentRequest(fixture.document().getId(),
+                QuizScope.SPECIFIC_CHUNKS, List.of(first, second), null, null, "Selected sources",
+                null, fixture.request().questionsPerType(), Difficulty.MEDIUM, 2, null, List.of());
+        var calls = new ArrayList<String>();
+        when(structuredAiClient.generateQuestions(any())).thenAnswer(call -> {
+            StructuredQuestionRequest prompt = call.getArgument(0);
+            String source = prompt.getChunkContent().split(" ")[1];
+            assertThat(prompt.getChunkIndex()).isEqualTo(Integer.parseInt(source));
+            calls.add(source + "/" + prompt.getQuestionCount());
+            List<String> stems = switch (prompt.getQuestionCount()) {
+                case 5 -> List.of("First question " + source, "Second question " + source,
+                        "Third question " + source, "Fourth question " + source, "First question " + source);
+                case 2 -> List.of("First question " + first, "Additional question A");
+                case 1 -> List.of("Additional question B");
+                default -> throw new AssertionError("Unexpected deficit");
+            };
+            return StructuredQuestionResponse.builder().questions(stems.stream().map(this::candidate).toList()).build();
+        });
+
+        service.generateQuizFromDocumentAsync(fixture.job(), request);
+
+        assertThat(calls).containsExactly(first + "/5", second + "/5", first + "/2", second + "/1");
+        var completed = ArgumentCaptor.forClass(QuizGenerationCompletedEvent.class);
+        verify(eventPublisher).publishEvent(completed.capture());
+        assertThat(completed.getValue().getChunkQuestions()).containsOnlyKeys(first, second);
+        assertThat(completed.getValue().getAllQuestions()).hasSize(10)
+                .extracting(Question::getQuestionText).doesNotHaveDuplicates()
+                .contains("Additional question A", "Additional question B");
     }
 
     @Test

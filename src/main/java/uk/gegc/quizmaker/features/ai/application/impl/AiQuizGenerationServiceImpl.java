@@ -16,6 +16,7 @@ import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionRequest;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionResponse;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.ai.application.AiProviderTaskScheduler;
+import uk.gegc.quizmaker.features.ai.application.GeneratedQuestionSemanticIdentity;
 import uk.gegc.quizmaker.features.ai.application.GenerationCoveragePolicy;
 import uk.gegc.quizmaker.features.ai.application.PromptTemplateService;
 import uk.gegc.quizmaker.features.ai.application.ProviderAttemptBudget;
@@ -155,6 +156,13 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                             .orElseThrow(() -> new DocumentNotFoundException("Document not found: " + request.documentId())));
 
             List<DocumentChunk> chunks = getChunksForScope(document, request);
+            Set<Integer> sourceIndexes = new HashSet<>();
+            for (DocumentChunk chunk : chunks) {
+                Integer index = chunk.getChunkIndex();
+                if (index == null || index < 0 || !sourceIndexes.add(index)) {
+                    throw new AiServiceException("Invalid or ambiguous source chunk index");
+                }
+            }
             progress.setTotalChunks(chunks.size());
 
             Map<QuestionType, Integer> requestedByType = GenerationCoveragePolicy.expectedCounts(
@@ -175,7 +183,6 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             log.info("Processing {} chunks for document {} with {} total tasks ({} question types requested)", 
                     chunks.size(), request.documentId(), totalTasks, requestedTypeCount);
 
-            List<Question> allQuestions = new ArrayList<>();
             Map<Integer, List<Question>> chunkQuestions = new HashMap<>();
             Map<Integer, CompletableFuture<List<Question>>> pending = new HashMap<>();
             Map<Integer, ChunkGenerationBuffer> buffers = new HashMap<>();
@@ -189,8 +196,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     while (nextChunk < chunks.size() && pending.size() < GenerationWorkerContext.maxConcurrentChunks()) {
                         ProviderDeadline.check();
                         throwIfJobCancelled(jobId);
-                        int index = nextChunk++;
-                        DocumentChunk chunk = chunks.get(index);
+                        DocumentChunk chunk = chunks.get(nextChunk++);
+                        int index = chunk.getChunkIndex();
                         var buffer = new ChunkGenerationBuffer();
                         buffers.put(index, buffer);
                         var future = buffer.submit(() -> generateQuestionsFromChunkWithJob(chunk,
@@ -211,7 +218,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     var future = pending.remove(index);
                     try {
                         List<Question> questions = future.get();
-                        if (!questions.isEmpty()) chunkQuestions.put(index, questions);
+                        if (!questions.isEmpty()) chunkQuestions.put(index, new ArrayList<>(questions));
                         processedChunks++;
                         updateJobChunkProgressSafely(jobId, processedChunks,
                                 String.format("Processing chunk %d/%d", processedChunks, chunks.size()));
@@ -239,11 +246,10 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 }
                 if (ProviderDeadline.isExpired()) chunkCancellationGroup.cancelIncomplete();
             }
-            chunkQuestions.values().forEach(allQuestions::addAll);
 
             throwIfJobCancelled(jobId);
 
-            if (allQuestions.isEmpty()) {
+            if (chunkQuestions.isEmpty()) {
                 throw new AiServiceException("Failed to generate any questions for job " + jobId + ". All generation attempts failed.");
             }
 
@@ -252,15 +258,11 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     request.difficulty(),
                     chunkQuestions
             );
-            Map<QuestionType, Integer> generatedByType = new EnumMap<>(QuestionType.class);
-            generatedByType.putAll(initialCoverage.acceptedByType());
-            Map<QuestionType, Integer> missingTypes = new EnumMap<>(QuestionType.class);
-            missingTypes.putAll(initialCoverage.missingByType());
-            
+            Map<QuestionType, Integer> missingTypes = initialCoverage.missingByType();
+
             if (!missingTypes.isEmpty() && !ProviderDeadline.isExpired()) {
                 throwIfJobCancelled(jobId);
-                log.info("Missing question types detected for job {}: {}. Attempting redistribution...", 
-                        jobId, missingTypes);
+                log.info("Starting redistribution for remaining counts by type {}", missingTypes);
                 
                 // Update job status to show redistribution phase (atomic, doesn't touch task-based progress)
                 updateJobChunkProgressSafely(jobId, chunks.size(), 
@@ -269,11 +271,9 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 // Attempt to generate missing types from successful chunks
                 redistributeMissingQuestions(
                         chunks,
-                        missingTypes,
+                        initialCoverage,
                         request.difficulty(),
                         chunkQuestions,
-                        allQuestions,
-                        generatedByType,
                         jobId,
                         request.language()
                 );
@@ -290,8 +290,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     coverage.acceptedByType(), coverage.expectedByType());
 
             log.info(
-                    "Generation coverage reconciled for job {}: requested={}, accepted={}, missing={}, discarded={}, duplicates={}, outcome={}",
-                    jobId,
+                    "Generation coverage reconciled: requested={}, accepted={}, missing={}, discarded={}, duplicates={}, outcome={}",
                     coverage.requestedTotal(),
                     coverage.acceptedTotal(),
                     coverage.requestedTotal() - coverage.acceptedTotal(),
@@ -332,8 +331,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             Map<Integer, List<Question>> acceptedChunkQuestions = coverage.acceptedByChunk();
             List<Question> acceptedQuestions = coverage.acceptedQuestions();
 
-            log.info("Quiz generation completed for job {} in {} seconds. Generated {} questions across {} chunks. Coverage: {}",
-                    jobId, Duration.between(startTime, Instant.now()).getSeconds(), 
+            log.info("Quiz generation completed in {} seconds. Generated {} questions across {} chunks. Coverage: {}",
+                    Duration.between(startTime, Instant.now()).getSeconds(),
                     acceptedQuestions.size(), acceptedChunkQuestions.size(), coverageSummary);
 
             // Publish event to trigger quiz creation
@@ -550,39 +549,19 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             int questionCount,
             Difficulty difficulty
     ) {
-        return generateQuestionsByTypeWithJobId(chunkContent, questionType, questionCount, difficulty, null, "en");
+        return generateBatch(chunkContent, questionType, questionCount, difficulty, null, "en", null, null).questions();
     }
 
-    /**
-     * Internal version that accepts jobId for cancellation checks and provider-usage tracking.
-     * Uses structured AI client for schema-validated responses.
-     */
-    private List<Question> generateQuestionsByTypeWithJobId(
-            String chunkContent,
-            QuestionType questionType,
-            int questionCount,
-            Difficulty difficulty,
-            UUID jobId,
-            String targetLanguage
-    ) {
-        return generateQuestionsByTypeWithJobId(
-                chunkContent,
-                questionType,
-                questionCount,
-                difficulty,
-                jobId,
-                targetLanguage,
-                null
-        );
-    }
+    private record CandidateBatch(List<Question> questions, boolean mixed) {}
 
-    private List<Question> generateQuestionsByTypeWithJobId(
+    private CandidateBatch generateBatch(
             String chunkContent,
             QuestionType questionType,
             int questionCount,
             Difficulty difficulty,
             UUID jobId,
             String targetLanguage,
+            Integer chunkIndex,
             ProviderAttemptBudget providerAttemptBudget
     ) {
         // Input validation
@@ -620,6 +599,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             // Build structured request with cancellation checker
             StructuredQuestionRequest structuredRequest = StructuredQuestionRequest.builder()
                     .chunkContent(chunkContent)
+                    .chunkIndex(chunkIndex)
                     .questionType(questionType)
                     .questionCount(questionCount)
                     .difficulty(difficulty)
@@ -640,25 +620,15 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 throw new AiServiceException("Structured AI client returned null response");
             }
 
-            // Log warnings if any
-            if (structuredResponse.getWarnings() != null && !structuredResponse.getWarnings().isEmpty()) {
-                log.warn("Structured generation completed with {} warnings for {} type {}: {}",
-                        structuredResponse.getWarnings().size(), questionCount, questionType,
-                        structuredResponse.getWarnings());
-            }
-
-            // Convert StructuredQuestion to domain Question
-            List<Question> questions = convertStructuredQuestions(structuredResponse.getQuestions());
+            List<StructuredQuestion> parsed = structuredResponse.getQuestions();
+            List<Question> questions = convertStructuredQuestions(parsed);
             ProviderDeadline.check();
-
-            // Validate we got the expected number of questions
-            if (questions.size() < questionCount) {
-                log.warn("Expected {} questions but got {} for type {} (based on diagnostics: {})",
-                        questionCount, questions.size(), questionType, 
-                        structuredResponse.getWarnings() != null ? structuredResponse.getWarnings() : List.of());
+            int rejected = structuredResponse.getRejectedItems() + parsed.size() - questions.size();
+            if (rejected > 0 || questions.size() < questionCount) {
+                log.info("Generation batch type={} requested={} retained={} rejected={}",
+                        questionType, questionCount, questions.size(), rejected);
             }
-
-            return questions;
+            return new CandidateBatch(questions, rejected > 0 && !questions.isEmpty());
 
         } catch (GenerationDeadlineExceededException exception) {
             throw exception;
@@ -815,16 +785,20 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             try {
                 updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " attempt " + attempt + "/3");
                 
-                List<Question> questions = generateQuestionsByTypeWithJobId(
+                CandidateBatch batch = generateBatch(
                         chunkContent,
                         questionType,
                         questionCount,
                         difficulty,
                         jobId,
                         language,
+                        chunkIndex,
                         providerAttemptBudget
                 );
+                List<Question> questions = batch.questions();
                 candidates.accept(questions);
+                // A mixed response has usable output. Only the unique deficit needs redistribution.
+                if (batch.mixed()) return questions;
                 if (questions.size() >= questionCount) {
                     updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " generated successfully");
                     return questions;
@@ -883,15 +857,17 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     log.debug("Strategy 2: Trying with reduced count {} (attempt {}) for {} chunk {}", 
                             reducedCount, attempt, questionType, chunkIndex);
                     
-                    List<Question> questions = generateQuestionsByTypeWithJobId(
+                    CandidateBatch batch = generateBatch(
                             chunkContent,
                             questionType,
                             reducedCount,
                             difficulty,
                             jobId,
                             language,
+                            chunkIndex,
                             providerAttemptBudget
                     );
+                    List<Question> questions = batch.questions();
                     candidates.accept(questions);
                     if (!questions.isEmpty()) {
                         log.info("Strategy 2 (reduced count) succeeded on attempt {}: {}/{} questions for {} chunk {}", 
@@ -949,11 +925,9 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
      */
     private void redistributeMissingQuestions(
             List<DocumentChunk> chunks,
-            Map<QuestionType, Integer> missingTypes,
+            GenerationCoveragePolicy.Decision initialCoverage,
             Difficulty difficulty,
             Map<Integer, List<Question>> chunkQuestions,
-            List<Question> allQuestions,
-            Map<QuestionType, Integer> generatedByType,
             UUID jobId,
             String targetLanguage) {
         
@@ -974,12 +948,17 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
         throwIfJobCancelled(jobId);
         updateJobStatusSafely(jobId, "Redistribution: Found " + goodChunks.size() + " suitable chunks for missing types");
 
-        for (Map.Entry<QuestionType, Integer> entry : missingTypes.entrySet()) {
+        // Only the deficit is incremental. Final reconciliation still orders by original chunk and item.
+        Set<GeneratedQuestionSemanticIdentity.Identity> seen = new HashSet<>();
+        initialCoverage.acceptedQuestions().forEach(question ->
+                GeneratedQuestionSemanticIdentity.from(question).ifPresent(seen::add));
+
+        for (Map.Entry<QuestionType, Integer> entry : initialCoverage.missingByType().entrySet()) {
             if (ProviderDeadline.isExpired()) return;
             throwIfJobCancelled(jobId);
             QuestionType missingType = entry.getKey();
             int neededCount = entry.getValue();
-            int attemptedCount = 0;
+            int acceptedCount = 0;
 
             log.debug("Attempting to generate {} missing {} questions", neededCount, missingType);
             updateJobStatusSafely(jobId, "Redistribution: Attempting to generate " + neededCount + " missing " + missingType + " questions");
@@ -987,12 +966,12 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             for (DocumentChunk chunk : goodChunks) {
                 if (ProviderDeadline.isExpired()) return;
                 throwIfJobCancelled(jobId);
-                if (attemptedCount >= neededCount) {
+                if (acceptedCount >= neededCount) {
                     break; // We have enough
                 }
 
                 try {
-                    int countToTry = Math.min(neededCount - attemptedCount, 2); // Max 2 per chunk
+                    int countToTry = Math.min(neededCount - acceptedCount, 2); // Max 2 per chunk
                     ChunkGenerationBuffer resultBuffer = new ChunkGenerationBuffer();
                     try {
                         List<Question> questions = generateQuestionsByTypeWithFallbacks(
@@ -1012,18 +991,16 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     List<Question> redistributedQuestions = resultBuffer.freeze();
 
                     if (!redistributedQuestions.isEmpty()) {
-                        allQuestions.addAll(redistributedQuestions);
-                        
-                        // Add to chunk questions (append to existing)
-                        chunkQuestions.computeIfAbsent(chunk.getChunkIndex(), k -> new ArrayList<>())
-                                     .addAll(redistributedQuestions);
-                        
-                        // Update counter
-                        generatedByType.merge(missingType, redistributedQuestions.size(), Integer::sum);
-                        attemptedCount += redistributedQuestions.size();
-
-                        log.info("Redistributed {} {} questions to chunk {}", 
-                                redistributedQuestions.size(), missingType, chunk.getChunkIndex());
+                        chunkQuestions.get(chunk.getChunkIndex()).addAll(redistributedQuestions);
+                        for (Question question : redistributedQuestions) {
+                            if (question.getType() == missingType && question.getDifficulty() == difficulty
+                                    && GeneratedQuestionSemanticIdentity.from(question).filter(seen::add).isPresent()) {
+                                acceptedCount++;
+                                if (acceptedCount == neededCount) break;
+                            }
+                        }
+                        log.info("Redistribution type={} accepted={} remaining={}",
+                                missingType, acceptedCount, neededCount - acceptedCount);
                     }
                 } catch (QuizGenerationCancelledException exception) {
                     throw exception;
@@ -1032,17 +1009,16 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     propagateProviderUsagePersistenceFailure(e);
                     if (ProviderDeadline.isExpired()) return;
                     throwIfJobCancelled(jobId);
-                    log.warn("Failed to redistribute {} questions to chunk {}: {}", 
-                            missingType, chunk.getChunkIndex(), e.getMessage());
+                    log.warn("Redistribution failed for type {}", missingType);
                 }
             }
 
             if (ProviderDeadline.isExpired()) return;
             throwIfJobCancelled(jobId);
-            if (attemptedCount > 0) {
+            if (acceptedCount > 0) {
                 log.info("Successfully redistributed {}/{} {} questions", 
-                        attemptedCount, neededCount, missingType);
-                updateJobStatusSafely(jobId, "Redistribution: Successfully added " + attemptedCount + "/" + neededCount + " " + missingType + " questions");
+                        acceptedCount, neededCount, missingType);
+                updateJobStatusSafely(jobId, "Redistribution: Successfully added " + acceptedCount + "/" + neededCount + " " + missingType + " questions");
             } else {
                 log.warn("Failed to redistribute any {} questions", missingType);
                 updateJobStatusSafely(jobId, "Redistribution: Could not generate any " + missingType + " questions");

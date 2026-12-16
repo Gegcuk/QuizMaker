@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.test.util.ReflectionTestUtils;
+import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionRequest;
 import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.shared.exception.AIResponseParseException;
@@ -493,22 +494,8 @@ class SpringAiStructuredClientMaxTokensTest {
         return (OpenAiChatOptions) method.invoke(targetClient, type, schema);
     }
 
-    /**
-     * Invoke private parseStructuredResponse method via reflection
-     */
     private void invokeParseStructuredResponse(String rawResponse, QuestionType expectedType, JsonNode schema) throws Exception {
-        Method method = SpringAiStructuredClient.class.getDeclaredMethod(
-            "parseStructuredResponse", String.class, QuestionType.class, JsonNode.class);
-        method.setAccessible(true);
-        try {
-            method.invoke(client, rawResponse, expectedType, schema);
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            // Unwrap the actual exception thrown by the method
-            Throwable cause = e.getCause();
-            if (cause instanceof Exception) {
-                throw (Exception) cause;
-            }
-            throw e;
-        }
+        client.parseStructuredResponse(rawResponse,
+                StructuredQuestionRequest.builder().questionType(expectedType).build(), schema);
     }
 }

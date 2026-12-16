@@ -191,6 +191,51 @@ class SpringAiStructuredClientSchemaDeliveryTest {
                 .containsExactly(ProviderUsageObservation.State.STARTED, ProviderUsageObservation.State.FAILED);
     }
 
+    @ParameterizedTest
+    @MethodSource("familiesAndModes")
+    void validatesEachItemAgainstTheDeliveredSchemaWithoutLosingNeighbours(
+            SchemaDeliveryMode mode, QuestionType type) throws Exception {
+        var batch = objectMapper.createObjectNode();
+        var questions = batch.putArray("questions");
+        var template = (ObjectNode) objectMapper.readTree(validResponse(type)).at("/questions/0");
+        for (int i = 0; i < 10; i++) {
+            var item = template.deepCopy().put("questionText", "Choose the correct scientific description for case " + i);
+            questions.add(item);
+            if (i == 3) ((ObjectNode) item.get("content")).put("PRIVATE_EXTRA", "PRIVATE_VALUE");
+        }
+        questions.add(template.deepCopy().put("hint", 123));
+        questions.add(template.deepCopy().put("questionText", "Tiny"));
+        questions.add(template.deepCopy().put("confidence", "0.99"));
+        questions.add(template.deepCopy().put("unexpected", true));
+        RecordingModel model = new RecordingModel(batch.toString());
+        var request = request(type);
+        request.setQuestionCount(10);
+        var response = client(model, objectMapper, registry, mode).generateQuestions(request);
+        assertThat(response.getQuestions()).extracting(q -> q.getQuestionText())
+                .containsExactlyElementsOf(java.util.stream.IntStream.range(0, 10).filter(i -> i != 3)
+                        .mapToObj(i -> "Choose the correct scientific description for case " + i).toList());
+        assertThat(response.getRejectedItems()).isEqualTo(5);
+        assertThat(response.getWarnings().toString()).doesNotContain("PRIVATE");
+        assertThat(model.prompts).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"extra", "trailing", "duplicate", "empty", "broken"})
+    void rejectsTheEntireUnusableEnvelope(String defect) throws Exception {
+        String valid = validResponse(QuestionType.TRUE_FALSE);
+        String raw = switch (defect) {
+            case "extra" -> "{\"PRIVATE_FIELD\":1," + valid.substring(1);
+            case "duplicate" -> "{\"questions\":[]," + valid.substring(1);
+            case "trailing" -> valid + " {}";
+            case "empty" -> "{\"questions\":[]}";
+            default -> valid.substring(0, valid.length() - 2);
+        };
+        var model = new RecordingModel(raw);
+        assertThatThrownBy(() -> client(model, objectMapper, registry, SchemaDeliveryMode.OPENAI_STRICT)
+                .generateQuestions(request(QuestionType.TRUE_FALSE)))
+                .isInstanceOf(AiServiceException.class).hasMessageNotContaining("PRIVATE").hasNoCause();
+    }
+
     private SpringAiStructuredClient client(RecordingModel model, ObjectMapper mapper,
                                            QuestionSchemaRegistry schemaRegistry, SchemaDeliveryMode mode) {
         AiRateLimitConfig config = new AiRateLimitConfig();
