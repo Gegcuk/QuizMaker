@@ -46,6 +46,7 @@ public class JdbcRecordingSourceRepository implements RecordingSourceRepository 
     @Override public int occupied(UUID owner, Instant now, int limit) {
         return sql.query("""
                 SELECT 1 FROM recording_sources WHERE owner_id=UUID_TO_BIN(?)
+                AND disposal <> 'GONE'
                 AND (phase='WRITING' OR (phase IN ('PENDING','FAILED') AND expires_at>?))
                 LIMIT ?
                 """, ps -> {

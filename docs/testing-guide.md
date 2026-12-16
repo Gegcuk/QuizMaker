@@ -270,7 +270,9 @@ failure Monday at 18:00 leaves 20 hours for a new explicit confirmation.
   A writing claim occupies a slot. Pending inspection, selection, a quote and
   insufficient funds leave it occupied. A confirmed operation releases it.
   [Failure, invalidity and cancellation](architecture/decision-register.md#temporary-recording-originals-1030)
-  determine whether it counts again. Lowering the cap never evicts existing sources.
+  determine whether it counts again. A GONE receipt never occupies a slot,
+  even if the clock moves back across the original deadline after restore.
+  Lowering the cap never evicts existing sources.
 - Call `RecordingAdmissionService.admit` without a surrounding transaction.
   Supply the same command UUID and identical original bytes on retry. The caller
   closes the input. The account and current scope come from server authorities.

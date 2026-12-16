@@ -661,6 +661,7 @@ class RecordingAdmissionMySqlIntegrationTest {
                         Step.EXPIRED));
                 // A clock correction cannot reopen a generation whose removal already committed.
                 time(EXPIRY.minusNanos(1));
+                assertThat(rows.occupied(anna.id, clock.instant(), 3)).isZero();
                 assertThat(project(current).status()).isEqualTo(expected);
                 denied(DENIED, () -> admissions.available(recording));
                 time(EXPIRY);
@@ -1154,6 +1155,49 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(recovery.progress(key(receipt)).erasedAt()).isEqualTo(START);
         assertThat(recovery.progress(key(receipt)).backupDeadline()).isEqualTo(START.plus(Duration.ofDays(30)));
         assertThat(job(receipt)).isEqualTo("CLOSED:1:free");
+    }
+
+    @ParameterizedTest @EnumSource(value = Outcome.class, names = {"PENDING", "FAILED"})
+    void httpQuotaIgnoresRestoredRemovalsAfterClockCorrection(Outcome outcome) throws Exception {
+        // Align the corrected clock with the wall clock used by the HTTP session.
+        time(Instant.now().minus(Duration.ofHours(24)).plusSeconds(1));
+        var receipt = ready(false);
+        var revision = receipt.source().revisionId();
+        var original = fixture.objects.get(revision);
+        if (outcome == FAILED) {
+            stage(receipt, 2, RUNNING, false, null);
+            stage(receipt, 3, FAILED, false, null);
+        }
+        assertThat(rows.occupied(anna.id, clock.instant(), 3)).isOne();
+        time(receipt.expiresAt());
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        var removed = tx.execute(s -> rows.lock(anna.id, id(receipt)).orElseThrow().fact());
+        assertThat(removed.outcome()).isEqualTo(outcome);
+        var window = history.certify(anna.id, PERSONAL, List.of(
+                new RecordingRecoveryFixture.Saved(removed, null, Copy.INCLUDED, true)));
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        fixture.reset();
+        fixture.objects.put(revision, original);
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(fixture.objects).isEmpty();
+        assertThat(rows.occupied(anna.id, clock.instant(), 3)).isZero();
+
+        time(receipt.expiresAt().minusSeconds(1));
+        denied(DENIED, () -> admissions.available(id(receipt)));
+        int occupied = rows.occupied(anna.id, clock.instant(), 3);
+        String token = authorization();
+        for (int i = 0; i < 2; i++) expect(upload(token, UUID.randomUUID().toString(), BODY), 202);
+        String third = UUID.randomUUID().toString();
+        var accepted = expect(upload(token, third, BODY), 202);
+        assertThat(occupied).isZero();
+        assertThat(expect(upload(token, UUID.randomUUID().toString(), BODY), 429).path("type").asText())
+                .endsWith("/recording-limit-reached");
+        time(receipt.expiresAt());
+        assertThat(expect(upload(token, third, BODY), 202)).isEqualTo(accepted);
+        assertThat(rows.occupied(anna.id, clock.instant(), 4)).isEqualTo(3);
+        assertThat(fixture.objects).hasSize(3).doesNotContainKey(revision);
     }
 
     @Test void httpAdmissionRecoversOriginalReceiptAndRejectsChangedSubmissionAfterRestore() throws Exception {
@@ -1924,6 +1968,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         sql.queryForList("ANALYZE TABLE recording_sources");
         var count = sql.queryForMap("""
                 EXPLAIN SELECT 1 FROM recording_sources WHERE owner_id=UUID_TO_BIN(?)
+                AND disposal <> 'GONE'
                 AND (phase='WRITING' OR (phase IN ('PENDING','FAILED') AND expires_at>?)) LIMIT 3
                 """, owner, START.getEpochSecond());
         assertThat(count.get("key")).isEqualTo("ix_recording_occupancy");
@@ -1935,6 +1980,8 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(due.get("key")).isEqualTo("ix_recording_cleanup");
         assertThat(String.valueOf(due.get("Extra"))).doesNotContain("filesort");
         assertThat(rows.occupied(anna.id, START, 3)).isOne();
+        // Move the most recent GONE receipt inside the expiry range alongside the live upload.
+        assertThat(rows.occupied(anna.id, START.minusSeconds(2), 3)).isOne();
         assertThat(cleanup.sweep(null, 10).deleted()).isOne();
         assertThat(rows.due(null, EXPIRY, 11)).hasSize(11);
         sql.update("""
