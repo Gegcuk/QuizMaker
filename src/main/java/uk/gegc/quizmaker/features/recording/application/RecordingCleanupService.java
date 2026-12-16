@@ -10,6 +10,10 @@ public interface RecordingCleanupService {
      */
     void synchronize(Source source);
 
+    /** Use the same bounded eligibility checks as sweep, without changing any facts. */
+    Preview preview(Cursor after, int limit);
+    record Preview(Cursor next, int examined, int eligible, int pending) {}
+
     /** Independent recovery worker. Resume with the last cursor, start a fresh pass at null. */
     Batch sweep(Cursor after, int limit);
 

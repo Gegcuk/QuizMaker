@@ -22,6 +22,15 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.recording.application.impl.RecordingReplayTestConfig;
+import uk.gegc.quizmaker.features.recording.application.RecordingRetentionAuthority.Protection;
+import uk.gegc.quizmaker.features.recording.application.RecordingRestoreContext.Window;
+import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Copy;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository.Key;
+import uk.gegc.quizmaker.features.recording.infra.repository.JdbcRecordingRecoveryRepository;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -47,6 +56,10 @@ import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionBillingService;
 import uk.gegc.quizmaker.features.billing.application.TranscriptionQuote;
+import uk.gegc.quizmaker.features.billing.domain.model.TokenTransactionType;
+import uk.gegc.quizmaker.features.billing.domain.repository.TranscriptionBillingRepository;
+import uk.gegc.quizmaker.features.billing.domain.repository.TranscriptionBillingRepository.Funds;
+import uk.gegc.quizmaker.features.billing.domain.repository.TranscriptionBillingRepository.Hold;
 import uk.gegc.quizmaker.features.conversion.RecordingSamples;
 import uk.gegc.quizmaker.features.conversion.application.AudioTrackDiscovery.Track;
 import uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService;
@@ -58,6 +71,7 @@ import uk.gegc.quizmaker.features.conversion.application.RecordingConverter.Stat
 import uk.gegc.quizmaker.features.conversion.infra.AudioVideoTranscribingConverter;
 import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress;
 import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress.Activity;
+import uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService;
 import uk.gegc.quizmaker.features.quiz.application.query.impl.SourceProgressServiceImpl;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus;
 import uk.gegc.quizmaker.features.recording.application.*;
@@ -145,6 +159,7 @@ class RecordingAdmissionMySqlIntegrationTest {
     @Autowired UserDetailsService identities;
     @Autowired RecordingAdmissionService admissions;
     @Autowired RecordingCleanupService cleanup;
+    @Autowired RecordingRecoveryService recovery;
     @Autowired uk.gegc.quizmaker.features.user.application.TranscriptionAccess access;
     @Autowired RecordingInspectionService inspections;
     @Autowired RecordingInspectionWorker worker;
@@ -155,12 +170,15 @@ class RecordingAdmissionMySqlIntegrationTest {
     @MockitoSpyBean JdbcRecordingInspectionRepository jobs;
     @org.junit.jupiter.api.io.TempDir Path mediaRoot;
     @Autowired Fixture fixture;
+    @Autowired RecordingRecoveryFixture history;
     @Autowired ApplicationContext context;
     @Autowired MeterRegistry metrics;
     @MockitoBean MediaTranscriptionService transcription;
     @MockitoBean TranscriptionBillingService billing;
+    @Autowired TranscriptionBillingRepository reservations;
     @MockitoBean AiQuizGenerationService generation;
     @MockitoSpyBean JdbcRecordingSourceRepository rows;
+    @MockitoSpyBean JdbcRecordingRecoveryRepository recoveryRows;
     @MockitoSpyBean RecordingAdmissionProperties settings;
     @MockitoSpyBean(name = "clock") Clock clock;
     private Account anna;
@@ -194,6 +212,7 @@ class RecordingAdmissionMySqlIntegrationTest {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Config {
+        @Bean RecordingRecoveryFixture history() { return new RecordingRecoveryFixture(); }
         @Bean Fixture fixture() { return new Fixture(); }
     }
 
@@ -201,8 +220,15 @@ class RecordingAdmissionMySqlIntegrationTest {
 
     @BeforeEach void prepare() {
         tx = new TransactionTemplate(manager);
+        sql.update("DELETE FROM recording_replay");
+        sql.update("DELETE FROM recording_removals");
         sql.update("DELETE FROM recording_sources");
         fixture.reset();
+        fixture.clock = clock;
+        history.reset(mediaRoot.resolve("independent"));
+        fixture.effects = history.root;
+        try { Files.createDirectory(history.root); }
+        catch (IOException failure) { throw new UncheckedIOException(failure); }
         time(START);
         anna = account();
         login(anna);
@@ -266,6 +292,8 @@ class RecordingAdmissionMySqlIntegrationTest {
 
     static final class Fixture implements RecordingStorage, RecordingLifecycleAuthority, RecordingScopeAuthority,
             RecordingRoutingAuthority {
+        Clock clock;
+        Path effects;
         volatile Source located;
         volatile Execution execution;
         volatile java.util.function.Function<RecordingConverter.Segment, RecordingConverter.Decision> plan;
@@ -360,12 +388,29 @@ class RecordingAdmissionMySqlIntegrationTest {
                     return readView.apply(objects.get(revision));
                 }
 
+                @Override public boolean absent() {
+                    outsideTransaction();
+                    return storageDirectory == null ? !objects.containsKey(revision)
+                            : Files.notExists(storageDirectory.resolve(revision.toString()));
+                }
+
+                @Override public Instant erase() throws IOException {
+                    outsideTransaction();
+                    Path proof = effects.resolve(revision + ".erased");
+                    if (absent()) return Instant.parse(Files.readString(proof));
+                    if (Files.exists(proof)) throw new IOException("Conflicting generation");
+                    delete();
+                    Instant erased = clock.instant();
+                    Files.writeString(proof, erased.toString(), StandardOpenOption.CREATE_NEW);
+                    if (loseDeleteAck) throw new IOException("private-deletion-result");
+                    return erased;
+                }
+
                 @Override public void delete() throws IOException {
                     outsideTransaction();
                     if (failDelete) throw new IOException("private-object-key");
                     if (storageDirectory != null) Files.deleteIfExists(storageDirectory.resolve(revision.toString()));
                     if (objects.remove(revision) != null) deletes.incrementAndGet();
-                    if (loseDeleteAck) throw new IOException("private-deletion-result");
                 }
 
                 @Override public void close() {
@@ -410,6 +455,910 @@ class RecordingAdmissionMySqlIntegrationTest {
             assertThat(error.getCause()).isNull();
             assertThat(error.getSuppressed()).isEmpty();
         });
+    }
+
+    private static Key key(Receipt receipt) {
+        Source source = receipt.source();
+        return new Key(source.ownerId(), source.scope(), source.recordingId(), source.revisionId());
+    }
+
+    private void restorePending(Receipt receipt, long version) {
+        sql.update("DELETE FROM recording_removals WHERE revision_id=UUID_TO_BIN(?)",
+                receipt.source().revisionId().toString());
+        assertThat(sql.update("""
+                UPDATE recording_sources SET phase='PENDING',stage_version=?,disposal='KEEP',transcript_id=NULL
+                WHERE revision_id=UUID_TO_BIN(?)
+                """, version, receipt.source().revisionId().toString())).isOne();
+    }
+
+    private RecordingRecoveryFixture.Saved saved(Receipt receipt, Long inspectionVersion, Copy copy) {
+        return new RecordingRecoveryFixture.Saved(new Fact(1, receipt.source(),
+                inspectionVersion == null ? 0 : inspectionVersion, PENDING, false, null), inspectionVersion, copy);
+    }
+
+    private boolean replayAfterRestart(Window window, int limit, Path store) {
+        // No reuse of in-memory history, open connections, worker or storage instance.
+        try (var fresh = new AnnotationConfigApplicationContext()) {
+            var jdbc = observer();
+            var time = Clock.fixed(clock.instant(), java.time.ZoneOffset.UTC);
+            var independent = new RecordingRecoveryFixture();
+            independent.reset(history.root);
+            var storage = new Fixture();
+            storage.reset();
+            storage.storageDirectory = store;
+            fresh.registerBean(RecordingRecoveryFixture.class, () -> independent);
+            fresh.registerBean(Fixture.class, () -> storage);
+            fresh.registerBean(JdbcTemplate.class, () -> jdbc);
+            fresh.registerBean(PlatformTransactionManager.class, () -> new DataSourceTransactionManager(jdbc.getDataSource()));
+            fresh.registerBean(MeterRegistry.class, () -> new SimpleMeterRegistry());
+            fresh.registerBean(Clock.class, () -> time);
+            fresh.registerBean(ObjectMapper.class, () -> new ObjectMapper().findAndRegisterModules());
+            fresh.register(RecordingReplayTestConfig.class);
+            fresh.refresh();
+            return fresh.getBean(RecordingRecoveryService.class).replay(anna.id, window.restoreId(), limit);
+        }
+    }
+
+    @Test void replayRecoversAnOlderCommittedSnapshotWithoutServingCancelledAudioOrRepeatingEffects() throws Exception {
+        Receipt first = ready(false);
+        Receipt other = upload();
+        UUID command = UUID.randomUUID();
+        Receipt later = upload(command);
+        var audio = first.source().revisionId();
+        var original = fixture.objects.get(audio);
+        assertThat(quote(first, 1).version()).isOne();
+        var store = Files.createDirectory(mediaRoot.resolve("restored-store"));
+        // Materialize the V186/V187 snapshot before the cancellation and paid-stage outcome.
+        sql.execute("CREATE TABLE saved_recordings AS SELECT * FROM recording_sources");
+        sql.execute("CREATE TABLE saved_inspections AS SELECT * FROM recording_inspections");
+        try {
+            Files.write(store.resolve(audio.toString()), original);
+            Files.write(store.resolve(other.source().revisionId().toString()), BODY);
+            UUID transcript = UUID.randomUUID();
+            time(START.plusSeconds(3600));
+            stage(first, 2, CANCELLED, false, null);
+            stage(later, 1, RUNNING, false, null);
+            stage(later, 2, DELIVERED, false, transcript);
+            assertThat(cleanup.preview(null, 10)).isEqualTo(new RecordingCleanupService.Preview(null, 2, 2, 0));
+            assertThat(observer().queryForObject("SELECT COUNT(*) FROM recording_removals", Integer.class)).isZero();
+            fixture.loseDeleteAck = true;
+            assertThat(cleanup.sweep(null, 10).deferred()).isEqualTo(2);
+            assertThat(fixture.objects).containsOnlyKeys(other.source().revisionId());
+            assertThat(stored(first)).isEqualTo("CANCELLED:2:DELETE");
+            assertThat(recovery.progress(key(first)).working()).isEqualTo(RecordingRecoveryService.State.PENDING);
+            time(START.plusSeconds(7200));
+            fixture.loseDeleteAck = false;
+            assertThat(cleanup.sweep(null, 10).deleted()).isEqualTo(2);
+            assertThat(fixture.deletes).hasValue(2);
+            var originalTime = START.plusSeconds(3600);
+            assertThat(recovery.progress(key(first)).erasedAt()).isEqualTo(originalTime);
+            Window window = history.certify(anna.id, PERSONAL, List.of(saved(first, 1L, Copy.INCLUDED),
+                    saved(later, null, Copy.VERIFIED_EXCLUDED)));
+
+            fixture.reset();
+            fixture.storageDirectory = store;
+            restoreSavedRecordings();
+            assertThat(stored(first)).isEqualTo("PENDING:1:KEEP");
+            assertThat(job(first)).isEqualTo("READY:1:free");
+            denied(UNAVAILABLE, () -> admissions.available(id(first)));
+            denied(UNAVAILABLE, () -> admissions.read(id(first), audio, InputStream::readAllBytes));
+            denied(UNAVAILABLE, () -> inspections.read(id(first)));
+            denied(UNAVAILABLE, () -> inspections.select(id(first), audio, 1, 0));
+            denied(UNAVAILABLE, () -> inspections.retry(id(first), audio, 1));
+            denied(UNAVAILABLE, () -> quote(first, 1));
+            denied(UNAVAILABLE, () -> upload(command));
+            denied(UNAVAILABLE, this::upload);
+            var stale = new RecordingStateReader.Snapshot(1, PERSONAL, first.source(), audio, 1, Step.INSPECTING);
+            assertStatusUnavailable(stale);
+            assertThat(slots(anna)).isEqualTo(3);
+            assertThat(replayAfterRestart(window, 1, store)).isFalse();
+            assertThat(stored(first)).isEqualTo("CANCELLED:2:GONE");
+            assertThat(store.resolve(audio.toString())).doesNotExist();
+            denied(UNAVAILABLE, () -> admissions.available(id(other)));
+            assertThat(replayAfterRestart(window, 1, store)).isTrue();
+            int audits = auditCount();
+            assertThat(replayAfterRestart(window, 1, store)).isTrue();
+            assertThat(auditCount()).isEqualTo(audits);
+            assertThat(stored(later)).isEqualTo("DELIVERED:2:GONE");
+            assertThat(observer().queryForObject("SELECT BIN_TO_UUID(transcript_id) FROM recording_sources " +
+                    "WHERE phase='DELIVERED'", String.class)).isEqualToIgnoringCase(transcript.toString());
+            denied(DENIED, () -> admissions.available(id(first)));
+            denied(CONFLICT, () -> quote(first, 1));
+            assertThat(project(new RecordingStateReader.Snapshot(1, PERSONAL, first.source(), audio, 2, Step.CANCELLED))
+                    .status().state()).isEqualTo(RecordingStatus.State.CANCELLED);
+            var delivered = new RecordingStateReader.Snapshot(1, PERSONAL, later.source(), later.source().revisionId(),
+                    2, new RecordingStateReader.Published(transcript, null));
+            assertThat(project(delivered).status().transcriptId()).isEqualTo(transcript);
+            assertStatusUnavailable(stale);
+            assertThat(admissions.read(id(other), other.source().revisionId(), InputStream::readAllBytes)).isEqualTo(BODY);
+            assertThat(upload(command)).isEqualTo(later);
+            assertThat(slots(anna)).isOne();
+            assertThat(recovery.progress(key(first))).isEqualTo(new RecordingRecoveryService.Progress(
+                    RecordingRecoveryService.State.COMPLETE, RecordingRecoveryService.State.COMPLETE,
+                    RecordingRecoveryService.State.PENDING, originalTime, originalTime.plus(Duration.ofDays(30))));
+        } finally {
+            sql.execute("DROP TABLE saved_inspections, saved_recordings");
+        }
+    }
+
+    private void restoreSavedRecordings() {
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        String columns = "seq,recording_id,revision_id,owner_id,installation_id,organization_id,command_id," +
+                "uploaded_at,byte_count,submission_digest,stage_version,phase,recovery_required,transcript_id,disposal";
+        sql.update("INSERT INTO recording_sources (" + columns + ") SELECT " + columns + " FROM saved_recordings");
+        columns = "seq,revision_id,media_format,mime,stage_version,state,tracks,selected_stream,ticks,ticks_per_second," +
+                "command_version,command_stream,claim_id,claim_until";
+        sql.update("INSERT INTO recording_inspections (" + columns + ") SELECT " + columns + " FROM saved_inspections");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CANCELLED,5,CANCELLED,CLOSED", "INVALID,5,INVALID_SOURCE,INVALID_SOURCE",
+            "DELIVERED,5,DELIVERED,CLOSED", "FAILED,3,DEFINITIVE_FAILURE,EXPIRED", "FAILED,5,DEFINITIVE_FAILURE,EXPIRED"})
+    void replayFromTechnicalFailurePreservesTheFinalOutcomeAndReopensIntake(
+            Outcome outcome, long version, RecordingStatus.State status, State inspection) throws Exception {
+        var receipt = ready(false);
+        UUID recording = id(receipt);
+        UUID revision = receipt.source().revisionId();
+        stage(receipt, 2, RUNNING, false, null);
+        time(START.plusSeconds(600));
+        stage(receipt, 3, FAILED, false, null);
+        var saved = fixture.facts.get(recording);
+        var failure = new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 3,
+                Step.DEFINITIVE_FAILURE);
+        assertThat(admissions.available(recording)).isEqualTo(receipt);
+        assertThat(project(failure).status().reuseUntil()).isEqualTo(EXPIRY);
+        var store = Files.createDirectory(mediaRoot.resolve("failed-backup"));
+        Path audio = Files.write(store.resolve(revision.toString()), fixture.objects.get(revision));
+        sql.execute("CREATE TABLE saved_recordings AS SELECT * FROM recording_sources");
+        sql.execute("CREATE TABLE saved_inspections AS SELECT * FROM recording_inspections");
+        try {
+            UUID transcript = outcome == DELIVERED ? UUID.randomUUID() : null;
+            if (version > saved.version()) {
+                time(START.plusSeconds(1800));
+                stage(receipt, 4, RUNNING, false, null);
+                stage(receipt, version, outcome, false, transcript);
+            }
+            if (outcome == FAILED) time(EXPIRY);
+            assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+            RecordingStateReader.Stage terminal = switch (outcome) {
+                case FAILED -> Step.DEFINITIVE_FAILURE;
+                case CANCELLED -> Step.CANCELLED;
+                case INVALID -> Step.INVALID_SOURCE;
+                case DELIVERED -> new RecordingStateReader.Published(transcript, null);
+                default -> throw new AssertionError(outcome);
+            };
+            var current = new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, version, terminal);
+            var expected = project(current).status();
+            assertThat(expected.state()).isEqualTo(status);
+            assertThat(expected.transcriptId()).isEqualTo(transcript);
+            assertThat(expected.reuseUntil()).isNull();
+            assertThat(expected.actions()).isEmpty();
+            var window = history.certify(anna.id, PERSONAL, List.of(new RecordingRecoveryFixture.Saved(
+                    saved, 1L, Copy.INCLUDED)));
+            fixture.reset();
+            fixture.storageDirectory = store;
+            restoreSavedRecordings();
+            assertThat(stored(receipt)).isEqualTo("FAILED:3:KEEP");
+            assertThat(job(receipt)).isEqualTo("READY:1:free");
+            denied(UNAVAILABLE, this::upload);
+            int before = auditCount();
+            for (int attempt = 0; attempt < 2; attempt++) {
+                assertThat(replayAfterRestart(window, 1, store)).isTrue();
+                assertThat(audio).doesNotExist();
+                assertThat(auditCount()).isEqualTo(before + 1);
+                assertThat(stored(receipt)).isEqualTo(outcome + ":" + version + ":GONE");
+                assertThat(job(receipt)).isEqualTo(inspection + ":" + version + ":free");
+                assertThat(rows.occupied(anna.id, clock.instant(), 3)).isZero();
+                denied(outcome == FAILED ? EXPIRED : DENIED, () -> admissions.available(recording));
+                assertThat(project(current).status()).isEqualTo(expected);
+                if (version != saved.version()) assertStatusUnavailable(failure);
+            }
+            if (outcome == FAILED) {
+                assertStatusUnavailable(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 2,
+                        Step.DEFINITIVE_FAILURE));
+                assertStatusUnavailable(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, version,
+                        Step.EXPIRED));
+                // A clock correction cannot reopen a generation whose removal already committed.
+                time(EXPIRY.minusNanos(1));
+                assertThat(rows.occupied(anna.id, clock.instant(), 3)).isZero();
+                assertThat(project(current).status()).isEqualTo(expected);
+                denied(DENIED, () -> admissions.available(recording));
+                time(EXPIRY);
+            }
+            assertThat(upload().source().recordingId()).isNotEqualTo(recording);
+        } finally {
+            sql.execute("DROP TABLE saved_inspections, saved_recordings");
+        }
+    }
+
+    private int auditCount() {
+        return observer().queryForObject("SELECT COUNT(*) FROM execution_audit_fact WHERE operation='ENFORCE_RETENTION'",
+                Integer.class);
+    }
+
+    private Window cancelAndRestore(Receipt receipt) {
+        stage(receipt, 1, CANCELLED, false, null);
+        assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(saved(receipt, null, Copy.INCLUDED)));
+        restorePending(receipt, 0);
+        fixture.reset();
+        fixture.objects.put(receipt.source().revisionId(), BODY.clone());
+        return window;
+    }
+
+    @Test void recoveryRejectsGapsWrongScopeDifferentHistoryAndChangedVersionsBeforeStorage() throws Exception {
+        Receipt receipt = upload();
+        var window = cancelAndRestore(receipt);
+        UUID revision = receipt.source().revisionId();
+        var manifest = history.root.resolve(anna.id + ".window");
+        var file = history.root.resolve("entry-1");
+        var contents = Files.readAllBytes(file);
+        history.authorized = false;
+        denied(DENIED, () -> cleanup.preview(null, 1));
+        denied(DENIED, () -> cleanup.sweep(null, 1));
+        denied(DENIED, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        denied(DENIED, () -> recovery.progress(key(receipt)));
+        history.authorized = true;
+        history.grantedKey = new Key(anna.id, new Scope(PERSONAL.installationId(), UUID.randomUUID()), id(receipt), revision);
+        denied(DENIED, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        denied(DENIED, () -> recovery.progress(key(receipt)));
+        history.grantedKey = null;
+        denied(DENIED, () -> recovery.replay(UUID.randomUUID(), window.restoreId(), 1));
+        denied(DENIED, () -> recovery.replay(anna.id, UUID.randomUUID(), 1));
+        denied(CALLER_TRANSACTION, () -> tx.executeWithoutResult(s -> recovery.replay(anna.id, window.restoreId(), 1)));
+        history.unavailable = true;
+        denied(UNAVAILABLE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        history.unavailable = false;
+        Files.delete(file);
+        denied(UNAVAILABLE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        denied(UNAVAILABLE, () -> admissions.available(id(receipt)));
+        Files.write(file, contents);
+        var changed = new Window(window.restoreId(), window.snapshot(), UUID.randomUUID(),
+                anna.id, PERSONAL, window.after(), window.through(), window.root());
+        history.write(manifest, changed);
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        history.write(manifest, window);
+        var entry = history.read(window, 1);
+        history.write(file, new RecordingRemovalJournal.Entry(entry.removal(), entry.snapshotSource(),
+                null, Copy.VERIFIED_EXCLUDED, entry.nextDigest()));
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        Files.write(file, contents);
+        history.protections.put(revision, Protection.PRESERVATION_CONFLICT);
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        history.protections.put(revision, Protection.SCHEDULED_HOLD);
+        sql.update("UPDATE recording_sources SET stage_version=2");
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        sql.update("UPDATE recording_sources SET stage_version=0,revision_id=UUID_TO_BIN(UUID())");
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        sql.update("UPDATE recording_sources SET revision_id=UUID_TO_BIN(?)", revision.toString());
+        assertThat(fixture.deletes).hasValue(0);
+        assertThat(fixture.objects).containsOnlyKeys(revision);
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM recording_replay", Integer.class)).isZero();
+        denied(UNAVAILABLE, () -> admissions.available(id(receipt)));
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(fixture.deletes).hasValue(1);
+        history.write(manifest, changed);
+        denied(CONFLICT, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        denied(UNAVAILABLE, this::upload);
+        history.write(manifest, window);
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(upload()).isNotNull();
+    }
+
+    @Test void onlyAnAuthenticatedEmptyIntervalCanReopenTheWorkerAndQuota() {
+        Receipt receipt = inspectUpload(BODY);
+        var window = history.certify(anna.id, PERSONAL, List.of());
+        assertThat(worker.inspect(null, 1).published()).isZero();
+        assertThat(job(receipt)).isEqualTo("INSPECTING:0:free");
+        denied(UNAVAILABLE, () -> inspections.read(id(receipt)));
+        // A different organization cannot use another scope's unreconciled capacity.
+        fixture.scope = new Scope(PERSONAL.installationId(), UUID.randomUUID());
+        denied(UNAVAILABLE, this::upload);
+        fixture.scope = PERSONAL;
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(inspections.read(id(receipt)).state()).isEqualTo(State.INSPECTING);
+        assertThat(upload()).isNotNull();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void replayAndCheckpointSurviveCommitUncertainty(boolean committed) {
+        var receipt = upload();
+        var window = cancelAndRestore(receipt);
+        var reached = new AtomicBoolean();
+        int before = auditCount();
+        doAnswer(call -> {
+            Object result = call.callRealMethod();
+            assertThat(sql.queryForObject("SELECT disposal FROM recording_sources", String.class)).isEqualTo("GONE");
+            assertThat(sql.queryForObject("SELECT applied_through FROM recording_replay", Integer.class)).isOne();
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM execution_audit_fact WHERE operation='ENFORCE_RETENTION'",
+                    Integer.class)).isEqualTo(before + 1);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                private void failCommit() {
+                    reached.set(true);
+                    throw new IllegalStateException("private-commit-result");
+                }
+                @Override public void beforeCommit(boolean readOnly) { if (!committed) failCommit(); }
+                @Override public void afterCommit() { if (committed) failCommit(); }
+            });
+            return result;
+        }).doCallRealMethod().when(recoveryRows).advance(eq(window.restoreId()), isNull(), any());
+        denied(UNAVAILABLE, () -> recovery.replay(anna.id, window.restoreId(), 10));
+        assertThat(reached).isTrue();
+        assertThat(fixture.objects).isEmpty();
+        assertThat(stored(receipt)).isEqualTo(committed ? "CANCELLED:1:GONE" : "PENDING:0:KEEP");
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM recording_replay", Integer.class))
+                .isEqualTo(committed ? 1 : 0);
+        assertThat(auditCount()).isEqualTo(committed ? before + 1 : before);
+        denied(committed ? DENIED : UNAVAILABLE, () -> admissions.available(id(receipt)));
+        assertThat(recovery.replay(anna.id, window.restoreId(), 10)).isTrue();
+        assertThat(auditCount()).isEqualTo(before + 1);
+        assertThat(stored(receipt)).isEqualTo("CANCELLED:1:GONE");
+        assertThat(fixture.deletes).hasValue(1);
+    }
+
+    @Test void staleProtectionAndUnknownPolicyCannotDeleteWhileIndependentOwnerCommits() throws Exception {
+        var first = upload();
+        var active = upload();
+        stage(first, 1, CANCELLED, false, null);
+        stage(active, 1, RUNNING, false, null);
+        stage(active, 2, UNKNOWN, true, null);
+        var boris = account();
+        login(boris);
+        var second = upload();
+        stage(second, 1, INVALID, false, null);
+        login(anna);
+        UUID revision = first.source().revisionId();
+        history.policy = 9;
+        assertThat(cleanup.preview(null, 10).eligible()).isZero();
+        history.policy = 1;
+        history.protections.put(revision, Protection.SCHEDULED_HOLD);
+        assertThat(cleanup.preview(null, 2)).isEqualTo(new RecordingCleanupService.Preview(null, 2, 1, 1));
+        history.protections.clear();
+        var pool = Executors.newSingleThreadExecutor();
+        var paused = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        history.afterBegin = () -> {
+            if (paused.getCount() > 0) {
+                paused.countDown();
+                try { assertThat(release.await(45, TimeUnit.SECONDS)).isTrue(); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+            }
+        };
+        try {
+            var worker = pool.submit(() -> cleanup.sweep(null, 1));
+            assertThat(paused.await(30, TimeUnit.SECONDS)).isTrue();
+            history.protections.put(revision, Protection.PRESERVATION_CONFLICT);
+            assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+            assertThat(stored(second)).isEqualTo("INVALID:1:GONE");
+            assertThat(worker.isDone()).isFalse();
+            release.countDown();
+            assertThat(await(worker).deferred()).isOne();
+            assertThat(fixture.objects).containsOnlyKeys(revision, active.source().revisionId());
+            assertThat(stored(active)).isEqualTo("UNKNOWN:2:KEEP");
+            history.protections.clear();
+            history.afterBegin = () -> history.version++;
+            assertThat(cleanup.sweep(null, 10).deferred()).isOne();
+            assertThat(fixture.objects).containsKey(revision);
+            history.afterBegin = () -> {};
+            assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+            assertThat(stored(first)).isEqualTo("CANCELLED:1:GONE");
+            assertThat(fixture.objects).containsOnlyKeys(active.source().revisionId());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void dryRunAndErasureRespectExpiryAndDoNotPublishSuccessWhenReceiptWriteFails() {
+        var receipt = inspectUpload(BODY);
+        time(EXPIRY.minusNanos(1));
+        assertThat(cleanup.preview(null, 2).examined()).isZero();
+        time(EXPIRY);
+        assertThat(cleanup.preview(null, 2)).isEqualTo(new RecordingCleanupService.Preview(null, 1, 1, 0));
+        assertThat(stored(receipt)).isEqualTo("PENDING:0:KEEP");
+        assertThat(job(receipt)).isEqualTo("INSPECTING:0:free");
+        var reached = new AtomicBoolean();
+        doAnswer(call -> {
+            call.callRealMethod();
+            reached.set(true);
+            throw new IllegalStateException("private-receipt");
+        }).doCallRealMethod().when(recoveryRows).finish(eq(receipt.source().revisionId()), eq(EXPIRY));
+        assertThat(cleanup.sweep(null, 2).deleted()).isZero();
+        assertThat(reached).isTrue();
+        assertThat(stored(receipt)).isEqualTo("PENDING:1:DELETE");
+        assertThat(job(receipt)).isEqualTo("EXPIRED:1:free");
+        assertThat(recovery.progress(key(receipt)).erasedAt()).isNull();
+        assertThat(fixture.objects).isEmpty();
+        time(EXPIRY.plusSeconds(100));
+        assertThat(cleanup.sweep(null, 2).deleted()).isOne();
+        assertThat(recovery.progress(key(receipt)).erasedAt()).isEqualTo(EXPIRY);
+        assertThat(fixture.deletes).hasValue(1);
+    }
+
+    @Test void restoredExpiryUsesTheOriginalWindowAndCannotSkipAnUnverifiedCopy() {
+        var receipt = inspectUpload(BODY);
+        var revision = receipt.source().revisionId();
+        time(EXPIRY);
+        assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(saved(receipt, 0L, Copy.VERIFIED_EXCLUDED)));
+        restorePending(receipt, 0);
+        sql.update("UPDATE recording_inspections SET state='INSPECTING',stage_version=0");
+        fixture.reset();
+        fixture.objects.put(revision, BODY.clone());
+        time(EXPIRY.plusSeconds(60));
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        assertThat(fixture.objects).containsKey(revision);
+        assertThat(stored(receipt)).isEqualTo("PENDING:0:KEEP");
+        denied(UNAVAILABLE, () -> inspections.read(id(receipt)));
+        fixture.objects.clear(); // Re-import the certified copy with the excluded file absent.
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(stored(receipt)).isEqualTo("PENDING:1:GONE");
+        assertThat(job(receipt)).isEqualTo("EXPIRED:1:free");
+        assertThat(inspections.read(id(receipt)).state()).isEqualTo(State.EXPIRED);
+        assertThat(project(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 1, Step.EXPIRED))
+                .status().state()).isEqualTo(RecordingStatus.State.EXPIRED);
+        assertStatusUnavailable(new RecordingStateReader.Snapshot(1, PERSONAL, receipt.source(), revision, 1,
+                Step.DEFINITIVE_FAILURE));
+        denied(EXPIRED, () -> admissions.available(id(receipt)));
+        assertThat(recovery.progress(key(receipt)).erasedAt()).isEqualTo(EXPIRY);
+        assertThat(fixture.deletes).hasValue(0);
+    }
+
+    @Test void recoveryChecksExistingReceiptBeforeDeletingAndKeepsTraceFreeOfPrivateEvidence() {
+        var receipt = upload();
+        var window = cancelAndRestore(receipt);
+        var revision = receipt.source().revisionId();
+        sql.update("""
+                INSERT INTO recording_removals(revision_id, stage_version, purpose_version, protection_version,
+                    started_at, audit_id) VALUES(UUID_TO_BIN(?),1,1,7,0,UUID_TO_BIN(UUID()))
+                """, revision.toString());
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        assertThat(fixture.objects).containsKey(revision);
+        sql.update("DELETE FROM recording_removals");
+        var messages = traceSql(() -> {
+            history.unavailable = true;
+            denied(UNAVAILABLE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+            history.unavailable = false;
+            assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+            assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        });
+        assertThat(String.join("\n", messages)).contains("INSERT INTO recording_removals", "INSERT INTO recording_replay",
+                "SELECT binding, applied_through").doesNotContain("private-history", "private-lecture", window.root(),
+                window.restoreId().toString(), id(receipt).toString(), revision.toString(), anna.id.toString());
+        assertThat(stored(receipt)).isEqualTo("CANCELLED:1:GONE");
+    }
+
+    private List<String> traceSql(Runnable action) {
+        var log = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core");
+        var events = new ListAppender<ILoggingEvent>();
+        Level level = log.getLevel();
+        events.start();
+        log.addAppender(events);
+        log.setLevel(Level.TRACE);
+        try {
+            action.run();
+            return events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        } finally {
+            log.setLevel(level);
+            log.detachAppender(events);
+            events.stop();
+        }
+    }
+
+    @Test void dryRunLoadsOnlyItsPageAcrossMultipleOwnersAndNeverReadsMedia() {
+        var first = upload();
+        stage(first, 1, CANCELLED, false, null);
+        login(account());
+        stage(upload(), 1, INVALID, false, null);
+        fixture.beforeOpen = () -> { throw new AssertionError("Unexpected object read"); };
+        var small = previewReads(false);
+        for (int i = 0; i < 12; i++) stage(upload(), 1, INVALID, false, null);
+        assertThat(previewReads(true)).isEqualTo(small);
+        assertThat(fixture.objects).hasSize(14);
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM recording_removals", Integer.class)).isZero();
+        assertThat(cleanup.sweep(null, 2).deleted()).isEqualTo(2);
+        assertThat(stored(first)).isEqualTo("CANCELLED:1:GONE");
+    }
+
+    private long previewReads(boolean more) {
+        var messages = traceSql(() -> {
+            var result = cleanup.preview(null, 2);
+            assertThat(result.examined()).isEqualTo(2);
+            assertThat(result.eligible()).isEqualTo(2);
+            assertThat(result.next() != null).isEqualTo(more);
+        });
+        assertThat(messages.stream().filter(m -> m.contains("ORDER BY due_at, seq LIMIT"))).hasSize(1);
+        assertThat(messages.stream().filter(m -> m.contains("FROM recording_removals"))).hasSize(2);
+        return messages.stream().filter(m -> m.contains("Executing prepared SQL statement")).count();
+    }
+
+    @Test void cleanupAndReplayPreserveAnUnresolvedPeerAndItsCommittedReservation() throws Exception {
+        var cancelled = upload();
+        var active = ready(false);
+        var execution = confirm(active);
+        login(anna);
+        Hold hold = new Hold(execution.reservationId(), execution.confirmation(), null);
+        Funds expected = new Funds(1000 - hold.amount(), hold.amount());
+        sql.update("INSERT INTO balances(user_id, available_tokens, version) VALUES(UUID_TO_BIN(?),1000,0)",
+                anna.id.toString());
+        try {
+            tx.executeWithoutResult(status -> {
+                assertThat(reservations.lockFunds(anna.id)).contains(new Funds(1000, 0));
+                reservations.create(hold);
+                reservations.recordMovement(hold, TokenTransactionType.RESERVE, expected);
+            });
+            stage(active, execution.lifecycle().version() + 1, UNKNOWN, true, null);
+            stage(cancelled, 1, CANCELLED, false, null);
+            time(EXPIRY.plusNanos(1));
+            assertThat(cleanup.preview(null, 10)).isEqualTo(new RecordingCleanupService.Preview(null, 1, 1, 0));
+            assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+            var window = history.certify(anna.id, PERSONAL, List.of(saved(cancelled, null, Copy.INCLUDED)));
+            restorePending(cancelled, 0);
+            fixture.objects.put(cancelled.source().revisionId(), BODY.clone());
+            denied(UNAVAILABLE, () -> confirmed.convert(execution.claim()));
+            assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+            denied(CONFLICT, () -> confirmed.convert(execution.claim()));
+            assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+            assertThat(stored(active)).isEqualTo("UNKNOWN:3:KEEP");
+            assertThat(fixture.objects).containsOnlyKeys(active.source().revisionId());
+            tx.executeWithoutResult(status -> {
+                assertThat(reservations.lockFunds(anna.id)).contains(expected);
+                assertThat(reservations.lockCommand(anna.id, hold.confirmation().commandId())).contains(hold);
+            });
+            assertThat(observer().queryForList("SELECT type FROM token_transactions", String.class))
+                    .containsExactly("RESERVE");
+        } finally {
+            sql.update("DELETE FROM token_transactions WHERE ref_id=?", hold.id().toString());
+            sql.update("DELETE FROM transcription_reservations WHERE reservation_id=UUID_TO_BIN(?)", hold.id().toString());
+        }
+    }
+
+    @Test void accountCapacityChecksMultipleScopesInOneReadAndRejectsAnyGap() {
+        var personal = history.certify(anna.id, PERSONAL, List.of());
+        assertThat(recovery.replay(anna.id, personal.restoreId(), 1)).isTrue();
+        history.otherScopes = IntStream.range(0, 8).mapToObj(i -> new Window(UUID.randomUUID(), personal.snapshot(),
+                personal.lineage(), anna.id, new Scope(PERSONAL.installationId(), UUID.randomUUID()),
+                0, 0, personal.root())).toList();
+        denied(UNAVAILABLE, this::upload);
+        for (var window : history.otherScopes) assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        var statements = traceSql(() -> tx.executeWithoutResult(s -> recovery.requireReady(anna.id, null)));
+        assertThat(statements.stream().filter(m -> m.contains("FROM recording_replay WHERE restore_id IN"))).hasSize(1);
+        assertThat(upload()).isNotNull();
+    }
+
+    @Test void verifiedAbsenceIsNotPermissionToRemoveAnUnexpectedRow() {
+        var receipt = upload();
+        stage(receipt, 1, CANCELLED, false, null);
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(new RecordingRecoveryFixture.Saved(
+                fixture.facts.get(id(receipt)), null, Copy.INCLUDED, true)));
+        fixture.objects.put(receipt.source().revisionId(), BODY.clone());
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        assertThat(fixture.objects).containsKey(receipt.source().revisionId());
+        // The verified database snapshot predates admission. The file backup is newer.
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        int before = auditCount();
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(auditCount()).isEqualTo(before + 1);
+        assertThat(fixture.objects).isEmpty();
+        assertThat(slots(anna)).isZero();
+        denied(DENIED, () -> admissions.available(id(receipt)));
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void restoreBeforeAdmissionPreservesCommandIdentityAndDeadline(boolean exact) throws Exception {
+        byte[] original = lecture(1);
+        UUID command = UUID.randomUUID();
+        var receipt = admissions.admitForInspection(command, new ByteArrayInputStream(original), VIDEO);
+        UUID revision = receipt.source().revisionId();
+        stage(receipt, 1, CANCELLED, false, null);
+        assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(new RecordingRecoveryFixture.Saved(
+                fixture.facts.get(id(receipt)), null, Copy.INCLUDED, true)));
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        sql.update("DELETE FROM recording_admission_owners WHERE owner_id=UUID_TO_BIN(?)", anna.id.toString());
+        fixture.reset();
+        var store = Files.createDirectory(mediaRoot.resolve("mixed-store"));
+        Files.write(store.resolve(revision.toString()), original);
+        assertThat(replayAfterRestart(window, 1, store)).isTrue();
+        assertThat(replayAfterRestart(window, 1, store)).isTrue();
+        assertThat(store.resolve(revision.toString())).doesNotExist();
+        time(START.plusSeconds(3600));
+        if (exact) {
+            assertThat(admissions.admitForInspection(command, new ByteArrayInputStream(original), VIDEO)).isEqualTo(receipt);
+        } else {
+            byte[] changed = original.clone();
+            changed[changed.length - 1] ^= 1;
+            denied(CONFLICT, () -> admissions.admitForInspection(command, new ByteArrayInputStream(changed), VIDEO));
+        }
+        denied(CONFLICT, () -> admissions.admit(command, new ByteArrayInputStream(original)));
+        denied(DENIED, () -> admissions.available(id(receipt)));
+        assertThat(stored(receipt)).isEqualTo("CANCELLED:1:GONE");
+        assertThat(job(receipt)).isEqualTo("CLOSED:1:free");
+        assertThat(slots(anna)).isZero();
+        assertThat(worker.inspect(null, 10).examined()).isZero();
+        assertThat(fixture.objects).isEmpty();
+    }
+
+    @Test void restoreRejectedVideoRetiresInspectionAndReportsOriginalResult() throws Exception {
+        byte[] original = lecture(0);
+        var receipt = inspectUpload(original);
+        UUID revision = receipt.source().revisionId();
+        assertThat(worker.inspect(null, 1).published()).isOne();
+        assertThat(inspections.read(id(receipt)).state()).isEqualTo(State.INVALID_SOURCE);
+        assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(saved(receipt, 0L, Copy.INCLUDED)));
+        restorePending(receipt, 0);
+        sql.update("UPDATE recording_inspections SET state='INSPECTING',stage_version=0");
+        fixture.reset();
+        fixture.objects.put(revision, original);
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(stored(receipt)).isEqualTo("INVALID:1:GONE");
+        assertThat(job(receipt)).isEqualTo("INVALID_SOURCE:1:free");
+        assertThat(inspections.read(id(receipt)).state()).isEqualTo(State.INVALID_SOURCE);
+        assertThat(worker.inspect(null, 10).examined()).isZero();
+        assertThat(worker.inspect(null, 10).examined()).isZero();
+        assertThat(fixture.objects).isEmpty();
+    }
+
+    @Test void cleanupResumesWithFreshClearanceAfterScheduledHold() {
+        var receipt = inspectUpload(BODY);
+        UUID revision = receipt.source().revisionId();
+        stage(receipt, 1, CANCELLED, false, null);
+        history.afterBegin = () -> {
+            history.protections.put(revision, Protection.SCHEDULED_HOLD);
+            history.version++;
+        };
+        assertThat(cleanup.sweep(null, 10).deferred()).isOne();
+        assertThat(fixture.objects).containsKey(revision);
+        assertThat(recovery.progress(key(receipt)).erasedAt()).isNull();
+        history.afterBegin = () -> {};
+        assertThat(cleanup.preview(null, 10).eligible()).isZero();
+        history.protections.clear();
+        history.version++;
+        time(START.plusSeconds(3600));
+        assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+        time(START.plusSeconds(90000));
+        assertThat(cleanup.sweep(null, 10).examined()).isZero();
+        assertThat(stored(receipt)).isEqualTo("CANCELLED:1:GONE");
+        assertThat(recovery.progress(key(receipt)).erasedAt()).isEqualTo(START.plusSeconds(3600));
+        assertThat(fixture.objects).isEmpty();
+        assertThat(fixture.deletes).hasValue(1);
+    }
+
+    @Test void cleanupReauthorizationKeepsTheFirstPhysicalErasureAfterLostReply() {
+        var receipt = inspectUpload(BODY);
+        UUID revision = receipt.source().revisionId();
+        stage(receipt, 1, CANCELLED, false, null);
+        fixture.loseDeleteAck = true;
+        assertThat(cleanup.sweep(null, 1).deferred()).isOne();
+        assertThat(fixture.objects).isEmpty();
+        assertThat(stored(receipt)).isEqualTo("CANCELLED:1:DELETE");
+        history.protections.put(revision, Protection.SCHEDULED_HOLD);
+        history.version++;
+        fixture.loseDeleteAck = false;
+        time(START.plusSeconds(90000));
+        assertThat(cleanup.sweep(null, 1).deferred()).isOne();
+        history.protections.clear();
+        history.version++;
+        assertThat(cleanup.preview(null, 1).eligible()).isOne();
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        assertThat(cleanup.sweep(null, 1).examined()).isZero();
+        assertThat(fixture.deletes).hasValue(1);
+        assertThat(recovery.progress(key(receipt)).erasedAt()).isEqualTo(START);
+        assertThat(recovery.progress(key(receipt)).backupDeadline()).isEqualTo(START.plus(Duration.ofDays(30)));
+        assertThat(job(receipt)).isEqualTo("CLOSED:1:free");
+    }
+
+    @ParameterizedTest @EnumSource(value = Outcome.class, names = {"PENDING", "FAILED"})
+    void httpQuotaIgnoresRestoredRemovalsAfterClockCorrection(Outcome outcome) throws Exception {
+        // Align the corrected clock with the wall clock used by the HTTP session.
+        time(Instant.now().minus(Duration.ofHours(24)).plusSeconds(1));
+        var receipt = ready(false);
+        var revision = receipt.source().revisionId();
+        var original = fixture.objects.get(revision);
+        if (outcome == FAILED) {
+            stage(receipt, 2, RUNNING, false, null);
+            stage(receipt, 3, FAILED, false, null);
+        }
+        assertThat(rows.occupied(anna.id, clock.instant(), 3)).isOne();
+        time(receipt.expiresAt());
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        var removed = tx.execute(s -> rows.lock(anna.id, id(receipt)).orElseThrow().fact());
+        assertThat(removed.outcome()).isEqualTo(outcome);
+        var window = history.certify(anna.id, PERSONAL, List.of(
+                new RecordingRecoveryFixture.Saved(removed, null, Copy.INCLUDED, true)));
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        fixture.reset();
+        fixture.objects.put(revision, original);
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(fixture.objects).isEmpty();
+        assertThat(rows.occupied(anna.id, clock.instant(), 3)).isZero();
+
+        time(receipt.expiresAt().minusSeconds(1));
+        denied(DENIED, () -> admissions.available(id(receipt)));
+        int occupied = rows.occupied(anna.id, clock.instant(), 3);
+        String token = authorization();
+        for (int i = 0; i < 2; i++) expect(upload(token, UUID.randomUUID().toString(), BODY), 202);
+        String third = UUID.randomUUID().toString();
+        var accepted = expect(upload(token, third, BODY), 202);
+        assertThat(occupied).isZero();
+        assertThat(expect(upload(token, UUID.randomUUID().toString(), BODY), 429).path("type").asText())
+                .endsWith("/recording-limit-reached");
+        time(receipt.expiresAt());
+        assertThat(expect(upload(token, third, BODY), 202)).isEqualTo(accepted);
+        assertThat(rows.occupied(anna.id, clock.instant(), 4)).isEqualTo(3);
+        assertThat(fixture.objects).hasSize(3).doesNotContainKey(revision);
+    }
+
+    @Test void httpAdmissionRecoversOriginalReceiptAndRejectsChangedSubmissionAfterRestore() throws Exception {
+        time(Instant.now());
+        String token = authorization();
+        String command = UUID.randomUUID().toString();
+        var first = expect(upload(token, command, BODY), 202);
+        UUID recording = UUID.fromString(first.path("recordingId").asText());
+        var receipt = admissions.available(recording);
+        stage(receipt, 1, CANCELLED, false, null);
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(new RecordingRecoveryFixture.Saved(
+                fixture.facts.get(recording), null, Copy.VERIFIED_EXCLUDED, true)));
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        expect(upload(token, command, BODY), 503);
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(first);
+        assertThat(expect(upload(token, command, new byte[]{1, 2}), 409).path("type").asText())
+                .endsWith("/idempotency-conflict");
+        expect(send(UPLOAD, token, command, "x.mp4", "audio/mp4", BodyPublishers.ofByteArray(BODY)), 409);
+        assertThat(slots(anna)).isZero();
+        assertThat(fixture.objects).isEmpty();
+        for (int i = 0; i < 3; i++) expect(upload(token, UUID.randomUUID().toString(), BODY), 202);
+        expect(upload(token, UUID.randomUUID().toString(), BODY), 429);
+        assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(first);
+        fixture.scope = new Scope(PERSONAL.installationId(), UUID.randomUUID());
+        expect(upload(token, command, BODY), 403);
+        assertThat(slots(anna)).isEqualTo(3);
+        assertThat(job(receipt)).isEqualTo("CLOSED:1:free");
+    }
+
+    @Test void restoreMissingAdmissionRollsBackReceiptInspectionAndCheckpointTogether() {
+        UUID command = UUID.randomUUID();
+        var receipt = admissions.admitForInspection(command, new ByteArrayInputStream(BODY), VIDEO);
+        var revision = receipt.source().revisionId();
+        stage(receipt, 1, CANCELLED, false, null);
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(new RecordingRecoveryFixture.Saved(
+                fixture.facts.get(id(receipt)), null, Copy.INCLUDED, true)));
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        fixture.reset();
+        fixture.objects.put(revision, BODY.clone());
+        int before = auditCount();
+        var reached = new AtomicBoolean();
+        doAnswer(call -> {
+            call.callRealMethod();
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM recording_sources s JOIN recording_removals r USING (revision_id)
+                    JOIN recording_inspections i USING (revision_id)
+                    WHERE s.disposal='GONE' AND r.erased_at IS NOT NULL AND i.state='CLOSED'
+                    """, Integer.class)).isOne();
+            assertThat(sql.queryForObject("SELECT applied_through FROM recording_replay", Integer.class)).isOne();
+            reached.set(true);
+            throw new IllegalStateException("private-restore");
+        }).doCallRealMethod().when(recoveryRows).advance(eq(window.restoreId()), isNull(), any());
+        denied(UNAVAILABLE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        assertThat(reached).isTrue();
+        assertThat(fixture.objects).isEmpty();
+        assertThat(auditCount()).isEqualTo(before);
+        assertThat(observer().queryForObject("""
+                SELECT (SELECT COUNT(*) FROM recording_sources) + (SELECT COUNT(*) FROM recording_removals)
+                     + (SELECT COUNT(*) FROM recording_inspections) + (SELECT COUNT(*) FROM recording_replay)
+                """, Integer.class)).isZero();
+        denied(UNAVAILABLE, () -> admissions.admitForInspection(command, new ByteArrayInputStream(BODY), VIDEO));
+        var messages = traceSql(() -> assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue());
+        assertThat(String.join("\n", messages)).contains("INSERT INTO recording_sources", "INSERT INTO recording_inspections")
+                .doesNotContain(command.toString(), revision.toString(), history.read(window, 1).removal().intent()
+                        .submission().digest(), "private-restore");
+        assertThat(admissions.admitForInspection(command, new ByteArrayInputStream(BODY), VIDEO)).isEqualTo(receipt);
+        assertThat(auditCount()).isEqualTo(before + 1);
+        assertThat(fixture.deletes).hasValue(1);
+    }
+
+    @Test void restoreNeverOverwritesAnOccupiedCommandOrAcceptsSubstitutedAdmissionEvidence() {
+        UUID command = UUID.randomUUID();
+        var receipt = upload(command);
+        stage(receipt, 1, CANCELLED, false, null);
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        var fact = fixture.facts.get(id(receipt));
+        sql.update("DELETE FROM recording_removals");
+        sql.update("DELETE FROM recording_sources");
+        fixture.reset();
+        var other = upload(command);
+        var window = history.certify(anna.id, PERSONAL, List.of(
+                new RecordingRecoveryFixture.Saved(fact, null, Copy.INCLUDED, true)));
+        fixture.objects.put(receipt.source().revisionId(), BODY.clone());
+        denied(CONFLICT, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        var entry = history.read(window, 1);
+        var intent = entry.removal().intent();
+        var replacement = new RecordingRemovalJournal.Submission(UUID.randomUUID(), intent.submission().bytes(),
+                intent.submission().digest(), null);
+        var changed = new RecordingRemovalJournal.Intent(fact, intent.policy(), intent.protectionVersion(),
+                intent.startedAt(), replacement);
+        history.write(history.root.resolve("entry-1"), new RecordingRemovalJournal.Entry(
+                new RecordingRemovalJournal.Removal(changed, entry.removal().erasedAt()),
+                null, null, Copy.INCLUDED, entry.nextDigest()));
+        denied(INVALID_EVIDENCE, () -> recovery.replay(anna.id, window.restoreId(), 1));
+        assertThat(fixture.objects).containsOnlyKeys(receipt.source().revisionId(), other.source().revisionId());
+        assertThat(stored(other)).isEqualTo("PENDING:0:KEEP");
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM recording_replay", Integer.class)).isZero();
+        denied(UNAVAILABLE, () -> upload(command));
+    }
+
+    @ParameterizedTest @EnumSource(value = Outcome.class, names = {"DELIVERED", "FAILED"})
+    void restoreProcessingOutcomeCannotLeaveAnOldInspectionDue(Outcome outcome) throws Exception {
+        var receipt = ready(false);
+        UUID revision = receipt.source().revisionId();
+        var original = fixture.objects.get(revision);
+        UUID transcript = outcome == DELIVERED ? UUID.randomUUID() : null;
+        stage(receipt, 2, RUNNING, false, null);
+        stage(receipt, 3, outcome, false, transcript);
+        if (outcome == FAILED) time(EXPIRY);
+        assertThat(cleanup.sweep(null, 1).deleted()).isOne();
+        var window = history.certify(anna.id, PERSONAL, List.of(saved(receipt, 0L, Copy.INCLUDED)));
+        restorePending(receipt, 0);
+        sql.update("""
+                UPDATE recording_inspections SET state='INSPECTING', stage_version=0, tracks=JSON_ARRAY(),
+                    selected_stream=NULL, ticks=NULL, ticks_per_second=NULL, claim_id=UUID_TO_BIN(UUID()), claim_until=0
+                """);
+        fixture.reset();
+        fixture.objects.put(revision, original);
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+        assertThat(stored(receipt)).isEqualTo(outcome + ":3:GONE");
+        assertThat(job(receipt)).isEqualTo(outcome == DELIVERED ? "CLOSED:3:free" : "EXPIRED:3:free");
+        assertThat(worker.inspect(null, 10).examined()).isZero();
+        if (outcome == DELIVERED) {
+            assertThat(observer().queryForObject("SELECT BIN_TO_UUID(transcript_id) FROM recording_sources",
+                    String.class)).isEqualToIgnoringCase(transcript.toString());
+        }
+    }
+
+    @Test void restoredCancellationCannotReopenOriginal() {
+        Receipt first = upload();
+        assertThat(admissions.available(id(first))).isEqualTo(first);
+        sql.execute("CREATE TABLE prior_sources AS SELECT * FROM recording_sources");
+        try {
+            stage(first, 1, CANCELLED, false, null);
+            assertThat(cleanup.sweep(null, 10).deleted()).isOne();
+            denied(DENIED, () -> admissions.available(id(first)));
+            sql.update("""
+                    UPDATE recording_sources s JOIN prior_sources p USING(revision_id)
+                    SET s.phase=p.phase, s.stage_version=p.stage_version, s.disposal=p.disposal
+                    """);
+            Window window = history.certify(anna.id(), PERSONAL, List.of(new RecordingRecoveryFixture.Saved(
+                    new Fact(1, first.source(), 0, PENDING, false, null), null, RecordingRemovalJournal.Copy.INCLUDED)));
+            sql.update("DELETE FROM recording_removals");
+            fixture.reset();
+            fixture.objects.put(first.source().revisionId(), BODY.clone());
+            assertThat(stored(first)).isEqualTo("PENDING:0:KEEP");
+            denied(UNAVAILABLE, () -> admissions.available(id(first)));
+            assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+            assertThat(recovery.replay(anna.id, window.restoreId(), 1)).isTrue();
+            denied(DENIED, () -> admissions.available(id(first)));
+            assertThat(stored(first)).isEqualTo("CANCELLED:1:GONE");
+            assertThat(fixture.deletes).hasValue(1);
+        } finally {
+            sql.execute("DROP TABLE prior_sources");
+        }
     }
 
     @Test void replayChecksTheBodyBeforeQuotaAndNeverResurrectsAnExpiredUpload() {
@@ -906,12 +1855,31 @@ class RecordingAdmissionMySqlIntegrationTest {
             assertThat(withInspection.migrate().migrationsExecuted).isZero();
             assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_inspections", Integer.class)).isZero();
             assertThat(db.update(insert, owner.toString(), UUID.randomUUID().toString(), 1)).isOne();
+            var recoverySchema = Flyway.configure().dataSource(source).target("188").load();
+            assertThat(recoverySchema.migrate().migrationsExecuted).isOne();
+            assertThat(recoverySchema.migrate().migrationsExecuted).isZero();
             assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_sources", Integer.class)).isEqualTo(2);
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_removals", Integer.class)).isZero();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_replay", Integer.class)).isZero();
+            assertThat(db.update(insert, owner.toString(), UUID.randomUUID().toString(), 1)).isOne();
             assertThatThrownBy(() -> db.update("""
                     INSERT INTO recording_inspections(revision_id,media_format,mime,state,tracks,selected_stream,
                         ticks,ticks_per_second)
                     SELECT revision_id,'MP4','video/mp4','READY',JSON_ARRAY(),0,7201,1 FROM recording_sources
                     """)).isInstanceOf(org.springframework.dao.DataAccessException.class);
+            assertThat(db.update("""
+                    INSERT INTO recording_inspections(revision_id,media_format,mime,state,tracks)
+                    SELECT revision_id,'MP4','video/mp4','INSPECTING',JSON_ARRAY() FROM recording_sources
+                    """)).isEqualTo(3);
+            var closed = Flyway.configure().dataSource(source).target("189").load();
+            assertThat(closed.migrate().migrationsExecuted).isOne();
+            assertThat(closed.migrate().migrationsExecuted).isZero();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_inspections WHERE state='INSPECTING' " +
+                    "AND due_at IS NOT NULL", Integer.class)).isEqualTo(3);
+            assertThat(db.update("UPDATE recording_inspections SET state='CLOSED',stage_version=1 ORDER BY seq LIMIT 1"))
+                    .isOne();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM recording_inspections WHERE due_at IS NULL",
+                    Integer.class)).isOne();
         } finally {
             admin.execute("DROP DATABASE " + schema);
         }
@@ -1000,6 +1968,7 @@ class RecordingAdmissionMySqlIntegrationTest {
         sql.queryForList("ANALYZE TABLE recording_sources");
         var count = sql.queryForMap("""
                 EXPLAIN SELECT 1 FROM recording_sources WHERE owner_id=UUID_TO_BIN(?)
+                AND disposal <> 'GONE'
                 AND (phase='WRITING' OR (phase IN ('PENDING','FAILED') AND expires_at>?)) LIMIT 3
                 """, owner, START.getEpochSecond());
         assertThat(count.get("key")).isEqualTo("ix_recording_occupancy");
@@ -1011,6 +1980,8 @@ class RecordingAdmissionMySqlIntegrationTest {
         assertThat(due.get("key")).isEqualTo("ix_recording_cleanup");
         assertThat(String.valueOf(due.get("Extra"))).doesNotContain("filesort");
         assertThat(rows.occupied(anna.id, START, 3)).isOne();
+        // Move the most recent GONE receipt inside the expiry range alongside the live upload.
+        assertThat(rows.occupied(anna.id, START.minusSeconds(2), 3)).isOne();
         assertThat(cleanup.sweep(null, 10).deleted()).isOne();
         assertThat(rows.due(null, EXPIRY, 11)).hasSize(11);
         sql.update("""
@@ -1875,6 +2846,11 @@ class RecordingAdmissionMySqlIntegrationTest {
                         execution.reservationId().toString(), anna.id().toString());
     }
 
+    private void assertStatusUnavailable(RecordingStateReader.Snapshot snapshot) {
+        assertThatThrownBy(() -> project(snapshot)).isInstanceOfSatisfying(SourceProgressService.ReadFailure.class,
+                failure -> assertThat(failure.reason()).isEqualTo(SourceProgressService.Failure.UNAVAILABLE));
+    }
+
     private SourceProgress.Recording project(RecordingStateReader.Snapshot snapshot) {
         RecordingStateReader reader = (actor, recording) -> {
             assertThat(actor).isEqualTo(snapshot.source().ownerId());
@@ -1882,7 +2858,7 @@ class RecordingAdmissionMySqlIntegrationTest {
             return Optional.of(snapshot);
         };
         // Reconstruct only the projections, with the transaction needed by the real grant check.
-        var status = new RecordingStatusServiceImpl(access, reader, clock);
+        var status = new RecordingStatusServiceImpl(access, reader, clock, recovery);
         var progress = new SourceProgressServiceImpl(status, null, users);
         return tx.execute(ignored -> progress.recording(snapshot.source().recordingId()));
     }

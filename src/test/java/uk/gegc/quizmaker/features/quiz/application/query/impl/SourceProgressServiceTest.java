@@ -27,6 +27,7 @@ import uk.gegc.quizmaker.features.quiz.domain.model.GenerationStatus;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationJob;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus.Action;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus.State;
+import uk.gegc.quizmaker.features.recording.application.RecordingRecoveryService;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.*;
 import uk.gegc.quizmaker.features.recording.application.impl.RecordingStatusServiceImpl;
@@ -66,7 +67,7 @@ class SourceProgressServiceTest {
             return Optional.ofNullable(stored.get());
         };
         return new SourceProgressServiceImpl(new RecordingStatusServiceImpl(access, reader,
-                Clock.fixed(now, ZoneOffset.UTC)), null, users);
+                Clock.fixed(now, ZoneOffset.UTC), mock(RecordingRecoveryService.class)), null, users);
     }
 
     private void commit(long version, Stage stage) {

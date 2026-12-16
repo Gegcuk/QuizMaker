@@ -18,7 +18,7 @@ public interface RecordingInspectionService {
     /** The quote writer must already own a transaction and bind its offer to this version through commit. */
     Evidence forQuote(UUID recordingId, UUID revision, long version);
 
-    enum State { INSPECTING, TRACK_SELECTION_REQUIRED, READY, PROCESSING_UNAVAILABLE, INVALID_SOURCE, EXPIRED }
+    enum State { INSPECTING, TRACK_SELECTION_REQUIRED, READY, PROCESSING_UNAVAILABLE, INVALID_SOURCE, EXPIRED, CLOSED }
 
     record Media(Format format, String mime) {
         @Override public String toString() { return "RecordingMedia[redacted]"; }
@@ -35,7 +35,7 @@ public interface RecordingInspectionService {
                 case EXPIRED -> RecordingStateReader.Step.EXPIRED;
                 case TRACK_SELECTION_REQUIRED -> new RecordingStateReader.Selection(choices.stream()
                         .map(t -> new RecordingStateReader.Track(t.stream(), t.language())).toList(), choices.size() == 1);
-                case READY -> null;
+                case READY, CLOSED -> null;
             };
             if (stage == null) return Optional.empty();
             var source = receipt.source();

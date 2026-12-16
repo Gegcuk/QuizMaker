@@ -58,9 +58,10 @@ the storage service. Check 503s against storage availability and recovery
 outcomes before resubmitting. Keep request bodies, names and identifiers
 out of logs and metric labels.
 
-**Activation.** Leave the switch off until V184, V186 and V187 are present,
-shared private storage, current scope, cleanup, inspection scheduling and
-owner status are operational, and #846 is ready. Apply the exact-location
+**Activation.** Leave the switch off until V184 and V186–V189 are present,
+shared private storage, current scope, cleanup, inspection scheduling,
+[restore controls](#temporary-recording-recovery-1057) and owner status are
+operational, and #846 is ready. Apply the exact-location
 limit and 413 problem response from `server/local/nginx.conf` to the deployment
 gateway with its existing upstream and trusted proxy headers. Preserve the
 ordinary 150 MiB default. Prove exact size with multipart overhead, one byte
@@ -269,7 +270,9 @@ failure Monday at 18:00 leaves 20 hours for a new explicit confirmation.
   A writing claim occupies a slot. Pending inspection, selection, a quote and
   insufficient funds leave it occupied. A confirmed operation releases it.
   [Failure, invalidity and cancellation](architecture/decision-register.md#temporary-recording-originals-1030)
-  determine whether it counts again. Lowering the cap never evicts existing sources.
+  determine whether it counts again. A GONE receipt never occupies a slot,
+  even if the clock moves back across the original deadline after restore.
+  Lowering the cap never evicts existing sources.
 - Call `RecordingAdmissionService.admit` without a surrounding transaction.
   Supply the same command UUID and identical original bytes on retry. The caller
   closes the input. The account and current scope come from server authorities.
@@ -279,7 +282,7 @@ failure Monday at 18:00 leaves 20 hours for a new explicit confirmation.
   `read` for guarded inspection of the exact revision. The inspection consumer
   must recheck the revision, authority and deadline before committing results.
 - Admission owns short READ COMMITTED transactions. Lock the account/grant,
-  current scope, quota row and source in order. Stream the original outside MySQL
+  current scope, restore coverage, quota row and source in order. Stream the original outside MySQL
   through [the measured byte check](#measured-recording-limits-297). Compute the
   submission digest once per incoming stream for command comparison. No stored
   object is reread for replay or version checks. Recheck the owner and permission
@@ -320,6 +323,101 @@ Run on JDK 17 with the offline environment and disposable MySQL.
 ./mvnw -o test -Dtest=RecordingCapsTest,RecordingStatusServiceTest
 ./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,TranscriptionAccessMySqlIntegrationTest,ContextTestManifestTest
 ```
+
+## Temporary recording recovery (#1057)
+
+Use JDK 17, offline providers, local FFmpeg and disposable MySQL 8.4.
+
+```sh
+./mvnw -o test -Dtest=RecordingHistoryTest
+./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,RecordingStatusMvcTest,RecordingStatusServiceTest,SourceProgressServiceTest,ExecutionAuditMySqlIntegrationTest
+```
+
+**Working originals.** Call `RecordingCleanupService.preview` or `sweep`
+outside a transaction. Use the same cursor and positive limit to compare
+unchanged pages. The inventory grant covers the queue. Each candidate needs
+a current scoped grant and a known temporary purpose. Each page examines
+up to 100 sources plus one lookahead. Advance past deferred items and revisit
+them on a new pass. The preview leaves claims, receipts and bytes untouched.
+The worker rechecks eligibility under short READ COMMITTED transactions.
+The source writer still calls `synchronize` within its own transaction.
+
+For an admitted source, commit the deletion fence and V188 intent receipt
+with scoped #698 audit before independent journal and object operations.
+The immutable revision identifies the action. Reuse the same intent on retry.
+Record the actual first erasure time even after a lost reply. Keep work pending
+if the store cannot establish that time or a reference or hold changes.
+The intent keeps its first protection version. Each new attempt rechecks
+purpose, authority, references and holds. Once a scheduling hold ends,
+a fresh CLEAR grant may have a higher version. Recheck that attempt's actor
+and version before erasure and again before committing completion.
+Use `RecordingRecoveryService.progress` for working, replay and backup states.
+Inspect `recording.cleanup`, `recording.recovery` and
+`recording.removal.pending.seconds` by bounded outcome or age only.
+The original erasure time fixes the backup deadline. Escalate pending cases
+at that deadline to the installation operator.
+
+**Restore.** Fence writers and workers throughout the import. Supply
+`RecordingRestoreContext` independently of the restored database. Only
+positive identification of a live catalog permits an empty list. A restored
+scope requires an authenticated window including a fresh restore ID, even
+for zero actions. Bind each expected position to the snapshot and lineage,
+the admitted source and inspection versions or verified absence, the original
+disposal evidence and the next digest. The chain covers bounded metadata.
+Never derive its trusted head solely from the exported journal.
+
+Call `RecordingRecoveryService.replay` outside a transaction with the same
+owner and restore ID until complete. Each call processes up to 100 entries.
+For an included copy remove only the exact guarded generation. An excluded
+copy requires both trusted inventory and confirmed absence in the store.
+Stop on a gap, changed version, unresolved work or disputed preservation.
+The committed checkpoint, source disposition, receipt and audit advance
+together. Verify all affected account scopes before admitting against the
+shared quota. The recording-v2 chain also authenticates the original command,
+byte count, admission digest and normalized media declaration. Reuse the
+digest computed on upload. Never reread a stored recording to rebuild it.
+Treat earlier windows lacking this evidence as incomplete and obtain a
+fresh certified import before reopening access.
+
+If the database snapshot predates admission, check the owner and command
+for collisions before file removal. Recreate only the terminal GONE receipt
+and, where applicable, a finished inspection. An exact retry returns the
+original 202 receipt, even at quota. Changed bytes or a changed declaration
+return 409. The inspection ends in INVALID_SOURCE for an invalid video,
+EXPIRED for an expired original, or CLOSED for cancellation or delivery.
+All three states leave the inspection queue, including after repeated replay.
+
+For a FAILED snapshot, a later cancellation, invalid result or delivery
+requires room for two version advances, one for the new confirmation
+(RUNNING) and one for its result. If the original expires with the failure
+still current, its processing status stays DEFINITIVE_FAILURE with no
+reuseUntil. Only expired PENDING work reports EXPIRED to the owner.
+Compare the status before restore and after two replay calls, then verify
+that the owner can upload a different recording.
+
+**Evidence and rollout.** The MySQL tests restore a committed pre-removal
+snapshot and files, reopen the worker with fresh Spring contexts and consume
+independent evidence written by cleanup. They check protected reads before,
+during and after replay, expiry to the nanosecond, scoped grants, preservation,
+a paused worker, an independent owner, uncertain commits, a retained transcript
+reference and a real outstanding reservation. SQL tracing checks page cost,
+batched scope reads and redaction. The tests use local storage, journal and
+control doubles and typed stage facts for #846.
+
+Apply V188 before use. It adds empty tables without inferring history for
+old `GONE` rows. V189 appends CLOSED to the inspection enum. Pause writers
+and allow space for MySQL to copy the table while altering the column used
+by the stored due time. Upgrade readers before writing CLOSED. Stop older
+cleanup writers before collecting coverage.
+After writes, retain receipts and apply compatible forward fixes. Before
+activation, prove that every restorable store is inventoried and unpublished
+partial writes and aborted claims are excluded. Provide independent durable
+intent and completion storage, authenticated restore control, a guarded store
+with first-erasure evidence, and a local authority that protects references
+and holds through commit and honors committed fences. Keep access closed
+when coverage is uncertain. #1058 verifies real recovery and backup expiry,
+#844 owns retained sources and #851 coordinates account deletion.
+The disposable upload fixture identifies only its own fresh catalog as live.
 
 ## Transcription billing (#308)
 

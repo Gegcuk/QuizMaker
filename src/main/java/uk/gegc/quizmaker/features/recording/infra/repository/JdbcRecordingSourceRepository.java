@@ -31,7 +31,7 @@ public class JdbcRecordingSourceRepository implements RecordingSourceRepository 
             """;
     private static final String READ = "SELECT " + KEY + """
             , uploaded_at, expires_at, byte_count, submission_digest, phase, stage_version,
-              recovery_required, BIN_TO_UUID(transcript_id), disposal FROM recording_sources
+              recovery_required, BIN_TO_UUID(transcript_id), disposal, BIN_TO_UUID(command_id) FROM recording_sources
             WHERE owner_id=UUID_TO_BIN(?) AND
             """;
     private final JdbcTemplate sql;
@@ -46,6 +46,7 @@ public class JdbcRecordingSourceRepository implements RecordingSourceRepository 
     @Override public int occupied(UUID owner, Instant now, int limit) {
         return sql.query("""
                 SELECT 1 FROM recording_sources WHERE owner_id=UUID_TO_BIN(?)
+                AND disposal <> 'GONE'
                 AND (phase='WRITING' OR (phase IN ('PENDING','FAILED') AND expires_at>?))
                 LIMIT ?
                 """, ps -> {
@@ -73,11 +74,11 @@ public class JdbcRecordingSourceRepository implements RecordingSourceRepository 
             String disposal = rs.getString(14);
             boolean deleting = "DELETE".equals(disposal);
             boolean gone = "GONE".equals(disposal);
-            if (uploaded == null) return new Row(key, null, null, null, deleting, gone);
+            if (uploaded == null) return new Row(key, null, null, null, deleting, gone, uuid(rs, 15));
             Receipt receipt = new Receipt(key.source(instant(uploaded)), instant(rs.getBigDecimal(7)), rs.getLong(8));
             Fact fact = new Fact(1, receipt.source(), rs.getLong(11), Outcome.valueOf(rs.getString(10)),
                     rs.getBoolean(12), uuid(rs, 13));
-            return new Row(key, receipt, rs.getBytes(9), fact, deleting, gone);
+            return new Row(key, receipt, rs.getBytes(9), fact, deleting, gone, uuid(rs, 15));
         }).stream().findFirst();
     }
 

@@ -28,7 +28,7 @@ public interface RecordingSourceRepository {
         @Override public String toString() { return "RecordingKey[redacted]"; }
     }
 
-    record Row(Key key, Receipt receipt, byte[] digest, Fact fact, boolean deleting, boolean gone) {
+    record Row(Key key, Receipt receipt, byte[] digest, Fact fact, boolean deleting, boolean gone, UUID command) {
         public boolean writing() { return receipt == null && !deleting && !gone; }
         @Override public String toString() { return "RecordingRow[redacted]"; }
     }

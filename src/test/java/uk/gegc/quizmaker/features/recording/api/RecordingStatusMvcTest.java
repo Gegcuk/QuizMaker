@@ -51,6 +51,7 @@ import uk.gegc.quizmaker.features.quiz.application.query.SourceProgress;
 import uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService;
 import uk.gegc.quizmaker.features.quiz.application.query.SourceProgressService.Failure;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus;
+import uk.gegc.quizmaker.features.recording.application.RecordingRestoreContext;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.*;
 import uk.gegc.quizmaker.features.recording.application.RecordingStatusService;
@@ -88,6 +89,9 @@ import static uk.gegc.quizmaker.features.recording.api.RecordingStatusController
 class RecordingStatusMvcTest extends BaseIntegrationTest {
     @TestConfiguration(proxyBeanMethods = false)
     static class Fixtures {
+        @Bean RecordingRestoreContext liveRecordings() {
+            return owner -> List.of();
+        }
         @Bean StateFixture recordingStateReader() { return new StateFixture(); }
         @Bean FetchFixture linkFetchStateReader() { return new FetchFixture(); }
     }
