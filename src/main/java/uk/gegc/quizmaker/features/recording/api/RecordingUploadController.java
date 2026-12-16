@@ -11,7 +11,9 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.Part;
 import lombok.RequiredArgsConstructor;
+import org.apache.tomcat.util.http.fileupload.MultipartStream;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -50,7 +52,9 @@ public class RecordingUploadController {
     @Operation(operationId = "uploadRecording", tags = "Recordings", summary = "Submit a private recording for inspection",
             description = """
             Online only. Requires current TRANSCRIPTION_CREATE and server-resolved owner and scope.
-            Send exactly one commandId and one file. No query parameters. Maximum 250000000 file bytes,
+            Send exactly one commandId and one file. Use a nonempty multipart boundary and a complete
+            closing delimiter. The servlet parser may return both parts even with an incomplete closing
+            delimiter. The receipt counts the parsed file bytes. No query parameters. Maximum 250000000 file bytes,
             250065536 request bytes. Default declarations: .mp3 audio/mpeg, .m4a audio/mp4, .wav audio/wav,
             .mp4 video/mp4 or audio/mp4, .webm video/webm or audio/webm. Use bare MIME types.
             An installation can restrict this list. Content, audio tracks and the 120 minute duration limit
@@ -67,7 +71,7 @@ public class RecordingUploadController {
                             {"recordingId":"b6a60c4c-9e64-40a7-9071-3cbb94830d13","uploadedAt":"2026-12-14T14:00:00Z",
                              "expiresAt":"2026-12-15T14:00:00Z","bytes":200000000}
                             """)))
-    @ApiResponse(responseCode = "400", description = "invalid-argument — malformed form, missing or duplicate part, invalid UUID or empty file",
+    @ApiResponse(responseCode = "400", description = "invalid-argument — missing or empty boundary, malformed form detected by the parser, missing or duplicate part, invalid UUID or empty file",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = RecordingProblem.class)))
     @ApiResponse(responseCode = "401", description = "unauthorized — authentication required",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = RecordingProblem.class)))
@@ -90,11 +94,15 @@ public class RecordingUploadController {
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = RecordingProblem.class)))
     public ResponseEntity<RecordingUploadReceipt> upload(HttpServletRequest request) {
         // A consumes mismatch would be handled before controller-scoped advice, with a generic error.
-        if (!isForm(request.getContentType())) throw new UnsupportedRecording();
+        String type = request.getContentType();
+        if (type == null || !MULTIPART_FORM_DATA_VALUE.equalsIgnoreCase(type.split(";", 2)[0].strip())) {
+            throw new UnsupportedRecording();
+        }
         if (request.getQueryString() != null) throw new Rejected(INVALID_INPUT);
         if (request.getContentLengthLong() > limits.maxBytes() + RecordingUploadTransport.ENVELOPE_BYTES) {
             throw new Rejected(TOO_LARGE);
         }
+        requireBoundary(type);
         var parts = parts(request);
         if (parts.size() != 2) throw new Rejected(INVALID_INPUT);
         Part file = required(parts, "file");
@@ -122,12 +130,17 @@ public class RecordingUploadController {
         }
     }
 
-    private static boolean isForm(String type) {
+    private static void requireBoundary(String type) {
+        String boundary;
         try {
-            return type != null && MULTIPART_FORM_DATA.includes(MediaType.parseMediaType(type));
+            boundary = MediaType.parseMediaType(type).getParameter("boundary");
         } catch (IllegalArgumentException malformed) {
-            return false;
+            throw new Rejected(INVALID_INPUT);
         }
+        if (boundary != null && boundary.length() >= 2 && boundary.startsWith("\"") && boundary.endsWith("\"")) {
+            boundary = boundary.substring(1, boundary.length() - 1);
+        }
+        if (boundary == null || boundary.isBlank()) throw new Rejected(INVALID_INPUT);
     }
 
     private static Collection<Part> parts(HttpServletRequest request) {
@@ -137,7 +150,13 @@ public class RecordingUploadController {
             throw new Rejected(TOO_LARGE);
         } catch (ServletException malformed) {
             throw new Rejected(INVALID_INPUT);
-        } catch (IOException unavailable) {
+        } catch (IOException failure) {
+            // Tomcat wraps both malformed parts and temporary-file I/O in FileUploadException.
+            var cause = NestedExceptionUtils.getMostSpecificCause(failure);
+            if (cause instanceof MultipartStream.MalformedStreamException
+                    || cause instanceof MultipartStream.IllegalBoundaryException) {
+                throw new Rejected(INVALID_INPUT);
+            }
             throw new Rejected(UNAVAILABLE);
         }
     }

@@ -2502,14 +2502,23 @@ class RecordingAdmissionMySqlIntegrationTest {
 
     private HttpResponse<String> send(String path, String token, String command, String fileName,
                                       String type, HttpRequest.BodyPublisher content) throws Exception {
+        return post(path, token, "multipart/form-data; boundary=" + BOUNDARY,
+                form(command, fileName, type, content, "\r\n--" + BOUNDARY + "--\r\n"));
+    }
+
+    private static HttpRequest.BodyPublisher form(String command, String fileName, String type,
+                                                  HttpRequest.BodyPublisher content, String ending) {
         String prefix = "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"commandId\"\r\n\r\n"
                 + command + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
                 + fileName + "\"\r\nContent-Type: " + type + "\r\n\r\n";
-        var body = BodyPublishers.concat(BodyPublishers.ofString(prefix), content,
-                BodyPublishers.ofString("\r\n--" + BOUNDARY + "--\r\n"));
+        return BodyPublishers.concat(BodyPublishers.ofString(prefix), content, BodyPublishers.ofString(ending));
+    }
+
+    private HttpResponse<String> post(String path, String token, String contentType,
+                                      HttpRequest.BodyPublisher body) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(100))
-                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY).POST(body);
+                .header("Content-Type", contentType).POST(body);
         if (token != null) request.header("Authorization", "Bearer " + token);
         return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
@@ -2559,14 +2568,65 @@ class RecordingAdmissionMySqlIntegrationTest {
         return observer().queryForObject("SELECT COUNT(*) FROM recording_inspections", Integer.class);
     }
 
+    private static Stream<Arguments> malformedForms() {
+        String end = "\r\n--" + BOUNDARY + "--\r\n";
+        String type = "multipart/form-data; boundary=";
+        return Stream.of(
+                Arguments.of("multipart/form-data", end),
+                Arguments.of(type, end),
+                Arguments.of(type + "\"\"", end),
+                Arguments.of(type + "\"   \"", end),
+                Arguments.of(type + BOUNDARY, ""),
+                Arguments.of(type + BOUNDARY, "\r\n--QuizMaker"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("malformedForms")
+    void httpAdmissionRejectsMalformedFormsBeforeStaging(String type, String ending) throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        var command = UUID.randomUUID().toString();
+        var input = BodyPublishers.ofByteArray(BODY);
+        var response = post(UPLOAD, token, type, form(command, "private-lecture.mp4", "video/mp4", input, ending));
+        var problem = expect(response, 400);
+        assertThat(problem.path("type").asText()).endsWith("/invalid-argument");
+        assertThat(response.body()).doesNotContain(command, "private-lecture", BOUNDARY, "Exception");
+        assertThat(observer().queryForObject("SELECT COUNT(*) FROM recording_sources", Integer.class)).isZero();
+        assertThat(queued()).isZero();
+        assertThat(slots(anna)).isZero();
+        assertThat(fixture.objects).isEmpty();
+        verifyNoInteractions(converter, transcription);
+        assertThat(expect(upload(token, command, BODY), 202).path("bytes").asLong()).isEqualTo(BODY.length);
+        assertThat(queued()).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "-", "--\r\n"})
+    void httpAdmissionPreservesEveryWavByteWhenTomcatReturnsBothParts(String suffix) throws Exception {
+        time(Instant.now());
+        var token = authorization();
+        var command = UUID.randomUUID().toString();
+        var bytes = RecordingSamples.recording(mediaRoot, Format.WAV, false, 1);
+        var input = BodyPublishers.ofByteArray(bytes);
+        var body = form(command, "lecture.wav", "audio/wav", input, "\r\n--" + BOUNDARY + suffix);
+        var receipt = expect(post(UPLOAD, token, "multipart/form-data; boundary=\"" + BOUNDARY + "\"", body), 202);
+        assertThat(receipt.path("bytes").asLong()).isEqualTo(bytes.length);
+        var id = UUID.fromString(receipt.path("recordingId").asText());
+        var revision = admissions.available(id).source().revisionId();
+        assertThat(fixture.objects.get(revision)).containsExactly(bytes);
+        assertThat(expect(send(UPLOAD, token, command, "lecture.wav", "audio/wav", input), 202)).isEqualTo(receipt);
+        assertThat(fixture.objects).hasSize(1);
+        assertThat(queued()).isOne();
+        assertThat(slots(anna)).isOne();
+        verifyNoInteractions(converter, transcription);
+    }
+
     @Test void httpAdmissionValidatesTheDeclarationAndShapeBeforeStaging() throws Exception {
         time(Instant.now());
         var token = authorization();
         var command = UUID.randomUUID().toString();
         var input = BodyPublishers.ofByteArray(BODY);
-        var wrongType = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + UPLOAD))
-                .header("Content-Type", "audio/wav").header("Authorization", "Bearer " + token).POST(input).build();
-        var unsupported = expect(HttpClient.newHttpClient().send(wrongType, HttpResponse.BodyHandlers.ofString()), 415);
+        var unsupported = expect(post(UPLOAD, token, "audio/wav", input), 415);
         assertThat(unsupported.path("type").asText()).endsWith("/unsupported-file-type");
         expect(upload(null, command, BODY), 401);
         expect(upload(token, "not-a-uuid", BODY), 400);
@@ -2770,7 +2830,8 @@ class RecordingAdmissionMySqlIntegrationTest {
             assertThat(expect(upload(token, command, BODY), 202)).isEqualTo(actual);
             expect(send(UPLOAD, token, command, "private-filename.mp4", "private/mime", BodyPublishers.ofByteArray(BODY)), 415);
             fixture.refuseWrite = true;
-            expect(upload(token, UUID.randomUUID().toString(), BODY), 503);
+            var unavailable = expect(upload(token, UUID.randomUUID().toString(), BODY), 503);
+            assertThat(unavailable.path("type").asText()).endsWith("/processing-failed");
             var messages = captured.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
             assertThat(messages.stream().filter(message -> message.contains("Writing [RecordingUploadReceipt[redacted]]"))
                     .count()).isEqualTo(2);

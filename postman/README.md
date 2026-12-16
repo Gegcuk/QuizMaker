@@ -603,9 +603,11 @@ python3 -B postman/fixtures/recording_upload.py check "$run_dir"
 python3 -B postman/fixtures/recording_upload.py cleanup "$run_dir"
 ```
 
-The 11 requests discover the contract, check anonymous access, sign in,
-reject a malformed UUID and a text file, accept a synthetic WAV, replay
-the same file and UUID, reject changed bytes and verify session revocation.
+The 13 requests discover the contract, check anonymous access, sign in,
+reject a malformed UUID, a missing boundary parameter, an unterminated file
+part and a text file, accept a synthetic WAV, replay the same file and UUID,
+reject changed bytes and verify session revocation. The two malformed forms
+use raw bodies so the Runner cannot repair their framing.
 The database check expects one private source, one pending inspection,
 zero reservations and zero generation jobs. Always run cleanup, even after
 a failed assertion. It restores the previous local app and removes the

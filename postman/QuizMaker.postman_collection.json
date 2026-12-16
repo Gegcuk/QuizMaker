@@ -42791,6 +42791,108 @@
           }
         },
         {
+          "name": "Q317 05a Reject a missing boundary parameter",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "multipart/form-data"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "--QuizMaker317\r\nContent-Disposition: form-data; name=\"commandId\"\r\n\r\n{{q317Command}}\r\n--QuizMaker317\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\nsynthetic\r\n--QuizMaker317--\r\n"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A missing multipart boundary is invalid input', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(400);",
+                  "    pm.expect(problem.type).to.equal('https://quizzence.com/docs/errors/invalid-argument');",
+                  "    pm.expect(problem.instance).to.equal('/api/v1/recordings');",
+                  "    pm.expect(problem).not.to.have.property('recordingId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q317 05b Reject a truncated multipart body",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q317Access}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "multipart/form-data; boundary=QuizMaker317"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/recordings",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "--QuizMaker317\r\nContent-Disposition: form-data; name=\"commandId\"\r\n\r\n{{q317Command}}\r\n--QuizMaker317\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\nsynthetic"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An unterminated file part is invalid input', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.match(/^application\\/problem\\+json/i);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.equal(400);",
+                  "    pm.expect(problem.type).to.equal('https://quizzence.com/docs/errors/invalid-argument');",
+                  "    pm.expect(problem.instance).to.equal('/api/v1/recordings');",
+                  "    pm.expect(problem).not.to.have.property('recordingId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
           "name": "Q317 06 Reject a text file",
           "request": {
             "method": "POST",

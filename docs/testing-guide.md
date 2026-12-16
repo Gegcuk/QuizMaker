@@ -29,11 +29,23 @@ route remains independently controlled. No offline admission is available.
 | 429 | Wait for an unconfirmed slot to become available. The initial limit is three per account. |
 | 503 | The commit may have succeeded. Reuse the original UUID and file. |
 
+Send a nonempty `boundary` parameter and finish the body with the matching closing
+delimiter. A missing or blank parameter and a file part cut off before its delimiter
+return 400 before storage or quota use. An I/O failure writing temporary parts or
+the private object still returns 503.
+
+Tomcat can return both parts if the last boundary token is complete but one or
+both final hyphens are missing. The server uses the servlet parts without parsing
+the body again. A 202 acknowledges the file bytes Tomcat delivered. It cannot
+certify the original client file or the multipart framing. For these two endings,
+the HTTP tests compare the stored WAV byte for byte and repeat the command with
+a complete delimiter. Expect one receipt, one occupied slot and one inspection.
+
 Run on JDK 17 with offline providers, FFmpeg and disposable MySQL.
 
 ```sh
-./mvnw -o test '-Dtest=RecordingAdmissionMySqlIntegrationTest#httpAdmission*'
-./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,RecordingUploadMvcTest,RecordingStatusMvcTest,RecordingMimePropertiesTest,RecordingUploadValidationTest
+./mvnw -o test '-Dtest=RecordingUploadControllerTest,RecordingAdmissionMySqlIntegrationTest#httpAdmission*'
+./mvnw -o test -Dtest=RecordingAdmissionMySqlIntegrationTest,RecordingUploadControllerTest,RecordingUploadMvcTest,RecordingStatusMvcTest,RecordingMimePropertiesTest,RecordingUploadValidationTest
 ```
 
 The HTTP cases use embedded Tomcat, real authentication, Flyway, MySQL and
