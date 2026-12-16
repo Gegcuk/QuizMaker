@@ -429,7 +429,7 @@ physical removal.
 | [#832](https://github.com/Gegcuk/QuizMaker/issues/832) · Exceptional originals | Verify operator scope, impact, conflicts and exact generations. Reconcile partial removal across managed copies and replay after restore. |
 | [#844](https://github.com/Gegcuk/QuizMaker/issues/844) · Personal sources | Capture ownership before unlinking. Verify database, object and derived-copy outcomes independently, including interrupted work, preserved shared references and restored older content. |
 | [#851](https://github.com/Gegcuk/QuizMaker/issues/851) · Account | Prove loss of login access, profile handling and resumable handoffs. A missing family executor leaves that part pending. Include Learning and other enabled families before claiming complete coverage. |
-| [#845](https://github.com/Gegcuk/QuizMaker/issues/845) · Recovery design | Specify independent survival of deletion facts after server and disk loss. A selected installation must separately demonstrate recovery, coverage and backup expiration. |
+| [#845](https://github.com/Gegcuk/QuizMaker/issues/845) · Recovery design | Use the [server-loss exercise](durability-and-recovery.md#local-exercise) to distinguish verified empty coverage from missing evidence. A selected installation must separately demonstrate recovery, coverage and backup expiration. |
 
 The following issues extend coverage for the indicated families. Each row lists the
 direct prerequisites of that implementation. These extensions do not block the matrix
@@ -450,7 +450,8 @@ part that has no verified executor.
 | [#1057](https://github.com/Gegcuk/QuizMaker/issues/1057) · Temporary recordings | #664, #1031 | Replay confirmed removals before restored inspection, reuse or accounting. Preserve unresolved work and the original deadline. |
 | [#1058](https://github.com/Gegcuk/QuizMaker/issues/1058) · Backup coverage | #845, #699 | Exclude erased data from new backups. Prove removal from older copies by the original deadline and recovery of independent evidence after disk loss. Start with core history. |
 
-On restore, keep the affected scope closed to readers until the family executor verifies
+On restore, use the [independent coverage rules](durability-and-recovery.md#deletion-coverage).
+Keep the affected scope closed to readers until the family executor verifies
 independent coverage, replays applicable deletions and checks the restored facts. If evidence
 is unavailable, incomplete or unverifiable, keep access closed. For Anna's example, restore a
 copy from before 1 December. The practice must stay absent, the protected exam must remain

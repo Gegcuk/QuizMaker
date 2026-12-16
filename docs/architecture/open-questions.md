@@ -253,7 +253,12 @@ Self-hosted transcription is outside the selected first adapter. A future isolat
 <a id="recovery-readiness-on-current-vps"></a>
 ### Recovery readiness while keeping the existing VPS
 
-The owner's deployment refinement settles the current sequence: retain the small-VPS assumption and prepare separable backend/frontend/database/storage boundaries. It defers vendor, machine sizing, cluster spend and numerical RTO selection. Q74 still requires zero loss of confirmed examination/balance data in its defined failure scenario when that guarantee is activated; a single disk cannot prove it. Preparing this design does not claim the current installation meets it.
+The [#845 comparison and recovery exercise](durability-and-recovery.md) covers loss of
+the working server and its disk. Keep the existing VPS while preparing separable
+components. The installation decision still needs measured workload and costs, a
+provider or self-managed topology, and a Q75 restoration target. Q74 requires every
+confirmed exam answer and balance operation to survive. The local model tests that
+requirement under stated assumptions. The current installation still needs proof.
 
 **Accepted preparation:** keep the current application and make persistence, storage and worker boundaries location-independent. A project-owned storage port exposes streamed content and stable key/version metadata; current local or existing S3 storage stays behind its adapter. Database endpoints are configurable; frontend calls the backend API; durable jobs, attempt state, idempotency and recovery records live in authoritative shared persistence. Later, moving files/database does not change a learner's saved attempt identity or expose server filesystem paths. No new S3-compatible daemon on the same VPS is part of this preparation; it would add operating cost without an independent failure domain. Migration still needs real data transfer and verification.
 
@@ -972,5 +977,5 @@ Record the decision in its owning issue with scope, exact behavior/values, compa
 - #850 owns short authorize/claim → AI outside transactions → reauthorize/version-check/atomic first publication. Public build accepts only `NORMALIZED`; `STRUCTURED` repeat build retains its existing refusal before AI, with no new rebuild/reset capability. First-build rollback must reach real publication writes and be read in a fresh transaction; the repeat-build status guard and mocked layer saves do not establish rollback or durable partial success.
 - #830 supplies immutable storage-generation bindings to #700; a URL alone is not sufficient. #831 owns display restriction, #832 exceptional erasure, #844 personal-source erasure. Capture deletion scope before owner evidence is lost; backup replay requires independently surviving deletion records.
 - #846 owns running-transcription cancellation versus durable delivery; #308 owns billing transitions against that committed outcome and #306 owns the immutable quote. A completed provider response is not durable delivery. [The 13 December decisions](decision-register.md#recording-intake-contract) settle rounding, quote validity and balance timing.
-- #845 prepares durability options and executable recovery evidence before selecting provider/topology/budget/RTO. CI/CD/Flyway/runtime tasks are conditional inputs to deployment validation, not prerequisites for drafting options. Local fakes do not prove survival of the only server and disk.
+- [#845](durability-and-recovery.md#recovery-procedure-and-installation-rehearsal) defines the installation rehearsal. #427, #430 and #460 supply deployment, schema and runtime evidence when validating a selected installation. #1058 also needs real core replay from #699 before it can verify backup coverage.
 - No new product decision is needed for the corrected timing scope, require-all behavior, organization archive, configured Adaptive sufficiency or the two newly accepted Learning refinements. Mastery definition is deferred to its named future scope, not an unanswered first-release blocker.
