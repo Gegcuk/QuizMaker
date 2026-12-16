@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.conversion.config.RecordingMimeProperties;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Rejected;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Fact;
+import uk.gegc.quizmaker.features.recording.application.RecordingRecoveryService;
 import uk.gegc.quizmaker.features.recording.application.RecordingScopeAuthority;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository;
@@ -31,6 +32,7 @@ final class RecordingInspectionLocks {
     private final RecordingInspectionRepository inspections;
     private final RecordingMimeProperties types;
     private final Clock clock;
+    private final RecordingRecoveryService recovery;
 
     record Locked(Row row, Job job, boolean expired) {
         Job current(UUID revision) {
@@ -60,6 +62,7 @@ final class RecordingInspectionLocks {
 
     private Locked lock(UUID owner, UUID recording, boolean writing) {
         Scope scope = scopes.orElseThrow().lockCurrent(owner).orElseThrow(() -> new Rejected(DENIED));
+        recovery.requireReady(owner, scope);
         if (writing) sources.lockOwner(owner);
         Row row = sources.lock(owner, recording).orElseThrow(() -> new Rejected(DENIED));
         if (!scope.equals(row.key().scope()) || row.receipt() == null) throw new Rejected(DENIED);

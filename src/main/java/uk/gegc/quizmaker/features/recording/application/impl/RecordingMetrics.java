@@ -4,6 +4,8 @@ import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.time.Instant;
+
 @Component
 @RequiredArgsConstructor
 final class RecordingMetrics {
@@ -27,6 +29,12 @@ final class RecordingMetrics {
 
     void cleanup(String outcome) {
         observe(() -> registry.counter("recording.cleanup", "outcome", outcome).increment());
+    }
+
+    void recovery(String outcome, Instant started, Instant now) {
+        observe(() -> registry.counter("recording.recovery", "outcome", outcome).increment());
+        if (started != null) observe(() -> registry.summary("recording.removal.pending.seconds")
+                .record(Math.max(0, now.getEpochSecond() - started.getEpochSecond())));
     }
 
     void inspections(int candidates) {

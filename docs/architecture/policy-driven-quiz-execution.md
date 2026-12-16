@@ -9657,6 +9657,38 @@ generation offer. Only an independently authorized job status can supply generat
 percentages. A completed link fetch likewise establishes only that the fetch succeeded.
 Neither polling nor reconnecting authorizes a subsequent step.
 
+#### Temporary recording recovery (#1057)
+
+Anna uploads a lecture on Monday at 14:00 UTC. A backup at 15:00 contains
+the pending row and audio. She cancels at 16:00 and the original is erased
+at 16:05. Restoring the backup at 18:00 must keep that generation unavailable.
+Reconcile the cancellation before inspection, reuse, confirmation, status,
+processing or quota accounting. An unrelated unconfirmed upload from 14:00
+still expires on Tuesday at 14:00. A delivered transcript keeps its identity.
+Uncertain processing and its reservation remain protected.
+
+- Apply [R03](decision-register.md#r03) to the exact V186 revision and V187
+  inspection. Use the current installation, owner, organization, purpose,
+  permission, references and protection version. Q08 pauses scheduled action.
+  A preservation conflict requires [Q70 resolution](decision-register.md#erasure-preservation-conflict).
+  Under Q37 continue other independently authorized work.
+- A V188 receipt records the committed intent and the first verified erasure
+  time. Preserve intent independently before touching the object. The guarded
+  store must reconcile a lost reply for that generation. Couple final disposition,
+  receipt and scoped audit in MySQL. A retained transcript, funding and paid
+  stage decisions are outside this action.
+- Require [independent coverage](durability-and-recovery.md#deletion-coverage)
+  for every import, even an empty interval. Authenticate the snapshot, writer
+  lineage, exact scope, ordered actions, original times, copy inventory and
+  required end separately from the exported records. A fresh import ID prevents
+  reuse of a restored checkpoint. Each step verifies its link and captured
+  versions before touching storage, then commits with its checkpoint. A gap
+  keeps affected reads closed. A scheduling hold cannot revive an erased copy.
+- Under Q65 the backup deadline remains 30 days from Monday at 16:05. Report
+  backup removal as pending until separate installation evidence exists (#1058).
+  See [local recovery tests and activation requirements](../testing-guide.md#temporary-recording-recovery-1057).
+  These internal services add no public or offline operation.
+
 ---
 
 ## Deliberate Non-Goals

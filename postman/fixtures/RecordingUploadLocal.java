@@ -2,6 +2,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import uk.gegc.quizmaker.QuizMakerApplication;
+import uk.gegc.quizmaker.features.recording.application.RecordingRestoreContext;
 import uk.gegc.quizmaker.features.recording.application.RecordingScopeAuthority;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
 import uk.gegc.quizmaker.features.recording.application.RecordingStorage;
@@ -25,6 +26,12 @@ public class RecordingUploadLocal {
             throw new IllegalStateException("A disposable localhost recording catalog is required.");
         }
         new SpringApplicationBuilder(QuizMakerApplication.class, RecordingUploadLocal.class).run(args);
+    }
+
+    @Bean
+    RecordingRestoreContext freshCatalog() {
+        // This fixture creates its own empty catalog and never imports backups.
+        return owner -> java.util.List.of();
     }
 
     @Bean

@@ -41,6 +41,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
     private final Optional<RecordingStorage> storage;
     private final RecordingSourceRepository rows;
     private final RecordingTransactions transactions;
+    private final RecordingRecoveryService recovery;
     private final RecordingAdmissionProperties settings;
     private final RecordingLimitsProperties limits;
     private final RecordingMimeProperties types;
@@ -88,6 +89,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
 
     private Optional<Row> reserve(Key key, UUID command) {
         requireOwner(key);
+        recovery.requireReady(key.owner(), null);
         rows.lockOwner(key.owner());
         Optional<Row> prior = previous(key, command);
         if (prior.isPresent()) return prior;
@@ -194,6 +196,7 @@ public class RecordingAdmissionServiceImpl implements RecordingAdmissionService 
     private Owner current() {
         UUID id = access.requireCreator();
         Scope scope = scopes.orElseThrow().lockCurrent(id).orElseThrow(() -> new Rejected(DENIED));
+        recovery.requireReady(id, scope);
         return new Owner(id, scope);
     }
 

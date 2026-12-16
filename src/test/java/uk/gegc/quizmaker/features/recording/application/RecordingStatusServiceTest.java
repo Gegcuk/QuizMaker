@@ -57,7 +57,8 @@ class RecordingStatusServiceTest {
             assertThat(id).isEqualTo(RECORDING);
             return Optional.ofNullable(snapshot);
         };
-        return new RecordingStatusServiceImpl(access, reader, Clock.fixed(now, ZoneOffset.UTC));
+        return new RecordingStatusServiceImpl(access, reader, Clock.fixed(now, ZoneOffset.UTC),
+                mock(RecordingRecoveryService.class));
     }
 
     private RecordingStatus read(Stage stage, Instant now) {

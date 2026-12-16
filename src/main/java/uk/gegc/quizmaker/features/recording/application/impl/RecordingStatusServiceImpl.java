@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus;
 import uk.gegc.quizmaker.features.recording.api.dto.RecordingStatus.*;
+import uk.gegc.quizmaker.features.recording.application.RecordingRecoveryService;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.*;
 import uk.gegc.quizmaker.features.recording.application.RecordingStatusService;
@@ -28,6 +29,7 @@ public class RecordingStatusServiceImpl implements RecordingStatusService {
     private final TranscriptionAccess access;
     private final RecordingStateReader reader;
     private final Clock clock;
+    private final RecordingRecoveryService recovery;
 
     @Override
     @Transactional // The current account and grant checks use locking reads.
@@ -42,6 +44,7 @@ public class RecordingStatusServiceImpl implements RecordingStatusService {
                     || !source.scope().equals(snapshot.currentScope())) {
                 throw new ReadFailure(Failure.NOT_FOUND);
             }
+            recovery.requireCurrent(snapshot);
             var result = project(snapshot, actor.quizCreator(), clock.instant());
             log.debug("Recording status outcome={}", result.state());
             return result;

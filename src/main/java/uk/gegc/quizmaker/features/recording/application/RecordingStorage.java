@@ -24,6 +24,15 @@ public interface RecordingStorage {
         /** Delete this generation including any partial upload. Missing is success. */
         void delete() throws IOException;
 
+        /** Verify absence of this exact generation by metadata. Unknown is never absence. */
+        default boolean absent() throws IOException { return false; }
+
+        /** Remove this admitted revision once and return its actual first erasure time, even
+         * after an acknowledgement loss. Missing without durable proof is not success. */
+        default java.time.Instant erase() throws IOException {
+            throw new IOException("Recording removal evidence unavailable");
+        }
+
         @Override void close() throws IOException;
     }
 }

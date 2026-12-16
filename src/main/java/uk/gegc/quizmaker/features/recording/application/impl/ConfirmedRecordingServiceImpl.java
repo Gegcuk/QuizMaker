@@ -29,6 +29,7 @@ import static uk.gegc.quizmaker.features.recording.application.RecordingLifecycl
 @RequiredArgsConstructor
 public class ConfirmedRecordingServiceImpl implements ConfirmedRecordingService {
     private final RecordingTransactions transactions;
+    private final RecordingRecoveryService recovery;
     private final TranscriptionAccess access;
     private final Optional<RecordingScopeAuthority> scopes;
     private final RecordingSourceRepository sources;
@@ -66,6 +67,7 @@ public class ConfirmedRecordingServiceImpl implements ConfirmedRecordingService 
         access.requireWorkerGrant(source.ownerId());
         var scope = scopes.orElseThrow().lockCurrent(source.ownerId()).orElseThrow(() -> new Rejected(DENIED));
         if (!scope.equals(source.scope())) throw new Rejected(DENIED);
+        recovery.requireReady(source.ownerId(), scope);
         var row = sources.lock(source.ownerId(), source.recordingId()).orElseThrow(() -> new Rejected(DENIED));
         if (row.receipt() == null || !source.equals(row.receipt().source()) || row.deleting() || row.gone()) {
             throw new Rejected(DENIED);
