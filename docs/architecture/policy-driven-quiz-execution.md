@@ -5425,7 +5425,9 @@ includeExplanation
 
 must not override the stored policy.
 
-Legacy flags may temporarily be accepted and ignored for request compatibility.
+Retained v1 clients can still select a subset of eligible feedback. These deprecated
+submission preferences apply per answer, including each entry in a batch. They do not
+change eligibility, grading, progression or release. See [v1 practice feedback](#v1-practice-feedback).
 
 ---
 
@@ -9123,7 +9125,7 @@ family name does not prove that its historical payload is valid or gradeable by 
 |---|---|---|
 | `attempts`: `ALL_AT_ONCE`, `ONE_BY_ONE`, `TIMED`; `IN_PROGRESS`, `PAUSED`, `COMPLETED`, `ABANDONED` | Recognized history is legacy-only; malformed state or unknown vocabulary is explicit. No target policy/state is inferred. Legacy abandoned rows need not have the newer timeout timestamp. | #704 historical reads, #619 state mapping; `LegacyInventoryMySqlIntegrationTest`, `LegacyLifecycleIsolationIntegrationTest` |
 | `POST /attempts/quizzes/{quizId}`, current-question, pause/resume | Optional start body defaults to `ALL_AT_ONCE`. Disabled timing does not become enabled because an inactive duration is stored. These existing contracts do not prove target launch authorization. | #600/#609 integration; `LegacyCompatibilityHttpIntegrationTest`, `LegacyPracticeMappingTest` |
-| `answers`, single/batch answer, completion | All nine current family names remain known. Duplicate attempt/question rows are unknown, with no deletion or score rewrite. Accepted practice feedback remains immediate when requested; sequential duplicate remains the existing `422`. | #848 retained-writer integrity, #543/#529 target writers; HTTP nine-family fixtures, `QuestionContractGradingCompatibilityTest`, `LegacyAttemptTimeoutMySqlIntegrationTest` |
+| `answers`, single/batch answer, completion | All nine current family names remain known. Duplicate historical rows stay unknown without deletion or score rewrite. A locked v1 answer supports immediate optional feedback. A duplicate submission returns `422`. | #690 [v1 practice feedback](#v1-practice-feedback), #848 retained writer, #543/#529 target writers. `LegacyCompatibilityHttpIntegrationTest`, `QuestionContractGradingCompatibilityTest`, `LegacyAttemptTimeoutMySqlIntegrationTest` |
 | Active detail, completed review, answer-key, lists/summary/stats and quiz result/leaderboard reads | Existing authorization/disclosure and response shapes remain. Completed review is legacy context, not proof of the original rendered question. Quiz analytics is a derived legacy aggregate, not an immutable grade fact. | #704/#606, #555/#556 disclosure; `AttemptControllerReviewTest`, `AttemptControllerSummaryTest`, `AttemptServiceImplSummaryTest`, `QuizAnalyticsSnapshotIntegrationTest` |
 | `share_links`, `share_link_usage`, `share_link_analytics`; shared start/answer/current-question/complete | Known scopes/events, consumed one-time links and expired/revoked links remain legacy evidence. A sentinel without its link, a foreign-quiz link, or a non-sentinel linked attempt is not converted into a target subject. IP hashes, user-agent, referrer and token hashes are not selected. | #623/#624/#625/#626; `AnonymousAttemptIntegrationTest`, `AnonymousAttemptAnswerIntegrationTest`, `ShareLinkControllerIntegrationTest`, inventory fixtures |
 | `quizzes` launch configuration, including archived/private/draft rows | Mutable configuration only. Enabled timing without a positive duration is inconsistent; a disabled timer's stored duration is inactive. A repetition-enabled quiz is reported as an unexpected enrollment signal. | #700/#608, #667 repetition discrepancy; inventory and HTTP fixtures |
@@ -9168,9 +9170,46 @@ query plans, SQL counts, transaction read-only enforcement, cross-page concurren
 redaction. JDBC scalar projections introduce no JPA relationship traversal. Current OpenAPI group
 and discovery coverage is retained through `QuizOpenApiContractTest`; no new operation is published.
 
-Known compatibility gates remain explicit: #690 requires a demonstrated saved-disclosure bypass
-and must preserve immediate practice feedback; #849 already serializes answer/completion and
-persists timeout. The new HTTP integration class also races identical and different same-question
+#### V1 practice feedback
+
+[#690](https://github.com/Gegcuk/QuizMaker/issues/690) verifies the retained client contract
+across the [explicit API boundary](./decision-register.md#legacy-compatibility-and-retained-fallback).
+An incident is not a prerequisite. The server decides eligibility for the participant and item
+before applying presentation preferences. [D03](./decision-register.md#d03) and
+[D12–D13](./decision-register.md#d12) keep personal practice feedback immediate after acceptance.
+An available authored hint may precede acceptance. An unanswered or still editable item has
+no earned points, correctness, solution or protected explanation.
+
+For example, Anna confirms that Paris is the capital of France. In each equivalent fresh
+attempt the accepted answer earns one point, stays locked and advances the same way.
+
+| V1 submission preferences | Additional fields in the successful receipt |
+| --- | --- |
+| Omitted, null or all false | None. The receipt includes `score: 1.0` and `correctAnswerAvailability: NOT_INCLUDED`. |
+| Only `includeCorrectness=true` | `isCorrect: true`. A wrong answer returns `false`. Web and iOS clients must distinguish absence from `false`. |
+| All three true | `isCorrect`, `correctAnswer` with availability `AVAILABLE`, and `explanation` when authored. |
+
+`includeCorrectAnswer` and `includeExplanation` are independent. Absent values are omitted.
+Only the accepted item receives feedback. A `ONE_BY_ONE` next question stays safe.
+The `attempts` and shared `quizzes` operations apply the same rules, including per-item
+selection in atomic `ALL_AT_ONCE` batches. A duplicate or unsupported batch mode returns
+`422` without partial feedback. Unavailable required question content can return `409`.
+After interruption, reconnect through the original attempt API. Resubmission cannot
+change a locked answer or select a different receipt.
+
+The authenticated owner's review and answer key require completion (`409` while active).
+Review defaults `includeUserAnswers`, `includeCorrectAnswers` and `includeQuestionContext`
+to true. The key omits submitted responses. Retained reads preserve the original v1
+contracts, including any missing historical grading evidence. The submission preferences
+do not change these reads. Neither activation nor rollback for new starts reclassifies history.
+
+V2 uses the saved policy and committed release evidence (#555/#556). Completion alone
+cannot release withheld formal categories. #605 owns target practice hints and per-item
+feedback. #609 and #668 own public activation and formal conformance. No v2 submission
+preference is introduced. `QuizOpenApiContractTest` covers full and grouped specifications.
+`ParticipantViewLegacyHttpIntegrationTest` covers both versions with target reads enabled.
+
+#849 serializes answer/completion and persists timeout. The legacy HTTP integration class races identical and different same-question
 answers in independent MySQL transactions for all three modes: one immutable answer and one score
 contribution survive, and subsequent retries keep the existing rejection.
 Inventory does not activate those routes or replace real writer evidence with a target fake.

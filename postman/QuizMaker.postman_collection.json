@@ -43226,6 +43226,788 @@
           }
         }
       ]
+    },
+    {
+      "name": "47 Legacy practice feedback",
+      "description": "#690. Verify v1 submitAnswer, submitBatch, getAttemptReview and getAttemptAnswerKey in attempts. Use the local prepared Java basics quiz. Each run owns one new attempt and deletes it after checking the returned identity and start time.",
+      "item": [
+        {
+          "name": "Q690 01 Discover the public contracts",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 02 Check v1 preferences and review defaults",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/attempts",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 03 Sign in as the prepared author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q690Login}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 04 Confirm the participant",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/me",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 05 Find the private Java basics quiz",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes?scope=me&search=Local%20fixtures%20v1%20-%20Java%20basics&page=0&size=2",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 06 Check the five synthetic questions",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions?quizId={{q690Quiz}}&pageNumber=0&size=10",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 07 Start a fresh practice attempt",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/quizzes/{{q690Quiz}}",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mode\": \"ALL_AT_ONCE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 08 Reject review before completion",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/review",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 09 Return incorrect without a solution",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/answers",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"questionId\": \"{{q690Boolean}}\",\n  \"response\": {\n    \"answer\": false\n  },\n  \"includeCorrectness\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 10 Reject the identical locked answer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/answers",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"questionId\": \"{{q690Boolean}}\",\n  \"response\": {\n    \"answer\": false\n  },\n  \"includeCorrectness\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 11 Reject a duplicate inside an atomic batch",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/answers/batch",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"answers\": [\n    {\n      \"questionId\": \"{{q690Multi}}\",\n      \"response\": {\n        \"selectedOptionIds\": [\n          \"a\",\n          \"b\"\n        ]\n      }\n    },\n    {\n      \"questionId\": \"{{q690Multi}}\",\n      \"response\": {\n        \"selectedOptionIds\": [\n          \"a\",\n          \"b\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 12 Reconnect to the single accepted answer",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 13 Select feedback per item in one batch",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/answers/batch",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"answers\": [\n    {\n      \"questionId\": \"{{q690Multi}}\",\n      \"response\": {\n        \"selectedOptionIds\": [\n          \"a\",\n          \"b\"\n        ]\n      }\n    },\n    {\n      \"questionId\": \"{{q690Single}}\",\n      \"response\": {\n        \"selectedOptionId\": \"a\"\n      },\n      \"includeCorrectness\": true,\n      \"includeCorrectAnswer\": true,\n      \"includeExplanation\": true\n    },\n    {\n      \"questionId\": \"{{q690Gap}}\",\n      \"response\": {\n        \"answers\": [\n          {\n            \"gapId\": 1,\n            \"answer\": \"class\"\n          }\n        ]\n      },\n      \"includeCorrectness\": false,\n      \"includeCorrectAnswer\": false,\n      \"includeExplanation\": false\n    },\n    {\n      \"questionId\": \"{{q690Order}}\",\n      \"response\": {\n        \"orderedItemIds\": [\n          1,\n          2,\n          3\n        ]\n      },\n      \"includeCorrectness\": true\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 14 Complete with the sum of accepted scores",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/complete",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 15 Read the default completed review",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/review",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 16 Read the key without participant responses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}/answer-key",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 90 Confirm run ownership",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 91 Delete only this attempt",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 92 Verify the attempt is gone",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/attempts/{{q690Attempt}}",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q690 99 Sign out",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q690Token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const v = pm.variables;",
+              "const step = pm.info.requestName.split(' ')[1];",
+              "if (step === '01') {",
+              "    v.set('q690State', {run: v.replaceIn('{{$guid}}')});",
+              "    ['Token', 'Attempt', 'Quiz', 'Single', 'Multi', 'Boolean', 'Gap', 'Order'].forEach(k => v.unset('q690' + k));",
+              "}",
+              "const state = v.get('q690State');",
+              "function stop(reason) {",
+              "    pm.execution.skipRequest();",
+              "    throw new Error(reason);",
+              "}",
+              "if (!state || !state.run) stop('Start with Q690 01 in the local Runner.');",
+              "if (step === '03') {",
+              "    let config;",
+              "    try {",
+              "        config = JSON.parse(pm.environment.get('accessFixtureData'));",
+              "        if (Array.isArray(config)) config = config[0];",
+              "    } catch (_) { stop('Set the private local accessFixtureData value.'); }",
+              "    if (!config || config.authorUsername !== 'qmfx_author_a' || !config.authorPassword || !config.authorUserId) {",
+              "        stop('Expected the prepared local Java quiz author.');",
+              "    }",
+              "    state.owner = config.authorUserId;",
+              "    v.set('q690State', state);",
+              "    v.set('q690Login', JSON.stringify({username: config.authorUsername, password: config.authorPassword}));",
+              "}",
+              "if (+step >= 4 && !v.get('q690Token')) stop('Start a fresh authenticated run.');",
+              "if (+step >= 7 && +step < 99 && (!state.ready || state.quiz !== v.get('q690Quiz'))) stop('Prepared quiz was not confirmed.');",
+              "if (+step >= 8 && +step < 99 && (!state.attempt || state.attempt !== v.get('q690Attempt'))) stop('No run attempt to operate on.');",
+              "if (step === '91' && state.deleteMarker !== state.run + ':' + state.attempt) stop('Deletion requires a successful ownership check.');"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const v = pm.variables;",
+              "const step = pm.info.requestName.split(' ')[1];",
+              "const state = v.get('q690State');",
+              "const expected = {'07':201, '08':409, '10':422, '11':422, '91':204, '92':404, '99':204}[step] || 200;",
+              "const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;",
+              "function requireThat(condition, reason) {",
+              "    if (!condition) throw new Error(reason);",
+              "}",
+              "function omitted(obj, fields) {",
+              "    fields.forEach(k => requireThat(!Object.prototype.hasOwnProperty.call(obj, k), 'Unexpected field ' + k));",
+              "}",
+              "function receipt(answer, id) {",
+              "    requireThat(answer.questionId === id && uuid.test(answer.answerId) && answer.contractVersion === 1, 'Expected a v1 receipt for this question');",
+              "    requireThat(Number.isFinite(answer.score) && Number.isFinite(Date.parse(answer.answeredAt)), 'Expected earned points and answer time');",
+              "}",
+              "function ownership(body) {",
+              "    requireThat(body.attemptId === state.attempt && body.quizId === state.quiz && body.userId === state.owner &&",
+              "        Math.abs(Date.parse(body.startedAt) - Date.parse(state.startedAt)) < 1000, 'Attempt identity, owner, quiz and start second must match this run');",
+              "    if (state.savedStart) requireThat(body.startedAt === state.savedStart, 'Stored start time changed between reads');",
+              "    state.savedStart = body.startedAt;",
+              "    if (step === '90' && state.firstId) requireThat(body.answers.some(x => x.answerId === state.firstId), 'The accepted answer must belong to this run');",
+              "}",
+              "let ok = false;",
+              "pm.test(pm.info.requestName + ' matches the documented HTTP contract', function () {",
+              "    pm.response.to.have.status(expected);",
+              "    const body = expected === 204 ? null : pm.response.json();",
+              "    if (expected >= 400) {",
+              "        requireThat(body.status === expected && body.title && pm.response.headers.get('Content-Type').includes('application/problem+json'), 'Expected ProblemDetail');",
+              "        omitted(body, ['answers', 'score', 'correctAnswer', 'explanation', 'isCorrect', 'answerId']);",
+              "    }",
+              "    switch (step) {",
+              "    case '01':",
+              "        const urls = body.groups.map(g => g.specUrl);",
+              "        ['/v3/api-docs/attempts', '/v3/api-docs/attempts-v2', '/v3/api-docs/quizzes', '/v3/api-docs/questions', '/v3/api-docs/auth'].forEach(url => pm.expect(urls).to.include(url));",
+              "        break;",
+              "    case '02':",
+              "        const props = body.components.schemas.AnswerSubmissionRequest.properties;",
+              "        ['includeCorrectness', 'includeCorrectAnswer', 'includeExplanation'].forEach(key => {",
+              "            requireThat(props[key].deprecated === true && props[key].default === false, 'Expected a deprecated opt-in preference');",
+              "        });",
+              "        const path = '/api/v1/attempts/{attemptId}/';",
+              "        const single = body.paths[path + 'answers'].post;",
+              "        const batch = body.paths[path + 'answers/batch'].post;",
+              "        requireThat(single.operationId === 'submitAnswer' && batch.operationId === 'submitBatch' && batch.responses['422'], 'Single and batch submission contracts are required');",
+              "        const review = body.paths[path + 'review'].get;",
+              "        requireThat(review.operationId === 'getAttemptReview' && body.paths[path + 'answer-key'].get.operationId === 'getAttemptAnswerKey', 'Review and key contracts are required');",
+              "        ['includeCorrectAnswers', 'includeUserAnswers', 'includeQuestionContext'].forEach(k => pm.expect(review.parameters.find(p => p.name === k).schema.default).to.equal(true));",
+              "        break;",
+              "    case '03':",
+              "        requireThat(typeof body.accessToken === 'string' && body.accessToken.length > 0, 'Login must create an access token');",
+              "        v.set('q690Token', body.accessToken);",
+              "        break;",
+              "    case '04':",
+              "        requireThat(body.id === state.owner && body.username === 'qmfx_author_a' && body.isActive === true, 'Expected the active prepared author');",
+              "        break;",
+              "    case '05':",
+              "        const quiz = body.content[0];",
+              "        requireThat(body.totalElements === 1 && quiz.creatorId === state.owner && quiz.visibility === 'PRIVATE' && quiz.status === 'DRAFT' &&",
+              "            quiz.title === 'Local fixtures v1 - Java basics' && quiz.questionCount === 5 && uuid.test(quiz.id), 'Expected exactly one owned Java basics fixture');",
+              "        state.quiz = quiz.id;",
+              "        v.set('q690Quiz', quiz.id);",
+              "        break;",
+              "    case '06':",
+              "        const types = {MCQ_SINGLE:'Single', MCQ_MULTI:'Multi', TRUE_FALSE:'Boolean', FILL_GAP:'Gap', ORDERING:'Order'};",
+              "        const questions = body.content;",
+              "        requireThat(questions.length === 5 && new Set(questions.map(q => q.type)).size === 5, 'Expected five distinct fixture types');",
+              "        questions.forEach(q => {",
+              "            requireThat(types[q.type] && q.quizIds.includes(state.quiz) && uuid.test(q.id), 'Question must belong to the prepared quiz');",
+              "            v.set('q690' + types[q.type], q.id);",
+              "        });",
+              "        const mcq = questions.find(q => q.type === 'MCQ_SINGLE');",
+              "        const tf = questions.find(q => q.type === 'TRUE_FALSE');",
+              "        requireThat(mcq.content.options.find(o => o.correct).id === 'a' && mcq.explanation && tf.content.answer === true, 'Expected known synthetic answers and an explanation');",
+              "        state.explanation = mcq.explanation;",
+              "        state.ready = true;",
+              "        break;",
+              "    case '07':",
+              "        requireThat(uuid.test(body.attemptId) && body.quizId === state.quiz && Number.isFinite(Date.parse(body.startedAt)), 'Expected a new attempt for the fixture quiz');",
+              "        state.attempt = body.attemptId;",
+              "        state.startedAt = body.startedAt;",
+              "        v.set('q690Attempt', body.attemptId);",
+              "        requireThat(body.mode === 'ALL_AT_ONCE' && body.totalQuestions === 5, 'Expected all five practice items');",
+              "        break;",
+              "    case '09':",
+              "        receipt(body, v.get('q690Boolean'));",
+              "        requireThat(body.isCorrect === false && body.correctAnswerAvailability === 'NOT_INCLUDED', 'Explicit false must be distinguishable from omission');",
+              "        omitted(body, ['correctAnswer', 'explanation']);",
+              "        state.firstId = body.answerId;",
+              "        state.points = body.score;",
+              "        break;",
+              "    case '12':",
+              "        ownership(body);",
+              "        requireThat(body.status === 'IN_PROGRESS' && body.answers.length === 1 && body.answers[0].answerId === state.firstId && body.answers[0].score === state.points, 'Duplicate and rejected batch must preserve the original answer alone');",
+              "        break;",
+              "    case '13':",
+              "        requireThat(body.length === 4, 'Expected four receipts in request order');",
+              "        ['Multi', 'Single', 'Gap', 'Order'].forEach((name, i) => receipt(body[i], v.get('q690' + name)));",
+              "        omitted(body[0], ['isCorrect', 'correctAnswer', 'explanation']);",
+              "        requireThat(body[0].correctAnswerAvailability === 'NOT_INCLUDED', 'Compact response must omit the solution');",
+              "        requireThat(body[1].isCorrect === true && body[1].correctAnswerAvailability === 'AVAILABLE' &&",
+              "            body[1].correctAnswer.correctOptionId === 'a' && body[1].explanation === state.explanation, 'Full feedback belongs to the accepted choice');",
+              "        omitted(body[2], ['isCorrect', 'correctAnswer', 'explanation']);",
+              "        requireThat(body[3].isCorrect === true, 'Ordering item requested correctness');",
+              "        omitted(body[3], ['correctAnswer', 'explanation']);",
+              "        state.points += body.reduce((n, item) => n + item.score, 0);",
+              "        break;",
+              "    case '14':",
+              "        requireThat(body.attemptId === state.attempt && body.totalScore === state.points && body.correctCount === 4, 'Completion must count each accepted answer once');",
+              "        break;",
+              "    case '15':",
+              "    case '16':",
+              "        ownership(body);",
+              "        requireThat(body.totalScore === state.points && body.answers.length === 5, 'Expected the completed result with all five answers');",
+              "        const item = body.answers.find(x => x.questionId === v.get('q690Boolean'));",
+              "        requireThat(item.correctAnswer.answer === true && item.isCorrect === false, 'Expected the released solution and original correctness');",
+              "        if (step === '15') requireThat(item.userResponse.answer === false, 'Default review includes the submitted answer');",
+              "        else body.answers.forEach(x => omitted(x, ['userResponse']));",
+              "        break;",
+              "    case '90':",
+              "        ownership(body);",
+              "        state.deleteMarker = state.run + ':' + state.attempt;",
+              "        break;",
+              "    }",
+              "    ok = true;",
+              "});",
+              "v.unset('q690Login');",
+              "v.set('q690State', state);",
+              "if (!ok && +step < 90) pm.execution.setNextRequest(state.attempt ? 'Q690 90 Confirm run ownership' : v.get('q690Token') ? 'Q690 99 Sign out' : null);",
+              "if (!ok && step === '90') pm.execution.setNextRequest('Q690 99 Sign out');",
+              "if (step === '99' || (!ok && !v.get('q690Token'))) {",
+              "    ['State','Token','Attempt','Quiz','Single','Multi','Boolean','Gap','Order'].forEach(k => v.unset('q690' + k));",
+              "}"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

@@ -22,6 +22,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
+import uk.gegc.quizmaker.features.attempt.api.LegacyFeedbackExamples;
 import uk.gegc.quizmaker.features.attempt.api.dto.*;
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
 import uk.gegc.quizmaker.features.attempt.domain.model.AttemptMode;
@@ -314,30 +315,33 @@ public class ShareLinkController {
     @PostMapping("/shared/attempts/{attemptId}/answers")
     @Operation(
         summary = "Submit an answer for an anonymous attempt",
-        description = """
-                Submits an answer for an in-progress anonymous attempt when a valid share token cookie is present.
-                The request body includes optional flags:
-                - includeCorrectness: include whether the answer is correct (isCorrect field)
-                - includeCorrectAnswer: include the correct answer information (correctAnswer field)
-                - includeExplanation: include the explanation of the correct answer (explanation field)
-                By default, all optional fields are excluded for security reasons.
-                """
+        description = "A valid share_token cookie bound to this quiz and share link is required. " + LegacyFeedbackExamples.SINGLE
     )
     @ApiResponses({
-        @ApiResponse(responseCode = "200", description = "Answer submitted",
-            content = @Content(schema = @Schema(implementation = AnswerSubmissionDto.class))),
-        @ApiResponse(responseCode = "400", description = "Validation error or invalid token",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "404", description = "Attempt or question not found",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "409", description = "Attempt not in progress or duplicate/sequence violation",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "422", description = "Attempt has timed out or is not in progress; expiry remains persisted after rejection",
+        @ApiResponse(responseCode = "200", description = "Accepted practice feedback",
+                content = @Content(mediaType = "application/json", schema = @Schema(implementation = AnswerSubmissionDto.class),
+                        examples = {
+                                @ExampleObject(name = "compact", value = LegacyFeedbackExamples.COMPACT),
+                                @ExampleObject(name = "correctness", value = LegacyFeedbackExamples.CORRECTNESS),
+                                @ExampleObject(name = "full", value = LegacyFeedbackExamples.FULL)})),
+        @ApiResponse(responseCode = "400", description = "Invalid request or missing share token",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "404", description = "Attempt, share link or question not found",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "422", description = "The attempt has timed out, is inactive, or the question was already answered or submitted out of sequence. Expiry remains persisted after rejection.",
             content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class),
                     examples = @ExampleObject(name = "expired", value = "{\"type\":\"https://quizzence.com/docs/errors/illegal-state\",\"title\":\"Illegal State\",\"status\":422,\"detail\":\"Attempt has timed out\"}")))
     })
     public ResponseEntity<AnswerSubmissionDto> submitAnonymousAnswer(
             @Parameter(description = "UUID of the attempt") @PathVariable UUID attemptId,
+            @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = AnswerSubmissionRequest.class),
+                            examples = {
+                                    @ExampleObject(name = "compact", value = LegacyFeedbackExamples.COMPACT_REQUEST),
+                                    @ExampleObject(name = "correctness", value = LegacyFeedbackExamples.CORRECTNESS_REQUEST),
+                                    @ExampleObject(name = "full", value = LegacyFeedbackExamples.FULL_REQUEST)}))
             @RequestBody @Valid AnswerSubmissionRequest request,
             HttpServletRequest httpRequest
     ) {
@@ -369,23 +373,28 @@ public class ShareLinkController {
     @PostMapping("/shared/attempts/{attemptId}/answers/batch")
     @Operation(
         summary = "Submit multiple answers for an anonymous attempt",
-        description = """
-                Submits a batch of answers for an in-progress anonymous attempt when a valid share token cookie is present.
-                Each answer in the batch can have its own includeCorrectness, includeCorrectAnswer, and includeExplanation flags.
-                By default, all optional fields are excluded for security reasons.
-                """
+        description = "A valid share_token cookie bound to this quiz and share link is required. " + LegacyFeedbackExamples.BATCH
     )
     @ApiResponses({
-        @ApiResponse(responseCode = "200", description = "Answers submitted"),
-        @ApiResponse(responseCode = "400", description = "Validation error or invalid token",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "404", description = "Attempt or question not found",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "409", description = "Attempt not in progress or duplicate/sequence violation",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+        @ApiResponse(responseCode = "200", description = "Accepted practice feedback",
+                content = @Content(mediaType = "application/json", array = @ArraySchema(schema = @Schema(implementation = AnswerSubmissionDto.class)),
+                        examples = {
+                                @ExampleObject(name = "mixed", value = LegacyFeedbackExamples.MIXED)})),
+        @ApiResponse(responseCode = "400", description = "Invalid request or missing share token",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "404", description = "Attempt, share link or question not found",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "409", description = "Referenced question data is unavailable",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
+        @ApiResponse(responseCode = "422", description = "Attempt is not in progress, mode is not ALL_AT_ONCE or a question was already answered. No partial acceptance.",
+                content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     })
     public ResponseEntity<List<AnswerSubmissionDto>> submitAnonymousAnswersBatch(
             @Parameter(description = "UUID of the attempt") @PathVariable UUID attemptId,
+            @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = BatchAnswerSubmissionRequest.class),
+                            examples = {
+                                    @ExampleObject(name = "mixed", value = LegacyFeedbackExamples.MIXED_REQUEST)}))
             @RequestBody @Valid BatchAnswerSubmissionRequest request,
             HttpServletRequest httpRequest
     ) {

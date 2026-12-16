@@ -6,7 +6,7 @@ import jakarta.validation.constraints.NotEmpty;
 
 import java.util.List;
 
-@Schema(name = "BatchAnswerSubmissionRequest", description = "Payload for submitting multiple answers at once")
+@Schema(name = "BatchAnswerSubmissionRequest", description = "Atomic v1 submission in ALL_AT_ONCE mode. Each item selects its own optional feedback.")
 public record BatchAnswerSubmissionRequest(
         @Schema(description = "List of answers to submit", requiredMode = Schema.RequiredMode.REQUIRED)
         @NotEmpty(message = "At least one answer must be submitted")
