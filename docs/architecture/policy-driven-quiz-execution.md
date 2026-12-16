@@ -9840,7 +9840,11 @@ Document structure processing uses the target short authorize/claim → external
 
 For transcription Q79, #846 owns cancellation/delivery serialization and #308 owns settlement/release against its committed stage outcome. Cancel-first means an unfinished stage cannot become delivered/charged through a late callback; future dispatch stops, though an in-flight provider call may complete. Durable-delivery-first remains payable once even if settlement is delayed. Unknown provider or commit outcomes are reconciled, not guessed. #306's frozen quote does not itself authorize settlement or quiz generation.
 
-For erasure, #832/#844 capture scope before losing owner/dependency evidence. Restore of a backup predating a tombstone must use deletion records surviving independently of the failed server; no test may recreate them from lost process memory. #845 compares and prepares proof for concrete durability designs. Selected-installation evidence gates activation, not unrelated registry work.
+For erasure, #832 and #844 capture scope before losing ownership and dependency
+evidence. When a backup predates a deletion, [the #845 recovery procedure](durability-and-recovery.md#deletion-coverage)
+requires evidence that survived the loss of the working server. Never recreate a
+missing deletion record from test memory. #1058 verifies the selected installation's
+backup coverage, starting with #699. Each family still owns its restored read guards.
 
 ### Runtime ownership and capability gates
 
@@ -9968,7 +9972,20 @@ Draft storage #541, commands #542 and immutable acceptance #543 prove their own 
 
 Navigation integration in #834 additionally requires real #525 and successful next/skip/answer/return controls. Base editable-finalization can complete independently. #614 one-at-a-time delivery and #616 section locks are needed only for variants that use them; a missing route or fake cursor does not establish either navigation denial or success.
 
-The [#664 delivery boundaries](retention-and-erasure.md#delivery-boundaries) assign proof separately to each family. #699 owns deletion and actual DB restore/replay for its enumerated core aggregate family, including history with no uploaded files. Its test commits deletion, retains bounded deletion facts outside the database snapshot, restores old attempts/forms/answers in a fresh context and runs the real replay handler before serving history. A reached write/checkpoint failure, restart and fresh reads must prove that erased rows do not become visible; missing or incomplete independent evidence keeps the affected restored family unserved. #699 cannot claim object/backup erasure from a handoff event. #832/#844 inspect actual object generations and replay for their object/source families, while #845 designs the recovery exercise. The selected installation must separately demonstrate independent durability and backup removal. Local DB replay needs no backup-provider selection, and neither storage tests nor deployment design replace it. Personal practice retains details and results beyond the old 12/24-month thresholds; formal and technical baselines remain class-specific, and organizations cannot override periods initially.
+The [#664 delivery boundaries](retention-and-erasure.md#delivery-boundaries) assign
+proof separately to each family. #699 owns core deletion and real database replay,
+including histories without uploaded files. Its test commits deletion, preserves
+bounded independent facts and restores old attempts, forms and answers in a fresh
+context. Inject failure after a write and before the checkpoint commits. Verify
+after restart that the real handler blocks reads until replay succeeds. Missing or
+incomplete coverage keeps the affected scope closed.
+
+#832 and #844 inspect actual object generations and replay their own actions.
+A handoff cannot establish physical erasure. Local database replay needs no provider
+selection. The [#845 installation rehearsal](durability-and-recovery.md#recovery-procedure-and-installation-rehearsal)
+requires separate proof of independent durability and backup removal. Personal practice
+retains details and results beyond the old 12/24-month thresholds. Formal and technical
+baselines remain class-specific and organizations cannot override periods initially.
 
 
 ### Implemented overall expiry foundation (#702)
