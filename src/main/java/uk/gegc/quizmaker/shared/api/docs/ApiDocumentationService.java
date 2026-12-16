@@ -8,6 +8,7 @@ import uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties;
 import uk.gegc.quizmaker.features.live.config.LiveJoinProperties;
 import uk.gegc.quizmaker.features.live.application.LiveMembershipService;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
+import uk.gegc.quizmaker.features.recording.api.RecordingUploadController;
 import uk.gegc.quizmaker.features.recording.application.RecordingStatusService;
 import uk.gegc.quizmaker.shared.api.dto.ApiGroupSummary;
 import uk.gegc.quizmaker.shared.api.dto.ApiSummary;
@@ -129,7 +130,7 @@ public class ApiDocumentationService {
 
     private final List<ApiGroupSummary> visibleGroups;
 
-    public ApiDocumentationService() { this(false, "false", "false", false, false, false, false, false, "false"); }
+    public ApiDocumentationService() { this(false, "false", "false", false, false, false, false, false, "false", "false"); }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ApiDocumentationService(
@@ -149,13 +150,21 @@ public class ApiDocumentationService {
             @org.springframework.beans.factory.annotation.Value("${"
                     + LiveResponseService.HTTP_ENABLED + ":false}") boolean liveResponseEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
-                    + RecordingStatusService.ENABLED + ":false}") String recordingStatusEnabled
+                    + RecordingStatusService.ENABLED + ":false}") String recordingStatusEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + RecordingUploadController.ENABLED + ":false}") String recordingUploadEnabled
     ) {
         var groups = new java.util.ArrayList<>(GROUPS);
         if ("true".equalsIgnoreCase(recordingStatusEnabled)) {
             groups.replaceAll(group -> "media".equals(group.group())
                     ? ApiGroupSummary.of(group.group(), group.displayName(),
                             group.description() + " and read private recording status", group.icon(), group.estimatedSizeKB())
+                    : group);
+        }
+        if ("true".equalsIgnoreCase(recordingUploadEnabled)) {
+            groups.replaceAll(group -> "media".equals(group.group())
+                    ? ApiGroupSummary.of(group.group(), group.displayName(),
+                            group.description() + " and upload private recordings", group.icon(), group.estimatedSizeKB())
                     : group);
         }
         if (learningEnabled) {

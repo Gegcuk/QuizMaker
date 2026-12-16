@@ -34,6 +34,9 @@ public final class ErrorTypes {
     public static final URI UNSUPPORTED_OPERATION = URI.create(BASE_URL + "/unsupported-operation");
     public static final URI UNSUPPORTED_QUESTION_TYPE = URI.create(BASE_URL + "/unsupported-question-type");
     public static final URI UNSUPPORTED_FILE_TYPE = URI.create(BASE_URL + "/unsupported-file-type");
+    public static final URI RECORDING_SIZE_LIMIT_EXCEEDED = URI.create(BASE_URL + "/recording-size-limit-exceeded");
+    public static final URI RECORDING_LIMIT_REACHED = URI.create(BASE_URL + "/recording-limit-reached");
+    public static final URI RECORDING_UPLOAD_BUSY = URI.create(BASE_URL + "/recording-upload-busy");
     public static final URI DOCUMENT_TYPE_MISMATCH = URI.create(BASE_URL + "/document-type-mismatch");
     public static final URI DOCUMENT_SIZE_LIMIT_EXCEEDED = URI.create(BASE_URL + "/document-size-limit-exceeded");
     public static final URI DOCUMENT_RESOURCE_LIMIT_EXCEEDED = URI.create(BASE_URL + "/document-resource-limit-exceeded");

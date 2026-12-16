@@ -581,6 +581,39 @@ An empty page is valid for an account without recording charges. This read-only
 billing scenario creates no reservation or payment. The [MySQL integration suite](../docs/testing-guide.md#transcription-billing-308)
 checks a populated page against real transcription movements.
 
+## Private recording upload (#317)
+
+Run **46 Recording upload** against `media/uploadRecording`. Use an idle,
+healthy localhost stack and the JDK 17 jar from the verified checkout.
+The helper mounts that jar, checks its digest and supplies a disposable
+MySQL catalog, a reader, a private filesystem store and a personal scope.
+The inspection worker stays idle. Existing volumes and fixture accounts
+remain in place.
+
+From the repository root, use Python 3.11 or later and a local Postman CLI.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-317-XXXXXX)
+python3 -B postman/fixtures/recording_upload.py prepare "$run_dir"
+postman collection run postman/QuizMaker.postman_collection.json \
+  -e "$run_dir/runner.private.json" -i "46 Recording upload" \
+  --working-dir "$run_dir" --no-insecure-file-read --ignore-redirects \
+  --no-report-events --no-upload-request-bodies --no-upload-response-bodies --no-upload-headers
+python3 -B postman/fixtures/recording_upload.py check "$run_dir"
+python3 -B postman/fixtures/recording_upload.py cleanup "$run_dir"
+```
+
+The 13 requests discover the contract, check anonymous access, sign in,
+reject a malformed UUID, a missing boundary parameter, an unterminated file
+part and a text file, accept a synthetic WAV, replay the same file and UUID,
+reject changed bytes and verify session revocation. The two malformed forms
+use raw bodies so the Runner cannot repair their framing.
+The database check expects one private source, one pending inspection,
+zero reservations and zero generation jobs. Always run cleanup, even after
+a failed assertion. It restores the previous local app and removes the
+temporary catalog and private runner values. Start each repeat with a fresh
+directory and command. Keep all generated files local.
+
 ## Repeatable Auth scenario
 
 Open **10 Auth -> Run**, select **QuizMaker — Local Docker**, choose **Local** and

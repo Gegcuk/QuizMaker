@@ -10,10 +10,10 @@ The separate API, asynchronous inspection, independent permission and initial gr
 track selection, storage window, cleanup, quota, rounding, price validity, balance check
 and definitive failure behavior are implementation inputs.
 
-- **Client contract.** Specify methods, paths, typed DTOs, exact states, command replay
-  and conflict rules, error codes, polling and the single OpenAPI group. The earlier
-  route and enum examples were proposals. #317 owns unsupported media at admission,
-  #296 and #309 project state, and #846 owns the integrated commands.
+- **Client contract.** [Private admission](../testing-guide.md#recording-upload-317)
+  uses `POST /api/v1/recordings` in `media`. #296 and #309 project state.
+  #846 still needs the integrated command and polling contracts, including exact
+  conflict, cancellation and reconciliation responses.
 - **Lifecycle.** #1029 covers the permission and default grant. #1030 covers private
   originals, quota and cleanup. The [temporary storage decisions](decision-register.md#temporary-recording-originals-1030)
   settle cancellation, invalidity and quota after failure. #1031 covers inspection
@@ -23,9 +23,10 @@ and definitive failure behavior are implementation inputs.
   No extra storage window, automatic retry or free processing rate is implied.
 - **Activation.** Configure the numerical rate N. Prove race-safe expiry, confirmation,
   recovery and settlement with #306, #308 and #846. Validate real ingress and processing
-  capacity, including multipart overhead and concurrent storage. The checked-in default
-  of 157,286,400 bytes for both multipart file and request limits cannot carry a
-  250,000,000-byte recording. Preserve ordinary document limits. Additional request-rate
+  capacity, including multipart overhead and concurrent storage. The upload servlet
+  and local gateway allow 250,065,536 request bytes on the exact recording path.
+  The deployment proxy still needs route-specific configuration and verification.
+  Preserve ordinary document limits. Additional request-rate
   and installation capacity limits have no selected values here.
 
 ## Participant contention follow-up (#905–#907)

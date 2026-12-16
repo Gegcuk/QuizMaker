@@ -44,6 +44,20 @@ public record RecordingMimeProperties(Set<String> allowedTypes) {
         }
     }
 
+    /** Only a declaration. The inspector must independently verify the staged bytes. */
+    public static Format declaredFormat(String filename) {
+        if (filename == null || filename.indexOf('\0') >= 0) {
+            return null;
+        }
+        String name = filename.strip().toLowerCase(Locale.ROOT);
+        for (Format format : Format.values()) {
+            if (name.endsWith("." + format.name().toLowerCase(Locale.ROOT))) {
+                return format;
+            }
+        }
+        return null;
+    }
+
     /** Check a specific format and bare MIME type without guessing a format from the type. */
     public boolean allows(Format format, String mimeType) {
         String canonical = normalize(mimeType);
