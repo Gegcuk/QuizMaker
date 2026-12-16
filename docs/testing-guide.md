@@ -58,7 +58,7 @@ the storage service. Check 503s against storage availability and recovery
 outcomes before resubmitting. Keep request bodies, names and identifiers
 out of logs and metric labels.
 
-**Activation.** Leave the switch off until V184 and V186–V188 are present,
+**Activation.** Leave the switch off until V184 and V186–V189 are present,
 shared private storage, current scope, cleanup, inspection scheduling,
 [restore controls](#temporary-recording-recovery-1057) and owner status are
 operational, and #846 is ready. Apply the exact-location
@@ -345,6 +345,10 @@ with scoped #698 audit before independent journal and object operations.
 The immutable revision identifies the action. Reuse the same intent on retry.
 Record the actual first erasure time even after a lost reply. Keep work pending
 if the store cannot establish that time or a reference or hold changes.
+The intent keeps its first protection version. Each new attempt rechecks
+purpose, authority, references and holds. Once a scheduling hold ends,
+a fresh CLEAR grant may have a higher version. Recheck that attempt's actor
+and version before erasure and again before committing completion.
 Use `RecordingRecoveryService.progress` for working, replay and backup states.
 Inspect `recording.cleanup`, `recording.recovery` and
 `recording.removal.pending.seconds` by bounded outcome or age only.
@@ -367,8 +371,19 @@ copy requires both trusted inventory and confirmed absence in the store.
 Stop on a gap, changed version, unresolved work or disputed preservation.
 The committed checkpoint, source disposition, receipt and audit advance
 together. Verify all affected account scopes before admitting against the
-shared quota. An exact upload retry can recover its receipt after reconciliation
-without reopening the original.
+shared quota. The recording-v2 chain also authenticates the original command,
+byte count, admission digest and normalized media declaration. Reuse the
+digest computed on upload. Never reread a stored recording to rebuild it.
+Treat earlier windows lacking this evidence as incomplete and obtain a
+fresh certified import before reopening access.
+
+If the database snapshot predates admission, check the owner and command
+for collisions before file removal. Recreate only the terminal GONE receipt
+and, where applicable, a finished inspection. An exact retry returns the
+original 202 receipt, even at quota. Changed bytes or a changed declaration
+return 409. An invalid video reports INVALID_SOURCE. Expired work reports
+EXPIRED. Cancelled and delivered originals use the internal CLOSED state.
+All three states leave the inspection queue, including after repeated replay.
 
 **Evidence and rollout.** The MySQL tests restore a committed pre-removal
 snapshot and files, reopen the worker with fresh Spring contexts and consume
@@ -380,7 +395,10 @@ batched scope reads and redaction. The tests use local storage, journal and
 control doubles and typed stage facts for #846.
 
 Apply V188 before use. It adds empty tables without inferring history for
-old `GONE` rows. Stop older cleanup writers before collecting coverage.
+old `GONE` rows. V189 appends CLOSED to the inspection enum. Pause writers
+and allow space for MySQL to copy the table while altering the column used
+by the stored due time. Upgrade readers before writing CLOSED. Stop older
+cleanup writers before collecting coverage.
 After writes, retain receipts and apply compatible forward fixes. Before
 activation, prove that every restorable store is inventoried and unpublished
 partial writes and aborted claims are excluded. Provide independent durable

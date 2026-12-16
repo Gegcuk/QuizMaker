@@ -9,6 +9,8 @@ import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionServic
 import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.*;
 import uk.gegc.quizmaker.features.recording.application.RecordingRetentionAuthority.*;
 import uk.gegc.quizmaker.features.recording.domain.RecordingHistory;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository;
+import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository.Job;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingRecoveryRepository;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingRecoveryRepository.Receipt;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository.Key;
@@ -26,6 +28,7 @@ import static uk.gegc.quizmaker.features.recording.domain.RecordingHistory.requi
 final class RecordingRemovalWriter {
     private final Optional<RecordingRetentionAuthority> authority;
     private final RecordingRecoveryRepository records;
+    private final RecordingInspectionRepository inspections;
     private final ExecutionAuditService audit;
     private final Clock clock;
     private final RecordingMetrics metrics;
@@ -46,18 +49,22 @@ final class RecordingRemovalWriter {
         return grant;
     }
 
+    Submission submission(Row row) {
+        return RecordingHistory.submission(row, inspections.lock(row.key().revision()).orElse(null));
+    }
+
     Intent prepare(Row row, Grant grant, boolean preview) {
         require(row.deleting() && row.fact() != null && !row.fact().recoveryRequired());
         Receipt prior = records.receipt(row.key().revision()).orElse(null);
         if (prior != null) {
             require(prior.erasedAt() == null && prior.version() == row.fact().version()
-                    && prior.policy() == grant.temporaryPolicy() && prior.protection() == grant.protectionVersion());
+                    && prior.policy() == grant.temporaryPolicy() && prior.protection() <= grant.protectionVersion());
             metrics.recovery("PENDING", prior.startedAt(), clock.instant());
             return RecordingHistory.validate(
-                    new Intent(row.fact(), prior.policy(), prior.protection(), prior.startedAt()));
+                    new Intent(row.fact(), prior.policy(), prior.protection(), prior.startedAt(), submission(row)));
         }
         Intent intent = RecordingHistory.validate(
-                new Intent(row.fact(), grant.temporaryPolicy(), grant.protectionVersion(), clock.instant()));
+                new Intent(row.fact(), grant.temporaryPolicy(), grant.protectionVersion(), clock.instant(), submission(row)));
         if (!preview) {
             Receipt receipt = start(row.key(), intent);
             audit(grant, UUID.randomUUID(), receipt.auditId());
@@ -65,10 +72,17 @@ final class RecordingRemovalWriter {
         return intent;
     }
 
-    void recheck(Row row, Grant grant, Intent intent) {
+    Job recheck(Row row, Grant grant, Intent intent, Grant authorized) {
+        // Keep the first journal identity across retries. The grant must stay current
+        // for this attempt, including when a scheduled hold has since been released.
+        Job job = inspections.lock(row.key().revision()).orElse(null);
         if (!row.deleting() || !intent.terminal().equals(row.fact())
-                || intent.protectionVersion() != grant.protectionVersion()) throw new Rejected(CONFLICT);
+                || !intent.submission().equals(RecordingHistory.submission(row, job))
+                || !authorized.actor().equals(grant.actor()) || authorized.protectionVersion() != grant.protectionVersion()) {
+            throw new Rejected(CONFLICT);
+        }
         verifyReceipt(records.receipt(row.key().revision()).orElseThrow(() -> new Rejected(CONFLICT)), intent);
+        return RecordingHistory.terminalInspection(intent.terminal(), job);
     }
 
     private Receipt start(Key key, Intent intent) {
@@ -94,10 +108,6 @@ final class RecordingRemovalWriter {
         verifyReceipt(receipt, intent);
         records.finish(key.revision(), removal.erasedAt());
         audit(grant, replay ? UUID.randomUUID() : receipt.auditId(), receipt.auditId());
-    }
-
-    void acknowledgeAbsence(Grant grant, UUID restore) {
-        audit(grant, UUID.randomUUID(), restore);
     }
 
     private void audit(Grant grant, UUID id, UUID correlation) {

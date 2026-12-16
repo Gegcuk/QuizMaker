@@ -9670,6 +9670,8 @@ Uncertain processing and its reservation remain protected.
 - Apply [R03](decision-register.md#r03) to the exact V186 revision and V187
   inspection. Use the current installation, owner, organization, purpose,
   permission, references and protection version. Q08 pauses scheduled action.
+  Resume after release with a fresh grant and recheck its protection version
+  through the attempt. Keep the original intent identity and erasure time.
   A preservation conflict requires [Q70 resolution](decision-register.md#erasure-preservation-conflict).
   Under Q37 continue other independently authorized work.
 - A V188 receipt records the committed intent and the first verified erasure
@@ -9684,6 +9686,11 @@ Uncertain processing and its reservation remain protected.
   reuse of a restored checkpoint. Each step verifies its link and captured
   versions before touching storage, then commits with its checkpoint. A gap
   keeps affected reads closed. A scheduling hold cannot revive an erased copy.
+- If the database snapshot predates Anna's upload, recover her original
+  command and terminal receipt from authenticated admission metadata. A
+  repeated command cannot reserve a slot or extend expiry. Restore the
+  inspection result with the source and checkpoint. V189 adds CLOSED for
+  cancelled or delivered sources, keeping them out of inspection work.
 - Under Q65 the backup deadline remains 30 days from Monday at 16:05. Report
   backup removal as pending until separate installation evidence exists (#1058).
   See [local recovery tests and activation requirements](../testing-guide.md#temporary-recording-recovery-1057).

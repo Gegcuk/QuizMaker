@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.conversion.config.RecordingMimeProperties;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Rejected;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Fact;
+import uk.gegc.quizmaker.features.recording.application.RecordingInspectionService;
 import uk.gegc.quizmaker.features.recording.application.RecordingRecoveryService;
 import uk.gegc.quizmaker.features.recording.application.RecordingScopeAuthority;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Scope;
@@ -70,7 +71,8 @@ final class RecordingInspectionLocks {
         var now = clock.instant();
         if (now.isBefore(row.receipt().source().uploadedAt())) throw new Rejected(INVALID_EVIDENCE);
         boolean expired = !now.isBefore(row.receipt().expiresAt());
-        if (row.fact().version() != job.version() || row.fact().recoveryRequired()
+        if (job.state() == RecordingInspectionService.State.CLOSED || row.fact().version() != job.version()
+                || row.fact().recoveryRequired()
                 || row.fact().outcome() != (job.state() == INVALID_SOURCE ? INVALID : PENDING)
                 || (!expired && job.state() != INVALID_SOURCE && (row.deleting() || row.gone()))) {
             throw new Rejected(CONFLICT);

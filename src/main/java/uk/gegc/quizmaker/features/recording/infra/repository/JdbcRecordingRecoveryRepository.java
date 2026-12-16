@@ -5,12 +5,15 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.recording.application.RecordingAdmissionService.Rejected;
+import uk.gegc.quizmaker.features.recording.application.RecordingInspectionService.State;
 import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthority.Fact;
+import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Intent;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingRecoveryRepository;
 
 import java.time.Instant;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -66,6 +69,45 @@ public class JdbcRecordingRecoveryRepository implements RecordingRecoveryReposit
             ps.setString(1, recording.toString());
             ps.setString(2, revision.toString());
         }, (rs, i) -> 1).isEmpty();
+    }
+
+    @Override public void restoreAdmission(Intent intent, State inspection) {
+        Fact fact = intent.terminal();
+        var source = fact.source();
+        var submission = intent.submission();
+        // The database snapshot predates admission. Restore only the terminal receipt.
+        change("""
+                INSERT INTO recording_sources (owner_id, installation_id, organization_id, recording_id,
+                    revision_id, command_id, uploaded_at, byte_count, submission_digest,
+                    stage_version, phase, transcript_id, disposal)
+                VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),
+                    UUID_TO_BIN(?),?,?,?,?,?,UUID_TO_BIN(?),'GONE')
+                """, ps -> {
+            ps.setString(1, source.ownerId().toString());
+            ps.setString(2, source.scope().installationId().toString());
+            ps.setString(3, string(source.scope().organizationId()));
+            ps.setString(4, source.recordingId().toString());
+            ps.setString(5, source.revisionId().toString());
+            ps.setString(6, submission.command().toString());
+            ps.setBigDecimal(7, seconds(source.uploadedAt()));
+            ps.setLong(8, submission.bytes());
+            ps.setBytes(9, HexFormat.of().parseHex(submission.digest()));
+            ps.setLong(10, fact.version());
+            ps.setString(11, fact.outcome().name());
+            ps.setString(12, string(fact.transcriptId()));
+        });
+        if (submission.media() != null) {
+            change("""
+                    INSERT INTO recording_inspections (revision_id, media_format, mime, stage_version, state, tracks)
+                    VALUES (UUID_TO_BIN(?),?,?,?,?,JSON_ARRAY())
+                    """, ps -> {
+                ps.setString(1, source.revisionId().toString());
+                ps.setString(2, submission.media().format().name());
+                ps.setString(3, submission.media().mime());
+                ps.setLong(4, fact.version());
+                ps.setString(5, inspection.name());
+            });
+        }
     }
 
     @Override public void restore(Fact fact) {

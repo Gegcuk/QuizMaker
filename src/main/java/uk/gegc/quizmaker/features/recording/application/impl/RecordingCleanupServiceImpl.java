@@ -10,6 +10,7 @@ import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthor
 import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Intent;
 import uk.gegc.quizmaker.features.recording.application.RecordingRemovalJournal.Removal;
 import uk.gegc.quizmaker.features.recording.application.RecordingRetentionAuthority.Action;
+import uk.gegc.quizmaker.features.recording.application.RecordingRetentionAuthority.Grant;
 import uk.gegc.quizmaker.features.recording.application.RecordingStateReader.Source;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingInspectionRepository;
 import uk.gegc.quizmaker.features.recording.domain.repository.RecordingSourceRepository;
@@ -137,7 +138,7 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
         return new Batch(next, count, deleted, count - deleted);
     }
 
-    private record Plan(Intent intent) {}
+    private record Plan(Intent intent, Grant grant) {}
 
     private Plan plan(Key key, boolean preview) {
         recovery.requireReady(key.owner(), key.scope());
@@ -145,11 +146,11 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
                 .orElseThrow(() -> new Rejected(INVALID_EVIDENCE)) : transactions.lock(key);
         var grant = writer.grant(key, preview ? Action.PREVIEW : Action.REMOVE);
         // Interrupted, unpublished staging writes are excluded from restorable copies.
-        if (row.receipt() == null) return prepare(row, preview) ? new Plan(null) : null;
+        if (row.receipt() == null) return prepare(row, preview) ? new Plan(null, grant) : null;
         if (journal.isEmpty()) throw new Rejected(UNAVAILABLE);
         if (!prepare(row, preview)) return null;
-        if (preview && !row.deleting()) return new Plan(null);
-        return new Plan(writer.prepare(preview ? row : transactions.lock(key), grant, preview));
+        if (preview && !row.deleting()) return new Plan(null, grant);
+        return new Plan(writer.prepare(preview ? row : transactions.lock(key), grant, preview), grant);
     }
 
     private void remove(Key key, RecordingStorage.Guard guard, Plan plan) throws IOException {
@@ -165,7 +166,7 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
             recovery.requireReady(key.owner(), key.scope());
             Row current = transactions.lock(key);
             var grant = writer.grant(key, Action.REMOVE);
-            writer.recheck(current, grant, intent);
+            writer.recheck(current, grant, intent, plan.grant());
             return null;
         });
         // The durable DELETE fence now owns the exact generation. I/O never holds a MySQL lock.
@@ -179,7 +180,8 @@ public class RecordingCleanupServiceImpl implements RecordingCleanupService {
             recovery.requireReady(key.owner(), key.scope());
             Row current = transactions.lock(key);
             var grant = writer.grant(key, Action.REMOVE);
-            writer.recheck(current, grant, intent);
+            var terminal = writer.recheck(current, grant, intent, plan.grant());
+            if (terminal != null) inspections.save(key.revision(), terminal);
             rows.deleted(key);
             writer.finish(grant, removal, false);
             return null;

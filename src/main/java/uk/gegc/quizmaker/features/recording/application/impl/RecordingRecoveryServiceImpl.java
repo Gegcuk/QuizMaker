@@ -94,7 +94,8 @@ public class RecordingRecoveryServiceImpl implements RecordingRecoveryService {
             var erased = receipt == null ? null : receipt.erasedAt();
             if (receipt != null) {
                 require(receipt.version() == row.fact().version() && (erased == null ? row.deleting() : row.gone()));
-                RecordingHistory.validate(new Intent(row.fact(), receipt.policy(), receipt.protection(), receipt.startedAt()));
+                RecordingHistory.validate(new Intent(row.fact(), receipt.policy(), receipt.protection(),
+                        receipt.startedAt(), writer.submission(row)));
             }
             return new Progress(row.gone() && erased != null ? COMPLETE : PENDING, replay,
                     PENDING, erased, erased == null ? null : erased.plus(Duration.ofDays(30)));
@@ -162,13 +163,15 @@ public class RecordingRecoveryServiceImpl implements RecordingRecoveryService {
             else require(guard.absent());
             transactions.run(() -> {
                 if (!decision.equals(validate(cursor, key, entry))) throw new Rejected(CONFLICT);
-                Grant grant = decision.grant();
-                if (entry.snapshotSource() != null) {
-                    var terminal = entry.removal().intent().terminal();
-                    if (decision.expired() != null) inspections.save(key.revision(), decision.expired());
-                    records.restore(terminal);
-                    writer.finish(grant, entry.removal(), true);
-                } else writer.acknowledgeAbsence(grant, window.restoreId());
+                Intent intent = entry.removal().intent();
+                if (entry.snapshotSource() == null) {
+                    sources.lockOwner(key.owner());
+                    records.restoreAdmission(intent, RecordingHistory.inspectionState(intent.terminal()));
+                } else {
+                    if (decision.inspection() != null) inspections.save(key.revision(), decision.inspection());
+                    records.restore(intent.terminal());
+                }
+                writer.finish(decision.grant(), entry.removal(), true);
                 records.advance(window.restoreId(), cursor.prior(),
                         new Checkpoint(cursor.binding(), position, entry.nextDigest()));
                 return null;
@@ -177,13 +180,16 @@ public class RecordingRecoveryServiceImpl implements RecordingRecoveryService {
         return position == window.through();
     }
 
-    private record Decision(Grant grant, Job expired) {}
+    private record Decision(Grant grant, Job inspection) {}
 
     private Decision validate(Position cursor, Key key, Entry entry) {
         if (!cursor.equals(position(key.owner(), cursor.window().restoreId()))) throw new Rejected(CONFLICT);
         var grant = writer.grant(key, Action.REPLAY);
         if (entry.snapshotSource() == null) {
             require(!records.present(key.recording(), key.revision()));
+            if (sources.command(key.owner(), entry.removal().intent().submission().command()).isPresent()) {
+                throw new Rejected(CONFLICT);
+            }
             return new Decision(grant, null);
         }
         var row = transactions.lock(key);
@@ -198,17 +204,10 @@ public class RecordingRecoveryServiceImpl implements RecordingRecoveryService {
         Job job = inspections.lock(key.revision()).orElse(null);
         require(job == null ? entry.inspectionVersion() == null :
                 entry.inspectionVersion() != null && job.version() == entry.inspectionVersion());
-        if (job != null && intent.terminal().outcome() == RecordingLifecycleAuthority.Outcome.PENDING) {
-            long version = intent.terminal().version();
-            require(job.version() == row.fact().version() && job.state() != RecordingInspectionService.State.INVALID_SOURCE);
-            if (job.state() == RecordingInspectionService.State.EXPIRED) require(job.version() == version);
-            else {
-                // The older snapshot may predate more than one inspection transition.
-                require(job.version() < version);
-                return new Decision(grant, new Job(job.media(), version, RecordingInspectionService.State.EXPIRED,
-                        List.of(), null, null, job.commandVersion(), job.commandStream(), null, null));
-            }
+        require(intent.submission().equals(RecordingHistory.submission(row, job)));
+        if (job != null && row.fact().outcome() == RecordingLifecycleAuthority.Outcome.PENDING) {
+            require(job.version() == row.fact().version());
         }
-        return new Decision(grant, null);
+        return new Decision(grant, RecordingHistory.terminalInspection(intent.terminal(), job));
     }
 }

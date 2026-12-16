@@ -15,6 +15,8 @@ public interface RecordingRetentionAuthority {
 
     /** Require current recovery permission for this owner, installation, scope and import. */
     boolean lockReplay(RecordingRestoreContext.Window window);
+    /** Re-evaluate all current dependencies, purpose and holds on each attempt.
+     * A CLEAR grant after release has a new monotonic protection version. */
     Grant lock(Key key, Action action);
 
     enum Action { PREVIEW, REMOVE, REPLAY, REPORT }

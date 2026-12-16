@@ -4,6 +4,7 @@ import uk.gegc.quizmaker.features.recording.application.RecordingLifecycleAuthor
 import uk.gegc.quizmaker.features.recording.application.RecordingRestoreContext.Window;
 
 import java.time.Instant;
+import java.util.UUID;
 
 /**
  * Independent, durable recording history. Identity is the immutable revision, one
@@ -16,7 +17,14 @@ public interface RecordingRemovalJournal {
     void complete(Removal removal);
     Entry read(Window window, long position);
 
-    record Intent(Fact terminal, int policy, long protectionVersion, Instant startedAt) {
+    /** The digest is the original admission comparison value. Never reopen a stored object to derive it.
+     * The declaration is absent only for staging-only commands without inspection. */
+    record Submission(UUID command, long bytes, String digest, RecordingInspectionService.Media media) {
+        @Override public String toString() { return "RecordingSubmission[redacted]"; }
+    }
+
+    /** The protection version identifies the first intent. Each attempt needs a fresh, stable grant. */
+    record Intent(Fact terminal, int policy, long protectionVersion, Instant startedAt, Submission submission) {
         @Override public String toString() { return "RecordingRemovalIntent[redacted]"; }
     }
     record Removal(Intent intent, Instant erasedAt) {
