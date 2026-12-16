@@ -260,6 +260,28 @@ class SpringAiStructuredClientRequestContractTest {
                 .isEqualTo("Question difficulty mismatch: expected MEDIUM but got HARD"));
     }
 
+    @Test
+    void rejectsOnlyInvalidItemsAndClearlyForeignExplanations() {
+        String question = """
+                {"questionText":"Земля совершает один полный оборот вокруг Солнца за год.",
+                 "type":"TRUE_FALSE","difficulty":"MEDIUM","content":{"answer":true},
+                 "hint":"HTTP","explanation":"Земля движется вокруг Солнца по эллиптической орбите.",
+                 "confidence":0.93}
+                """;
+        String foreign = question.replace("Земля движется вокруг Солнца по эллиптической орбите.",
+                "The Earth travels around the Sun in an elliptical orbit once a year.");
+        String invalid = question.replace("\"HTTP\"", "42");
+        stubProviderResponse("{\"questions\":[" + foreign + "," + invalid + "," + question + "]}");
+        var request = request();
+        request.setLanguage("ru");
+        request.setQuestionCount(3);
+        var response = structuredClient.generateQuestions(request);
+        assertThat(response.getQuestions()).singleElement().satisfies(item -> {
+            assertThat(item.getHint()).isEqualTo("HTTP");
+            assertThat(item.getExplanation()).startsWith("Земля движется");
+        });
+    }
+
     private StructuredQuestionRequest request() {
         return StructuredQuestionRequest.builder()
                 .chunkContent("Earth revolves around the Sun and completes one orbit in roughly one year.")

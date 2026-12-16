@@ -61,6 +61,20 @@ public final class GenerationCoveragePolicy {
             Difficulty requestedDifficulty,
             Map<Integer, List<Question>> generatedByChunk
     ) {
+        return selectAttemptsAndEvaluate(expectedByType, requestedDifficulty, generatedByChunk, Map.of());
+    }
+
+    /**
+     * Replaces provisional results in the worker's mutable chunk map with one attempt per type.
+     * Redistribution must start from those same choices, including their original duplicate counts.
+     * Without buffers, evaluation only reads the supplied map.
+     */
+    public static Decision selectAttemptsAndEvaluate(
+            Map<QuestionType, Integer> expectedByType,
+            Difficulty requestedDifficulty,
+            Map<Integer, List<Question>> generatedByChunk,
+            Map<Integer, ChunkGenerationBuffer> frozenBuffers
+    ) {
         Map<QuestionType, Integer> expected = validateExpectedCounts(expectedByType);
         Objects.requireNonNull(requestedDifficulty, "requestedDifficulty must not be null");
         Objects.requireNonNull(generatedByChunk, "generatedByChunk must not be null");
@@ -73,20 +87,29 @@ public final class GenerationCoveragePolicy {
         int generatedTotal = 0;
         int duplicateTotal = 0;
 
-        List<Map.Entry<Integer, List<Question>>> chunks = generatedByChunk.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey(Comparator.nullsFirst(Integer::compareTo)))
+        List<Integer> indexes = generatedByChunk.keySet().stream()
+                .sorted(Comparator.nullsFirst(Integer::compareTo))
                 .toList();
 
-        for (Map.Entry<Integer, List<Question>> chunk : chunks) {
-            if (chunk.getKey() == null) {
+        for (Integer index : indexes) {
+            if (index == null) {
                 throw new IllegalArgumentException("generated chunk index must not be null");
             }
-            if (chunk.getValue() == null) {
+            List<Question> candidates = generatedByChunk.get(index);
+            if (candidates == null) {
                 continue;
             }
 
+            // Parallel completion order is irrelevant. Only earlier source indexes contribute
+            // identities, and no unselected attempt can affect a later chunk.
+            ChunkGenerationBuffer buffer = frozenBuffers.get(index);
+            if (buffer != null && !seenQuestions.isEmpty() && buffer.hasAlternatives()) {
+                candidates = buffer.selectAgainst(seenQuestions);
+                generatedByChunk.put(index, candidates);
+            }
+
             List<Question> acceptedQuestions = new ArrayList<>();
-            for (Question question : chunk.getValue()) {
+            for (Question question : candidates) {
                 generatedTotal = Math.incrementExact(generatedTotal);
                 if (!matchesRequestedBucket(question, requestedDifficulty, expected)) {
                     continue;
@@ -113,7 +136,7 @@ public final class GenerationCoveragePolicy {
             }
 
             if (!acceptedQuestions.isEmpty()) {
-                acceptedByChunk.put(chunk.getKey(), List.copyOf(acceptedQuestions));
+                acceptedByChunk.put(index, List.copyOf(acceptedQuestions));
             }
         }
 

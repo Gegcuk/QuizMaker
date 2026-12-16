@@ -8,7 +8,17 @@ import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
+import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -24,6 +34,20 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
+import uk.gegc.quizmaker.features.ai.application.impl.AiQuizGenerationServiceImpl;
+import uk.gegc.quizmaker.features.ai.application.impl.PromptTemplateServiceImpl;
+import uk.gegc.quizmaker.features.ai.application.impl.SpringAiStructuredClient;
+import uk.gegc.quizmaker.features.ai.infra.parser.QuestionResponseParser;
+import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
+import uk.gegc.quizmaker.features.document.domain.model.DocumentChunk;
+import uk.gegc.quizmaker.features.question.application.QuestionContentShuffler;
+import uk.gegc.quizmaker.features.question.application.impl.QuestionContentValidationServiceImpl;
+import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
+import uk.gegc.quizmaker.features.question.infra.handler.TrueFalseHandler;
+import uk.gegc.quizmaker.features.quiz.application.impl.QuizFreshnessServiceImpl;
+import uk.gegc.quizmaker.shared.config.AiRateLimitConfig;
+import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
+import uk.gegc.quizmaker.shared.testing.DirectAiProviderTaskScheduler;
 import uk.gegc.quizmaker.features.billing.application.*;
 import uk.gegc.quizmaker.features.billing.application.impl.*;
 import uk.gegc.quizmaker.features.billing.domain.model.*;
@@ -35,6 +59,7 @@ import uk.gegc.quizmaker.features.document.application.DocumentProcessingService
 import uk.gegc.quizmaker.features.document.domain.model.Document;
 import uk.gegc.quizmaker.features.document.domain.repository.DocumentRepository;
 import uk.gegc.quizmaker.features.question.domain.model.*;
+import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizGenerationJobService;
 import uk.gegc.quizmaker.features.quiz.application.generation.*;
 import uk.gegc.quizmaker.features.quiz.config.QuizJobProperties;
@@ -55,7 +80,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
-/** Real local ledger transactions; only AI, assembly, and unrelated acceptance ports are fakes. */
+/** Real local ledger transactions. The selected-output scenarios also run generation and assembly. */
 @DataJpaTest
 @ActiveProfiles("test-mysql")
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
@@ -64,6 +89,9 @@ import static org.mockito.Mockito.*;
         "spring.jpa.properties.hibernate.generate_statistics=true"})
 @Import({GenerationWorkServiceImpl.class, GenerationWorkExecutorImpl.class,
         QuizGenerationFacadeImpl.class, QuizGenerationCheckpointServiceImpl.class,
+        QuizAssemblyServiceImpl.class, QuizFreshnessServiceImpl.class,
+        QuizGenerationCoverageServiceImpl.class, QuizGenerationCoverageEventListener.class,
+        QuizGenerationCheckpointEventListener.class,
         QuizGenerationCheckpointCodec.class, ProviderUsageServiceImpl.class,
         BillingServiceImpl.class, InternalBillingServiceImpl.class, GenerationTariffServiceImpl.class,
         uk.gegc.quizmaker.features.quiz.config.GenerationLeaseSchedulingConfig.class,
@@ -125,6 +153,7 @@ class GenerationWorkBillingMySqlIntegrationTest {
     @Autowired QuizGenerationWorkRepository works;
     @Autowired QuizGenerationOutputCheckpointRepository outputs;
     @Autowired QuizRepository quizzes;
+    @Autowired QuestionRepository questions;
     @Autowired CategoryRepository categories;
     @Autowired UserRepository users;
     @Autowired DocumentRepository documents;
@@ -133,7 +162,13 @@ class GenerationWorkBillingMySqlIntegrationTest {
     @Autowired TokenTransactionRepository ledger;
     @Autowired QuizGenerationProviderUsageRepository usageRecords;
     @MockitoBean AiQuizGenerationService ai;
-    @MockitoBean QuizAssemblyService assembly;
+    @MockitoSpyBean QuizAssemblyService assembly;
+    @MockitoBean AppPermissionEvaluator permissions;
+    @Autowired ApplicationEventPublisher publisher;
+    @Autowired QuizGenerationCoverageService coverage;
+    @Autowired QuizGenerationCoverageRepository decisions;
+    @Autowired QuizOwnerFreshnessRepository freshness;
+    @Autowired ObjectMapper mapper;
     @MockitoBean QuizGenerationJobService jobService;
     @MockitoBean DocumentProcessingService documentProcessing;
     @MockitoBean EstimationService estimation;
@@ -142,6 +177,7 @@ class GenerationWorkBillingMySqlIntegrationTest {
     @MockitoBean BillingMetricsService billingMetrics;
     final List<QuizGenerationJob> fixtures = new ArrayList<>();
     final List<UUID> categoryIds = new ArrayList<>();
+    final List<UUID> generatedQuestionIds = new ArrayList<>();
 
     @BeforeEach void resetClock() {
         // MySQL DATETIME(6) persists microseconds; Linux Instant.now() can also include nanoseconds.
@@ -152,7 +188,10 @@ class GenerationWorkBillingMySqlIntegrationTest {
         for (var job : fixtures) {
             usageRecords.findAll().stream().filter(u -> u.getJobId().equals(job.getId()))
                     .forEach(usageRecords::delete);
-            quizzes.deleteAllInBatch(quizzes.findByCreatorId(job.getUser().getId()));
+            var owned = quizzes.findByCreatorId(job.getUser().getId());
+            freshness.deleteAllByIdInBatch(owned.stream().map(Quiz::getId).toList());
+            quizzes.deleteAllInBatch(owned);
+            decisions.deleteById(job.getId());
             ledger.findByUserId(job.getUser().getId()).forEach(ledger::delete);
             outputs.deleteById(job.getId());
             works.deleteById(job.getId());
@@ -162,6 +201,7 @@ class GenerationWorkBillingMySqlIntegrationTest {
             documents.deleteById(job.getDocumentId());
             users.deleteById(job.getUser().getId());
         }
+        questions.deleteAllByIdInBatch(generatedQuestionIds);
         categoryIds.forEach(categories::deleteById);
     }
 
@@ -455,7 +495,7 @@ class GenerationWorkBillingMySqlIntegrationTest {
             categories.saveAndFlush(category); categoryIds.add(category.getId());
             return category;
         }).when(assembly).getOrCreateAICategory();
-        when(assembly.resolveTags(any())).thenReturn(Set.of());
+        doReturn(Set.of()).when(assembly).resolveTags(any());
         doAnswer(call -> {
             Quiz quiz = new Quiz();
             quiz.setCreator(call.getArgument(0)); quiz.setCategory(call.getArgument(3));
@@ -483,7 +523,146 @@ class GenerationWorkBillingMySqlIntegrationTest {
         verify(assembly, times(1)).createConsolidatedQuiz(any(), anyList(), any(), any(), anySet(), any(), anyInt());
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {8, 9, 10})
+    void selectedMixedOutputSurvivesRecoveryAndSettlesOnlyAcceptedTypes(int target) {
+        verifySelectedOutput(target, false);
+    }
+
+    @Test
+    void overlappingChaptersKeepTheGloballyUsefulRetryThroughRecoveryAndSettlement() {
+        verifySelectedOutput(9, true);
+    }
+
+    private void verifySelectedOutput(int target, boolean overlapping) {
+        flags.setBilling(true);
+        var job = fixture(true);
+        var model = new SelectedSourcesModel(target, overlapping);
+        var client = ChatClient.create(model);
+        var templates = new PromptTemplateServiceImpl(new DefaultResourceLoader());
+        var limits = new AiRateLimitConfig();
+        var structured = new SpringAiStructuredClient(client, new QuestionSchemaRegistry(mapper), templates, mapper, limits);
+        ReflectionTestUtils.setField(structured, "maxCompletionTokens", 16000);
+        var content = new QuestionContentValidationServiceImpl(new QuestionHandlerFactory(List.of(new TrueFalseHandler())));
+        var generator = new AiQuizGenerationServiceImpl(client, documents, templates, mock(QuestionResponseParser.class),
+                jobs, users, mapper, publisher, limits, billing, transactions, structured,
+                new QuestionContentShuffler(mapper), content, usage, DirectAiProviderTaskScheduler.INSTANCE);
+
+        // Simulate a lost worker before any output, then a restart after the real checkpoint writer.
+        work.claim(job.getId()).orElseThrow();
+        clock.advance(120);
+        new GenerationWorkExecutorImpl(work, generator, mapper, clock, new SimpleMeterRegistry()).execute(job.getId());
+        if (overlapping) {
+            assertThat(model.sources).containsExactlyInAnyOrder(5, 8, 8, 5, 8);
+            assertThat(model.counts).containsExactly(5, 5, 5, 1, 1);
+        } else {
+            assertThat(model.sources).containsExactlyInAnyOrder(5, 8, 5, 8);
+            assertThat(model.counts).containsExactly(5, 5, 2, target == 8 ? 2 : 1);
+        }
+        var decision = coverage.findByJobIds(List.of(job.getId())).get(job.getId());
+        assertThat(decision.acceptedTotal()).isEqualTo(target);
+        assertThat(decision.missingTotal()).isEqualTo(10 - target);
+        assertThat(decision.types()).singleElement().satisfies(type ->
+                assertThat(type.accepted()).isEqualTo(target));
+        assertThat(jobs.findById(job.getId()).orElseThrow().getProgressPercentage()).isLessThan(100.0);
+
+        if (target == 8) {
+            assertThat(decision.outcome()).isEqualTo(GenerationCoverageOutcome.FAILED_THRESHOLD);
+            assertThat(checkpoints.exists(job.getId())).isFalse();
+            assertThat(quizzes.findByCreatorId(job.getUser().getId())).isEmpty();
+            assertReleasedOnce(job);
+            return;
+        }
+        assertThat(decision.outcome()).isEqualTo(target == 9 ? GenerationCoverageOutcome.PARTIAL
+                : GenerationCoverageOutcome.COMPLETE);
+        var persisted = checkpoints.getRequired(job.getId()).chunkQuestions();
+        assertThat(persisted).containsOnlyKeys(5, 8);
+        if (overlapping) {
+            assertThat(persisted.get(5)).hasSize(5);
+            assertThat(persisted.get(8)).hasSize(4).extracting(Question::getQuestionText)
+                    .anyMatch(stem -> stem.endsWith("раздел 8, пример 3"));
+        }
+        persisted.forEach((index, questions) -> assertThat(questions).extracting(Question::getQuestionText)
+                .allMatch(stem -> stem.contains("раздел " + index)));
+        assertThat(quizzes.findByCreatorId(job.getUser().getId())).isEmpty();
+        clock.advance(1);
+        facade.recoverStalledQuizGenerationFinalizations();
+        facade.recoverStalledQuizGenerationFinalizations();
+        worker.execute(job.getId());
+        verifyNoInteractions(ai);
+        assertThat(model.counts).hasSize(overlapping ? 5 : 4);
+        assertThat(checkpoints.exists(job.getId())).isFalse();
+        var completed = jobs.findById(job.getId()).orElseThrow();
+        assertThat(completed.getStatus()).isEqualTo(GenerationStatus.COMPLETED);
+        assertThat(completed.getProgressPercentage()).isEqualTo(100.0);
+        assertThat(completed.getTotalQuestionsGenerated()).isEqualTo(target);
+        assertThat(completed.getBillingAcceptedQuestionTypeCount()).isEqualTo(1);
+        assertThat(completed.getBillingCommittedTokens()).isEqualTo(4L);
+        assertBalance(job, 996, 0);
+        assertThat(ledger.findByUserId(job.getUser().getId())).extracting(TokenTransaction::getType)
+                .containsExactlyInAnyOrder(TokenTransactionType.RESERVE, TokenTransactionType.COMMIT);
+        assertThat(quizzes.findByCreatorId(job.getUser().getId())).hasSize(3);
+        var saved = quizzes.findByIdWithQuestions(completed.getGeneratedQuizId()).orElseThrow();
+        saved.getQuestions().forEach(question -> generatedQuestionIds.add(question.getId()));
+        assertThat(saved.getQuestions()).hasSize(target).extracting(Question::getQuestionText)
+                .doesNotHaveDuplicates().noneMatch(stem -> stem.contains("Отклонённый"))
+                .containsExactlyInAnyOrderElementsOf(persisted.values().stream()
+                        .flatMap(List::stream).map(Question::getQuestionText).toList());
+        verify(assembly).createChunkQuiz(any(), anyList(), eq(5), any(), any(), anySet(), eq(job.getDocumentId()));
+        verify(assembly).createChunkQuiz(any(), anyList(), eq(8), any(), any(), anySet(), eq(job.getDocumentId()));
+    }
+
+    private final class SelectedSourcesModel implements ChatModel {
+        int remainingReplacements;
+        final List<Integer> sources = new ArrayList<>();
+        final List<Integer> counts = new ArrayList<>();
+
+        final boolean overlapping;
+
+        SelectedSourcesModel(int target, boolean overlapping) {
+            this.overlapping = overlapping;
+            remainingReplacements = overlapping ? 0 : target - 8;
+        }
+
+        @Override
+        public ChatResponse call(Prompt prompt) {
+            String user = prompt.getInstructions().stream().filter(UserMessage.class::isInstance)
+                    .map(message -> ((UserMessage) message).getText()).findFirst().orElseThrow();
+            int source = user.contains("SELECTED_5") ? 5 : user.contains("SELECTED_8") ? 8 : -1;
+            boolean shortFirstAttempt = overlapping && source == 8 && !sources.contains(8);
+            sources.add(source);
+            int count = user.contains("exactly 5 TRUE_FALSE") ? 5 : user.contains("exactly 2 TRUE_FALSE") ? 2
+                    : user.contains("exactly 1 TRUE_FALSE") ? 1 : -1;
+            counts.add(count);
+            var response = mapper.createObjectNode();
+            var questions = response.putArray("questions");
+            // The first response for section 8 repeats one question from section 5.
+            // Its retry contributes four distinct questions and one invalid explanation.
+            for (int i = 0; i < (shortFirstAttempt ? 4 : count); i++) {
+                boolean replacement = count < 5 && i == 0 && remainingReplacements > 0;
+                if (replacement) remainingReplacements--;
+                int number = count == 5 ? i : replacement ? 5 : 0;
+                var item = questions.addObject().put("type", "TRUE_FALSE").put("difficulty", "EASY")
+                        .put("questionText", "Земля движется вокруг Солнца по орбите, раздел " + source + ", пример " + number)
+                        .put("hint", "1995").put("explanation", "Земля движется вокруг Солнца по эллиптической орбите.").put("confidence", 0.70);
+                item.putObject("content").put("answer", true);
+                if (shortFirstAttempt && i == 3) {
+                    item.put("questionText", "Земля движется вокруг Солнца по орбите, раздел 5, пример 0");
+                } else if (count == 5 && i == 4 && (!overlapping || source == 8)) {
+                    item.put("questionText", "Отклонённый вопрос о движении Земли, раздел " + source);
+                    if (source == 5) item.put("unexpected", true);
+                    else item.put("explanation", "The Earth travels around the Sun in an elliptical orbit once a year.");
+                }
+            }
+            return new ChatResponse(List.of(new Generation(new AssistantMessage(response.toString()))));
+        }
+    }
+
     private QuizGenerationJob fixture() {
+        return fixture(false);
+    }
+
+    private QuizGenerationJob fixture(boolean selectedSources) {
         return transactions.execute(tx -> {
             User owner = new User(); owner.setUsername("ledger-" + UUID.randomUUID());
             owner.setEmail(owner.getUsername() + "@example.test"); owner.setHashedPassword("synthetic");
@@ -503,6 +682,28 @@ class GenerationWorkBillingMySqlIntegrationTest {
             job.setBillingTariffVersion("v1-content-length-per-question-type"); job.setBillingBaseTokens(3L);
             job.setBillingTokensPerThousandCharacters(new BigDecimal("0.35"));
             job.setBillingQuotedContentCharacters(1000L); job.setBillingQuotedQuestionTypeCount(1);
+            if (selectedSources) {
+                for (int index : List.of(0, 1, 5, 8)) {
+                    DocumentChunk chunk = new DocumentChunk();
+                    chunk.setDocument(source);
+                    chunk.setChunkIndex(index);
+                    chunk.setTitle("Section " + index);
+                    chunk.setContent(("SELECTED_" + index + " Earth orbits the Sun. ").repeat(10));
+                    chunk.setCharacterCount(chunk.getContent().length());
+                    chunk.setWordCount(60);
+                    chunk.setStartPage(index + 1);
+                    chunk.setEndPage(index + 1);
+                    chunk.setCreatedAt(LocalDateTime.now(clock));
+                    source.getChunks().add(chunk);
+                }
+                documents.saveAndFlush(source);
+                job.setTotalChunks(2);
+                job.setTotalTasks(2);
+                job.setRequestData("""
+                        {"documentId":"%s","quizScope":"SPECIFIC_CHUNKS","chunkIndices":[5,8],
+                         "questionsPerType":{"TRUE_FALSE":5},"difficulty":"EASY","language":"ru"}
+                        """.formatted(source.getId()));
+            }
             jobs.saveAndFlush(job); billing.attachReservationToJob(owner.getId(), reserved.id(), job.getId());
             work.enroll(job); fixtures.add(job); return job;
         });

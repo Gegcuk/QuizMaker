@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -201,6 +202,37 @@ class GenerationCoveragePolicyTest {
         assertThat(decision.generatedTotal()).isEqualTo(3);
         assertThat(decision.discardedTotal()).isEqualTo(1);
         assertThat(decision.duplicateTotal()).isEqualTo(1);
+    }
+
+    @Test
+    void selectsEachTypeIndependentlyAndLeavesDiscardedAlternativesAvailableToLaterSources() {
+        var mcq = QuestionType.MCQ_SINGLE;
+        var tf = QuestionType.TRUE_FALSE;
+        var level = Difficulty.MEDIUM;
+        var eight = new ChunkGenerationBuffer();
+        eight.record(mcq, List.of(question(mcq, level, "  FIRST   QUESTION "), question(mcq, level, "Later topic")));
+        eight.record(mcq, List.of(question(mcq, level, "New topic one"), question(mcq, level, "New topic two")));
+        eight.record(tf, List.of(question(tf, level, "Second fact")));
+        eight.record(tf, List.of(question(tf, level, "First fact")));
+        var sixteen = new ChunkGenerationBuffer();
+        sixteen.record(mcq, List.of(question(mcq, level, "New topic one")));
+        sixteen.record(mcq, List.of(question(mcq, level, "Later topic")));
+
+        // Source 16 would come first in both insertion order and a small integer hash table.
+        var chunks = new LinkedHashMap<Integer, List<Question>>();
+        chunks.put(16, sixteen.freeze());
+        chunks.put(8, eight.freeze());
+        chunks.put(5, List.of(question(mcq, level, "First question"), question(tf, level, "First fact")));
+        var expected = Map.of(mcq, 9, tf, 6);
+        var decision = GenerationCoveragePolicy.selectAttemptsAndEvaluate(
+                expected, level, chunks, Map.of(8, eight, 16, sixteen));
+
+        assertThat(decision.acceptedByChunk().get(8)).extracting(Question::getQuestionText)
+                .containsExactly("New topic one", "New topic two", "Second fact");
+        assertThat(decision.acceptedByChunk().get(16)).extracting(Question::getQuestionText)
+                .containsExactly("Later topic");
+        assertThat(decision.discardedTotal()).isZero();
+        assertThat(GenerationCoveragePolicy.evaluate(expected, level, chunks)).isEqualTo(decision);
     }
 
     @Test

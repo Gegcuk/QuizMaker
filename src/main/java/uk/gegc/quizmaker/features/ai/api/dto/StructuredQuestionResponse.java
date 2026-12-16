@@ -48,5 +48,8 @@ public class StructuredQuestionResponse {
      * Schema validation error details, if any
      */
     private String schemaValidationError;
+
+    /** Items discarded from an otherwise readable batch, distinct from provider under-delivery. */
+    private int rejectedItems;
 }
 

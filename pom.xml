@@ -33,6 +33,18 @@
     </properties>
 
     <dependencies>
+        <!-- Local validation of generated output. Keep Spring Boot's Jackson 2 line. -->
+        <dependency>
+            <groupId>com.networknt</groupId>
+            <artifactId>json-schema-validator</artifactId>
+            <version>2.0.4</version>
+        </dependency>
+        <dependency>
+            <groupId>com.optimaize.languagedetector</groupId>
+            <artifactId>language-detector</artifactId>
+            <version>0.6</version>
+        </dependency>
+
         <!-- Approved reproducible Learning scheduler; Jackson stays Spring Boot-managed. -->
         <dependency>
             <groupId>io.github.open-spaced-repetition</groupId>

@@ -109,7 +109,7 @@ The fields mean:
 - `requested`: the full positive-count target across selected chunks and requested question types.
 - `accepted`: runtime-valid questions retained in the requested type and difficulty buckets.
 - `missing`: `requested - accepted`.
-- `discarded`: generated candidates rejected as invalid, duplicated within the job, outside the requested bucket, or beyond the requested count. It is diagnostic and does not increase `missing`.
+- `discarded`: candidates rejected at final reconciliation as invalid, duplicated within the job, outside the requested bucket, or beyond the requested count. Earlier provider-response rejections have separate operational counts. Neither count increases `missing`.
 - `types`: one entry for every requested positive-count question type, in stable backend enum order. Zero-count and unrequested types are absent.
 - `thresholdPercent`: the policy threshold used by the recorded decision. V1 succeeds only when accepted coverage is strictly greater than 80%, unless all requested questions were accepted.
 
@@ -126,6 +126,99 @@ Coverage counts an exact generated question only once within a generation job. T
 Identity is deliberately conservative: it uses question type, a Unicode/case/whitespace-normalized stem, and canonical type-specific content. JSON property order and display-only shuffling do not make a copy distinct. Fill-gap drag options are excluded because the template and gap answers define what is assessed. Meaningfully different stems or assessed answers remain eligible; the backend does not use fuzzy, embedding, synonym, paraphrase, cross-language, or cross-quiz matching.
 
 Redistribution still runs for the resulting shortfall. Only newly distinct, runtime-valid questions can close it. Existing manual questions and previously stored quizzes are not scanned or changed.
+
+## Validating generated questions
+
+Both schema delivery modes use the same server-generated schema for local checks. The server accepts
+a plain JSON object or one enclosed by paired Markdown fences, optionally marked `json`. Only space,
+tab, carriage return and line feed may surround the object or fences. Unpaired fences, other control
+characters, duplicate keys, trailing content and invalid envelopes yield no candidates. With a valid envelope,
+the server checks each item separately against the question schema, requested type and difficulty.
+It also checks output language, finite numeric confidence (at least 0.70 and at most 1) and runtime
+content rules. Valid items keep their order. If one item in ten has a numeric hint, the nine usable
+questions survive and the worker seeks one replacement when eligible. A response with zero usable
+items follows existing failure and fallback rules. Zero usable output cannot publish a quiz.
+
+Chunks can finish in parallel. The worker keeps validated attempts in memory until coverage
+reconciliation, subject to the existing dispatch budget and deadline. It visits original chunk
+indexes in ascending order. For each question type it selects the single attempt that adds the
+most distinct usable questions to those already selected. The earlier attempt wins a tie.
+Questions from unselected attempts remain eligible in later chunks. The worker never combines
+retries or revisits choices for earlier chunks. Redistribution scores attempts against the
+questions already accepted for the job. At the deadline only previously validated output competes.
+
+For example, nine usable questions from the first request for ten survive a mixed second response
+containing only one usable question. The worker then requests one replacement when eligible.
+
+The prompt asks the model to ground questions in the selected material. A well-formed answer in the
+right language can still be factually wrong. These checks do not independently verify claims against
+the source or detect semantic contradictions.
+
+### Local language checks
+
+The target is the requested language, which defaults to `en`. An English document can produce a
+Russian quiz. The server checks the stem, hints, explanations, written answers, choices and other
+prose such as region descriptions separately. A clearly English explanation can disqualify a Russian
+question. Short answers such as `New York`, `HTTP` and `1995` remain eligible. URLs, IDs, coordinates
+and boolean answers carry no language evidence.
+
+Optimaize 0.6 runs locally with shared built-in profiles and a fixed seed. The request language
+inventory stays unchanged. On JDK 17 the detector covers these request codes, with both Chinese
+profiles mapped to `zh`.
+
+```text
+af an ar be bg bn br ca cs cy da de el en es et eu fa fi fr ga gl gu he hi hr ht hu id is it
+ja km kn ko lt lv mk ml mr ms mt ne nl no oc pa pl pt ro ru sk sl so sq sr sv sw ta te th tl
+tr uk ur vi yi zh
+```
+
+Each sample is limited to the first 2,000 UTF-16 code units. The check requires at least 12 letters.
+Unless the sample includes ideographs it also needs three words and at most half the words can
+start with capitals. A mismatch requires a different leading language with a detector score of
+at least 0.99 and a single script. For fewer than six words or 30 letters, the script must also
+differ from that of the target language's native name. Short English image captions received
+high scores for other languages in offline tests, motivating the extra safeguard. This score is
+independent of the provider's confidence. Short text, names, related languages, mixed prose and
+languages written in multiple scripts can still be misclassified or pass undetected.
+
+Diagnostics count `MATCH`, `MISMATCH`, `INCONCLUSIVE`, `UNSUPPORTED` and `ERROR` by field.
+Only `MISMATCH` rejects an item. Missing profiles, detector exceptions and detector trace logging
+(which could expose text fragments) skip language detection. All other checks still apply.
+Detection makes no network call and spends no provider attempt. Logs summarize envelope failures,
+invalid items, duplicates and outstanding counts without including question or source content.
+
+### Selected chunks and recovery
+
+Anna selects sections 5 and 8 of an English document and asks for five Russian true/false questions
+from each. Section 5 yields A–E. Section 8 first yields F, G, H and A. Its retry yields F, G, H,
+I and one invalid item. Both attempts have four usable questions, but the retry adds four new
+questions because section 5 already supplied A. Even if section 8 finishes first, the worker
+keeps F–I and seeks one replacement. Duplicate-only replacements leave nine accepted questions.
+
+If the initial selection yields eight unique questions, the next eligible section might return
+one new question and one duplicate. The worker asks the other eligible section for just one more.
+Only selected sources can supply replacements. Checkpoints retain keys 5 and 8 through recovery and quiz assembly.
+The [provider limits and deadline](runbooks/ai-provider-execution.md) still apply.
+
+With eight accepted questions, the job fails and releases the reservation. Nine can complete as
+`PARTIAL` and ten as `COMPLETE`. The [current tariff](https://github.com/Gegcuk/QuizMaker/issues/451#issuecomment-5181350021)
+uses the captured content length and the number of accepted question types, capped by the quote.
+Nine and ten accepted questions of one type can therefore cost the same. Rejected items cannot
+add a billable type. Recovery after checkpointing reuses the accepted questions and settles once.
+
+### Offline evidence and cost
+
+`SpringAiStructuredClientSchemaDeliveryTest` checks all nine families in both modes.
+`GeneratedQuestionLanguageTest` exercises the local profiles and ambiguous samples.
+`SpringAiStructuredClientPromptPrivacyTest` checks failures and safe diagnostics.
+`GenerationWorkBillingMySqlIntegrationTest` follows the 8/9/10 outcomes through the worker,
+durable coverage, recovery, quiz persistence and ledger using a local model double.
+
+In a JDK 17 local timing sample, profile loading and the first three observations took about 425 ms.
+After five warm-ups, 25 iterations per size measured schema preparation, envelope and item validation
+and three English field checks per in-memory true/false question. Median times for 1, 10 and 100
+questions were 0.42, 1.48 and 7.50 ms (p95 0.59, 2.23 and 8.48 ms). These figures exclude JSON
+decoding, provider calls, persistence and worker scheduling. Cost varies with field count and length.
 
 ## Client Handling
 

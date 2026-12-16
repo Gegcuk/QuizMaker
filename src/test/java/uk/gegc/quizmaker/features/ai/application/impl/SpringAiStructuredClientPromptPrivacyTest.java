@@ -25,6 +25,7 @@ import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.core.io.DefaultResourceLoader;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionRequest;
+import uk.gegc.quizmaker.features.ai.application.OutputLanguageDetector;
 import uk.gegc.quizmaker.features.ai.application.PromptTemplateService;
 import uk.gegc.quizmaker.features.ai.application.SchemaDeliveryMode;
 import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
@@ -211,6 +212,35 @@ class SpringAiStructuredClientPromptPrivacyTest {
             verifyNoInteractions(chatClient);
             assertThat(logs.messages()).anyMatch(message -> message.contains("SCHEMA_PREPARATION"))
                     .noneMatch(message -> message.contains(privateCanary));
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ERROR", "INCONCLUSIVE", "UNSUPPORTED"})
+    void skippedLanguageChecksNeverSpendAnotherAttemptOrRevealDiagnostics(String reason) {
+        var mapper = new ObjectMapper();
+        var failures = new java.util.concurrent.atomic.AtomicInteger();
+        var client = new SpringAiStructuredClient(chatClient, new QuestionSchemaRegistry(mapper),
+                new PromptTemplateServiceImpl(new DefaultResourceLoader()), mapper, rateLimitConfig,
+                SchemaDeliveryMode.OPENAI_STRICT, (text, language) -> {
+                    failures.incrementAndGet();
+                    if ("ERROR".equals(reason)) throw new IllegalStateException("PRIVATE_DETECTOR_" + text);
+                    return OutputLanguageDetector.Observation.valueOf(reason);
+                });
+        String stem = "PRIVATE_OUTPUT_444";
+        String valid = validResponse(stem);
+        String invalid = validResponse("PRIVATE_BAD_444").replace("\"answer\": true", "\"answer\": \"PRIVATE_TYPE_444\"");
+        stubProviderResponse(valid.substring(0, valid.lastIndexOf(']')) + ", " + invalid.substring(invalid.indexOf('[') + 1));
+        try (LogCapture logs = new LogCapture()) {
+            var result = client.generateQuestions(request("PRIVATE_SOURCE_444"));
+            assertThat(result.getQuestions()).singleElement().satisfies(q -> assertThat(q.getQuestionText()).isEqualTo(stem));
+            assertThat(result.getRejectedItems()).isOne();
+            assertThat(failures.get()).isEqualTo(3);
+            assertThat(result.getWarnings().toString()).doesNotContain("PRIVATE");
+            verify(chatClient, times(1)).prompt(any(Prompt.class));
+            assertThat(logs.messages()).anyMatch(message -> message.contains(reason + "=3")
+                            && message.contains("invalid=1"))
+                    .noneMatch(message -> message.contains("PRIVATE_"));
         }
     }
 

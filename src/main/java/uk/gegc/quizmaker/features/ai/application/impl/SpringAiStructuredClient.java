@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.ai.application.impl;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
@@ -22,6 +23,7 @@ import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestion;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionRequest;
 import uk.gegc.quizmaker.features.ai.api.dto.StructuredQuestionResponse;
 import uk.gegc.quizmaker.features.ai.application.AiProviderHttpException;
+import uk.gegc.quizmaker.features.ai.application.OutputLanguageDetector;
 import uk.gegc.quizmaker.features.ai.application.PromptTemplateService;
 import uk.gegc.quizmaker.features.ai.application.ProviderAttemptBudget;
 import uk.gegc.quizmaker.features.ai.application.ProviderDeadline;
@@ -31,6 +33,8 @@ import uk.gegc.quizmaker.features.ai.application.ProviderUsageObservation;
 import uk.gegc.quizmaker.features.ai.application.ProviderUsagePersistenceException;
 import uk.gegc.quizmaker.features.ai.application.SchemaDeliveryMode;
 import uk.gegc.quizmaker.features.ai.application.StructuredAiClient;
+import uk.gegc.quizmaker.features.ai.infra.language.OptimaizeOutputLanguageDetector;
+import uk.gegc.quizmaker.features.ai.infra.schema.GeneratedResponseSchema;
 import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
 import uk.gegc.quizmaker.features.question.application.HotspotSemantics;
 import uk.gegc.quizmaker.features.question.application.QuestionContractException;
@@ -71,6 +75,7 @@ import java.util.function.Supplier;
 public class SpringAiStructuredClient implements StructuredAiClient {
 
     private static final long CANCELLATION_CHECK_INTERVAL_MS = 1_000L;
+    private static final int MAX_ITEM_WARNINGS = 16;
     
     private final ChatClient chatClient;
     private final QuestionSchemaRegistry schemaRegistry;
@@ -78,6 +83,7 @@ public class SpringAiStructuredClient implements StructuredAiClient {
     private final ObjectMapper objectMapper;
     private final AiRateLimitConfig rateLimitConfig;
     private final SchemaDeliveryMode schemaDeliveryMode;
+    private final OutputLanguageDetector languageDetector;
 
     /** Preserves strict OpenAI behavior for existing direct callers. */
     public SpringAiStructuredClient(
@@ -91,7 +97,6 @@ public class SpringAiStructuredClient implements StructuredAiClient {
                 rateLimitConfig, SchemaDeliveryMode.OPENAI_STRICT);
     }
 
-    @Autowired
     public SpringAiStructuredClient(
             ChatClient chatClient,
             QuestionSchemaRegistry schemaRegistry,
@@ -100,6 +105,21 @@ public class SpringAiStructuredClient implements StructuredAiClient {
             AiRateLimitConfig rateLimitConfig,
             SchemaDeliveryMode schemaDeliveryMode
     ) {
+        this(chatClient, schemaRegistry, promptTemplateService, objectMapper,
+                rateLimitConfig, schemaDeliveryMode, new OptimaizeOutputLanguageDetector());
+    }
+
+    @Autowired
+    public SpringAiStructuredClient(
+            ChatClient chatClient,
+            QuestionSchemaRegistry schemaRegistry,
+            PromptTemplateService promptTemplateService,
+            ObjectMapper objectMapper,
+            AiRateLimitConfig rateLimitConfig,
+            SchemaDeliveryMode schemaDeliveryMode,
+            OutputLanguageDetector languageDetector
+    ) {
+        this.languageDetector = Objects.requireNonNull(languageDetector);
         this.chatClient = chatClient;
         this.schemaRegistry = schemaRegistry;
         this.promptTemplateService = promptTemplateService;
@@ -210,6 +230,8 @@ public class SpringAiStructuredClient implements StructuredAiClient {
         List<StructuredQuestion> allQuestions = new ArrayList<>();
         List<String> allWarnings = new ArrayList<>();
         long totalTokens = 0L;
+        int rejectedItems = 0;
+        boolean schemaValid = true;
         
         for (QuestionType missingType : missingTypes) {
             StructuredQuestionRequest typeRequest = StructuredQuestionRequest.builder()
@@ -231,6 +253,8 @@ public class SpringAiStructuredClient implements StructuredAiClient {
                 allQuestions.addAll(response.getQuestions());
                 allWarnings.addAll(response.getWarnings());
                 totalTokens += response.getTokensUsed();
+                rejectedItems += response.getRejectedItems();
+                schemaValid &= response.isSchemaValid();
             } catch (GenerationDeadlineExceededException exception) {
                 throw exception;
             } catch (ProviderUsagePersistenceException exception) {
@@ -249,7 +273,8 @@ public class SpringAiStructuredClient implements StructuredAiClient {
                 .questions(allQuestions)
                 .warnings(allWarnings)
                 .tokensUsed(totalTokens)
-                .schemaValid(true)
+                .rejectedItems(rejectedItems)
+                .schemaValid(schemaValid)
                 .build();
     }
     
@@ -355,18 +380,13 @@ public class SpringAiStructuredClient implements StructuredAiClient {
                     totalTokens);
         }
 
-        if (rawResponse == null || rawResponse.trim().isEmpty()) {
+        if (rawResponse == null || rawResponse.isBlank()) {
             throw new AiServiceException("Empty response received from AI service");
         }
 
         // Parse and validate response
-        StructuredQuestionResponse structuredResponse = parseStructuredResponse(
-                rawResponse, 
-                request.getQuestionType(),
-                schema
-        );
-        retainRequestedDifficulty(structuredResponse, request.getDifficulty());
-        
+        StructuredQuestionResponse structuredResponse = parseStructuredResponse(rawResponse, request, schema);
+
         // Add token usage metadata if available
         if (response.getMetadata() != null && response.getMetadata().getUsage() != null) {
             Long totalTokens = Long.valueOf(response.getMetadata().getUsage().getTotalTokens());
@@ -457,60 +477,79 @@ public class SpringAiStructuredClient implements StructuredAiClient {
     /**
      * Parse and validate the structured response from LLM
      */
-    private StructuredQuestionResponse parseStructuredResponse(
-            String rawResponse, 
-            QuestionType expectedType,
-            JsonNode schema) {
-        
-        List<String> warnings = new ArrayList<>();
-        
+    StructuredQuestionResponse parseStructuredResponse(
+            String rawResponse, StructuredQuestionRequest request, JsonNode schema) {
+        QuestionType expectedType = request.getQuestionType();
+        Difficulty expectedDifficulty = request.getDifficulty();
+        var language = new GeneratedQuestionLanguage(languageDetector, request.getLanguage());
+        var contract = new GeneratedResponseSchema(schema);
         try {
-            // Clean response (remove markdown code blocks if present)
-            String cleanedResponse = cleanJsonResponse(rawResponse);
-            
-            // Parse as JSON
-            JsonNode responseNode = objectMapper.readTree(cleanedResponse);
-            
-            // Validate against schema (basic validation)
+            JsonNode responseNode = objectMapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .readTree(cleanJsonResponse(rawResponse));
             if (!responseNode.has("questions")) {
+                log.warn("Rejected structured output: MISSING_QUESTIONS");
                 throw new AIResponseParseException("Response missing 'questions' field");
             }
-            
             JsonNode questionsNode = responseNode.get("questions");
             if (!questionsNode.isArray()) {
+                log.warn("Rejected structured output: INVALID_QUESTIONS_ARRAY");
                 throw new AIResponseParseException("'questions' field must be an array");
             }
-            
-            // Parse questions
+            if (!contract.acceptsEnvelope(responseNode)) {
+                log.warn("Rejected structured output: INVALID_ENVELOPE");
+                throw new AIResponseParseException("Invalid structured response envelope");
+            }
+
             List<StructuredQuestion> questions = new ArrayList<>();
-            for (JsonNode questionNode : questionsNode) {
+            List<String> warnings = new ArrayList<>();
+            int typeMismatches = 0;
+            int difficultyMismatches = 0;
+            int invalid = 0;
+            for (JsonNode node : questionsNode) {
                 try {
-                    StructuredQuestion question = parseQuestion(questionNode);
-                    
-                    // Validate question type matches request
-                    if (question.getType() != expectedType) {
-                        warnings.add("Question type mismatch: expected " + expectedType 
-                                + " but got " + question.getType());
+                    // Only enum values may appear in diagnostics, never provider strings.
+                    QuestionType type = QuestionType.valueOf(node.path("type").asText());
+                    Difficulty difficulty = Difficulty.valueOf(node.path("difficulty").asText());
+                    if (type != expectedType) {
+                        typeMismatches++;
+                        if (warnings.size() < MAX_ITEM_WARNINGS) warnings.add("Question type mismatch: expected " + expectedType
+                                + " but got " + type);
                         continue;
                     }
-                    
-                    questions.add(question);
-                } catch (Exception e) {
-                    warnings.add("Failed to parse question: INVALID_STRUCTURE");
-                    log.warn("Rejected malformed structured question");
+                    if (expectedDifficulty != null && difficulty != expectedDifficulty) {
+                        difficultyMismatches++;
+                        if (warnings.size() < MAX_ITEM_WARNINGS) warnings.add("Question difficulty mismatch: expected "
+                                + expectedDifficulty + " but got " + difficulty);
+                        continue;
+                    }
+                    if (!contract.acceptsItem(node)) {
+                        throw new AIResponseParseException("Invalid question schema");
+                    }
+                    StructuredQuestion parsed = parseQuestion(node);
+                    if (!language.mismatch(node)) questions.add(parsed);
+                } catch (IllegalArgumentException | AIResponseParseException failure) {
+                    invalid++;
+                    if (warnings.size() < MAX_ITEM_WARNINGS) warnings.add("Failed to parse question: INVALID_STRUCTURE");
                 }
             }
-            
+
+            int rejected = questionsNode.size() - questions.size();
+            log.info("Structured output type={} accepted={} rejected={} invalid={} wrongType={} wrongDifficulty={} language={}",
+                    expectedType, questions.size(), rejected, invalid, typeMismatches, difficultyMismatches, language.counts());
             if (questions.isEmpty()) {
+                if (difficultyMismatches > 0 && difficultyMismatches == questionsNode.size()) {
+                    throw new AIResponseParseException("No questions matched requested difficulty " + expectedDifficulty);
+                }
                 throw new AIResponseParseException("No valid questions parsed from response");
             }
-            
             return StructuredQuestionResponse.builder()
                     .questions(questions)
                     .warnings(warnings)
-                    .schemaValid(true)
+                    .rejectedItems(rejected)
+                    .schemaValid(invalid == 0 && warnings.isEmpty())
                     .build();
-            
+
         } catch (JsonProcessingException e) {
             log.error("Rejected structured response with invalid JSON");
             
@@ -533,28 +572,6 @@ public class SpringAiStructuredClient implements StructuredAiClient {
         }
     }
 
-    private void retainRequestedDifficulty(
-            StructuredQuestionResponse response,
-            Difficulty expectedDifficulty) {
-        List<StructuredQuestion> matchingQuestions = new ArrayList<>();
-
-        for (StructuredQuestion question : response.getQuestions()) {
-            if (question.getDifficulty() != expectedDifficulty) {
-                response.getWarnings().add("Question difficulty mismatch: expected "
-                        + expectedDifficulty + " but got " + question.getDifficulty());
-                continue;
-            }
-            matchingQuestions.add(question);
-        }
-
-        if (matchingQuestions.isEmpty()) {
-            throw new AIResponseParseException(
-                    "No questions matched requested difficulty " + expectedDifficulty);
-        }
-
-        response.setQuestions(matchingQuestions);
-    }
-    
     /**
      * Parse a single question from JSON node
      */
@@ -674,26 +691,24 @@ public class SpringAiStructuredClient implements StructuredAiClient {
         }
     }
     
-    /**
-     * Clean JSON response by removing markdown code blocks
-     */
     private String cleanJsonResponse(String response) {
-        String cleaned = response.trim();
-        
-        // Remove markdown code blocks (```json ... ``` or ``` ... ```)
-        if (cleaned.startsWith("```json")) {
-            cleaned = cleaned.substring(7);
-        } else if (cleaned.startsWith("```")) {
-            cleaned = cleaned.substring(3);
-        }
-        
-        if (cleaned.endsWith("```")) {
-            cleaned = cleaned.substring(0, cleaned.length() - 3);
-        }
-        
-        return cleaned.trim();
+        String cleaned = stripJsonWhitespace(response);
+        // Leave unmatched fences and any other trailing content for the strict JSON reader.
+        if (!cleaned.startsWith("```") || !cleaned.endsWith("```")) return cleaned;
+        int start = cleaned.startsWith("```json") ? 7 : 3;
+        int end = cleaned.length() - 3;
+        return start < end ? stripJsonWhitespace(cleaned.substring(start, end)) : cleaned;
     }
-    
+
+    private static String stripJsonWhitespace(String value) {
+        // JSON permits only space, horizontal tab, carriage return and line feed.
+        int start = 0;
+        int end = value.length();
+        while (start < end && " \t\r\n".indexOf(value.charAt(start)) >= 0) start++;
+        while (end > start && " \t\r\n".indexOf(value.charAt(end - 1)) >= 0) end--;
+        return value.substring(start, end);
+    }
+
     /**
      * Validate request before processing
      */

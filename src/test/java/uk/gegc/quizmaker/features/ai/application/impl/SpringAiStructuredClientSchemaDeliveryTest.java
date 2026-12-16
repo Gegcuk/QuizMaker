@@ -8,6 +8,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -189,6 +190,74 @@ class SpringAiStructuredClientSchemaDeliveryTest {
         assertThat(request.getProviderAttemptBudget().consumedAttempts()).isEqualTo(1);
         assertThat(usage).extracting(ProviderUsageObservation::state)
                 .containsExactly(ProviderUsageObservation.State.STARTED, ProviderUsageObservation.State.FAILED);
+    }
+
+    @ParameterizedTest
+    @MethodSource("familiesAndModes")
+    void validatesEachItemAgainstTheDeliveredSchemaWithoutLosingNeighbours(
+            SchemaDeliveryMode mode, QuestionType type) throws Exception {
+        var batch = objectMapper.createObjectNode();
+        var questions = batch.putArray("questions");
+        var template = (ObjectNode) objectMapper.readTree(validResponse(type)).at("/questions/0");
+        for (int i = 0; i < 10; i++) {
+            var item = template.deepCopy().put("questionText", "Choose the correct scientific description for case " + i);
+            questions.add(item);
+            if (i == 3) ((ObjectNode) item.get("content")).put("PRIVATE_EXTRA", "PRIVATE_VALUE");
+        }
+        questions.add(template.deepCopy().put("hint", 123));
+        questions.add(template.deepCopy().put("questionText", "Tiny"));
+        questions.add(template.deepCopy().put("confidence", "0.99"));
+        questions.add(template.deepCopy().put("unexpected", true));
+        RecordingModel model = new RecordingModel(batch.toString());
+        var request = request(type);
+        request.setQuestionCount(10);
+        var response = client(model, objectMapper, registry, mode).generateQuestions(request);
+        assertThat(response.getQuestions()).extracting(q -> q.getQuestionText())
+                .containsExactlyElementsOf(java.util.stream.IntStream.range(0, 10).filter(i -> i != 3)
+                        .mapToObj(i -> "Choose the correct scientific description for case " + i).toList());
+        assertThat(response.getRejectedItems()).isEqualTo(5);
+        assertThat(response.getWarnings().toString()).doesNotContain("PRIVATE");
+        assertThat(model.prompts).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"extra", "trailing", "duplicate", "empty", "broken"})
+    void rejectsTheEntireUnusableEnvelope(String defect) throws Exception {
+        String valid = validResponse(QuestionType.TRUE_FALSE);
+        String raw = switch (defect) {
+            case "extra" -> "{\"PRIVATE_FIELD\":1," + valid.substring(1);
+            case "duplicate" -> "{\"questions\":[]," + valid.substring(1);
+            case "trailing" -> valid + " {}";
+            case "empty" -> "{\"questions\":[]}";
+            default -> valid.substring(0, valid.length() - 2);
+        };
+        var model = new RecordingModel(raw);
+        assertThatThrownBy(() -> client(model, objectMapper, registry, SchemaDeliveryMode.OPENAI_STRICT)
+                .generateQuestions(request(QuestionType.TRUE_FALSE)))
+                .isInstanceOf(AiServiceException.class).hasMessageNotContaining("PRIVATE").hasNoCause();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "%s```", "```%s", "```json\n%s", "%s\0", "\0%s", "%s\013", "\013%s",
+            "```json\n%s\0\n```", "```\n\013%s\n```", "%s trailing text"
+    })
+    void rejectsUnpairedFencesAndIllegalJsonWhitespace(String wrapper) throws Exception {
+        var model = new RecordingModel(wrapper.formatted(validResponse(QuestionType.TRUE_FALSE)));
+        assertThatThrownBy(() -> client(model, objectMapper, registry, SchemaDeliveryMode.OPENAI_STRICT)
+                .generateQuestions(request(QuestionType.TRUE_FALSE)))
+                .isInstanceOf(AiServiceException.class).hasNoCause();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"%s", "```\n%s\n```", "```json\r\n%s\r\n```"})
+    void acceptsOnlyJsonWhitespaceAroundPlainOrPairedOutput(String wrapper) throws Exception {
+        String whitespace = " \t\r\n";
+        var model = new RecordingModel(whitespace + wrapper.formatted(whitespace
+                + validResponse(QuestionType.TRUE_FALSE) + whitespace) + whitespace);
+        assertThat(client(model, objectMapper, registry, SchemaDeliveryMode.OPENAI_STRICT)
+                .generateQuestions(request(QuestionType.TRUE_FALSE)).getQuestions()).hasSize(1);
+        assertThat(model.prompts).hasSize(1);
     }
 
     private SpringAiStructuredClient client(RecordingModel model, ObjectMapper mapper,
