@@ -129,6 +129,8 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Com
 import uk.gegc.quizmaker.features.quiz.domain.repository.*;
 import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
 import uk.gegc.quizmaker.features.quiz.infra.repository.*;
+import uk.gegc.quizmaker.features.result.application.impl.ReleaseConfigurationReaderImpl;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcReleaseConfigurationRepository;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
@@ -175,6 +177,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class,
         AssignmentEligibilityServiceImpl.class, AssignmentStartContextServiceImpl.class,
         AssignmentPublicationServiceImpl.class, JdbcAssignmentPublicationRepository.class,
+        ReleaseConfigurationReaderImpl.class, JdbcReleaseConfigurationRepository.class,
         AssignmentAdministrationServiceImpl.class, JdbcAssignmentAdministrationRepository.class,
         AssignmentStopServiceImpl.class, JdbcAssignmentStopRepository.class, AttemptSubmissionServiceImpl.class,
         AttemptTerminalSubmissionImpl.class, AcceptedSubmissionResponseFinalizer.class, JdbcAttemptSubmissionRepository.class,

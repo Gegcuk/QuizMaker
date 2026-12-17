@@ -17,6 +17,10 @@ public interface AssignmentPublicationRepository {
     Optional<Receipt> receipt(UUID assignmentId, UUID actorId, UUID commandId);
     Optional<Captured> snapshot(UUID assignmentId, UUID id, Status status);
     boolean revisionExists(UUID id, int schemaVersion);
+    Optional<FormalSource> formalSource(UUID revisionId);
+    /** Called after locking the assignment head, shared with start and adjustment writers. */
+    boolean attemptPolicyFixed(UUID assignmentId);
+    record FormalSource(UUID contentOwnerId, UUID quizId, long questionCount, long supportedQuestionCount) { }
     void insert(Captured captured);
     void point(Head before, Head after);
     void record(UUID assignmentId, UUID actorId, UUID commandId, Receipt receipt, Instant now);

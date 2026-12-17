@@ -45487,6 +45487,742 @@
           }
         }
       ]
+    },
+    {
+      "name": "50 Formal exam publication",
+      "description": "Use the local disposable fixture. Discover the live contract, reject early release, publish at the exact exam deadline, and check replay and scope.",
+      "item": [
+        {
+          "name": "01 Discover assignments",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The assignments group is discoverable', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(group => group.group === 'assignments');",
+                  "    pm.expect(group.specUrl).to.equal('/v3/api-docs/assignments');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Read the formal exam contract",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/assignments",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live OpenAPI documents typed formal authoring and early-release validation', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const create = spec.paths['/api/v1/assignments/drafts'].post;",
+                  "    const publish = spec.paths['/api/v1/assignments/{assignmentId}/publish'].post;",
+                  "    const formal = create.requestBody.content['application/json'].examples['Formal exam'].value;",
+                  "    const sample = typeof formal === 'string' ? JSON.parse(formal) : formal;",
+                  "    const validation = publish.responses['422'].content['application/problem+json'];",
+                  "    const early = validation.examples['Release scheduled before exam close'].value;",
+                  "    pm.expect(publish.operationId).to.equal('publishAssignmentDraft');",
+                  "    pm.expect(publish.parameters.some(p => p.name === 'Idempotency-Key' && p.required)).to.equal(true);",
+                  "    pm.expect(validation.schema.$ref).to.match(/AssignmentPublicationValidationProblem$/);",
+                  "    pm.expect((typeof early === 'string' ? JSON.parse(early) : early).validationFindings)",
+                  "        .to.eql(['RELEASE_BEFORE_EXAM_CLOSE']);",
+                  "    const manual = validation.examples['Manual release on a personal assignment'].value;",
+                  "    pm.expect((typeof manual === 'string' ? JSON.parse(manual) : manual).validationFindings)",
+                  "        .to.eql([\"MANUAL_RELEASE_REQUIRES_ORGANIZATION\"]);",
+                  "    pm.expect(sample.configuration.policy.presetId).to.equal('FORMAL_EXAM');",
+                  "    sample.assignmentId = pm.environment.get('assignmentId');",
+                  "    sample.commandId = pm.variables.replaceIn('{{$guid}}');",
+                  "    sample.configuration.quizRevisionId = pm.environment.get('quizRevisionId');",
+                  "    sample.configuration.audience.sourceVersionId = pm.environment.get('sourceVersionId');",
+                  "    sample.configuration.audience.memberIds = [pm.environment.get('memberId')];",
+                  "    sample.configuration.policy.formalExam.policyReleaseConfigurationId = pm.environment.get('earlyConfig');",
+                  "    pm.variables.set('q1066Draft', JSON.stringify(sample));",
+                  "    pm.variables.set('q1066EarlyKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "    pm.variables.set('q1066PublishKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Sign in the owner author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{ownerUsername}}\",\"password\":\"{{ownerPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The author obtains an authenticated session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    pm.expect(token).to.be.a('string').and.not.be.empty;",
+                  "    pm.variables.set('q1066Owner', token);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 Sign in the foreign author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{foreignUsername}}\",\"password\":\"{{foreignPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The author obtains an authenticated session', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    pm.expect(token).to.be.a('string').and.not.be.empty;",
+                  "    pm.variables.set('q1066Foreign', token);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Save the formal exam draft",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/drafts",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066Draft}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The authorized draft retains its exact source and proposed rule', () => {",
+                  "    pm.response.to.have.status(201);",
+                  "    const draft = pm.response.json();",
+                  "    pm.expect(draft.assignmentId).to.equal(pm.environment.get('assignmentId'));",
+                  "    pm.expect(draft.configuration.quizRevisionId).to.equal(pm.environment.get('quizRevisionId'));",
+                  "    pm.expect(draft.configuration.policy.formalExam.policyReleaseConfigurationId).to.equal(pm.environment.get('earlyConfig'));",
+                  "    pm.variables.set('q1066EarlyBody', JSON.stringify({expectedVersion: draft.version}));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "06 Reject a schedule before the exam close",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066EarlyKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066EarlyBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Early release is rejected with the exam-zone correction', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.validationFindings).to.eql(['RELEASE_BEFORE_EXAM_CLOSE']);",
+                  "    pm.expect(problem.releaseTimeFinding).to.eql({",
+                  "        field: 'release.schedule.localTime', earliestReleaseAt: '2026-12-18T18:00:00Z', examTimeZone: 'Europe/London'",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07 Read the retained draft after rejection",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/draft",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The rejected publish did not advance or replace the draft', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const draft = pm.response.json();",
+                  "    const initial = JSON.parse(pm.variables.get('q1066EarlyBody'));",
+                  "    pm.expect(draft.version).to.equal(initial.expectedVersion);",
+                  "    pm.expect(draft.configuration.policy.formalExam.policyReleaseConfigurationId).to.equal(pm.environment.get('earlyConfig'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07a Save the personal draft with a manual rule",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/draft",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066ManualDraft}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const draft = JSON.parse(pm.variables.get('q1066Draft'));",
+                  "const settings = draft.configuration.policy.formalExam;",
+                  "delete settings.policyReleaseConfigurationId;",
+                  "settings.assignmentReleaseConfigurationId = pm.environment.get('manualConfig');",
+                  "const previous = JSON.parse(pm.variables.get('q1066EarlyBody'));",
+                  "pm.variables.set('q1066ManualDraft', JSON.stringify({",
+                  "    commandId: pm.variables.replaceIn('{{$guid}}'), expectedVersion: previous.expectedVersion, configuration: draft.configuration",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The personal draft saves the proposed manual configuration', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const draft = pm.response.json();",
+                  "    pm.expect(draft.configuration.policy.formalExam.assignmentReleaseConfigurationId)",
+                  "        .to.equal(pm.environment.get('manualConfig'));",
+                  "    pm.variables.set('q1066ManualBody', JSON.stringify({expectedVersion: draft.version}));",
+                  "    pm.variables.set('q1066ManualKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07b Reject manual release for a personal assignment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066ManualKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066ManualBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Manual release requires an organizational assignment', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.validationFindings).to.eql([\"MANUAL_RELEASE_REQUIRES_ORGANIZATION\"]);",
+                  "    pm.expect(problem.detail).to.equal(\"Manual result release requires an organizational assignment. Choose scheduled release for this personal assignment.\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "08 Save the correction to the exact deadline",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/draft",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066Correction}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const draft = JSON.parse(pm.variables.get('q1066Draft'));",
+                  "draft.configuration.policy.formalExam.policyReleaseConfigurationId = pm.environment.get('exactConfig');",
+                  "const previous = JSON.parse(pm.variables.get('q1066ManualBody'));",
+                  "pm.variables.set('q1066Correction', JSON.stringify({",
+                  "    commandId: pm.variables.replaceIn('{{$guid}}'), expectedVersion: previous.expectedVersion, configuration: draft.configuration",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The corrected draft captures the new exact configuration', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const draft = pm.response.json();",
+                  "    pm.expect(draft.configuration.policy.formalExam.policyReleaseConfigurationId).to.equal(pm.environment.get('exactConfig'));",
+                  "    pm.variables.set('q1066PublishBody', JSON.stringify({expectedVersion: draft.version}));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "09 Publish the corrected exam",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066PublishKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066PublishBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Publication captures the formal policy and exact scheduled rule', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(ack.assignmentId).to.equal(pm.environment.get('assignmentId'));",
+                  "    pm.expect(ack.quizRevisionId).to.equal(pm.environment.get('quizRevisionId'));",
+                  "    pm.expect(ack.publicationNumber).to.equal(1);",
+                  "    pm.expect(ack.validationFindings).to.eql([]);",
+                  "    const exam = ack.formalExam;",
+                  "    pm.expect(exam).to.include({presetId: 'FORMAL_EXAM', presetVersion: 1, questionCount: 20,",
+                  "        durationSeconds: 1800, passBasisPoints: 7000, attemptLimit: 1, cooldownSeconds: 0});",
+                  "    pm.expect(exam.release).to.include({configurationId: pm.environment.get('exactConfig'), source: 'POLICY',",
+                  "        trigger: 'SCHEDULED', publicationVersion: 2});",
+                  "    pm.expect(exam.release.categories).to.have.members(['TOTAL_SCORE', 'PASS_FAIL']);",
+                  "    pm.expect(exam.release.schedule.instant).to.equal(exam.closesAt);",
+                  "    pm.variables.set('q1066Ack', JSON.stringify(ack));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "10 Replay the original publish command",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066PublishKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066PublishBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The same key and body return the original publication', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.eql(JSON.parse(pm.variables.get('q1066Ack')));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "11 Reject changed input under the same key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066PublishKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066Changed}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const original = JSON.parse(pm.variables.get('q1066PublishBody'));",
+                  "pm.variables.set('q1066Changed', JSON.stringify({expectedVersion: original.expectedVersion + 1}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Changing the original body with the same command key conflicts', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "12 Deny a foreign author on the same command",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Foreign}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066PublishKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066PublishBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The foreign author cannot see the protected publication receipt', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.text()).not.to.include(JSON.parse(pm.variables.get('q1066Ack')).publicationId);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "13 Sign out the foreign author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Foreign}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The foreign session ends', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1066Foreign');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "14 Sign out the owner and clear the command",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The owner session ends', () => pm.response.to.have.status(204));",
+                  "for (const suffix of ['Owner', 'Draft', 'EarlyKey', 'PublishKey', 'EarlyBody', 'ManualDraft', 'ManualBody', 'ManualKey', 'Correction', 'PublishBody', 'Ack', 'Changed']) {",
+                  "    pm.variables.unset('q1066' + suffix);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

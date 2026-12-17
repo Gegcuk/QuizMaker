@@ -93,6 +93,7 @@ computer's localhost.
 | `47 Legacy practice feedback` | Issue #690 checks optional v1 feedback, atomic batches, scoring, review and answer keys using the prepared Java basics quiz |
 | `48 Practice hints and feedback` | Issue #605 covers v2 authored hints, single and mixed batch feedback, replay, locks and reconnect in a disposable local catalog |
 | `49 Generation validation` | Issue #455 checks private input errors for text, document and upload, including the required file in the multipart schema |
+| `50 Formal exam publication` | Issue #1066 binds an exact formal policy and release rule, verifies the closing boundary, and exercises replay and scoped access |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1584,3 +1585,32 @@ unshared environment values were preserved.
 Evidence: `/private/tmp/quizmaker-840-quota-conflict-evidence.json`, backend reports
 in `/private/tmp/quizmaker-840-quota-conflict-verify-20261123/verify/`, and live
 contracts in `/private/tmp/quizmaker-840-quota-conflict-openapi/`.
+
+## Formal exam publication (#1066)
+
+Use the verified JAR in `target/` and the idle dedicated localhost stack.
+The fixture runs the collection folder through local Newman 6.2.1 from the npm
+cache. It loads the exact verified JAR, creates a disposable MySQL catalog, and
+seeds synthetic users and a 40-question quiz. The exact author, audience and
+assignment authority applies only to this fixture catalog. It publishes manual,
+early scheduled and exact-deadline configurations through the author API.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1066-postman-XXXXXX)
+python3 -B postman/fixtures/formal_assignment.py run "$run_dir"
+```
+
+The folder reads live discovery and the grouped OpenAPI before creating a
+draft. It rejects a 17:00 release for an 18:00 exam close and a manual rule for
+the personal assignment. It corrects the draft, publishes using the exact
+18:00 rule, repeats the original publish
+command and checks a conflicting replay and foreign-author denial. It signs
+out both users and clears run variables. The fixture verifies one durable
+publication, one publication receipt and zero starts, restores the previous
+app configuration and removes the disposable catalog and private settings.
+
+Use a fresh scratch directory for the second iteration. If the process is
+interrupted before cleanup, run
+`python3 -B postman/fixtures/formal_assignment.py cleanup "$run_dir"` against
+the original directory. To capture only the live contract for analysis, use
+`contract` in place of `run` with a fresh scratch directory.

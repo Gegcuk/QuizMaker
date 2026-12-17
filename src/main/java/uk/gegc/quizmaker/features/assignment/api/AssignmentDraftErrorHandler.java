@@ -41,7 +41,7 @@ public class AssignmentDraftErrorHandler {
                     "The assignment version is stale. Read the current draft before retrying the edit.", request);
             case CONFLICT -> problem(HttpStatus.CONFLICT, ErrorTypes.IDEMPOTENCY_CONFLICT,
                     "The command ID was already used with different inputs.", request);
-            case INVALID_REFERENCE -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
+            case INVALID_REFERENCE, INVALID_FORMAL_POLICY -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
                     "A required draft reference could not be validated.", request);
             case CORRUPT, UNSUPPORTED_TRANSACTION -> problem(HttpStatus.INTERNAL_SERVER_ERROR, ErrorTypes.PROCESSING_FAILED,
                     "The assignment draft could not be processed.", request);

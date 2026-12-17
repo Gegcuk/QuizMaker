@@ -38,7 +38,7 @@ public class AssignmentStopErrorHandler {
                     "The assignment has no published version to stop.", request);
             case PERSISTENCE_UNAVAILABLE -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
                     "The outcome could not be confirmed. Retry with the original Idempotency-Key and body.", request);
-            case CORRUPT, UNSUPPORTED_TRANSACTION -> problem(HttpStatus.INTERNAL_SERVER_ERROR,
+            case CORRUPT, UNSUPPORTED_TRANSACTION, INVALID_FORMAL_POLICY -> problem(HttpStatus.INTERNAL_SERVER_ERROR,
                     ErrorTypes.PROCESSING_FAILED, "The assignment command could not be processed.", request);
         };
     }

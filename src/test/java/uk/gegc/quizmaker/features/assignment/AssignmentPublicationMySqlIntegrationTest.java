@@ -19,6 +19,14 @@ import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentPublicat
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
+import uk.gegc.quizmaker.features.result.application.impl.ReleaseConfigurationReaderImpl;
+import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationService.Publication;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration.ScheduleInput;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration.Trigger;
+import uk.gegc.quizmaker.features.result.infra.release.ReleaseConfigurationFormat;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcReleaseConfigurationRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
@@ -39,6 +47,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 import static uk.gegc.quizmaker.features.assignment.AssignmentFixtures.*;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.*;
+import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.FormalFinding.*;
 
 /** Real #621 writes/MySQL, with a SQL-backed current scope-role authority fixture.
  * Versioned source and membership readers are fixtures.
@@ -78,7 +87,7 @@ class AssignmentPublicationMySqlIntegrationTest {
         source=new CountingSource(base+SCHEMA+options,user,password); sql=new JdbcTemplate(source);
         manager=new DataSourceTransactionManager(source);
         migrate("112");
-        for(var entry:Map.of(OWNER,"author",OTHER,"other").entrySet()) sql.update(
+        for(var entry:Map.of(OWNER,"author",OTHER,"other",MEMBER,"learner").entrySet()) sql.update(
                 "INSERT INTO users(user_id,username,email,password) VALUES(UUID_TO_BIN(?),?,?,'not-a-login')",
                 entry.getKey().toString(),entry.getValue(),entry.getValue()+"@example.invalid");
         sql.update("INSERT INTO quiz_revisions(id,quiz_id,owner_id,schema_version,title,created_at) VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,'Source fixture',?)",
@@ -151,6 +160,11 @@ class AssignmentPublicationMySqlIntegrationTest {
         sql.update("INSERT INTO roles(role_name,description,is_default) VALUES('assignment-student-fixture','Local student fixture',false)");
         studentRole=sql.queryForObject("SELECT role_id FROM roles WHERE role_name='assignment-student-fixture'",Long.class);
         sql.update("INSERT INTO user_roles(user_id,role_id) VALUES(UUID_TO_BIN(?),?)",OWNER.toString(),studentRole);
+        migrate("192");
+        for (var entry : HISTORICAL.entrySet()) {
+            assertThat(sql.queryForMap("SELECT preset_id, formal_exam FROM " + entry.getKey() + " WHERE id=UUID_TO_BIN(?)",
+                    entry.getValue().toString())).containsEntry("preset_id", "FREE_PRACTICE").containsEntry("formal_exam", null);
+        }
         AssignmentAuthorityFixture.createTable(sql);
     }
     static void migrate(String target) { Flyway.configure().dataSource(source).locations("classpath:db/migration").target(target).load().migrate(); }
@@ -188,7 +202,8 @@ class AssignmentPublicationMySqlIntegrationTest {
                 (rs,row)->UUID.fromString(rs.getString(1)),invocation.<String>getArgument(0)).stream().findFirst());
         return new AssignmentPublicationServiceImpl(repo,new AuthenticatedUserLookupImpl(users),verifiers,authorities,List.of(),new MembershipResolver() {
             @Override public boolean isMemberOfOrganization(UUID actor,UUID org) { return organizations.contains(org); }
-        },Clock.fixed(TIME,ZoneOffset.UTC),metrics,mapper,manager);
+        },Clock.fixed(TIME,ZoneOffset.UTC),metrics,mapper,manager,new ReleaseConfigurationReaderImpl(
+                new JdbcReleaseConfigurationRepository(new NamedParameterJdbcTemplate(sql)), manager));
     }
     static void login(String name) {
         var principal=org.springframework.security.core.userdetails.User.withUsername(name).password("unused").authorities("STALE_CACHED_AUTHORITY").build();
@@ -210,6 +225,256 @@ class AssignmentPublicationMySqlIntegrationTest {
     int count(UUID id,String table) { return sql.queryForObject("SELECT COUNT(*) FROM "+table+" WHERE assignment_id=UUID_TO_BIN(?)",Integer.class,id.toString()); }
     static void bindScope(UUID actor,long role,ScopeKind kind,UUID scopeId) {
         AssignmentAuthorityFixture.bind(sql,actor,role,kind,scopeId);
+    }
+
+    private static final Instant EXAM_CLOSE = Instant.parse("2026-12-18T18:00:00Z");
+
+    @Test void rejectsEarlyReleaseThenPublishesExactDeadlineAndReplaysAfterAReplacement() {
+        var source = formalBank("D38");
+        var early = schedule(source, 1, "2026-12-18T17:59:59.999999", "Europe/London");
+        var exact = schedule(source, 2, "2026-12-18T19:00:00", "Europe/Paris");
+        var later = schedule(source, 3, "2026-12-18T19:00:00", "Europe/London");
+        var id = UUID.randomUUID();
+        var draft = formalDraft(id, 0, source, 1, 0, early, null);
+        var failed = publication(draft);
+        assertThatThrownBy(() -> service.publish(failed)).isInstanceOfSatisfying(AssignmentPublicationException.class, error -> {
+            assertThat(error.finding()).isEqualTo(RELEASE_BEFORE_EXAM_CLOSE);
+            assertThat(error.earliestReleaseAt().toInstant()).isEqualTo(EXAM_CLOSE);
+            assertThat(error.examTimeZone()).isEqualTo("Europe/London");
+        });
+        assertThat(service.current(id)).isEmpty();
+        assertThat(count(id, "assignment_versions")).isZero();
+        assertThat(count(id, "assignment_publication_receipts")).isEqualTo(1);
+
+        var corrected = formalDraft(id, draft.version(), source, 1, 0, exact, null);
+        var command = publication(corrected);
+        statements.get().clear();
+        var committed = service.publish(command);
+        assertThat(statements.get().stream().filter(sql -> sql.contains("supported_count"))).hasSize(1);
+        var exam = committed.captured().snapshot().definition().policy().formalExam();
+        assertThat(exam.attemptLimit()).isEqualTo(1);
+        assertThat(exam.cooldownSeconds()).isZero();
+        assertThat(exam.release().source()).isEqualTo(FormalExamPolicy.Source.POLICY);
+        assertThat(exam.release().configurationId()).isEqualTo(exact);
+        assertThat(exam.release().publicationVersion()).isEqualTo(2);
+        assertThat(exam.release().rule().schedule().instant()).isEqualTo(EXAM_CLOSE);
+        assertThat(exam.release().rule().schedule().zoneId()).isEqualTo("Europe/Paris");
+        assertThat(exam.release().rule().categories()).extracting(Enum::name).containsExactlyInAnyOrder("TOTAL_SCORE", "PASS_FAIL");
+        assertThat(service.publish(new Publish(id, committed.version(), UUID.randomUUID())).captured()).isEqualTo(committed.captured());
+
+        var next = formalDraft(id, committed.version(), source, 1, 0, null, later);
+        var replacement = service.publish(publication(next));
+        var replacementExam = replacement.captured().snapshot().definition().policy().formalExam();
+        assertThat(replacementExam.release().source()).isEqualTo(FormalExamPolicy.Source.ASSIGNMENT);
+        assertThat(replacementExam.release().rule().schedule().instant()).isEqualTo(EXAM_CLOSE.plusSeconds(3600));
+        var restarted = build(new HookRepository(), List.of(verifier()));
+        statements.get().clear();
+        assertThat(restarted.publish(command)).isEqualTo(new Result(committed.version(), committed.captured(), true));
+        assertThat(statements.get()).noneMatch(sql -> sql.contains("supported_count")
+                || sql.contains("result_release_configurations"));
+        rejected(() -> restarted.publish(new Publish(id, next.version(), command.commandId())), CONFLICT);
+        rejected(() -> restarted.publish(new Publish(id, corrected.version(), UUID.randomUUID())), STALE);
+        assertThat(restarted.current(id).orElseThrow().captured()).isEqualTo(replacement.captured());
+        sourceAvailable.set(false);
+        rejected(() -> restarted.publish(command), INVALID_REFERENCE);
+        sourceAvailable.set(true);
+        login("other");
+        rejected(() -> restarted.publish(command), UNAVAILABLE);
+        assertThat(count(id, "assignment_versions")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(FormalExamPolicy.Source.class)
+    void manualReleaseRequiresAnOrganizationRegardlessOfTheRuleSource(FormalExamPolicy.Source provenance) {
+        var exam = formalBank("Manual scope");
+        var manual = release(exam, 1, ReleaseConfiguration.formal(1, Set.of(Trigger.MANUAL), null, null));
+        UUID policy = provenance == FormalExamPolicy.Source.POLICY ? manual : null;
+        UUID assignment = provenance == FormalExamPolicy.Source.ASSIGNMENT ? manual : null;
+        var personalId = UUID.randomUUID();
+        var personal = formalDraft(personalId, 0, exam, 1, 0, policy, assignment);
+        rejectFormal(publication(personal), MANUAL_RELEASE_REQUIRES_ORGANIZATION);
+        assertThat(service.current(personalId)).isEmpty();
+        assertThat(count(personalId, "assignment_versions")).isZero();
+        assertThat(count(personalId, "assignment_publication_receipts")).isEqualTo(1);
+        assertThat(service.draft(personalId).captured()).isEqualTo(personal.captured());
+
+        var scope = new Scope(ScopeKind.ORGANIZATION, ORGANIZATION);
+        var organizationId = UUID.randomUUID();
+        var organizational = formalDraft(organizationId, 0, exam, 1, 0, policy, assignment, scope);
+        var published = service.publish(publication(organizational));
+        var retained = service.read(organizationId, published.captured().snapshot().id()).captured().snapshot();
+        assertThat(retained.scope()).isEqualTo(scope);
+        var binding = retained.definition().policy().formalExam().release();
+        assertThat(binding.source()).isEqualTo(provenance);
+        assertThat(binding.configurationId()).isEqualTo(manual);
+        assertThat(binding.rule().triggers()).containsExactly(Trigger.MANUAL);
+    }
+
+    @Test void rejectsInvalidReleaseReferencesAndRollsBackAfterWritingANewVersion() {
+        var source = formalBank("Terms");
+        var other = formalBank("Foreign release");
+        var exact = schedule(source, 1, "2026-12-18T18:00:00", "Europe/London");
+        var foreign = schedule(other, 1, "2026-12-18T18:00:00", "Europe/London");
+        var id = UUID.randomUUID();
+        var missing = formalDraft(id, 0, source, 1, 0, null, null);
+        rejectFormal(publication(missing), RELEASE_RULE_REQUIRED);
+        var conflicting = formalDraft(id, missing.version(), source, 1, 0, exact, foreign);
+        rejectFormal(publication(conflicting), CONFLICTING_RELEASE_RULES);
+        var wrongRevision = formalDraft(id, conflicting.version(), source, 1, 0, foreign, null);
+        rejectFormal(publication(wrongRevision), INVALID_RELEASE_RULE);
+        assertThat(service.current(id)).isEmpty();
+        var draft = formalDraft(id, wrongRevision.version(), source, 1, 0, exact, null);
+        var published = service.publish(publication(draft));
+        var corrected = formalDraft(id, published.version(), source, 3, 3600, exact, null);
+        var command = publication(corrected);
+        repository.fault = Fault.VERSION_INSERT;
+        rejected(() -> service.publish(command), PERSISTENCE_UNAVAILABLE);
+        assertThat(repository.reached).isTrue();
+        assertThat(count(id, "assignment_versions")).isEqualTo(1);
+        assertThat(service.current(id).orElseThrow().captured()).isEqualTo(published.captured());
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM assignment_publication_receipts WHERE assignment_id=UUID_TO_BIN(?)
+                AND command_id=UUID_TO_BIN(?)
+                """, Integer.class, id.toString(), command.commandId().toString())).isZero();
+        repository.fault = null;
+        assertThat(service.publish(command).captured().snapshot().version()).isEqualTo(2);
+    }
+
+    enum FreezeFact {
+        START("attempt_assignment_start_binding"),
+        ADJUSTMENT("assignment_attempt_policy_freezes");
+
+        final String table;
+        FreezeFact(String table) { this.table = table; }
+    }
+
+    @ParameterizedTest
+    @EnumSource(FreezeFact.class)
+    void onlyCommittedStartOrAdjustmentEvidenceFixesBothAttemptTerms(FreezeFact fact) {
+        var exam = formalBank("Attempt policy freeze");
+        var release = schedule(exam, 1, "2026-12-18T18:00:00", "Europe/London");
+        var id = UUID.randomUUID();
+        var initial = service.publish(publication(formalDraft(id, 0, exam, 1, 0, release, null)));
+        var corrected = formalDraft(id, initial.version(), exam, 3, 3600, release, null);
+        var command = publication(corrected);
+        var transaction = new TransactionTemplate(manager);
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+
+        transaction.executeWithoutResult(status -> {
+            insertFreezeFact(fact, initial);
+            assertThat(count(id, fact.table)).isEqualTo(1);
+            status.setRollbackOnly();
+        });
+        assertThat(count(id, fact.table)).isZero();
+        assertThat(service.current(id).orElseThrow().captured()).isEqualTo(initial.captured());
+        var committed = service.publish(command);
+        assertThat(committed.captured().snapshot().version()).isEqualTo(2);
+
+        transaction.executeWithoutResult(status -> insertFreezeFact(fact, committed));
+        assertThat(count(id, fact.table)).isEqualTo(1);
+        var limits = formalDraft(id, committed.version(), exam, 4, 3600, release, null);
+        rejectFormal(publication(limits), ATTEMPT_POLICY_FIXED);
+        var cooldown = formalDraft(id, limits.version(), exam, 3, 7200, release, null);
+        rejectFormal(publication(cooldown), ATTEMPT_POLICY_FIXED);
+        assertThat(count(id, "assignment_versions")).isEqualTo(2);
+        assertThat(service.current(id).orElseThrow().captured()).isEqualTo(committed.captured());
+        var newRelease = schedule(exam, 2, "2026-12-18T19:00:00", "Europe/London");
+        var sameTerms = formalDraft(id, cooldown.version(), exam, 3, 3600, null, newRelease);
+        assertThat(service.publish(publication(sameTerms)).captured().snapshot().version()).isEqualTo(3);
+        assertThat(count(id, fact.table)).isEqualTo(1);
+    }
+
+    private void insertFreezeFact(FreezeFact fact, Result published) {
+        var snapshot = published.captured().snapshot();
+        var assignment = snapshot.assignmentId();
+        var version = snapshot.id();
+        assertThat(repository.headForStart(assignment).orElseThrow().publicationId()).isEqualTo(version);
+        // This test owns the publication reader of the evidence. #1070 and #1071 own the command writers.
+        if (fact == FreezeFact.START) {
+            var attempt = UUID.randomUUID().toString();
+            sql.update("""
+                    INSERT INTO attempt_participant_subject(attempt_id,schema_version,subject_type,user_id)
+                    VALUES(UUID_TO_BIN(?),1,'AUTHENTICATED_USER',UUID_TO_BIN(?))
+                    """, attempt, MEMBER.toString());
+            sql.update("""
+                    INSERT INTO attempt_assignment_start_binding(attempt_id,assignment_id,assignment_version_id)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?))
+                    """, attempt, assignment.toString(), version.toString());
+        } else {
+            sql.update("""
+                    INSERT INTO assignment_attempt_policy_freezes(assignment_id,assignment_version_id)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))
+                    """, assignment.toString(), version.toString());
+        }
+    }
+
+    private void rejectFormal(Publish command, AssignmentPublicationException.FormalFinding finding) {
+        assertThatThrownBy(() -> service.publish(command)).isInstanceOfSatisfying(AssignmentPublicationException.class,
+                error -> assertThat(error.finding()).isEqualTo(finding));
+    }
+
+    private Result formalDraft(UUID id, long expected, ExamSource source, long limit, long cooldown, UUID policy, UUID assignment) {
+        return formalDraft(id, expected, source, limit, cooldown, policy, assignment, new Scope(ScopeKind.PERSONAL, null));
+    }
+
+    private Result formalDraft(UUID id, long expected, ExamSource source, long limit, long cooldown,
+                               UUID policy, UUID assignment, Scope scope) {
+        var defaults = definition();
+        var formal = FormalExamPolicy.draft(limit, cooldown, "Europe/London", policy, assignment);
+        var definition = new Definition(source.revision(), 1, new PolicyReference(1, FormalExamPolicy.REFERENCE, formal),
+                new Audience(1, AudienceKind.ROSTER, AUDIENCE, List.of(MEMBER)),
+                new Availability(TIME, EXAM_CLOSE), new Capacity(null, null), defaults.guests());
+        verified.put(definition, Map.of(MEMBER, "Participant A"));
+        var command = new Save(id, expected, UUID.randomUUID(), scope, definition);
+        return expected == 0 ? service.create(command) : service.save(command);
+    }
+
+    private record ExamSource(UUID quiz, UUID revision) { }
+
+    private ExamSource formalBank(String title) {
+        var quiz = UUID.randomUUID();
+        var revision = UUID.randomUUID();
+        var category = UUID.randomUUID();
+        sql.update("INSERT INTO categories(category_id,category_name) VALUES(UUID_TO_BIN(?),?)", category.toString(), category.toString());
+        sql.update("""
+                INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,
+                    estimated_time_min,is_repetition_enabled,is_timer_enabled)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?,'PRIVATE','MEDIUM','DRAFT',30,false,false)
+                """, quiz.toString(), OWNER.toString(), category.toString(), title + quiz);
+        sql.update("""
+                INSERT INTO quiz_revisions(id,quiz_id,owner_id,schema_version,title,created_at)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,?,?)
+                """, revision.toString(), quiz.toString(), OWNER.toString(), title, Timestamp.from(TIME));
+        sql.update("""
+                INSERT INTO quiz_publications(revision_id,quiz_id,published_by,canonical_version,content_hash,published_at)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,REPEAT('a',64),?)
+                """, revision.toString(), quiz.toString(), OWNER.toString(), Timestamp.from(TIME));
+        var families = List.of("MCQ_SINGLE", "MCQ_MULTI", "TRUE_FALSE", "FILL_GAP", "ORDERING");
+        for (int i = 0; i < 40; i++) {
+            var question = UUID.randomUUID().toString();
+            sql.update("""
+                    INSERT INTO question_revisions(id,question_id,schema_version,question_type,difficulty,question_text,content,created_at)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),1,?,'MEDIUM','Synthetic bank item',JSON_OBJECT(),?)
+                    """, question, UUID.randomUUID().toString(), families.get(i % families.size()), Timestamp.from(TIME));
+            sql.update("""
+                    INSERT INTO quiz_revision_items(id,quiz_revision_id,question_revision_id,authored_position)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?)
+                    """, UUID.randomUUID().toString(), revision.toString(), question, i);
+        }
+        return new ExamSource(quiz, revision);
+    }
+
+    private UUID schedule(ExamSource source, long version, String local, String timeZone) {
+        return release(source, version, ReleaseConfiguration.formal(1, Set.of(Trigger.SCHEDULED), null,
+                new ScheduleInput(LocalDateTime.parse(local), timeZone, null)));
+    }
+
+    private UUID release(ExamSource source, long version, ReleaseConfiguration rule) {
+        var id = UUID.randomUUID();
+        var format = new ReleaseConfigurationFormat();
+        var repository = new JdbcReleaseConfigurationRepository(new NamedParameterJdbcTemplate(sql));
+        repository.insert(new Publication(id, source.quiz(), source.revision(), version, ReleaseConfigurationFormat.hash(format.encode(rule)), rule, TIME, false), OWNER);
+        return id;
     }
 
     @Test void publishesAThenBPreservingCapturedIdentityOldBindingsAndExactReceiptsAfterRestart() {

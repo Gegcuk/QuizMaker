@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.assignment.domain.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 
@@ -72,11 +73,17 @@ public final class AssignmentContract {
         }
     }
 
-    /** The code-defined immutable preset is the only delivered policy source; no alias/current lookup. */
-    public record PolicyReference(int schemaVersion, PresetReference preset) {
+    /** Exact preset identity and, for a formal exam, its assignment-specific terms. */
+    public record PolicyReference(int schemaVersion, PresetReference preset,
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) FormalExamPolicy formalExam) {
+        public PolicyReference(int schemaVersion, PresetReference preset) {
+            this(schemaVersion, preset, null);
+        }
+
         public PolicyReference {
             version(schemaVersion);
-            require(BuiltInPracticePreset.REFERENCE.equals(preset), UNKNOWN_POLICY);
+            require(formalExam == null ? BuiltInPracticePreset.REFERENCE.equals(preset)
+                    : FormalExamPolicy.REFERENCE.equals(preset), UNKNOWN_POLICY);
         }
     }
 
@@ -86,6 +93,13 @@ public final class AssignmentContract {
             version(contentSchemaVersion);
             require(quizRevisionId != null && policy != null && audience != null && availability != null
                     && capacity != null && guests != null, INVALID_SNAPSHOT);
+            if (policy.formalExam() != null) {
+                require(audience.kind() == AudienceKind.ROSTER && !audience.memberIds().isEmpty()
+                        && !guests.enabled() && availability.closesAt() != null, INVALID_SNAPSHOT);
+            }
+        }
+        public Definition withPolicy(PolicyReference updated) {
+            return new Definition(quizRevisionId, contentSchemaVersion, updated, audience, availability, capacity, guests);
         }
         @Override public String toString() { return "AssignmentDefinition[redacted]"; }
     }
@@ -97,6 +111,11 @@ public final class AssignmentContract {
             require(id != null && assignmentId != null && ownerId != null, INVALID_IDENTITY);
             AssignmentContract.version(schemaVersion);
             require(version > 0 && status != null && scope != null && definition != null, INVALID_SNAPSHOT);
+            var exam = definition.policy().formalExam();
+            require(exam == null || (exam.release() != null) == (status == Status.PUBLISHED), INVALID_SNAPSHOT);
+            if (exam != null && exam.release() != null && exam.release().rule().schedule() != null) {
+                require(!exam.release().rule().schedule().instant().isBefore(definition.availability().closesAt()), INVALID_SNAPSHOT);
+            }
             recordedAt = timestamp(recordedAt, true);
         }
         @Override public String toString() { return "AssignmentSnapshot[status=" + status + ", schemaVersion=" + schemaVersion + "]"; }

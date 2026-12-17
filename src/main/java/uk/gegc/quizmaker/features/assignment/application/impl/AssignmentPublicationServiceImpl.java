@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
+import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationReader;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.security.MembershipResolver;
 
@@ -39,17 +40,19 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     private final MeterRegistry metrics;
     private final ObjectMapper mapper;
     private final TransactionTemplate transaction;
+    private final FormalAssignmentPublication formal;
 
     public AssignmentPublicationServiceImpl(AssignmentPublicationRepository repository, AuthenticatedUserLookup users,
             List<AssignmentSourceVerifier> sources, List<AssignmentManagementAuthority> authorities,
             List<AssignmentAdministrationService> administration, MembershipResolver memberships, Clock clock, MeterRegistry metrics,
-            ObjectMapper mapper, PlatformTransactionManager manager) {
+            ObjectMapper mapper, PlatformTransactionManager manager, ReleaseConfigurationReader releases) {
         this.repository=repository; this.users=users; this.sources=List.copyOf(sources); this.memberships=memberships;
         this.authorities=List.copyOf(authorities);
         this.administration=List.copyOf(administration);
         this.clock=clock; this.metrics=metrics; this.mapper=mapper;
         this.transaction=new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.formal = new FormalAssignmentPublication(repository, releases);
     }
     @Override public Result create(Save command) { return save(command,Operation.CREATE); }
     @Override public Result save(Save command) { return save(command,Operation.SAVE); }
@@ -109,10 +112,16 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
             Head next;
             if(head.draftId().equals(head.publishedDraftId())) {
                 published=snapshot(head,head.publicationId(),Status.PUBLISHED); next=head;
+                var exam = published.snapshot().definition().policy().formalExam();
+                if (exam != null) FormalAssignmentPublication.requireReleaseScope(head.scope(), exam.release().rule());
             } else {
-                int number=head.publicationId()==null?1:Math.addExact(snapshot(head,head.publicationId(),Status.PUBLISHED).snapshot().version(),1);
+                var previous = head.publicationId() == null ? null : snapshot(head, head.publicationId(), Status.PUBLISHED).snapshot();
+                var definition = draft.snapshot().definition();
+                formal.verifyAttemptTerms(head.assignmentId(),
+                        previous == null ? null : previous.definition().policy().formalExam(), definition.policy().formalExam());
+                int number = previous == null ? 1 : Math.addExact(previous.version(), 1);
                 published=new Captured(new Snapshot(UUID.randomUUID(),head.assignmentId(),number,1,Status.PUBLISHED,
-                        head.ownerId(),head.scope(),draft.snapshot().definition(),now),labels);
+                        head.ownerId(),head.scope(),formal.bind(definition, head.scope()),now),labels);
                 repository.insert(published);
                 next=new Head(head.assignmentId(),head.ownerId(),head.scope(),Math.addExact(head.version(),1),head.draftId(),
                         published.snapshot().id(),head.draftId());
@@ -183,7 +192,15 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         return repository.receipt(h.assignmentId(),actor,command).map(r->{
             require(r.operation()==operation && r.fingerprint().equals(hash),CONFLICT);
             require(r.version()>0 && r.version()<=h.version(),CORRUPT);
-            return new Result(r.version(),snapshot(h,r.snapshotId(),operation==Operation.PUBLISH?Status.PUBLISHED:Status.DRAFT),true);
+            var captured = snapshot(h, r.snapshotId(), operation == Operation.PUBLISH ? Status.PUBLISHED : Status.DRAFT);
+            var definition = captured.snapshot().definition();
+            var policy = definition.policy();
+            if (operation == Operation.PUBLISH && policy.formalExam() != null) {
+                var authored = definition.withPolicy(new PolicyReference(policy.schemaVersion(), policy.preset(),
+                        policy.formalExam().draftSettings()));
+                require(verify(actor, h.scope(), authored).equals(captured.designations()), INVALID_REFERENCE);
+            }
+            return new Result(r.version(), captured, true);
         });
     }
     private String hash(Operation operation,Object command) {
@@ -206,7 +223,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         try {
             T result=transaction.execute(status->{
                 try { return work.get(); }
-                catch(AssignmentPublicationException failure) { throw new AssignmentPublicationException(failure.reason()); }
+                catch(AssignmentPublicationException failure) { throw failure.sanitized(); }
                 catch(RuntimeException failure) { throw new AssignmentPublicationException(unexpectedFailure); }
             });
             outcome=result instanceof Result r && r.replayed()?"replayed":"success";
