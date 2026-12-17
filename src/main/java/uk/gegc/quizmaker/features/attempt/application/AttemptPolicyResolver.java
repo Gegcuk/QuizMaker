@@ -16,6 +16,8 @@ import java.util.List;
  * then revalidate at actual start. A result does not activate a strategy or permit an attempt.
  */
 public interface AttemptPolicyResolver {
+    PolicyResolution resolveFormalAssignment(ResolvedAttemptPolicy.ContentPolicy content,
+            ResolvedAttemptPolicy.AttemptLimitPolicy attempts, java.time.Instant closesAt);
     PolicyResolution resolve(PolicyResolutionRequest request);
 
     /** Compose global values against an authorized sectioned revision for section resolution. */

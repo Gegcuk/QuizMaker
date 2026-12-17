@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.attempt.application.AttemptPresetService;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.FormalAssignmentPreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
@@ -18,6 +19,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyR
 import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
+import java.time.Instant;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,6 +39,11 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
     public AttemptPolicyResolverImpl(AttemptPresetService presets, MeterRegistry metrics) {
         this.presets = Objects.requireNonNull(presets);
         this.metrics = Objects.requireNonNull(metrics);
+    }
+
+    @Override
+    public PolicyResolution resolveFormalAssignment(ContentPolicy content, AttemptLimitPolicy attempts, Instant closesAt) {
+        return format.encodeFormalAssignment(FormalAssignmentPreset.bind(content, attempts, closesAt));
     }
 
     @Override

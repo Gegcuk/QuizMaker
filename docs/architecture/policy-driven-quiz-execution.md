@@ -2877,8 +2877,8 @@ draft, publication and release-configuration endpoints gated until the
 installation supplies current scoped management, source and roster authority.
 Use the original key and body after an uncertain outcome. Deploy the additive
 migration before enabling authoring and repair committed versions forward.
-Actual start, result visibility after deadline extensions and rollout evidence
-remain with #1070, #1068 and #668.
+The internal start is described under [Formal assignment admission](#formal-assignment-admission-1070).
+Result visibility after deadline extensions and the complete rollout evidence remain with #1068 and #668.
 
 ### Assignment revocation and emergency cancellation (#798)
 
@@ -5845,7 +5845,48 @@ Failed attempt creation must not consume an attempt allowance.
 
 Concurrent starts must not exceed the limit.
 
-[#683 D21/D22](https://github.com/Gegcuk/QuizMaker/issues/683) makes committed participant starts consume an allowance and permits at most one active attempt per participant subject and immutable assignment/publication context. Technical failure before commit consumes nothing. Resets create audited allowance adjustments rather than deleting attempts.
+[#683 D21/D22](https://github.com/Gegcuk/QuizMaker/issues/683) specifies that a committed participant start consumes allowance and that a precommit failure consumes nothing. The formal examination scope is the server-resolved participant and stable assignment. Ordinary practice remains scoped to the publication. Each actual start preserves its exact revision and policy evidence.
+
+### Formal assignment admission (#1070)
+
+The internal `AttemptStartService.startAssignment` command accepts the exact
+published `FORMAL_EXAM/v1` reference for an authenticated roster member. It
+loads the immutable content, timing, attempt terms and release binding through
+#1066. The persisted attempt has a 20-item `RANDOM_COUNT` form, a sequential
+current-item cursor and a deadline of the earlier of start plus 30 minutes or
+assignment close. The saved policy disables practice feedback, detailed review
+and running scores. The assignment binding retains the precise release rule for
+the separate formal result path. A working scoped authority and selection seed
+provider are required. #668 owns the public conformance and activation proof.
+
+The shared assignment-head lock orders each start against republication and
+revocation. Under the same `READ_COMMITTED` transaction, an exclusive guard for
+the assignment and learner serializes that learner's requests before reserving
+a receipt. Queued retries leave other learners' receipt inserts available. The
+service rechecks time after waiting for the guard. V193 indexes the authenticated
+learner on the immutable assignment start binding.
+That binding records consumption and the publication version and fixes the
+assignment-wide terms when the transaction commits. A failed start leaves no
+binding, time, form, guard or successful receipt from that transaction. Before
+any committed start or adjustment, the owner can still correct the terms.
+#1071 owns individual grants and restorations and must share this lock order.
+
+For example, Anna completes her second of three starts at 14:00 UTC. Republishing
+a corrected question preserves her one remaining start. With a one-hour cooldown
+the next eligible instant is 15:00 UTC, subject to current entry and access. The
+cooldown uses the recorded lifecycle terminal instant, including effective expiry
+time, independently of grading and release. A retained exact retry repeats the
+original acknowledgement only after current access is checked. A fresh request
+for a superseded publication is stale. Exhaustion carries no next-start instant.
+
+The formal history read uses indexed assignment/learner bindings and narrow
+lifecycle and publication terms. Its query count is independent of history size.
+Rows read for eligibility grow with this learner's committed starts. The reader
+fails closed on an unclassified binding or missing evidence. V193 keeps existing
+practice bindings and supports older writers of those rows. Older application
+versions cannot execute formal starts. Keep the migration and committed history
+and repair forward once starts have been recorded. A consumed attempt concerns
+one learner. #1065 owns occupied assignment places.
 
 ### Internal retake eligibility calculation (#548)
 

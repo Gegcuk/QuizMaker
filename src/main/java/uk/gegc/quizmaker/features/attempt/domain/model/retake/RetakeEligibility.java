@@ -32,7 +32,8 @@ public final class RetakeEligibility {
         UNKNOWN_OUTCOME, ENTRY_CLOSED, ACTIVE_ATTEMPT, LIMIT_EXHAUSTED, COOLDOWN, CLOCK_UNAVAILABLE
     }
 
-    /** Subject and immutable entry identity are resolved by the server, never a request DTO. */
+    /** Server-resolved context. For formal assignments version 1 describes the scope contract,
+     * while each committed start independently retains its immutable publication version. */
     public record Scope(UUID subjectId, ContextKind kind, UUID contextId, long contextVersion) {
         private boolean valid() {
             return subjectId != null && kind != null && contextId != null && contextVersion > 0;

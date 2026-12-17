@@ -10,4 +10,6 @@ public interface AttemptAllowanceRepository {
     /** Current authoritative census: use on a rejecting path, or after this command's binding insert. */
     void verifyComplete(Scope scope);
     void bind(Scope scope, UUID attemptId, UUID startEventId);
+    void lockAssignment(Scope scope);
+    Facts readAssignment(Scope scope, AttemptLimitPolicy policy);
 }

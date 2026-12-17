@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import org.springframework.transaction.TransactionException;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
@@ -44,6 +45,7 @@ import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
+import java.time.Duration;
 import java.util.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
 import java.util.concurrent.TimeUnit;
@@ -135,7 +137,15 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 require(subject.equals(identity.resolveCurrent(subject.attemptId())), ACCESS_DENIED);
                 var context = service.lockAuthorizedPublication(publication, subject);
                 var source = sources.lockPublishedRevision(context.assignment().definition().quizRevisionId());
-                return new AssignmentInput(context, source);
+                RetakeEligibility.Scope formalScope = null;
+                if (FormalExamPolicy.REFERENCE.equals(context.assignment().definition().policy().preset())) {
+                    formalScope = new RetakeEligibility.Scope(subject.userId(), RetakeEligibility.ContextKind.ASSIGNMENT,
+                            publication.assignmentId(), RetakeEligibility.VERSION);
+                    // Queue this entrant before touching the receipt's secondary unique index.
+                    // A queued duplicate there can block inserts for other learners in its key range.
+                    allowance.lockAssignment(formalScope);
+                }
+                return new AssignmentInput(context, source, formalScope);
             }, (authorized, commandId) -> createAssignment(command, subject, service, authorized, commandId));
             var acknowledgement = result(result.receipt(), result.access().source().revisionId());
             recordAssignmentStartAfterCompletion(acknowledgement.replayed() ? "replayed" : "success", started);
@@ -178,10 +188,54 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         } catch (RuntimeException ignored) { /* Telemetry must not affect transaction outcomes. */ }
     }
 
-    private record AssignmentInput(AssignmentEligibility.Context context, QuizPracticeSourceService.PublishedRevision source) { }
+    private record AssignmentInput(AssignmentEligibility.Context context, QuizPracticeSourceService.PublishedRevision source,
+                                   RetakeEligibility.Scope formalScope) { }
 
     private CommandReceipt.Acknowledgement createAssignment(AssignmentCommand command, AttemptSubject subject,
             AssignmentStartContextService service, AssignmentInput input, UUID commandId) {
+        requireFreshAssignment(command, service, input);
+        try {
+            metrics.counter("quizmaker.attempt.assignment.start.eligible", "version", "1").increment();
+        } catch (RuntimeException ignored) { /* Eligibility remains valid when telemetry is unavailable. */ }
+        var definition = input.context().assignment().definition();
+        var preset = definition.policy().preset();
+        boolean formal = FormalExamPolicy.REFERENCE.equals(preset);
+        require(definition.policy().schemaVersion() == 1 && (formal || BuiltInPracticePreset.REFERENCE.equals(preset)),
+                UNSUPPORTED_PRESET);
+        require(definition.capacity().limit() == null, UNSUPPORTED_CAPABILITY);
+        var closesAt = definition.availability().closesAt();
+        AttemptLimitPolicy formalTerms = null;
+        if (formal) {
+            var exam = definition.policy().formalExam();
+            require(exam != null && exam.release() != null && closesAt != null, ELIGIBILITY_UNAVAILABLE);
+            formalTerms = new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, exam.attemptLimit(),
+                    Duration.ofSeconds(exam.cooldownSeconds()));
+            allowance.checkAssignment(input.formalScope(), formalTerms);
+        }
+
+        var source = input.source();
+        contracts.declareScope(source.ownerId(), Set.of(source.revisionId()));
+        var revision = sources.readRevision(source);
+        require(revision.schemaVersion() == definition.contentSchemaVersion(), UNSUPPORTED_VERSION);
+        require(revision.flat(), UNSUPPORTED_CAPABILITY);
+        contracts.resolve(source.ownerId(), revision.id());
+        var content = new ContentPolicy(revision.id(), revision.schemaVersion(), FormMode.PRECOMPUTED,
+                SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
+
+        var resolution = formal
+                ? policies.resolveFormalAssignment(content, formalTerms, closesAt)
+                : policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
+                        preset, content, List.of()));
+        var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution,
+                commandId, null, null, null, null, false);
+        // The binding both spends the formal entrant's allowance and freezes the shared terms
+        // for publication. The shared assignment head and entrant guard are held until commit.
+        service.bindAttempt(command.publication(), acknowledgement.attemptId());
+        return acknowledgement;
+    }
+
+    private static void requireFreshAssignment(AssignmentCommand command, AssignmentStartContextService service,
+            AssignmentInput input) {
         var decision = service.evaluateFreshStart(input.context());
         if (decision.outcome() != AssignmentEligibility.Outcome.ALLOW) {
             throw new AttemptStartException(switch (decision.reason()) {
@@ -192,27 +246,6 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             });
         }
         require(command.publication().equals(decision.eligibleVersion()), ELIGIBILITY_UNAVAILABLE);
-        try {
-            metrics.counter("quizmaker.attempt.assignment.start.eligible", "version", "1").increment();
-        } catch (RuntimeException ignored) { /* Eligibility remains valid when telemetry is unavailable. */ }
-        var definition = input.context().assignment().definition();
-        require(definition.policy().schemaVersion() == 1 && BuiltInPracticePreset.REFERENCE.equals(definition.policy().preset()),
-                UNSUPPORTED_PRESET);
-        require(definition.capacity().limit() == null, UNSUPPORTED_CAPABILITY);
-        var source = input.source();
-        contracts.declareScope(source.ownerId(), Set.of(source.revisionId()));
-        var revision = sources.readRevision(source);
-        require(revision.schemaVersion() == definition.contentSchemaVersion(), UNSUPPORTED_VERSION);
-        require(revision.flat(), UNSUPPORTED_CAPABILITY);
-        contracts.resolve(source.ownerId(), revision.id());
-        var content = new ContentPolicy(revision.id(), revision.schemaVersion(), FormMode.PRECOMPUTED,
-                SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
-        var resolution = policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
-                definition.policy().preset(), content, List.of()));
-        var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution,
-                commandId, null, null, null, null, false);
-        service.bindAttempt(command.publication(), acknowledgement.attemptId());
-        return acknowledgement;
     }
 
     private AttemptSubject resolveSubject() {
