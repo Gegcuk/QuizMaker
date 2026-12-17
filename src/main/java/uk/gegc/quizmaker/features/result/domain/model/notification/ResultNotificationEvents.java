@@ -5,11 +5,13 @@ import java.util.*;
 import uk.gegc.quizmaker.features.result.domain.model.*;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure.Category;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration.Trigger;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent.*;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.*;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.Reason.*;
 
-/** Pure classification of verified source facts. Only first #556 release has a runtime writer. */
+/** Pure classification of verified source facts. */
 public final class ResultNotificationEvents {
     private ResultNotificationEvents() { }
     public enum Validity { VALID, INVALID }
@@ -51,6 +53,15 @@ public final class ResultNotificationEvents {
         return resultChange(new Source(SourceKind.RESULT_RELEASE, release.id(), release.version()), result.id(), release.releasedAt(),
                 new ResultFacts(false, Set.of(), null, null, null), after).get(0);
     }
+    public static ResultNotificationEvent formalFirstRelease(ResultRelease release, Trigger trigger, ReleaseConfiguration rule) {
+        require(release != null && rule != null && (trigger == Trigger.MANUAL || trigger == Trigger.SCHEDULED), INVALID_INPUT);
+        require(rule.family() == ResultDisclosure.Family.FORMAL_ASSESSMENT && rule.triggers().equals(Set.of(trigger))
+                && release.manual() == (trigger == Trigger.MANUAL), CORRUPT);
+        require(trigger != Trigger.SCHEDULED || !release.releasedAt().isBefore(rule.schedule().instant()), CORRUPT);
+        return event(Kind.RESULT_OPENED, new Source(SourceKind.RESULT_RELEASE, release.id(), release.version()),
+                release.resultId(), null, release.releasedAt(), visible(rule.categories()));
+    }
+
     public static List<ResultNotificationEvent> resultChange(Source source, UUID resultId, Instant at, ResultFacts before, ResultFacts after) {
         require(source != null && source.kind() != SourceKind.CERTIFICATE && resultId != null && at != null
                 && before != null && after != null, INVALID_INPUT);

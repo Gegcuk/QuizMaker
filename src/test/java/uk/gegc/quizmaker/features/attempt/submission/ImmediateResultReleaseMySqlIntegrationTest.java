@@ -139,6 +139,7 @@ import uk.gegc.quizmaker.features.result.application.ResultNoticeService;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeEventFacts;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeMailGateway;
 import uk.gegc.quizmaker.features.result.application.impl.ResultNoticeMailServiceImpl;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeMailService;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvents;
 import uk.gegc.quizmaker.features.result.application.impl.ResultNoticeServiceImpl;
@@ -218,7 +219,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class, AutomaticResultServiceImpl.class,
         JdbcAutomaticResultRepository.class, JdbcResultReleaseRepository.class, JdbcResultNotificationEventRepository.class,
         uk.gegc.quizmaker.features.result.application.impl.ResultNotificationEventReaderImpl.class,
-        ResultNoticeServiceImpl.class, ResultNoticeIntake.class, JdbcResultNoticeRepository.class, JdbcResultNoticeMailRepository.class,
+        ResultNoticeServiceImpl.class, ResultNoticeMailServiceImpl.class, ResultNoticeIntake.class,
+        JdbcResultNoticeRepository.class, JdbcResultNoticeMailRepository.class,
         ImmediateResultReleaseServiceImpl.class, ResultDisclosureServiceImpl.class, ParticipantResultServiceImpl.class,
         ParticipantAttemptViewServiceImpl.class, UngradedActivityServiceImpl.class, UngradedParticipantServiceImpl.class,
         JdbcAttemptViewRouteRepository.class,
@@ -2350,10 +2352,27 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
     long notificationEvents() { return count("attempt_result_notification_event"); }
 
-    @Test void noticesRealReleaseSurvivesConsumerRollbackAndRestart() {
+    @ParameterizedTest @EnumSource(ReleaseConfiguration.Trigger.class)
+    void noticesRealReleaseSurvivesConsumerRollbackAndRestart(ReleaseConfiguration.Trigger trigger) {
         var fixture = fixture(3, 3, 2);
-        var result = results.finalizeSubmission(fixture.submission());
-        var release = releases.release(fixture.submission()).release();
+        var manual = trigger == ReleaseConfiguration.Trigger.MANUAL ? bindManualFixture(fixture, manualRule(), true) : null;
+        var result = manual == null ? results.finalizeSubmission(fixture.submission()) : manual.result();
+        java.util.function.Supplier<ResultRelease> releaseCommand = switch (trigger) {
+            case IMMEDIATE -> () -> releases.release(fixture.submission()).release();
+            case MANUAL -> {
+                grantManual(ownerId, manual.assignment(), manual.organization());
+                var command = manual.command();
+                yield () -> manualCommand(manual).release(command).release();
+            }
+            case SCHEDULED -> {
+                var configuration = publishRule(result, 0, rule(due));
+                worker().register(fixture.submission(), result.id(), configuration.id());
+                time.set(due);
+                yield () -> reconstructedWorker().execute(fixture.submission()).release();
+            }
+        };
+        var release = releaseCommand.get();
+        fixtureClock.now = release.releasedAt().plusSeconds(1);
         var service = context.getBean(ResultNoticeService.class);
 
         var reached = new AtomicBoolean();
@@ -2399,7 +2418,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(restarted.read(release.id())).contains(read);
         assertThat(count("result_notice")).isOne();
         assertThat(count("result_notice_mail")).isZero();
-        assertThat(releases.release(fixture.submission()).release()).isEqualTo(release);
+        assertThat(releaseCommand.get()).isEqualTo(release);
     }
 
     @Test void noticesOptOutCommittedAfterClaimPreventsProviderHandoff() throws Exception {
@@ -3921,12 +3940,128 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(eventReader().find(original.id())).contains(original);
     }
 
-    @Test void eventsScheduledSourceRemainsOutsideEnabledNotificationProducer() {
-        var f = scheduled(1); time.set(due);
-        assertThat(worker().execute(f.attempt().submission()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+    @Test void eventsMigrationPreservesAnExistingPracticeReleaseAndAcceptsThePriorWriterShape() {
+        var first = fixture(1, 1, 1);
+        var second = fixture(1, 1, 1);
+        results.finalizeSubmission(first.submission());
+        results.finalizeSubmission(second.submission());
+        var before = eventReader().find(releases.release(first.submission()).release().id()).orElseThrow();
+        var after = eventReader().find(releases.release(second.submission()).release().id()).orElseThrow();
+
+        String previous = SCHEMA + "_old";
+        admin.execute("CREATE DATABASE " + previous + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        try {
+            var flyway = org.flywaydb.core.Flyway.configure().dataSource(admin.getDataSource())
+                    .defaultSchema(previous).locations("classpath:db/migration");
+            flyway.target("190").load().migrate();
+            admin.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+                // Borrow source rows from actual releases without cloning their entire attempt graphs.
+                try (var statement = connection.createStatement()) {
+                    statement.execute("SET SESSION FOREIGN_KEY_CHECKS=0");
+                    try {
+                        for (var table : List.of("attempt_automatic_result", "attempt_result_release")) {
+                            statement.executeUpdate("INSERT INTO " + previous + "." + table + " SELECT * FROM " + SCHEMA + "." + table);
+                        }
+                    } finally { statement.execute("SET SESSION FOREIGN_KEY_CHECKS=1"); }
+                }
+                return null;
+            });
+            String columns = "id,schema_version,event_kind,source_kind,source_id,source_version,target_id,occurred_at,category_mask";
+            String oldInsert = "INSERT INTO " + previous + ".attempt_result_notification_event (" + columns + ") SELECT "
+                    + columns + " FROM " + SCHEMA + ".attempt_result_notification_event WHERE id=UUID_TO_BIN(?)";
+            assertThat(admin.update(oldInsert, before.id().toString())).isOne();
+            assertThat(flyway.target("191").load().migrate().migrationsExecuted).isOne();
+            admin.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+                connection.setCatalog(previous);
+                var named = new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(
+                        new org.springframework.jdbc.datasource.SingleConnectionDataSource(connection, true));
+                var reader = new JdbcResultNotificationEventRepository(named);
+                assertThat(reader.scan(null, 10)).containsExactly(before);
+                return null;
+            });
+            assertThat(admin.update(oldInsert, after.id().toString())).isOne();
+            assertThat(admin.queryForList("SELECT release_mode FROM " + previous + ".attempt_result_notification_event", String.class))
+                    .containsExactly("IMMEDIATE", "IMMEDIATE");
+        } finally { admin.execute("DROP DATABASE " + previous); }
+    }
+
+    @ParameterizedTest @ValueSource(ints = {0, 1, 2, 3})
+    void eventsScheduledReleaseUsesOnlyCapturedCategoriesAndCreatesOneNotice(int categoryMask) {
+        var categories = EnumSet.noneOf(ResultDisclosure.Category.class);
+        if ((categoryMask & 1) != 0) categories.add(ResultDisclosure.Category.TOTAL_SCORE);
+        if ((categoryMask & 2) != 0) categories.add(ResultDisclosure.Category.PASS_FAIL);
+        var f = fixture(1, 1, 1);
+        var mail = context.getBean(ResultNoticeMailService.class);
+        mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, true);
+        var result = results.finalizeSubmission(f.submission());
+        var configuration = publishRule(result, 0, ReleaseConfiguration.formal(1,
+                Set.of(ReleaseConfiguration.Trigger.SCHEDULED), categories,
+                new ReleaseConfiguration.ScheduleInput(LocalDateTime.ofInstant(due, ZoneOffset.UTC), "Etc/UTC", ZoneOffset.UTC)));
+        var work = worker().register(f.submission(), result.id(), configuration.id());
+        var service = context.getBean(ResultNoticeService.class);
+        time.set(due.minusNanos(1_000));
+        assertThat(worker().execute(f.submission()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.NOT_DUE);
+        assertThat(service.consume(work.eventId())).isEqualTo(ResultNoticeService.Receipt.SOURCE_UNAVAILABLE);
         assertThat(notificationEvents()).isZero();
-        var control = fixture(1, 1, 1); results.finalizeSubmission(control.submission()); releases.release(control.submission());
-        assertThat(notificationEvents()).isEqualTo(1);
+        assertThat(count("result_notice")).isZero();
+
+        time.set(due);
+        var released = worker().execute(f.submission());
+        assertThat(released.outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+        assertThat(released.release().id()).isEqualTo(work.eventId());
+        var event = reconstructedEventReader().find(released.release().id()).orElseThrow();
+        assertThat(event.kind()).isEqualTo(ResultNotificationEvent.Kind.RESULT_OPENED);
+        assertThat(event.targetId()).isEqualTo(result.id());
+        assertThat(event.occurredAt()).isEqualTo(due);
+        assertThat(event.categories()).isEqualTo(categories);
+        assertThat(reconstructedWorker().execute(f.submission()).release()).isEqualTo(released.release());
+        fixtureClock.now = released.release().releasedAt().plusSeconds(1);
+        assertThat(service.consume(event.id())).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        var notice = service.markRead(event.id()).orElseThrow();
+        assertThat(notice.targetId()).isEqualTo(result.id());
+        assertThat(notice.attemptId()).isEqualTo(f.attempt());
+        assertThat(notice.content().score()).isNull();
+        assertThat(notice.content().resultLink()).hasToString("/api/v2/attempts/" + f.attempt());
+        assertThat(service.consume(event.id())).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(service.read(event.id())).contains(notice);
+        assertThat(count("result_notice")).isOne();
+        assertThat(count("result_notice_mail")).isZero();
+        assertThat(notificationEvents()).isOne();
+
+        int differentMask = categoryMask ^ 1;
+        rc(() -> sql.update("UPDATE attempt_result_notification_event SET category_mask=? WHERE id=UUID_TO_BIN(?)",
+                differentMask, event.id().toString()));
+        assertThatThrownBy(() -> eventReader().find(event.id())).isInstanceOfSatisfying(ResultEventException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(ResultEventException.Reason.CORRUPT));
+    }
+
+    @Test void scheduledReachedEventWriteFailureRollsBackReleaseAndRetriesTheSameWork() {
+        var f = scheduled(1);
+        time.set(due);
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_result_notification_event")) {
+                reached.set(true);
+                throw new SQLException("private-scheduled-event-failure", "08006");
+            }
+        };
+        try {
+            assertThat(worker().execute(f.attempt().submission()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.DEFERRED);
+        } finally { observer().reset(); }
+        assertThat(reached).isTrue();
+        assertThat(count("attempt_result_release")).isZero();
+        assertThat(releaseEvents()).isZero();
+        assertThat(eventReader().find(f.work().eventId())).isEmpty();
+        var pending = saved(f);
+        assertThat(pending.state()).isEqualTo(ScheduledRelease.State.RETRY);
+        assertThat(pending.eventId()).isEqualTo(f.work().eventId());
+        time.set(pending.nextAt());
+        var recovered = reconstructedWorker().execute(f.attempt().submission());
+        assertThat(recovered.outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+        assertThat(recovered.release().id()).isEqualTo(f.work().eventId());
+        assertThat(eventReader().find(f.work().eventId())).isPresent();
+        assertThat(notificationEvents()).isOne();
     }
 
     /** These are real result/configuration/worker compositions, not a formal-start activation claim.
@@ -3958,7 +4093,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var reader=transactional(uk.gegc.quizmaker.features.result.application.ReleaseConfigurationReader.class,
                 new ReleaseConfigurationReaderImpl(configurations,transactions),transactions);
         return new ScheduledResultReleaseServiceImpl(transactional(ScheduledReleaseRepository.class,repository(),transactions),
-                reader,releases,trace,clock,metrics,transactions);
+                reader,releases,transactional(ResultNotificationEventRepository.class,
+                        new JdbcResultNotificationEventRepository(named()),transactions),trace,clock,metrics,transactions);
     }
     <T> T transactional(Class<T> contract,Object target,PlatformTransactionManager transactions) {
         var proxy=new ProxyFactory(target);
@@ -4098,6 +4234,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(reached).isTrue(); assertThat(result.outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.REPLAYED);
         assertThat(saved(f).failures()).isZero(); assertThat(releaseEvents()).isEqualTo(1);
         assertThat(reconstructedWorker().execute(f.attempt().submission()).release()).isEqualTo(result.release());
+        assertThat(notificationEvents()).isOne();
+        assertThat(reconstructedEventReader().find(f.work().eventId())).isPresent();
     }
     @Test void scheduledThreeRetriesAndExhaustionSurviveReconstructionAndNeverOpenResultEarly() {
         var f=scheduled(1); time.set(due);
@@ -4133,11 +4271,13 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             assertThat(a.release()).isEqualTo(b.release());
         } finally { finish.countDown(); observer().reset(); pool.shutdownNow(); assertThat(pool.awaitTermination(10,TimeUnit.SECONDS)).isTrue(); }
         assertThat(releaseEvents()).isEqualTo(1);
+        assertThat(eventReader().scan(null, 10).events()).extracting(ResultNotificationEvent::id).containsExactly(f.work().eventId());
     }
     @ParameterizedTest @ValueSource(booleans={true,false})
     void scheduledIndependentParticipantsCommitWithSharedOrUnrelatedRevisions(boolean shared) throws Exception {
         var first=scheduled(2);
         var firstParticipant=ownerId;
+        var firstUsername = username;
         username="acceptance-scheduled-peer-"+UUID.randomUUID().toString().substring(0,8);
         ownerId=user(username,true);
         // The current dark practice boundary admits the owner or an effective full-content editor.
@@ -4172,6 +4312,26 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             finish.countDown(); assertThat(holder.get(20,TimeUnit.SECONDS).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
         } finally { finish.countDown(); observer().reset(); pool.shutdownNow(); assertThat(pool.awaitTermination(10,TimeUnit.SECONDS)).isTrue(); }
         assertThat(releaseEvents()).isEqualTo(2);
+        var events = eventReader().scan(null, 10).events();
+        assertThat(events).extracting(ResultNotificationEvent::targetId).containsExactlyInAnyOrder(first.result().id(), result.id());
+        var firstEvent = first.work().eventId();
+        var peerEvent = events.stream().filter(event -> event.targetId().equals(result.id())).findFirst().orElseThrow().id();
+        var notices = context.getBean(ResultNoticeService.class);
+        assertThat(notices.consume(peerEvent)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        assertThat(notices.consume(firstEvent)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        assertThat(notices.read(firstEvent)).isEmpty();
+        assertThat(notices.read(peerEvent).orElseThrow().attemptId()).isEqualTo(result.attemptId());
+        authenticate(firstUsername);
+        assertThat(notices.read(peerEvent)).isEmpty();
+        assertThat(notices.read(firstEvent).orElseThrow().attemptId()).isEqualTo(first.result().attemptId());
+        rc(() -> sql.update("""
+                DELETE rp FROM role_permissions rp JOIN user_roles ur ON ur.role_id=rp.role_id
+                JOIN permissions p ON p.permission_id=rp.permission_id
+                WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='ATTEMPT_READ'
+                """, firstParticipant.toString()));
+        assertThat(notices.read(firstEvent)).isEmpty();
+        assertThat(notices.markRead(firstEvent)).isEmpty();
+        assertThat(count("result_notice")).isEqualTo(2);
     }
     @Test void scheduledBoundedBatchesDoNotStarveHealthyJobsBehindPoisonAndFutureRows() {
         var poison=scheduled(1); var good=scheduled(1); var future=scheduled(1);
@@ -4206,6 +4366,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     @Test void scheduledWorkQueriesStayBoundedForThreeParentsWithOneOrTwentyItems() {
         var totals=new ArrayList<Integer>();
         var readTotals=new ArrayList<Integer>();
+        var eventScanTotals=new ArrayList<Integer>();
         for(int size:List.of(1,20)) {
             var fixtures=new ArrayList<ScheduledFixture>();
             for(int i=0;i<3;i++) fixtures.add(scheduled(size));
@@ -4220,9 +4381,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 assertThat(projected.totalScore().possible()).isEqualTo(size); assertThat(projected.items()).isNull();
             }
             readTotals.add(observer().selects.size());
+            observer().reset();
+            assertThat(eventReader().scan(null, 10).events()).hasSize(size == 1 ? 3 : 6);
+            eventScanTotals.add(observer().selects.size());
+            assertThat(observer().selects).allSatisfy(statement -> assertThat(statement).doesNotContain(
+                    "attempt_automatic_grade", "question_revisions", "canonical_content", "attempt_accepted_response"));
         }
         assertThat(totals.get(1)).isEqualTo(totals.get(0)); assertThat(totals.get(0)).isLessThan(70);
         assertThat(readTotals.get(1)).isEqualTo(readTotals.get(0)); assertThat(readTotals.get(0)).isLessThan(150);
+        assertThat(eventScanTotals).containsExactly(1, 1);
         System.out.println("Scheduled release SQL for three parents at 1/20 items: "+totals);
         System.out.println("Scheduled participant-read SQL for three parents at 1/20 items: "+readTotals);
     }
@@ -4556,6 +4723,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         return new ManualResultReleaseServiceImpl(authority, context.getBean(AuthenticatedUserLookup.class),
                 transactional(ManualResultReleaseRepository.class, new JdbcManualResultReleaseRepository(sql), transactions),
                 transactional(ResultReleaseRepository.class, new JdbcResultReleaseRepository(named()), transactions),
+                transactional(ResultNotificationEventRepository.class, new JdbcResultNotificationEventRepository(named()), transactions),
                 readConfigurations, context.getBean(ExecutionTraceService.class), new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), transactions, clock),
                 clock, metrics, transactions);
     }
@@ -4579,10 +4747,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             assertThat(count(table)).as(table).isEqualTo(expected);
         }
         assertThat(releaseEvents()).isEqualTo(expected);
+        assertThat(notificationEvents()).isEqualTo(expected);
     }
 
-    @Test void manualReleaseChecksExactCurrentAuthorityAndReadsOnlyCapturedCategories() {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void manualReleaseChecksExactCurrentAuthorityAndReadsOnlyCapturedCategories(boolean enableMail) {
         var f = manualFixture(manualRule(), true);
+        var mail = context.getBean(ResultNoticeMailService.class);
+        mail.setPreference(ResultNoticeMail.Channel.SCORE, enableMail);
+        mail.setPreference(ResultNoticeMail.Channel.CERTIFICATE, enableMail);
         var service = manualCommand(f);
         var command = f.command();
         assertThat(view(f.attempt().attempt()).result()).isNull();
@@ -4606,6 +4779,12 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var ack = service.release(command);
         assertThat(ack.replayed()).isFalse();
         assertThat(ack.release().manual()).isTrue();
+        var event = reconstructedEventReader().find(ack.release().id()).orElseThrow();
+        assertThat(event.kind()).isEqualTo(ResultNotificationEvent.Kind.RESULT_OPENED);
+        assertThat(event.targetId()).isEqualTo(f.result().id());
+        assertThat(event.categories()).containsExactlyInAnyOrder(ResultDisclosure.Category.TOTAL_SCORE, ResultDisclosure.Category.PASS_FAIL);
+        var notices = context.getBean(ResultNoticeService.class);
+        assertThat(notices.read(event.id())).isEmpty();
         var fact = new JdbcExecutionAuditRepository(sql).evidence(ack.release().id()).orElseThrow().fact();
         assertThat(fact.actorId()).isEqualTo(actor);
         assertThat(fact.scope()).isEqualTo(new ExecutionAudit.Scope(f.installation(), f.organization()));
@@ -4614,6 +4793,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(fact.correlationId()).isEqualTo(command.commandId());
 
         authenticate(username);
+        fixtureClock.now = ack.release().releasedAt().plusSeconds(1);
+        assertThat(notices.consume(event.id())).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        var notice = notices.markRead(event.id()).orElseThrow();
+        assertThat(notice.targetId()).isEqualTo(f.result().id());
+        assertThat(notice.content().score()).isNull();
+        assertThat(notices.consume(event.id())).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(notices.read(event.id())).contains(notice);
+        assertThat(count("result_notice")).isOne();
+        assertThat(count("result_notice_mail")).isZero();
         publishRule(f.result(), 1, rule(due)); // New authoring head cannot change the saved manual release.
         var projected = view(f.attempt().attempt()).result();
         assertThat(projected.totalScore().earned()).isEqualTo(2);
@@ -4638,6 +4826,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         }
         reject(command.submissionId(), ResultReleaseException.Reason.UNSUPPORTED); // No crossover into practice release.
         authenticate(operator);
+        assertThat(notices.read(event.id())).isEmpty();
         var restarted = manualCommand(manager, List.of(manualContext(f, null)));
         assertThat(restarted.release(command)).isEqualTo(new ManualResultReleaseService.Acknowledgement(ack.release(), true));
         rejectManual(restarted, new ManualResultReleaseService.Command(command.submissionId(), UUID.randomUUID(), command.commandId()),
@@ -4661,7 +4850,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertManualEffects(0);
     }
 
-    @ParameterizedTest @ValueSource(strings = {"audit", "rollback", "committed"})
+    @ParameterizedTest @ValueSource(strings = {"audit", "event", "rollback", "committed"})
     void manualReleaseReconcilesReachedAuditFaultAndBothCommitOutcomes(String failurePoint) {
         var f = manualFixture(manualRule(), true);
         grantManual(ownerId, f.assignment(), f.organization());
@@ -4669,7 +4858,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var command = f.command();
         var reached = new AtomicBoolean();
         observer().afterSql = (statement, connection) -> {
-            if (statement.stripLeading().startsWith("INSERT INTO execution_audit_delivery") && reached.compareAndSet(false, true)) {
+            String write = failurePoint.equals("audit") ? "INSERT INTO execution_audit_delivery" : "INSERT INTO attempt_result_notification_event";
+            if (statement.stripLeading().startsWith(write) && reached.compareAndSet(false, true)) {
                 switch (failurePoint) {
                     case "rollback" -> observer().failBeforeCommit.set(true);
                     case "committed" -> observer().failAfterCommit.set(true);
@@ -4683,8 +4873,10 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         boolean committed = failurePoint.equals("committed");
         assertManualEffects(committed ? 1 : 0);
         var restarted = manualCommand(manager, List.of(manualContext(f, f.configuration())));
-        assertThat(restarted.release(command).replayed()).isEqualTo(committed);
+        var release = restarted.release(command);
+        assertThat(release.replayed()).isEqualTo(committed);
         assertManualEffects(1);
+        assertThat(reconstructedEventReader().find(release.release().id())).isPresent();
     }
 
     @Test void manualReleaseJoinsCallerRollbackAndAuditExportFailureCannotUndoCommittedRelease() {
@@ -4840,7 +5032,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var released = manualCommand(f).release(command);
         assertThat(released.release().manual()).isTrue();
         assertThat(view(f.attempt().attempt()).result().totalScore().earned()).isEqualTo(2);
-        assertThat(count("attempt_result_notification_event")).isZero();
+        assertThat(eventReader().scan(null, 10).events()).extracting(ResultNotificationEvent::id)
+                .containsExactly(released.release().id());
         assertManualEffects(1);
     }
 
@@ -4901,7 +5094,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
             observer().reset();
         }
-        assertThat(count("attempt_result_notification_event")).isZero();
+        assertThat(eventReader().scan(null, 10).events()).extracting(ResultNotificationEvent::targetId)
+                .containsExactly(f.result().id());
         assertManualEffects(1);
     }
 

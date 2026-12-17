@@ -187,10 +187,36 @@ as unknown. The migration fills event identity only where the original binding i
 The notification tables retain references and delivery metadata. They do not copy scores, addresses,
 email bodies or reason text. Current approved content is projected through the authoritative
 source at read or dispatch. Clarification retains its own notice and preserves the original.
-The production source supports only the real immediate first release. Score and certificate
-producer integration, a provider capable of authoritative reconciliation, scheduling and
-participant HTTP/UI activation remain separate gates. Rollback leaves the additive tables in
-place, with no historical backfill or change to result or certificate ownership.
+The first-release sources are immediate practice release and the internal manual and scheduled
+writers described below. Score and certificate producer integration, a provider capable of
+authoritative reconciliation, scheduling and participant HTTP/UI activation retain their own gates.
+
+### Formal first-release notification integration (#1069)
+
+Manual release records `RESULT_OPENED` with its release, trace, receipt and audit. Scheduled
+release records the same event with its release, trace and work completion. An event failure
+rolls back those writes. Existing release replay reconciles the same release ID without writing
+a second event. The notice consumer processes committed events in its own transaction and can
+retry delivery without changing the release. Receipt deduplication preserves the participant's
+read state. First availability emits one in-app notice without a mail reservation, regardless
+of score-change and certificate preferences.
+
+V191 preserves the event envelope, keys and historical immediate-release masks. The source mode
+selects the matching manual receipt or completed scheduled work and its exact captured rule.
+The writer and reader use only the rule's `TOTAL_SCORE` and `PASS_FAIL` references, including
+pass/fail alone or an empty set. The event contains no score values, and the notice contains a
+link subject to current participant access. The existing internal result-access path and the
+authenticated participant saved on the attempt govern notice eligibility. Formal roster access
+and its matching result-link authorization need proof in the real #1066/#668 composition.
+
+Deploy V191 and compatible readers before activating formal writers or their callers. Previous
+immediate writers can keep using the column default during the transition. Readers predating V191
+cannot read the new narrower masks, so retain the expanded schema and forward-fix after formal
+writes. Earlier releases remain historical facts with no synthetic notices. Public activation also
+requires the scoped manual grant, the verified publication/start binding, scheduled registration
+and polling, and participant HTTP/UI integration. Release outcome counters remain bounded by their
+existing manual/scheduled operation and outcome dimensions. Notice processing reports its own
+committed outcomes independently.
 
 ## Scheduled result release (#634)
 
@@ -239,9 +265,9 @@ remain #668 integration work. No new public fields, routes or release permission
 The MySQL worker fixtures use real #603 results and real #697/#538/#556 persistence. They prove the
 scheduled component, including durable identity and failure recovery, but do not claim a formal
 start captured the rule before participation. #668 owns that real start/answer/result composition.
-Dual-trigger rules remain unsupported until real #633/#634 race conformance. Notification events
-and delivery (#837/#800), certificates (#557), assignment revocation composition and public
-activation retain their separately owned gates. Retain V116 records on application rollback and
+Dual-trigger rules remain unsupported until real #633/#634 race conformance. #1069 integrates
+first-release events and internal delivery. Certificates (#557), assignment revocation composition
+and public activation retain their separately owned gates. Retain V116 records on application rollback and
 use a forward fix after writes; no schedule is inferred from historical timestamps.
 
 ## Learning clean-start refinement

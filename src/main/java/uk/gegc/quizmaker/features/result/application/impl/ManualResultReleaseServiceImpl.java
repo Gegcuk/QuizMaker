@@ -32,6 +32,7 @@ import uk.gegc.quizmaker.features.result.domain.model.release.ManualRelease.Rece
 import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
 import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfigurationException;
 import uk.gegc.quizmaker.features.result.domain.repository.ManualResultReleaseRepository;
+import uk.gegc.quizmaker.features.result.domain.repository.ResultNotificationEventRepository;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultReleaseRepository;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.require;
@@ -43,6 +44,7 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
     private final AuthenticatedUserLookup users;
     private final ManualResultReleaseRepository commands;
     private final ResultReleaseRepository releases;
+    private final ResultNotificationEventRepository events;
     private final ReleaseConfigurationReader configurations;
     private final ExecutionTraceService trace;
     private final ExecutionAuditService audit;
@@ -51,13 +53,14 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
     private final TransactionTemplate transaction;
 
     public ManualResultReleaseServiceImpl(List<ManualResultReleaseContext> contexts, AuthenticatedUserLookup users,
-            ManualResultReleaseRepository commands, ResultReleaseRepository releases,
+            ManualResultReleaseRepository commands, ResultReleaseRepository releases, ResultNotificationEventRepository events,
             ReleaseConfigurationReader configurations, ExecutionTraceService trace, ExecutionAuditService audit,
             Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions) {
         this.contexts = List.copyOf(contexts);
         this.users = users;
         this.commands = commands;
         this.releases = releases;
+        this.events = events;
         this.configurations = configurations;
         this.trace = trace;
         this.audit = audit;
@@ -129,6 +132,7 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
                 actor, ExecutionAudit.Purpose.RESULT_ADMINISTRATION, ExecutionAudit.Resource.RESULT, source.resultId(),
                 ExecutionAudit.Operation.RELEASE_RESULT, ExecutionAudit.Outcome.APPLIED, command.commandId(),
                 rule.version(), captured.auditRetainedUntil()));
+        events.insertFormal(release, ReleaseConfiguration.Trigger.MANUAL);
         afterCommit("released", Duration.between(source.createdAt(), at).toMillis());
         return new Acknowledgement(release, false);
     }
