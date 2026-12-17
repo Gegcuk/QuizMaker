@@ -76,6 +76,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         }
         count(result.outcome().name().toLowerCase(Locale.ROOT));
         if(result.outcome()==Outcome.RELEASED) {
+            ResultNotificationMetrics.written(metrics, ReleaseConfiguration.Trigger.SCHEDULED);
             try { metrics.summary("quizmaker.result.scheduled.release_lag_ms","version","1")
                     .record(Duration.between(hint.dueAt(),result.release().releasedAt()).toMillis()); }
             catch(RuntimeException ignored) { /* Only acknowledged committed transitions contribute lag. */ }

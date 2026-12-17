@@ -23,6 +23,13 @@ import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseExcept
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcResultReleaseRepository implements ResultReleaseRepository {
+    static final String RELEASE_TRACE_MATCHES = """
+            BINARY t.event_type='RESULT_RELEASED' AND BINARY t.actor_type='SYSTEM' AND BINARY t.reason_code='RELEASED'
+                AND t.command_id=IF(m.release_id IS NULL,r.result_id,r.id)
+                AND t.item_id IS NULL AND t.from_execution IS NULL AND t.to_execution IS NULL
+                AND t2.policy_snapshot_id=a.policy_snapshot_id AND t.form_id=a.form_id AND t.attempt_id=a.attempt_id
+                AND (m.release_id IS NULL OR m.result_id=r.result_id)
+            """;
     private final NamedParameterJdbcTemplate jdbc;
     private final ReleaseConfigurationFormat configurationFormat = new ReleaseConfigurationFormat();
     public JdbcResultReleaseRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -98,28 +105,18 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
     @Override public Optional<ResultRelease> find(UUID resultId) {
         try {
             return jdbc.getJdbcTemplate().query("""
-                SELECT BIN_TO_UUID(r.id) id,r.schema_version,r.released_at,t.event_type,t.actor_type,t.reason_code,
-                    BIN_TO_UUID(t.command_id) command_id,t.item_id,t.from_execution,t.to_execution,
-                    BIN_TO_UUID(m.result_id) manual_result,
-                    t2.policy_snapshot_id=a.policy_snapshot_id AND t.form_id=a.form_id
-                    AND t.attempt_id=a.attempt_id AS binding_matches
+                SELECT BIN_TO_UUID(r.id) id,r.schema_version,r.released_at,m.release_id IS NOT NULL AS is_manual,
+                """ + RELEASE_TRACE_MATCHES + """
+                AS trace_matches
                 FROM attempt_result_release r JOIN attempt_automatic_result a ON a.id=r.result_id
                 JOIN attempt_trace_event t ON t.event_id=r.id
                 JOIN attempt_trace_stream t2 ON t2.attempt_id=a.attempt_id
                 LEFT JOIN attempt_manual_release_receipt m ON m.release_id=r.id
                 WHERE r.result_id=UUID_TO_BIN(?) FOR SHARE OF r,a,t,t2
                 """, ps -> ps.setString(1, resultId.toString()), (r, n) -> {
-                var id = uuid(r, "id");
-                var manualResult = r.getString("manual_result");
-                var expectedTraceReference = manualResult == null ? resultId : id;
-                require(manualResult == null || resultId.toString().equals(manualResult), CORRUPT);
-                require("RESULT_RELEASED".equals(r.getString("event_type")) && "SYSTEM".equals(r.getString("actor_type"))
-                        && "RELEASED".equals(r.getString("reason_code"))
-                        && expectedTraceReference.toString().equals(r.getString("command_id"))
-                        && r.getBytes("item_id") == null && r.getString("from_execution") == null
-                        && r.getString("to_execution") == null && r.getBoolean("binding_matches"), CORRUPT);
-                return new ResultRelease(id, r.getInt("schema_version"), resultId,
-                        r.getObject("released_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), manualResult != null);
+                require(r.getBoolean("trace_matches"), CORRUPT);
+                return new ResultRelease(uuid(r, "id"), r.getInt("schema_version"), resultId,
+                        r.getObject("released_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), r.getBoolean("is_manual"));
             }).stream().findFirst();
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);

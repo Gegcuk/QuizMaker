@@ -9,6 +9,13 @@ import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfigurati
 public interface ResultNotificationEventRepository {
     void insert(ResultNotificationEvent event);
     void insertFormal(ResultRelease release, Trigger trigger);
-    Optional<ResultNotificationEvent> find(UUID id);
+    Optional<Opening> find(UUID id);
     List<ResultNotificationEvent> scan(UUID after, int limit);
+    List<Candidate> scanCandidates(UUID after, int limit);
+    List<Pending> pending();
+
+    /** Unverified indexing metadata. Consumption must load and validate the event by ID. */
+    record Opening(ResultNotificationEvent event, String mode) { }
+    record Candidate(UUID id, String mode) { }
+    record Pending(String mode, long count) { }
 }

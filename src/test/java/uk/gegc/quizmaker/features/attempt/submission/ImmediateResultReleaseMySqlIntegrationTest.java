@@ -144,6 +144,7 @@ import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeM
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvents;
 import uk.gegc.quizmaker.features.result.application.impl.ResultNoticeServiceImpl;
 import uk.gegc.quizmaker.features.result.application.impl.ResultNoticeIntake;
+import uk.gegc.quizmaker.features.result.application.impl.ResultNotificationMetrics;
 import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNoticeRepository;
 import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNoticeMailRepository;
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException;
@@ -219,7 +220,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class, AutomaticResultServiceImpl.class,
         JdbcAutomaticResultRepository.class, JdbcResultReleaseRepository.class, JdbcResultNotificationEventRepository.class,
         uk.gegc.quizmaker.features.result.application.impl.ResultNotificationEventReaderImpl.class,
-        ResultNoticeServiceImpl.class, ResultNoticeMailServiceImpl.class, ResultNoticeIntake.class,
+        ResultNoticeServiceImpl.class, ResultNoticeMailServiceImpl.class, ResultNoticeIntake.class, ResultNotificationMetrics.class,
         JdbcResultNoticeRepository.class, JdbcResultNoticeMailRepository.class,
         ImmediateResultReleaseServiceImpl.class, ResultDisclosureServiceImpl.class, ParticipantResultServiceImpl.class,
         ParticipantAttemptViewServiceImpl.class, UngradedActivityServiceImpl.class, UngradedParticipantServiceImpl.class,
@@ -2407,7 +2408,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository.class),
                 context.getBean(uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService.class),
                 context.getBean(AppPermissionEvaluator.class), context.getBean(Clock.class), manager,
-                Optional.empty(), context.getBean(ResultNoticeIntake.class));
+                Optional.empty(), context.getBean(ResultNoticeIntake.class), context.getBean(ResultNotificationMetrics.class));
         assertThat(restarted.consume(release.id())).isEqualTo(ResultNoticeService.Receipt.ALREADY_PROCESSED);
         assertThat(restarted.read(release.id())).contains(read);
         var other = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
@@ -2419,6 +2420,143 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(count("result_notice")).isOne();
         assertThat(count("result_notice_mail")).isZero();
         assertThat(releaseCommand.get()).isEqualTo(release);
+    }
+
+    @ParameterizedTest @EnumSource(value = ReleaseConfiguration.Trigger.class, names = {"MANUAL", "SCHEDULED"})
+    void noticesRequireTheSameReleaseTraceAsTheResultBeforeAndAfterDelivery(ReleaseConfiguration.Trigger trigger) {
+        UUID attemptId;
+        ResultRelease release;
+        if (trigger == ReleaseConfiguration.Trigger.MANUAL) {
+            var manual = manualFixture(manualRule(), true);
+            grantManual(ownerId, manual.assignment(), manual.organization());
+            attemptId = manual.attempt().attempt();
+            release = manualCommand(manual).release(manual.command()).release();
+        } else {
+            var scheduled = scheduled(1);
+            time.set(due);
+            attemptId = scheduled.attempt().attempt();
+            release = worker().execute(scheduled.attempt().submission()).release();
+        }
+        var notices = context.getBean(ResultNoticeService.class);
+        var expectedReference = release.manual() ? release.id() : release.resultId();
+        replaceReleaseTraceCommand(release.id(), UUID.randomUUID());
+        assertThatThrownBy(() -> view(attemptId)).isInstanceOfSatisfying(
+                uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(
+                        uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException.Reason.CORRUPT));
+        assertThatThrownBy(() -> notices.consume(release.id())).isInstanceOfSatisfying(ResultEventException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(ResultEventException.Reason.CORRUPT));
+        assertThat(count("result_notice")).isZero();
+        assertThat(count("result_notice_receipt")).isZero();
+
+        replaceReleaseTraceCommand(release.id(), expectedReference);
+        assertThat(view(attemptId).result()).isNotNull();
+        assertThat(notices.consume(release.id())).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        var notice = notices.read(release.id()).orElseThrow();
+        assertThat(notice.targetId()).isEqualTo(release.resultId());
+        assertThat(notice.readAt()).isNull();
+
+        replaceReleaseTraceCommand(release.id(), UUID.randomUUID());
+        assertThatThrownBy(() -> notices.read(release.id())).isInstanceOfSatisfying(ResultEventException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(ResultEventException.Reason.CORRUPT));
+        assertThatThrownBy(() -> notices.markRead(release.id())).isInstanceOfSatisfying(ResultEventException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(ResultEventException.Reason.CORRUPT));
+        replaceReleaseTraceCommand(release.id(), expectedReference);
+        assertThat(notices.read(release.id())).contains(notice);
+        assertThat(count("result_notice_receipt")).isOne();
+    }
+
+    private void replaceReleaseTraceCommand(UUID release, UUID command) {
+        assertThat(rc(() -> sql.update("UPDATE attempt_trace_event SET command_id=UUID_TO_BIN(?) WHERE event_id=UUID_TO_BIN(?)",
+                command.toString(), release.toString()))).isOne();
+    }
+
+    @Test void noticesCorruptLookaheadAndPageItemDoNotBlockHealthyScheduledNotices() {
+        var written = metrics.counter("quizmaker.result.notification.written", "mode", "scheduled");
+        var invalid = metrics.counter("quizmaker.result.notification.consume", "mode", "scheduled", "outcome", "invalid_evidence");
+        var created = metrics.counter("quizmaker.result.notification.consume", "mode", "scheduled", "outcome", "created");
+        var lag = metrics.timer("quizmaker.result.notification.consumption.lag", "mode", "scheduled");
+        var pending = metrics.get("quizmaker.result.notification.pending").tag("mode", "scheduled").gauge();
+        double writtenBefore = written.count(), invalidBefore = invalid.count(), createdBefore = created.count();
+        long lagBefore = lag.count();
+        double lagSecondsBefore = lag.totalTime(TimeUnit.SECONDS);
+        var work = List.of(scheduled(1), scheduled(1), scheduled(1));
+        time.set(due);
+        for (var item : work) {
+            assertThat(worker().execute(item.attempt().submission()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+        }
+        assertThat(written.count() - writtenBefore).isEqualTo(3);
+        var ordered = eventReader().scan(null, 3).events();
+        var first = ordered.get(0).id();
+        var damaged = ordered.get(1).id();
+        var last = ordered.get(2).id();
+        assertThat(rc(() -> sql.update("UPDATE attempt_result_notification_event SET category_mask=0 WHERE id=UUID_TO_BIN(?)",
+                damaged.toString()))).isOne();
+        fixtureClock.now = due.plusSeconds(30);
+        var notices = context.getBean(ResultNoticeService.class);
+        rc(() -> {
+            observer().selects.clear();
+            assertThatThrownBy(() -> notices.consumePage(null, 1)).isInstanceOfSatisfying(ResultEventException.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(ResultEventException.Reason.INVALID_INPUT));
+            assertThat(observer().selects).isEmpty();
+            return null;
+        });
+
+        var retained = notices.consumePage(null, 1);
+        assertThat(retained.receipts()).containsExactly(ResultNoticeService.Receipt.CREATED);
+        assertThat(retained.nextCursor()).isEqualTo(first);
+        assertThat(pending.value()).isEqualTo(2);
+        var next = notices.consumePage(retained.nextCursor(), 2);
+        assertThat(next.receipts()).containsExactly(ResultNoticeService.Receipt.INVALID_EVIDENCE, ResultNoticeService.Receipt.CREATED);
+        assertThat(next.nextCursor()).isNull();
+        assertThat(notices.read(first)).isPresent();
+        assertThat(notices.read(last)).isPresent();
+        assertThat(notices.read(damaged)).isEmpty();
+        assertThatThrownBy(() -> eventReader().find(damaged)).isInstanceOfSatisfying(ResultEventException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(ResultEventException.Reason.CORRUPT));
+        assertThat(count("result_notice_receipt")).isEqualTo(2);
+        assertThat(invalid.count() - invalidBefore).isEqualTo(1);
+        assertThat(created.count() - createdBefore).isEqualTo(2);
+        assertThat(lag.count() - lagBefore).isEqualTo(2);
+        assertThat(lag.totalTime(TimeUnit.SECONDS) - lagSecondsBefore).isEqualTo(60);
+
+        assertThat(rc(() -> sql.update("UPDATE attempt_result_notification_event SET category_mask=3 WHERE id=UUID_TO_BIN(?)",
+                damaged.toString()))).isOne();
+        assertThat(notices.consumePage(null, 3).receipts()).containsExactly(ResultNoticeService.Receipt.ALREADY_PROCESSED,
+                ResultNoticeService.Receipt.CREATED, ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(count("result_notice_receipt")).isEqualTo(3);
+        assertThat(pending.value()).isZero();
+    }
+
+    @Test void noticesPageContinuesAfterReachedNoticeWriteFailureAndRetriesOnTheNextPass() {
+        var fixtures = List.of(scheduled(1), scheduled(1));
+        time.set(due);
+        for (var fixture : fixtures) {
+            assertThat(worker().execute(fixture.attempt().submission()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+        }
+        var events = eventReader().scan(null, 2).events();
+        var first = events.get(0).id();
+        var second = events.get(1).id();
+        var notices = context.getBean(ResultNoticeService.class);
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO result_notice (") && reached.compareAndSet(false, true)) {
+                throw new SQLException("private-notice-write", "08006");
+            }
+        };
+        try {
+            assertThat(notices.consumePage(null, 2).receipts())
+                    .containsExactly(ResultNoticeService.Receipt.UNAVAILABLE, ResultNoticeService.Receipt.CREATED);
+        } finally { observer().reset(); }
+        assertThat(reached).isTrue();
+        assertThat(notices.read(first)).isEmpty();
+        assertThat(notices.read(second).orElseThrow().targetId()).isEqualTo(events.get(1).targetId());
+        assertThat(count("result_notice_receipt")).isOne();
+        assertThat(notificationEvents()).isEqualTo(2);
+        assertThat(notices.consumePage(null, 2).receipts())
+                .containsExactly(ResultNoticeService.Receipt.CREATED, ResultNoticeService.Receipt.ALREADY_PROCESSED);
+        assertThat(notices.read(first).orElseThrow().targetId()).isEqualTo(events.get(0).targetId());
+        assertThat(count("result_notice_receipt")).isEqualTo(2);
     }
 
     @Test void noticesOptOutCommittedAfterClaimPreventsProviderHandoff() throws Exception {
@@ -3555,7 +3693,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             consumer = new ResultNoticeServiceImpl(reconstructedEventReader(), notices,
                     context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository.class),
                     context.getBean(uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService.class),
-                    context.getBean(AppPermissionEvaluator.class), clock, manager, Optional.of(this), intake);
+                    context.getBean(AppPermissionEvaluator.class), clock, manager, Optional.of(this), intake,
+                    context.getBean(ResultNotificationMetrics.class));
             mail = restartedMail();
         }
 
@@ -3959,7 +4098,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 try (var statement = connection.createStatement()) {
                     statement.execute("SET SESSION FOREIGN_KEY_CHECKS=0");
                     try {
-                        for (var table : List.of("attempt_automatic_result", "attempt_result_release")) {
+                        for (var table : List.of("attempt_automatic_result", "attempt_result_release", "attempt_trace_stream", "attempt_trace_event")) {
                             statement.executeUpdate("INSERT INTO " + previous + "." + table + " SELECT * FROM " + SCHEMA + "." + table);
                         }
                     } finally { statement.execute("SET SESSION FOREIGN_KEY_CHECKS=1"); }

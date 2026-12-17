@@ -22,6 +22,9 @@ public class ResultNotificationEventReaderImpl implements ResultNotificationEven
         read = AttemptTransactions.readCommitted(transactions); read.setReadOnly(true);
     }
     @Override public Optional<ResultNotificationEvent> find(UUID id) {
+        return findOpening(id).map(ResultNotificationEventRepository.Opening::event);
+    }
+    @Override public Optional<ResultNotificationEventRepository.Opening> findOpening(UUID id) {
         return execute(() -> { require(id != null, INVALID_INPUT); return repository.find(id); });
     }
     @Override public Page scan(UUID after, int limit) {
@@ -32,6 +35,18 @@ public class ResultNotificationEventReaderImpl implements ResultNotificationEven
             var page = more ? rows.subList(0, limit) : rows;
             return new Page(page, more ? page.get(page.size() - 1).id() : null);
         });
+    }
+    @Override public CandidatePage scanCandidates(UUID after, int limit) {
+        return execute(() -> {
+            require(limit >= 1 && limit <= 500, INVALID_INPUT);
+            var rows = repository.scanCandidates(after, limit + 1);
+            boolean more = rows.size() > limit;
+            var page = more ? rows.subList(0, limit) : rows;
+            return new CandidatePage(page, more ? page.get(page.size() - 1).id() : null);
+        });
+    }
+    @Override public List<ResultNotificationEventRepository.Pending> pending() {
+        return execute(repository::pending);
     }
     private <T> T execute(Supplier<T> work) {
         AttemptTransactions.requireCompatible(transactions, false);

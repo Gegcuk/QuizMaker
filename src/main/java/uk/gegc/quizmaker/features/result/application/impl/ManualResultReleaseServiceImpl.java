@@ -179,6 +179,7 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
             public void afterCommit() {
                 count(outcome);
                 if (lag != null) {
+                    ResultNotificationMetrics.written(metrics, ReleaseConfiguration.Trigger.MANUAL);
                     try { metrics.summary("quizmaker.result.manual.release_lag_ms", "version", "1").record(lag); }
                     catch (RuntimeException ignored) { /* Optional telemetry cannot change a committed outcome. */ }
                 }

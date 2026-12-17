@@ -20,24 +20,33 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent.*;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.*;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.Reason.*;
+import static uk.gegc.quizmaker.features.result.infra.repository.JdbcResultReleaseRepository.RELEASE_TRACE_MATCHES;
 
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcResultNotificationEventRepository implements ResultNotificationEventRepository {
     private final NamedParameterJdbcTemplate jdbc;
     private final ReleaseConfigurationFormat configurationFormat = new ReleaseConfigurationFormat();
+    private static final String MODE_TAG = """
+            CASE BINARY n.release_mode WHEN 'IMMEDIATE' THEN 'immediate' WHEN 'MANUAL' THEN 'manual'
+                WHEN 'SCHEDULED' THEN 'scheduled' ELSE 'unknown' END
+            """;
     private static final String EVIDENCE_COLUMNS = """
-            , m.release_id IS NULL AND s.event_id IS NULL AS immediate_source
-            , m.release_id=r.id AND s.event_id IS NULL
+            , m.release_id IS NULL AND receipt.result_id IS NULL AND s.event_id IS NULL AS immediate_source
+            , m.result_id=a.id AND s.event_id IS NULL
                 AND p.schema_version=1 AND p.scope_kind='ORGANIZATION' AND p.organization_id IS NOT NULL
                 AND p.quiz_revision_id=a.quiz_revision_id AS manual_source
-            , s.event_id=r.id AND m.release_id IS NULL AND s.submission_id=a.submission_id AND s.schema_version=1
+            , s.event_id=r.id AND m.release_id IS NULL AND receipt.result_id IS NULL
+                AND s.submission_id=a.submission_id AND s.schema_version=1
                 AND s.work_state='RELEASED' AND r.released_at>=s.due_at AS scheduled_source
-            , c.canonical_configuration, c.configuration_hash, s.due_at
-            """;
+            , c.canonical_configuration, c.configuration_hash, s.due_at,
+            """ + RELEASE_TRACE_MATCHES + " AS trace_matches\n";
     private static final String EVIDENCE_JOINS = """
             LEFT JOIN attempt_automatic_result a ON a.id=r.result_id
-            LEFT JOIN attempt_manual_release_receipt m ON m.result_id=a.id
+            LEFT JOIN attempt_trace_event t ON t.event_id=r.id
+            LEFT JOIN attempt_trace_stream t2 ON t2.attempt_id=a.attempt_id
+            LEFT JOIN attempt_manual_release_receipt m ON m.release_id=r.id
+            LEFT JOIN attempt_manual_release_receipt receipt ON receipt.result_id=a.id
             LEFT JOIN attempt_scheduled_release s ON s.result_id=a.id
             LEFT JOIN attempt_assignment_start_binding b ON b.attempt_id=a.attempt_id AND b.assignment_version_id=m.assignment_version_id
             LEFT JOIN assignment_versions p ON p.assignment_id=b.assignment_id AND p.id=b.assignment_version_id
@@ -94,7 +103,7 @@ public class JdbcResultNotificationEventRepository implements ResultNotification
             require(changed == 1, CORRUPT);
         } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
-    @Override public Optional<ResultNotificationEvent> find(UUID id) {
+    @Override public Optional<Opening> find(UUID id) {
         try {
             require(id != null, INVALID_INPUT);
             return jdbc.query(SELECT + " WHERE n.id=UUID_TO_BIN(:id)", Map.of("id", id.toString()), this::row).stream().findFirst();
@@ -102,16 +111,38 @@ public class JdbcResultNotificationEventRepository implements ResultNotification
     }
     @Override public List<ResultNotificationEvent> scan(UUID after, int limit) {
         try {
-            require(limit >= 1 && limit <= 501, INVALID_INPUT);
-            var parameters = new MapSqlParameterSource("limit", limit);
-            String condition = after == null ? "" : " WHERE n.id>UUID_TO_BIN(:after)";
-            if (after != null) parameters.addValue("after", after.toString());
-            return jdbc.query(SELECT + condition + " ORDER BY n.id LIMIT :limit", parameters, this::row);
+            return jdbc.query(SELECT + pageClause(after), pageParameters(after, limit), (r, i) -> row(r, i).event());
         } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
-    private ResultNotificationEvent row(ResultSet row, int index) throws SQLException {
+    @Override public List<Candidate> scanCandidates(UUID after, int limit) {
         try {
-            require(row.getBoolean("consistent"), CORRUPT);
+            return jdbc.query("SELECT BIN_TO_UUID(n.id) id," + MODE_TAG + " AS mode_tag\n"
+                            + "FROM attempt_result_notification_event n" + pageClause(after), pageParameters(after, limit),
+                    (row, index) -> new Candidate(UUID.fromString(row.getString("id")), row.getString("mode_tag")));
+        } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
+    @Override public List<Pending> pending() {
+        try {
+            return jdbc.query("SELECT " + MODE_TAG + " AS mode_tag,COUNT(*) pending_count\n" + """
+                    FROM attempt_result_notification_event n
+                    LEFT JOIN result_notice_receipt receipt ON receipt.event_id=n.id
+                    WHERE receipt.event_id IS NULL GROUP BY mode_tag
+                    """, (row, index) -> new Pending(row.getString("mode_tag"), row.getLong("pending_count")));
+        } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
+
+    private static String pageClause(UUID after) {
+        return (after == null ? "" : " WHERE n.id>UUID_TO_BIN(:after)") + " ORDER BY n.id LIMIT :limit";
+    }
+    private static MapSqlParameterSource pageParameters(UUID after, int limit) {
+        require(limit >= 1 && limit <= 501, INVALID_INPUT);
+        var parameters = new MapSqlParameterSource("limit", limit);
+        if (after != null) parameters.addValue("after", after.toString());
+        return parameters;
+    }
+    private Opening row(ResultSet row, int index) throws SQLException {
+        try {
+            require(row.getBoolean("consistent") && row.getBoolean("trace_matches"), CORRUPT);
             int bits = row.getInt("category_mask");
             var categories = switch (bits) {
                 case 0 -> Set.<Category>of();
@@ -133,11 +164,12 @@ public class JdbcResultNotificationEventRepository implements ResultNotification
                         event.occurredAt(), trigger == Trigger.MANUAL);
                 require(event.equals(ResultNotificationEvents.formalFirstRelease(release, trigger, formalRule(row, trigger))), CORRUPT);
             }
-            return event;
+            return new Opening(event, trigger.name().toLowerCase(Locale.ROOT));
         } catch (IllegalArgumentException | NullPointerException failure) { throw new ResultEventException(CORRUPT); }
     }
     private ReleaseConfiguration formalRule(ResultSet row, Trigger trigger) throws SQLException {
-        require(row.getBoolean(trigger == Trigger.MANUAL ? "manual_source" : "scheduled_source"), CORRUPT);
+        require(row.getBoolean(trigger == Trigger.MANUAL ? "manual_source" : "scheduled_source")
+                && row.getBoolean("trace_matches"), CORRUPT);
         try {
             var rule = configurationFormat.decode(row.getString("canonical_configuration"), row.getString("configuration_hash"));
             if (trigger == Trigger.SCHEDULED) {

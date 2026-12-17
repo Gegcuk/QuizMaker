@@ -3143,8 +3143,13 @@ both preference settings and retain the immediate-practice regression.
 The event scan uses a bounded SQL page with indexed release, work, receipt and configuration
 lookups. Compare scans after adding larger result fixtures. The queries select scalar references
 and bounded rule metadata without reading result items or responses. This path uses JDBC and
-does not load JPA relationships. Finish with the standard four-worker clean verification and
-match its source fingerprint to the reviewed candidate tree.
+does not load JPA relationships. Corrupt the release trace for each formal mode before consuming
+and after delivering its notice. Verify denial at the result and notice boundaries and retention of
+read state after repair. Corrupt the category mask of a real scheduled event at the look-ahead
+position. Verify that the previous and following notices commit, that the corrupt event remains
+unacknowledged, and that a fresh pass consumes it once after repair. Assert bounded mode/outcome
+meters, pending counts and first-consumption lag through the actual worker. Finish with the
+standard four-worker clean verification and match its source fingerprint to the reviewed tree.
 
 ## Scheduled result release (#634)
 

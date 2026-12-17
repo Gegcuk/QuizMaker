@@ -10,12 +10,12 @@ import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotific
 
 /** Internal application boundary. Participant operations derive identity from the current principal. */
 public interface ResultNoticeService {
-    enum Receipt { CREATED, ALREADY_PROCESSED, INELIGIBLE, DEFERRED, SOURCE_UNAVAILABLE }
+    enum Receipt { CREATED, ALREADY_PROCESSED, INELIGIBLE, DEFERRED, SOURCE_UNAVAILABLE, INVALID_EVIDENCE, UNAVAILABLE }
 
     /** Resolves source identity server-side. DEFERRED commits a prefix without acknowledging the requested event. */
     Receipt consume(UUID eventId);
 
-    /** Bounded worker invocation. A cursor continues this pass only. */
+    /** Outside any caller transaction. Each item commits independently. A cursor continues this pass only. */
     Batch consumePage(UUID after, int limit);
 
     Optional<Notice> read(UUID eventId);

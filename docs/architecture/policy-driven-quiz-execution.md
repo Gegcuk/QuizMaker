@@ -203,7 +203,9 @@ of score-change and certificate preferences.
 
 V191 preserves the event envelope, keys and historical immediate-release masks. The source mode
 selects the matching manual receipt or completed scheduled work and its exact captured rule.
-The writer and reader use only the rule's `TOTAL_SCORE` and `PASS_FAIL` references, including
+Notification reads require the same release trace as the result projection. The formal writer
+also verifies that trace before recording the event. The writer and reader use only the rule's
+`TOTAL_SCORE` and `PASS_FAIL` references, including
 pass/fail alone or an empty set. The event contains no score values, and the notice contains a
 link subject to current participant access. The existing internal result-access path and the
 authenticated participant saved on the attempt govern notice eligibility. Formal roster access
@@ -214,9 +216,20 @@ immediate writers can keep using the column default during the transition. Reade
 cannot read the new narrower masks, so retain the expanded schema and forward-fix after formal
 writes. Earlier releases remain historical facts with no synthetic notices. Public activation also
 requires the scoped manual grant, the verified publication/start binding, scheduled registration
-and polling, and participant HTTP/UI integration. Release outcome counters remain bounded by their
-existing manual/scheduled operation and outcome dimensions. Notice processing reports its own
-committed outcomes independently.
+and polling, and participant HTTP/UI integration.
+
+The worker first selects a keyset page of event identities, then consumes each in its own
+transaction. A corrupt event reports `INVALID_EVIDENCE` and remains unacknowledged. A temporary
+failure reports `UNAVAILABLE`. Other events on the page can commit, and the next pass can retry
+unacknowledged events. Direct consumption and participant reads continue to verify the event.
+
+`quizmaker.result.notification.written` counts acknowledged new event commits by release mode.
+`quizmaker.result.notification.consume` counts processing outcomes by mode, and
+`quizmaker.result.notification.consumption.lag` measures time from publication to the first
+committed notice. `quizmaker.result.notification.pending` samples unacknowledged outbox rows by
+mode when processing the first page of a pass. It includes rows still inaccessible or corrupt
+and retains the previous sample on a failed refresh. The refresh performs one grouped read of
+outbox and receipt metadata per pass. Meters carry no event, result or participant identifiers.
 
 ## Scheduled result release (#634)
 
