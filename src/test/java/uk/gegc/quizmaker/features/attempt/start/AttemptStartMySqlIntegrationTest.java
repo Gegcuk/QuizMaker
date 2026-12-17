@@ -62,6 +62,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAdministration;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentStop;
+import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentAdministrationRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentStopRepository;
@@ -130,6 +131,10 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.*;
 import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
 import uk.gegc.quizmaker.features.quiz.infra.repository.*;
 import uk.gegc.quizmaker.features.result.application.impl.ReleaseConfigurationReaderImpl;
+import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationService.Publication;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration.ScheduleInput;
+import uk.gegc.quizmaker.features.result.infra.release.ReleaseConfigurationFormat;
 import uk.gegc.quizmaker.features.result.infra.repository.JdbcReleaseConfigurationRepository;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -225,7 +230,7 @@ class AttemptStartMySqlIntegrationTest {
     @EnableAspectJAutoProxy
     @EnableMethodSecurity
     static class Config {
-        @Bean Clock clock() { return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC); }
+        @Bean StartClock clock() { return new StartClock(); }
         @Bean OfflinePackageKeys offlineKeys() throws Exception {
             var generator = KeyGenerator.getInstance("AES");
             generator.init(256);
@@ -308,6 +313,15 @@ class AttemptStartMySqlIntegrationTest {
         }
     }
 
+    static final class StartClock extends Clock {
+        static final Instant INITIAL = Instant.parse("2026-11-05T12:00:00Z");
+        private final AtomicReference<Instant> now = new AtomicReference<>(INITIAL);
+        void at(Instant instant) { now.set(instant); }
+        @Override public Instant instant() { return now.get(); }
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+    }
+
     static class TransactionalParticipantAuthority implements AssignmentParticipantAuthority {
         private final JdbcTemplate sql;
 
@@ -382,12 +396,12 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired AttemptAccessService attemptAccess;
     @Autowired PracticeLanguageProjection languageProjection;
     @Autowired ExecutionTraceService trace;
-    @Autowired Clock clock;
+    @Autowired StartClock clock;
     @Autowired SimpleMeterRegistry metrics;
     static final ObjectMapper JSON = new ObjectMapper();
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_practice_feedback", "attempt_accepted_response", "attempt_assignment_start_binding", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+    static final List<String> TARGET_TABLES = List.of("attempt_practice_feedback", "attempt_accepted_response", "attempt_assignment_start_binding", "attempt_formal_assignment_allowance_guard", "attempt_navigation", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     StartDataSource observer() { return (StartDataSource) source; }
@@ -397,6 +411,7 @@ class AttemptStartMySqlIntegrationTest {
 
 
     @BeforeEach void setup() {
+        clock.at(StartClock.INITIAL);
         tx = new TransactionTemplate(manager); tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED); observer().reset();
         username = "start-" + UUID.randomUUID().toString().substring(0, 12);
         ownerId = user(username, true);
@@ -413,6 +428,7 @@ class AttemptStartMySqlIntegrationTest {
                     statement.execute("SET SESSION FOREIGN_KEY_CHECKS=0");
                     try {
                         for (String table : List.of("assignment_stop_attempts", "assignment_stop_commands",
+                                "attempt_formal_assignment_allowance_guard", "assignment_attempt_policy_freezes",
                                 "attempt_assignment_start_binding", "assignment_publication_receipts",
                                 "assignment_publication_heads", "assignment_versions", "assignment_drafts", "assignments")) {
                             statement.execute("TRUNCATE TABLE " + table);
@@ -429,6 +445,7 @@ class AttemptStartMySqlIntegrationTest {
             sql.update("DELETE FROM attempt_submission");
             TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
             for (String table : List.of("assignment_start_test_access", "assignment_stop_test_membership",
+                    "result_release_configurations",
                     "question_revision_contract_bindings",
                     "quiz_publication_receipts", "quiz_publication_heads",
                     "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
@@ -1506,9 +1523,439 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("attempt_practice_feedback")).isZero();
     }
 
+    @Test void formalD38StartsWithCapturedPolicyFormAndDeadlineAndReplaysItsOriginalBinding() throws Exception {
+        var anna = assignmentParticipant();
+        var revision = formalBank();
+        var publication = publishFormal(revision, List.of(anna.id()), 1, 0, null);
+        var command = assignmentCommand(publication, "d38-first-start");
+        var result = asEntrant(randomStarts(), anna, command);
+        assertAssignmentBinding(result, publication, anna.id());
+        var form = tx.execute(s -> formRepository.findByIds(ownerId, List.of(result.formId())).get(0));
+        assertThat(form.items()).hasSize(20).extracting(FixedForm.Item::sourceItemId).doesNotHaveDuplicates();
+        assertThat(sql.queryForObject("SELECT BIN_TO_UUID(current_item_id) FROM attempt_navigation", String.class))
+                .isEqualTo(form.items().get(0).id().toString());
+        var stored = tx.execute(s -> {
+            var id = sql.queryForObject("SELECT BIN_TO_UUID(policy_snapshot_id) FROM attempt_trace_stream", String.class);
+            return snapshots.readCurrent(ownerId, UUID.fromString(id)).resolution();
+        });
+        var policy = stored.policy();
+        assertThat(stored.preset()).isEqualTo(FormalExamPolicy.REFERENCE);
+        assertThat(policy.questionSelection().configuration()).isEqualTo(Configuration.randomCount(20));
+        assertThat(policy.delivery().mode()).isEqualTo(DeliveryMode.ONE_AT_A_TIME);
+        assertThat(policy.navigation()).isEqualTo(new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, false, false)));
+        assertThat(policy.results().passThresholdBasisPoints()).isEqualTo(7_000);
+        assertThat(policy.review().availability()).isEqualTo(ReviewAvailability.DISABLED);
+        assertThat(policy.disclosure().rules()).allMatch(rule -> rule.when() == ReleaseMoment.NEVER);
+        var timing = timingRow(result.attemptId());
+        assertThat(timing.effectiveDeadline()).isEqualTo(clock.instant().plusSeconds(1_800));
+        assertThat(timing.policy().overallDeadline()).isEqualTo(formalClose());
+        var captured = publication.captured().snapshot().definition().policy().formalExam();
+        assertThat(captured.release().rule().schedule().instant()).isEqualTo(formalClose());
+        var next = publishFormal(revision, List.of(anna.id()), 1, 0, publication);
+        var afterReplacement = targetSnapshot();
+        clock.at(formalClose());
+        assertThat(asEntrant(restarted(), anna, command))
+                .isEqualTo(new AttemptStartService.Result(result.attemptId(), result.formId(), revision, result.stateVersion(), true));
+        assertThatThrownBy(() -> asEntrant(randomStarts(), anna, assignmentCommand(next, "d38-first-start")))
+                .isInstanceOfSatisfying(AttemptStartException.class, error -> assertThat(error.reason()).isEqualTo(CONFLICT));
+        denied(() -> asEntrant(randomStarts(), anna, assignmentCommand(next, "now-closed")), ENTRY_CLOSED);
+        assertThat(targetSnapshot()).isEqualTo(afterReplacement);
+        changeAssignmentAccess(publication, "can_start", false);
+        denied(() -> asEntrant(restarted(), anna, command), ACCESS_DENIED);
+    }
+
+    @Test void formalPersonalLimitAndCooldownFollowTheAssignmentWhileEachAttemptKeepsItsVersion() {
+        var anna = assignmentParticipantWithPracticeSourceAccess();
+        var boris = assignmentParticipant();
+        var roster = List.of(anna.id(), boris.id());
+        var revision = formalBank();
+        var draft = publishFormal(revision, roster, 1, 0, null);
+        var first = publishFormal(revision, roster, 3, 3600, draft);
+        denied(() -> asEntrant(randomStarts(), anna, assignmentCommand(draft, "old-terms")), STALE_PUBLICATION);
+        var a = asEntrant(randomStarts(), anna, assignmentCommand(first, "anna-A"));
+        assertAssignmentBinding(a, first, anna.id());
+        clock.at(StartClock.INITIAL.plusSeconds(1_200));
+        finishFormal(anna, a, "formal-submit-A");
+        clock.at(StartClock.INITIAL.plusSeconds(6_000));
+        var b = asEntrant(randomStarts(), anna, assignmentCommand(first, "anna-B"));
+        var correctedRevision = correctFormalBank(revision);
+        var replacement = publishFormal(correctedRevision, roster, 3, 3600, first);
+        assertAssignmentBinding(b, first, anna.id());
+        denied(() -> asEntrant(randomStarts(), anna, assignmentCommand(replacement, "anna-C")), ACTIVE_ATTEMPT);
+        var secondTerminal = StartClock.INITIAL.plusSeconds(7_200);
+        clock.at(secondTerminal);
+        finishFormal(anna, b, "formal-submit-B");
+        var nextEligible = secondTerminal.plusSeconds(3_600);
+        clock.at(nextEligible.minusSeconds(1));
+        var request = assignmentCommand(replacement, "anna-C");
+        assertThatThrownBy(() -> asEntrant(randomStarts(), anna, request)).isInstanceOfSatisfying(
+                AttemptStartException.class, error -> {
+                    assertThat(error.reason()).isEqualTo(COOLDOWN);
+                    assertThat(error.nextEligibleAt()).isEqualTo(nextEligible);
+                });
+        clock.at(nextEligible);
+        var last = asEntrant(randomStarts(), anna, request);
+        assertAssignmentBinding(last, replacement, anna.id());
+        finishFormal(anna, last, "formal-submit-C");
+        assertThatThrownBy(() -> asEntrant(randomStarts(), anna, assignmentCommand(replacement, "anna-D")))
+                .isInstanceOfSatisfying(AttemptStartException.class, error -> {
+                    assertThat(error.reason()).isEqualTo(LIMIT_EXHAUSTED);
+                    assertThat(error.nextEligibleAt()).isNull();
+                });
+        assertAssignmentBinding(asEntrant(randomStarts(), boris, assignmentCommand(replacement, "boris-A")), replacement, boris.id());
+        authenticate(username);
+        var separate = publishFormal(revision, roster, 1, 0, null);
+        assertAssignmentBinding(asEntrant(randomStarts(), anna, assignmentCommand(separate, "anna-independent")), separate, anna.id());
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(5);
+        assertThat(count("attempt_start_binding")).isZero();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void formalLastAttemptSerializesSameEntrantWhileAnIndependentEntrantCommits(boolean sameKey) throws Exception {
+        var entrants = java.util.stream.Stream.of(assignmentParticipant(), assignmentParticipant())
+                .sorted(Comparator.comparing(entrant -> entrant.id().toString())).toList();
+        // The peer's receipt key sorts in the gap before the holder's key.
+        var boris = entrants.get(0);
+        var anna = entrants.get(1);
+        var publication = publishFormal(formalBank(), List.of(anna.id(), boris.id()), 1, 0, null);
+        var original = assignmentCommand(publication, "formal-last-A");
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var first = new AtomicBoolean(true);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO attempt_assignment_start_binding") && first.getAndSet(false)) {
+                    reached.countDown();
+                    awaitAssignmentGate(release);
+                }
+            };
+            var held = pool.submit(() -> asEntrant(randomStarts(), anna, original));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var contender = pool.submit(() -> {
+                if (sameKey) return asEntrant(randomStarts(), anna, original);
+                denied(() -> asEntrant(randomStarts(), anna, assignmentCommand(publication, "formal-last-B")), ACTIVE_ATTEMPT);
+                return null;
+            });
+            awaitAssignmentLock("attempt_formal_assignment_allowance_guard", contender);
+            var peer = pool.submit(() -> asEntrant(randomStarts(), boris, assignmentCommand(publication, "formal-peer")));
+            try {
+                assertAssignmentBinding(peer.get(15, TimeUnit.SECONDS), publication, boris.id());
+            } catch (TimeoutException timeout) {
+                var waits = admin.queryForList("""
+                        SELECT l.OBJECT_NAME, l.INDEX_NAME, l.LOCK_MODE
+                        FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        WHERE l.OBJECT_SCHEMA=?
+                        """, SCHEMA);
+                throw new AssertionError("Independent formal entrant did not commit. Lock waits: " + waits, timeout);
+            }
+            assertThat(count("attempt_assignment_start_binding")).isOne();
+            release.countDown();
+            var winner = held.get(20, TimeUnit.SECONDS);
+            var retried = contender.get(20, TimeUnit.SECONDS);
+            if (sameKey) {
+                assertThat(retried.replayed()).isTrue();
+                assertThat(retried.attemptId()).isEqualTo(winner.attemptId());
+            }
+            assertThat(count("attempt_assignment_start_binding")).isEqualTo(2);
+            assertThat(count("attempt_command_receipt")).isEqualTo(2);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void formalFirstStartAndSettingsCorrectionSerializeAtThePublicationHead(boolean publicationFirst) throws Exception {
+        var anna = assignmentParticipant();
+        var roster = List.of(anna.id());
+        var revision = formalBank();
+        var initial = publishFormal(revision, roster, 1, 0, null);
+        var correction = formalDraft(revision, roster, 3, 3600, initial);
+        var original = assignmentCommand(initial, "formal-start-publish-race");
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var gateSql = publicationFirst ? "UPDATE assignment_publication_heads" : "INSERT INTO attempt_assignment_start_binding";
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains(gateSql)) {
+                    reached.countDown();
+                    awaitAssignmentGate(release);
+                }
+            };
+            if (publicationFirst) {
+                var published = pool.submit(() -> publishFormalDraftAsOwner(correction, roster));
+                assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+                var waiting = pool.submit(() -> denied(() -> asEntrant(randomStarts(), anna, original), STALE_PUBLICATION));
+                awaitAssignmentLock("assignment_publication_heads", waiting);
+                release.countDown();
+                var next = published.get(20, TimeUnit.SECONDS);
+                waiting.get(20, TimeUnit.SECONDS);
+                assertNoTargetRows();
+                assertAssignmentBinding(asEntrant(randomStarts(), anna, assignmentCommand(next, "formal-start-publish-race")), next, anna.id());
+            } else {
+                var started = pool.submit(() -> asEntrant(randomStarts(), anna, original));
+                assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+                var waiting = pool.submit(() -> assertThatThrownBy(() -> publishFormalDraftAsOwner(correction, roster))
+                        .isInstanceOfSatisfying(AssignmentPublicationException.class, error -> assertThat(error.finding())
+                                .isEqualTo(AssignmentPublicationException.FormalFinding.ATTEMPT_POLICY_FIXED)));
+                awaitAssignmentLock("assignment_publication_heads", waiting);
+                release.countDown();
+                assertAssignmentBinding(started.get(20, TimeUnit.SECONDS), initial, anna.id());
+                waiting.get(20, TimeUnit.SECONDS);
+                assertThat(assignments.current(initial.captured().snapshot().assignmentId()).orElseThrow().captured()).isEqualTo(initial.captured());
+            }
+            assertThat(count("attempt_assignment_start_binding")).isOne();
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void formalCommitAcknowledgementLossReconcilesTheExactOriginalCommand(boolean committed) {
+        var anna = assignmentParticipant();
+        var publication = publishFormal(formalBank(), List.of(anna.id()), 1, 0, null);
+        var request = assignmentCommand(publication, "formal-uncertain");
+        var reached = new AtomicBoolean();
+        var written = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("UPDATE attempt_command_receipt SET")) written.set(true);
+        };
+        if (committed) observer().afterCommit = connection -> {
+            if (written.get()) { reached.set(true); throw new SQLException("Synthetic lost acknowledgement", "08006"); }
+        };
+        else observer().beforeCommit = connection -> {
+            if (written.get()) { connection.rollback(); reached.set(true); throw new SQLException("Synthetic lost acknowledgement", "08006"); }
+        };
+        try {
+            denied(() -> asEntrant(randomStarts(), anna, request), UNKNOWN_OUTCOME);
+            assertThat(reached).isTrue();
+        } finally {
+            observer().reset();
+        }
+        if (committed) assertThat(count("attempt_assignment_start_binding")).isOne();
+        else assertNoTargetRows();
+        var recovered = asEntrant(randomStarts(), anna, request);
+        assertThat(recovered.replayed()).isEqualTo(committed);
+        assertAssignmentBinding(recovered, publication, anna.id());
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+        assertThat(count("attempt_command_receipt")).isOne();
+    }
+
+    @Test void formalRollbackAfterBindingSpendsNothingAndLeavesSharedTermsEditable() {
+        var anna = assignmentParticipant();
+        var roster = List.of(anna.id());
+        var revision = formalBank();
+        var publication = publishFormal(revision, roster, 1, 0, null);
+        var request = assignmentCommand(publication, "formal-write-failure");
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_assignment_start_binding")) {
+                reached.set(true);
+                throw new SQLException("Synthetic error after the formal start binding", "HY000");
+            }
+        };
+        try { denied(() -> asEntrant(randomStarts(), anna, request), PERSISTENCE_UNAVAILABLE); }
+        finally { observer().reset(); }
+        assertThat(reached).isTrue();
+        assertNoTargetRows();
+        tx.executeWithoutResult(status -> {
+            var retried = asEntrant(randomStarts(), anna, request);
+            assertThat(retried.replayed()).isFalse();
+            assertAssignmentBinding(retried, publication, anna.id());
+            status.setRollbackOnly();
+        });
+        assertNoTargetRows();
+        var corrected = publishFormal(revision, roster, 2, 3600, publication);
+        denied(() -> asEntrant(randomStarts(), anna, request), STALE_PUBLICATION);
+        assertAssignmentBinding(asEntrant(randomStarts(), anna, assignmentCommand(corrected, "formal-write-failure")), corrected, anna.id());
+    }
+
+    @Test void formalAdmissionChecksCurrentOrganizationAndRejectsUnclassifiedBindings() {
+        var anna = assignmentParticipant();
+        var boris = assignmentParticipant();
+        var outsider = assignmentParticipant();
+        var roster = List.of(anna.id(), boris.id());
+        var revision = formalBank();
+        var scope = new Scope(ScopeKind.ORGANIZATION, UUID.randomUUID());
+        var publication = publishFormalDraft(formalDraft(revision, roster, 1, 0, null, scope), roster);
+        var request = assignmentCommand(publication, "formal-current-access");
+        changeAssignmentAccess(publication, "member", false);
+        denied(() -> asEntrant(randomStarts(), anna, request), ACCESS_DENIED);
+        changeAssignmentAccess(publication, "member", true);
+        grantAssignment(publication, outsider.id());
+        denied(() -> asEntrant(randomStarts(), outsider, request), ACCESS_DENIED);
+        assertNoTargetRows();
+        assertAssignmentBinding(asEntrant(randomStarts(), anna, request), publication, anna.id());
+
+        // Simulate pre-upgrade evidence lacking classification. The older supported writer
+        // never created formal attempts; a missing binding field must not imply an empty history.
+        var otherAttempt = starts.start(command(revision, AnswerOrder.AUTHORED, "unclassified-evidence"));
+        var snapshot = publication.captured().snapshot();
+        sql.update("""
+                INSERT INTO attempt_assignment_start_binding (attempt_id, assignment_id, assignment_version_id)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))
+                """, otherAttempt.attemptId().toString(), snapshot.assignmentId().toString(), snapshot.id().toString());
+        var before = targetSnapshot();
+        denied(() -> asEntrant(randomStarts(), boris, assignmentCommand(publication, "unclassified-history")), ELIGIBILITY_UNAVAILABLE);
+        assertThat(targetSnapshot()).isEqualTo(before);
+    }
+
+    @Test void formalCancellationKeepsTheStartConsumedAndStartsCooldownAtCancellation() {
+        var anna = assignmentParticipant();
+        var publication = publishFormal(formalBank(), List.of(anna.id()), 2, 600, null);
+        grant(ownerId, "ATTEMPT_EMERGENCY_CANCEL");
+        var first = asEntrant(randomStarts(), anna, assignmentCommand(publication, "formal-cancel-A"));
+        var cancelledAt = StartClock.INITIAL.plusSeconds(60);
+        clock.at(cancelledAt);
+        asAssignmentOperator(stopCommand(publication, AssignmentStop.Operation.CANCEL_ONE, first.attemptId()));
+        assertThat(attemptExecution(first.attemptId())).isEqualTo("CANCELLED");
+        var next = assignmentCommand(publication, "formal-cancel-B");
+        clock.at(cancelledAt.plusSeconds(599));
+        assertThatThrownBy(() -> asEntrant(randomStarts(), anna, next)).isInstanceOfSatisfying(AttemptStartException.class,
+                error -> {
+                    assertThat(error.reason()).isEqualTo(COOLDOWN);
+                    assertThat(error.nextEligibleAt()).isEqualTo(cancelledAt.plusSeconds(600));
+                });
+        clock.at(cancelledAt.plusSeconds(600));
+        var second = asEntrant(randomStarts(), anna, next);
+        finish(second.attemptId());
+        denied(() -> asEntrant(randomStarts(), anna, assignmentCommand(publication, "formal-cancel-C")), LIMIT_EXHAUSTED);
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(2);
+    }
+
+    @Test void formalHistoryReadsTheEntrantsBindingsWithOneIndexedQueryAcrossHistorySizes(TestReporter reporter) {
+        var anna = assignmentParticipant();
+        var peers = IntStream.range(0, 4).mapToObj(i -> assignmentParticipant()).toList();
+        var roster = new ArrayList<>(peers.stream().map(AssignmentParticipant::id).toList());
+        roster.add(anna.id());
+        var publication = publishFormal(formalBank(), roster, 6, 0, null);
+        finish(asEntrant(randomStarts(), anna, assignmentCommand(publication, "formal-history-0")).attemptId());
+        var counts = new ArrayList<Integer>();
+        for (int historySize : List.of(1, 3)) {
+            if (historySize == 3) {
+                for (int i = 0; i < peers.size(); i++) {
+                    asEntrant(randomStarts(), peers.get(i), assignmentCommand(publication, "formal-peer-history-" + i));
+                }
+                finish(asEntrant(randomStarts(), anna, assignmentCommand(publication, "formal-history-extra")).attemptId());
+            }
+            observer().selects.clear();
+            var attempt = asEntrant(randomStarts(), anna, assignmentCommand(publication, "formal-history-" + historySize));
+            counts.add(observer().selects.size());
+            var historySql = observer().selects.stream().filter(statement -> statement.contains("l.lifecycle_version, l.activity_kind")).toList();
+            assertThat(historySql).hasSize(1);
+            var assignmentId = publication.captured().snapshot().assignmentId();
+            var plan = sql.queryForObject("EXPLAIN ANALYZE " + historySql.get(0), String.class,
+                    mysqlUuid(assignmentId), mysqlUuid(anna.id()));
+            // The analyzed query also sees the just-committed start. The peers' bindings are
+            // present but are outside this assignment/learner range.
+            assertThat(plan.lines().filter(line -> line.contains("ix_formal_assignment_participant"))).anySatisfy(
+                    line -> assertThat(line).contains("rows=" + (historySize + 1) + " loops=1"));
+            finish(attempt.attemptId());
+        }
+        assertThat(counts).hasSize(2).containsOnly(counts.get(0));
+        reporter.publishEntry("formalStartSelectCountsWith1And3PriorStarts", counts.toString());
+    }
+
+    private static byte[] mysqlUuid(UUID id) {
+        return HexFormat.of().parseHex(id.toString().replace("-", ""));
+    }
+
     private AssignmentParticipant assignmentParticipant() {
         String name = "roster-" + UUID.randomUUID().toString().substring(0, 12);
         return new AssignmentParticipant(user(name, false), name);
+    }
+
+    private UUID formalBank() {
+        var bank = IntStream.range(0, 40).mapToObj(i -> draft(FAMILIES.get(i % FAMILIES.size()))).toList();
+        var revision = publish(0, bank);
+        binding.bind(quizId, revision);
+        return revision;
+    }
+
+    private UUID correctFormalBank(UUID previous) {
+        var bank = tx.execute(s -> revisions.findById(ownerId, previous).orElseThrow().items().stream()
+                .map(item -> item.question().questionId()).toList());
+        tx.executeWithoutResult(s -> questions.findById(bank.get(0)).orElseThrow().setQuestionText("Corrected exam question"));
+        var revision = publish(1, bank);
+        binding.bind(quizId, revision);
+        return revision;
+    }
+
+    private static Instant formalClose() { return StartClock.INITIAL.plusSeconds(7 * 3_600L); }
+
+    private AssignmentPublication.Result publishFormal(UUID revision, List<UUID> roster, long limit, long cooldown,
+            AssignmentPublication.Result previous) {
+        var draft = formalDraft(revision, roster, limit, cooldown, previous);
+        return publishFormalDraft(draft, roster);
+    }
+
+    private AssignmentPublication.Result formalDraft(UUID revision, List<UUID> roster, long limit, long cooldown,
+            AssignmentPublication.Result previous) {
+        return formalDraft(revision, roster, limit, cooldown, previous, personal());
+    }
+
+    private AssignmentPublication.Result formalDraft(UUID revision, List<UUID> roster, long limit, long cooldown,
+            AssignmentPublication.Result previous, Scope scope) {
+        UUID release = sql.query("""
+                SELECT BIN_TO_UUID(id) FROM result_release_configurations
+                WHERE quiz_id=UUID_TO_BIN(?) AND revision_id=UUID_TO_BIN(?) AND publication_version=1
+                """, (r, n) -> UUID.fromString(r.getString(1)), quizId.toString(), revision.toString()).stream().findFirst().orElse(null);
+        if (release == null) {
+            var rule = ReleaseConfiguration.formal(1, Set.of(ReleaseConfiguration.Trigger.SCHEDULED), null,
+                    new ScheduleInput(LocalDateTime.ofInstant(formalClose(), ZoneOffset.UTC), "UTC", null));
+            var publication = new Publication(UUID.randomUUID(), quizId, revision, 1,
+                    ReleaseConfigurationFormat.hash(new ReleaseConfigurationFormat().encode(rule)), rule, clock.instant(), false);
+            tx.executeWithoutResult(s -> new JdbcReleaseConfigurationRepository(new NamedParameterJdbcTemplate(source))
+                    .insert(publication, ownerId));
+            release = publication.id();
+        }
+        if (previous == null) grant(ownerId, "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var definition = new Definition(revision, 1, new PolicyReference(1, FormalExamPolicy.REFERENCE,
+                FormalExamPolicy.draft(limit, cooldown, "UTC", release, null)),
+                new Audience(1, AudienceKind.ROSTER, UUID.randomUUID(), roster),
+                new Availability(StartClock.INITIAL, formalClose()), new Capacity(null, null),
+                new GuestAccess(false, DisplayNameRequirement.NONE, EmailRequirement.NONE));
+        var id = previous == null ? UUID.randomUUID() : previous.captured().snapshot().assignmentId();
+        var save = new AssignmentPublication.Save(id, previous == null ? 0 : previous.version(),
+                UUID.randomUUID(), scope, definition);
+        return previous == null ? assignments.create(save) : assignments.save(save);
+    }
+
+    private AssignmentPublication.Result publishFormalDraft(AssignmentPublication.Result draft, List<UUID> roster) {
+        var published = assignments.publish(new AssignmentPublication.Publish(
+                draft.captured().snapshot().assignmentId(), draft.version(), UUID.randomUUID()));
+        roster.forEach(entrant -> grantAssignment(published, entrant));
+        return published;
+    }
+
+    private AssignmentPublication.Result publishFormalDraftAsOwner(AssignmentPublication.Result draft, List<UUID> roster) {
+        authenticate(username);
+        try { return publishFormalDraft(draft, roster); }
+        finally { SecurityContextHolder.clearContext(); }
+    }
+
+    private AttemptStartService.Result asEntrant(AttemptStartService service, AssignmentParticipant participant,
+            AttemptStartService.AssignmentCommand command) {
+        var previous = SecurityContextHolder.getContext();
+        SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+        authenticate(participant.name());
+        try { return service.startAssignment(command); }
+        finally { SecurityContextHolder.setContext(previous); }
+    }
+
+    private void finishFormal(AssignmentParticipant participant, AttemptStartService.Result started, String key) {
+        var previous = SecurityContextHolder.getContext();
+        SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+        authenticate(participant.name());
+        try { submissions.submit(new AttemptSubmissionService.Command(started.attemptId(), started.stateVersion(),
+                true, CommandReceipt.Key.from(key))); }
+        finally { SecurityContextHolder.setContext(previous); }
     }
 
     private AssignmentParticipant assignmentParticipantWithPracticeSourceAccess() {

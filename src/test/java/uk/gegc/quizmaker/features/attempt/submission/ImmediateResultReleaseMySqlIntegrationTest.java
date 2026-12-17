@@ -4822,7 +4822,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     private void bindManualAttempt(UUID attempt, UUID assignment, UUID version) {
         sql.update("""
-                INSERT INTO attempt_assignment_start_binding VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))
+                INSERT INTO attempt_assignment_start_binding (attempt_id, assignment_id, assignment_version_id)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))
                 """, attempt.toString(), assignment.toString(), version.toString());
     }
 

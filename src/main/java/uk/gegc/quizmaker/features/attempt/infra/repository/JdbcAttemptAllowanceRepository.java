@@ -97,14 +97,7 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
             try { captured = format.decode(r.getString("canonical_json"), r.getString("policy_hash")).policy().attempts(); }
             catch (RuntimeException invalid) { throw new AttemptStartException(ELIGIBILITY_UNAVAILABLE); }
             require(policy.equals(captured), ALLOWANCE_CONFLICT);
-            var id = uuid(r.getBytes("attempt_id"));
-            var state = new AttemptLifecycle.State(1,
-                    AttemptLifecycle.parseValue(1, AttemptLifecycle.Execution.class, r.getString("execution_state")),
-                    AttemptLifecycle.parseValue(1, AttemptLifecycle.AnswerCollection.class, r.getString("answer_collection_state")));
-            // Consumption is independent of grading/release; project only start/lifecycle authority.
-            var terminalAt = time(r, state.execution() == AttemptLifecycle.Execution.CANCELLED ? "updated_at" : "submitted_at");
-            return StartFact.of(id, scope, time(r, "started_at"), terminalAt, state,
-                    new ResultFact(1, null, ResultState.NONE));
+            return startFact(r, scope);
         }));
         }
         require(starts.size() == ids.size(), ELIGIBILITY_UNAVAILABLE);
@@ -146,6 +139,62 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                 WHERE user_id=:user AND revision_id=:revision AND publication_version=:publication FOR SHARE
                 """, args, Long.class);
         require(indexed != null && indexed.equals(actual), ELIGIBILITY_UNAVAILABLE);
+    }
+
+    @Override public void lockAssignment(Scope scope) {
+        transaction();
+        sql.update("""
+                INSERT INTO attempt_formal_assignment_allowance_guard (assignment_id,participant_id)
+                VALUES (:assignment,:user) ON DUPLICATE KEY UPDATE participant_id=:user
+                """, assignmentParameters(scope));
+    }
+
+    @Override public Facts readAssignment(Scope scope, AttemptLimitPolicy policy) {
+        transaction();
+        var args = assignmentParameters(scope);
+        var unclassified = sql.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM attempt_assignment_start_binding
+                FORCE INDEX (ix_formal_assignment_participant)
+                WHERE assignment_id=:assignment AND formal_participant_id IS NULL)
+                """, args, Boolean.class);
+        if (!Boolean.FALSE.equals(unclassified)) {
+            return new Facts(1, scope, Knowledge.LEGACY_UNCLASSIFIED, List.of(), List.of());
+        }
+        // The indexed binding is the ledger. READ_COMMITTED sees committed facts after the
+        // participant guard, without locking adjacent learners, snapshots or lifecycle rows.
+        var starts = sql.query("""
+                SELECT STRAIGHT_JOIN b.attempt_id, l.lifecycle_version, l.activity_kind, l.execution_state,
+                       l.answer_collection_state, l.started_at, l.submitted_at, l.updated_at,
+                       v.preset_id, v.preset_version,
+                       v.formal_exam->>'$.attemptLimit' maximum_attempts,
+                       v.formal_exam->>'$.cooldownSeconds' cooldown_seconds
+                FROM attempt_assignment_start_binding b FORCE INDEX (ix_formal_assignment_participant)
+                JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
+                LEFT JOIN attempt_lifecycle_state l ON l.attempt_id=b.attempt_id
+                WHERE b.assignment_id=:assignment AND b.formal_participant_id=:user
+                """, args, (r, i) -> {
+            require(r.getInt("lifecycle_version") == 1 && "GRADED".equals(r.getString("activity_kind"))
+                    && "FORMAL_EXAM".equals(r.getString("preset_id")) && r.getInt("preset_version") == 1,
+                    ELIGIBILITY_UNAVAILABLE);
+            require(policy.maximumAttempts().toString().equals(r.getString("maximum_attempts"))
+                    && Long.toString(policy.cooldown().getSeconds()).equals(r.getString("cooldown_seconds")),
+                    ALLOWANCE_CONFLICT);
+            return startFact(r, scope);
+        });
+        return new Facts(1, scope, Knowledge.COMPLETE, starts, List.of());
+    }
+
+    private static StartFact startFact(ResultSet r, Scope scope) throws SQLException {
+        var state = new AttemptLifecycle.State(1,
+                AttemptLifecycle.parseValue(1, AttemptLifecycle.Execution.class, r.getString("execution_state")),
+                AttemptLifecycle.parseValue(1, AttemptLifecycle.AnswerCollection.class, r.getString("answer_collection_state")));
+        var terminal = time(r, state.execution() == AttemptLifecycle.Execution.CANCELLED ? "updated_at" : "submitted_at");
+        return StartFact.of(uuid(r.getBytes("attempt_id")), scope, time(r, "started_at"), terminal, state,
+                new ResultFact(1, null, ResultState.NONE));
+    }
+
+    private static MapSqlParameterSource assignmentParameters(Scope scope) {
+        return new MapSqlParameterSource("user", bytes(scope.subjectId())).addValue("assignment", bytes(scope.contextId()));
     }
 
     private static void transaction() {

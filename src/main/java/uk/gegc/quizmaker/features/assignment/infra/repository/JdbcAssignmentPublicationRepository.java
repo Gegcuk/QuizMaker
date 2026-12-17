@@ -97,9 +97,12 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         var params = ids(reference.snapshotId()).addValue("assignment", reference.assignmentId().toString())
                 .addValue("version", reference.assignmentVersion()).addValue("attempt", attemptId.toString());
         return safe(() -> sql.update("""
-                INSERT INTO attempt_assignment_start_binding (attempt_id, assignment_id, assignment_version_id)
-                SELECT t.attempt_id, v.assignment_id, v.id
+                INSERT INTO attempt_assignment_start_binding
+                    (attempt_id, assignment_id, assignment_version_id, formal_participant_id)
+                SELECT t.attempt_id, v.assignment_id, v.id,
+                    CASE WHEN v.preset_id='FORMAL_EXAM' THEN s.user_id ELSE NULL END
                 FROM attempt_trace_stream t
+                JOIN attempt_participant_subject s ON s.attempt_id=t.attempt_id
                 JOIN attempt_form f ON f.id=t.form_id
                 JOIN assignment_versions v ON v.quiz_revision_id=f.quiz_revision_id
                 WHERE t.attempt_id=UUID_TO_BIN(:attempt) AND v.assignment_id=UUID_TO_BIN(:assignment)

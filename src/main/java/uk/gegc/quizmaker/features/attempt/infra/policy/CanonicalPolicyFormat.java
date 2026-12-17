@@ -9,7 +9,9 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
+import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.FormalAssignmentPreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
@@ -99,61 +101,19 @@ public final class CanonicalPolicyFormat {
                 throw new PolicySnapshotException(UNSUPPORTED_HASH_ALGORITHM);
             }
             Envelope envelope = reader.treeToValue(root, Envelope.class);
-            if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset()) || envelope.policy().content().sections() != sections) {
+            if (envelope.policy().content().sections() != sections) {
                 throw new PolicySnapshotException(UNSUPPORTED_VERSION);
             }
-            var defaults = defaultProvenance(envelope.policy());
-            var provenance = envelope.provenance();
-            if (!defaults.keySet().equals(provenance.keySet())) throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            if (envelope.policy().delivery().mode() == ResolvedAttemptPolicy.DeliveryMode.ONE_AT_A_TIME
-                    && !new ValueSource(AUTHOR, 1).equals(provenance.get("delivery.mode")))
-                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            if (envelope.policy().questionSelection().mode() != ResolvedAttemptPolicy.SelectionMode.ALL
-                    && provenance.entrySet().stream().filter(e -> e.getKey().startsWith("questionSelection.")
-                            && !e.getKey().equals("questionSelection.algorithmVersion"))
-                    .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
-                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            if ((!envelope.policy().attempts().equals(new ResolvedAttemptPolicy.AttemptLimitPolicy(ResolvedAttemptPolicy.AttemptLimitMode.UNLIMITED)))
-                    && provenance.entrySet().stream().filter(e -> e.getKey().startsWith("attempts."))
-                    .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
-                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            if (envelope.policy().timing().mode() != ResolvedAttemptPolicy.TimingMode.NONE
-                    && provenance.entrySet().stream().filter(e -> e.getKey().startsWith("timing."))
-                    .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
-                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            if (envelope.policy().submission().draftsEnabled()
-                    && !new ValueSource(AUTHOR, 1).equals(provenance.get("submission.draftsEnabled")))
-                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            if (envelope.policy().navigation().rules() != null && provenance.entrySet().stream()
-                    .filter(e -> e.getKey().startsWith("navigation."))
-                    .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
-                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            var finalization = envelope.policy().answerChange().mode();
-            boolean editable = finalization != ResolvedAttemptPolicy.AnswerChangeMode.LOCK_ON_ACCEPTANCE;
-            var author = new ValueSource(AUTHOR, 1);
-            if (editable && (!author.equals(provenance.get("answerChange.mode"))
-                    || !author.equals(provenance.get("submission.requireAllAnswers"))))
-                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
-            for (var entry : provenance.entrySet()) {
-                var source = entry.getValue();
-                boolean selectable = entry.getKey().equals("answerOrdering.mode") || entry.getKey().equals("hints.mode");
-                String field = entry.getKey();
-                boolean authorOnly = field.equals("delivery.mode") || field.equals("submission.draftsEnabled")
-                        || field.startsWith("navigation.") || field.startsWith("attempts.") || field.startsWith("timing.")
-                        || editable && (field.equals("answerChange.mode") || field.equals("submission.requireAllAnswers"))
-                        || field.startsWith("questionSelection.") && !field.equals("questionSelection.algorithmVersion");
-                var expected = defaults.get(field);
-                // Earlier editable snapshots used PRESET for these four platform-derived leaves.
-                // Preserve their canonical bytes, hash, and replay identity when reading them.
-                boolean historicalDisclosure = finalization == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION
-                        && field.startsWith("disclosure.rules[")
-                        && expected.source() == PLATFORM_SAFETY && new ValueSource(PRESET, 1).equals(source);
-                if (source == null || !(source.equals(expected) || historicalDisclosure || authorOnly && source.equals(author)
-                        || selectable && (source.source() == AUTHOR || source.source() == PARTICIPANT))) {
-                    throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+            PolicyResolution reconstructed;
+            if (FormalExamPolicy.REFERENCE.equals(envelope.preset())) {
+                reconstructed = encodeFormalAssignment(envelope.policy());
+            } else {
+                if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset())) {
+                    throw new PolicySnapshotException(UNSUPPORTED_VERSION);
                 }
+                validatePracticeProvenance(envelope);
+                reconstructed = encode(envelope.preset(), envelope.policy(), envelope.provenance(), sections);
             }
-            PolicyResolution reconstructed = encode(envelope.preset(), envelope.policy(), provenance, sections);
             // Exact canonical representation as well as semantic validity: no dropped fields,
             // coercion, duplicate keys, normalized array changes or whitespace substitutions.
             if (!json.equals(reconstructed.canonicalJson()) || !MessageDigest.isEqual(
@@ -168,6 +128,74 @@ public final class CanonicalPolicyFormat {
                  | uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException failure) {
             throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
         }
+    }
+
+    private void validatePracticeProvenance(Envelope envelope) {
+        if (envelope.policy().review().availability() != ResolvedAttemptPolicy.ReviewAvailability.AFTER_COMPLETION) {
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        }
+        var defaults = defaultProvenance(envelope.policy());
+        var provenance = envelope.provenance();
+        if (!defaults.keySet().equals(provenance.keySet())) throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        if (envelope.policy().delivery().mode() == ResolvedAttemptPolicy.DeliveryMode.ONE_AT_A_TIME
+                && !new ValueSource(AUTHOR, 1).equals(provenance.get("delivery.mode")))
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        if (envelope.policy().questionSelection().mode() != ResolvedAttemptPolicy.SelectionMode.ALL
+                && provenance.entrySet().stream().filter(e -> e.getKey().startsWith("questionSelection.")
+                        && !e.getKey().equals("questionSelection.algorithmVersion"))
+                .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        if ((!envelope.policy().attempts().equals(new ResolvedAttemptPolicy.AttemptLimitPolicy(ResolvedAttemptPolicy.AttemptLimitMode.UNLIMITED)))
+                && provenance.entrySet().stream().filter(e -> e.getKey().startsWith("attempts."))
+                .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        if (envelope.policy().timing().mode() != ResolvedAttemptPolicy.TimingMode.NONE
+                && provenance.entrySet().stream().filter(e -> e.getKey().startsWith("timing."))
+                .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        if (envelope.policy().submission().draftsEnabled()
+                && !new ValueSource(AUTHOR, 1).equals(provenance.get("submission.draftsEnabled")))
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        if (envelope.policy().navigation().rules() != null && provenance.entrySet().stream()
+                .filter(e -> e.getKey().startsWith("navigation."))
+                .anyMatch(e -> !new ValueSource(AUTHOR, 1).equals(e.getValue())))
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        var finalization = envelope.policy().answerChange().mode();
+        boolean editable = finalization != ResolvedAttemptPolicy.AnswerChangeMode.LOCK_ON_ACCEPTANCE;
+        var author = new ValueSource(AUTHOR, 1);
+        if (editable && (!author.equals(provenance.get("answerChange.mode"))
+                || !author.equals(provenance.get("submission.requireAllAnswers"))))
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        for (var entry : provenance.entrySet()) {
+            var source = entry.getValue();
+            boolean selectable = entry.getKey().equals("answerOrdering.mode") || entry.getKey().equals("hints.mode");
+            String field = entry.getKey();
+            boolean authorOnly = field.equals("delivery.mode") || field.equals("submission.draftsEnabled")
+                    || field.startsWith("navigation.") || field.startsWith("attempts.") || field.startsWith("timing.")
+                    || editable && (field.equals("answerChange.mode") || field.equals("submission.requireAllAnswers"))
+                    || field.startsWith("questionSelection.") && !field.equals("questionSelection.algorithmVersion");
+            var expected = defaults.get(field);
+            // Earlier editable snapshots used PRESET for these four platform-derived leaves.
+            // Preserve their canonical bytes, hash, and replay identity when reading them.
+            boolean historicalDisclosure = finalization == ResolvedAttemptPolicy.AnswerChangeMode.EDIT_UNTIL_FINALIZATION
+                    && field.startsWith("disclosure.rules[")
+                    && expected.source() == PLATFORM_SAFETY && new ValueSource(PRESET, 1).equals(source);
+            if (source == null || !(source.equals(expected) || historicalDisclosure || authorOnly && source.equals(author)
+                    || selectable && (source.source() == AUTHOR || source.source() == PARTICIPANT))) {
+                throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+            }
+        }
+    }
+
+    public PolicyResolution encodeFormalAssignment(ResolvedAttemptPolicy policy) {
+        var canonical = FormalAssignmentPreset.bind(policy.content(), policy.attempts(), policy.timing().overallDeadline());
+        if (!canonical.equals(policy)) throw new PolicyResolutionException(CANONICALIZATION_FAILED);
+        var assignment = new ValueSource(AUTHOR, 1);
+        var origins = new TreeMap<String, ValueSource>();
+        defaultProvenance(policy).keySet().stream().filter(key -> key.equals("attempts.maximumAttempts")
+                || key.startsWith("attempts.cooldown") || key.startsWith("timing.overallDeadline"))
+                .forEach(key -> origins.put(key, assignment));
+        return encode(FormalExamPolicy.REFERENCE, policy, origins);
     }
 
     private static void version(JsonNode value) {

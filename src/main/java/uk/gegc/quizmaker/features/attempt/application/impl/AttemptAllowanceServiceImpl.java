@@ -36,15 +36,41 @@ public class AttemptAllowanceServiceImpl implements AttemptAllowanceService {
                     new Policy(1, policy.maximumAttempts(), policy.cooldown()), repository.readCurrent(scope, policy)));
             if (decision.outcome() == Outcome.DENY) {
                 repository.verifyComplete(scope);
-                throw new AttemptStartException(switch (decision.reason()) {
-                    case ACTIVE_ATTEMPT -> ACTIVE_ATTEMPT;
-                    case LIMIT_EXHAUSTED -> LIMIT_EXHAUSTED;
-                    case COOLDOWN -> COOLDOWN;
-                    case ENTRY_CLOSED -> ENTRY_CLOSED;
-                    default -> ELIGIBILITY_UNAVAILABLE;
-                }, decision.nextEligibleAt());
+                throw denial(decision);
             }
         } catch (DataAccessException failure) { throw storage(failure); }
+    }
+
+    @Override public void lockAssignment(Scope scope) {
+        requireAssignmentScope(scope);
+        try { repository.lockAssignment(scope); }
+        catch (DataAccessException failure) { throw storage(failure); }
+    }
+
+    @Override public void checkAssignment(Scope scope, AttemptLimitPolicy policy) {
+        requireAssignmentScope(scope);
+        require(policy != null && policy.maximumAttempts() != null, INVALID_INPUT);
+        try {
+            var facts = repository.readAssignment(scope, policy);
+            var decision = eligibility.evaluate(new Context(1, scope, Access.VERIFIED, Entry.OPEN,
+                    new Policy(1, policy.maximumAttempts(), policy.cooldown()), facts));
+            if (decision.outcome() == Outcome.DENY) throw denial(decision);
+        } catch (DataAccessException failure) { throw storage(failure); }
+    }
+
+    private static void requireAssignmentScope(Scope scope) {
+        require(scope != null && scope.kind() == ContextKind.ASSIGNMENT && scope.subjectId() != null
+                && scope.contextId() != null && scope.contextVersion() == 1, INVALID_INPUT);
+    }
+
+    private static AttemptStartException denial(Decision decision) {
+        return new AttemptStartException(switch (decision.reason()) {
+            case ACTIVE_ATTEMPT -> ACTIVE_ATTEMPT;
+            case LIMIT_EXHAUSTED -> LIMIT_EXHAUSTED;
+            case COOLDOWN -> COOLDOWN;
+            case ENTRY_CLOSED -> ENTRY_CLOSED;
+            default -> ELIGIBILITY_UNAVAILABLE;
+        }, decision.nextEligibleAt());
     }
 
     @Override public void bind(Scope scope, UUID attemptId, UUID startEventId) {

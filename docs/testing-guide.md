@@ -4756,6 +4756,7 @@ receipt replay, including new bulk allowance reads; counts must remain constant.
 require two distinct publication guards to be reached together and both starts to commit, with
 and without prior history. Historical 1/3/5-start fixtures independently measure bounded bulk
 reads. RC fixtures verify current terminal/count evidence after intervening commits.
+
 `AttemptLimitContractTest` plus existing policy golden fixtures check the original unlimited
 canonical bytes/hash, exact finite/duration round trips and forbidden participant overrides.
 The allowance review regressions also cover empty and partially missing directories with real
@@ -4773,6 +4774,27 @@ that removing the repository's transactional proxy cannot permit autonomous JDBC
 
 No public canonical-start endpoint is added; the full verification suite retains legacy HTTP,
 participant-view, security and OpenAPI compatibility coverage. Run `./mvnw verify` before handoff.
+
+### Formal assignment admission (#1070)
+
+With JDK 17, the offline test environment and a disposable MySQL instance, run:
+
+```bash
+./mvnw test '-Dtest=RetakeEligibilityTest,ResolvedAttemptPolicyTest,AssignmentPublicationMySqlIntegrationTest,AttemptStartMySqlIntegrationTest#formal*'
+```
+
+The start suite publishes a real formal exam over forty bound questions. It
+verifies the 20 saved items, initial cursor, timer and exact publication on
+replay. The multi-attempt scenario uses real submission at 14:00 UTC, then
+checks the last allowance at 14:59:59 and 15:00 across publications. Held InnoDB
+locks expose both publication-race orders, distinct and identical last-attempt
+requests, and an independent learner who commits while the first start is
+still open. Fault cases inspect fresh committed state after a reached binding
+write and recover both possible outcomes of a lost commit acknowledgement.
+The history probe analyzes the actual application SQL against multiple learners
+and different counts of committed starts. The publication suite covers the
+separately written adjustment marker. Run the complete four-worker clean
+verification on the final source inputs.
 
 ## Isolated context workers (#897)
 

@@ -10,7 +10,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValue
 
 /**
  * Transport-neutral v1 vocabulary (A01/A02, D01-D03, D07 and R01). Construction validates
- * the initial authenticated, flat, untimed practice slice; it never activates an engine.
+ * supported policy combinations. Engine activation is a separate decision.
  * Every dimension is explicit. There is no preset identity, caller identity or extension bag.
  * Content existence, exact per-question contract resolution, authorization and algorithm
  * availability must still be checked by the owning services before authoritative writes.
@@ -63,8 +63,9 @@ public record ResolvedAttemptPolicy(
         // #542 supports explicit private drafts; automatic client scheduling remains deferred.
         require(!submission.autosaveEnabled(), UNSUPPORTED_CAPABILITY);
         require(submission.completionConfirmationRequired(), UNSUPPORTED_COMBINATION);
+        boolean reviewDisabled = review.availability() == ReviewAvailability.DISABLED;
         for (DisclosureRule rule : disclosure.rules()) {
-            ReleaseMoment expected = switch (rule.category()) {
+            ReleaseMoment expected = reviewDisabled ? ReleaseMoment.NEVER : switch (rule.category()) {
                 case CORRECTNESS, QUESTION_SCORE, CORRECT_ANSWER, EXPLANATION ->
                         editable ? ReleaseMoment.AFTER_COMPLETION : ReleaseMoment.AFTER_ACCEPTANCE;
                 case TOTAL_SCORE -> ReleaseMoment.AFTER_COMPLETION;
@@ -72,8 +73,9 @@ public record ResolvedAttemptPolicy(
             };
             require(rule.when() == expected, UNSUPPORTED_COMBINATION);
         }
-        require(review.content().size() == ReviewCategory.values().length, UNSUPPORTED_COMBINATION);
-        require(results.runningProgressEnabled(), UNSUPPORTED_COMBINATION);
+        require(reviewDisabled ? review.content().isEmpty() && hints.mode() == HintMode.DISABLED
+                : review.content().size() == ReviewCategory.values().length, UNSUPPORTED_COMBINATION);
+        require(results.runningProgressEnabled() != reviewDisabled, UNSUPPORTED_COMBINATION);
     }
 
     /** Exact symbolic names only: no case folding, aliases, ordinals or permissive fallback. */
@@ -277,7 +279,7 @@ public record ResolvedAttemptPolicy(
     public enum AccessValidation { SERVER_REVALIDATED_AT_START_AND_READ }
     public enum GradingMode { BINARY }
     public enum ScoreUnits { EXACT_POINTS_WITH_INTEGER_BASIS_POINTS }
-    public enum ReviewAvailability { AFTER_COMPLETION }
+    public enum ReviewAvailability { AFTER_COMPLETION, DISABLED }
     public enum ReviewCategory { SUBMITTED_ANSWERS, CORRECTNESS, CORRECT_ANSWERS, EXPLANATIONS }
     public enum ReviewWindow { WHILE_ACCOUNT_AND_RESULT_RETAINED }
     public enum ResultSelectionMode { NOT_CONFIGURED }
