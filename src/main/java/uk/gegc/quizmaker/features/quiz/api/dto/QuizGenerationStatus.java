@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.quiz.api.dto;
 
 import io.swagger.v3.oas.annotations.media.Schema;
+import uk.gegc.quizmaker.features.quiz.domain.model.GenerationFailureMessages;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationStatus;
 import uk.gegc.quizmaker.features.quiz.domain.model.ProviderUsageState;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationJob;
@@ -42,7 +43,7 @@ public record QuizGenerationStatus(
         @Schema(description = "Estimated completion time", example = "2024-01-15T14:30:00")
         LocalDateTime estimatedCompletion,
 
-        @Schema(description = "Error message if generation failed", example = "AI service temporarily unavailable")
+        @Schema(description = "Safe owner-facing explanation for a failed or cancelled job. Use status for lifecycle decisions and coverage for validated counts.", example = "AI service temporarily unavailable")
         String errorMessage,
 
         @Schema(description = "Total questions generated so far", example = "25")
@@ -145,7 +146,7 @@ public record QuizGenerationStatus(
                 job.getCompletedTasks(),
                 null, // lastCompletedType - can be extracted from currentChunk if needed
                 job.getEstimatedCompletion(),
-                job.getErrorMessage(),
+                GenerationFailureMessages.safe(job.getErrorMessage()),
                 job.getTotalQuestionsGenerated(),
                 job.getDurationSeconds(),
                 job.getEstimatedTimeRemainingSeconds(),

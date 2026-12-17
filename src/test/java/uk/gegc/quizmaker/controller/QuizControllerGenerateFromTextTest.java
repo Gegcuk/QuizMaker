@@ -1,14 +1,18 @@
 package uk.gegc.quizmaker.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -17,12 +21,19 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import uk.gegc.quizmaker.features.billing.domain.model.Balance;
 import uk.gegc.quizmaker.features.billing.infra.repository.BalanceRepository;
+import uk.gegc.quizmaker.features.billing.infra.repository.ReservationRepository;
+import uk.gegc.quizmaker.features.document.application.DocumentProcessingService;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest;
+import uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkDispatcher;
+import uk.gegc.quizmaker.features.quiz.domain.model.GenerationOperationType;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizGenerationOperationRepository;
 import uk.gegc.quizmaker.features.user.domain.model.Permission;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.user.domain.model.Role;
@@ -34,12 +45,17 @@ import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.features.document.domain.repository.DocumentRepository;
 import uk.gegc.quizmaker.features.document.domain.repository.DocumentChunkRepository;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.anonymous;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -67,6 +83,12 @@ class QuizControllerGenerateFromTextTest {
     private BalanceRepository balanceRepository;
 
     @Autowired
+    private ReservationRepository reservations;
+
+    @Autowired
+    private QuizGenerationOperationRepository operations;
+
+    @Autowired
     private PermissionRepository permissionRepository;
 
     @Autowired
@@ -79,12 +101,20 @@ class QuizControllerGenerateFromTextTest {
     private DocumentChunkRepository documentChunkRepository;
 
     @Autowired
+    private DocumentProcessingService documentProcessingService;
+
+    // Observe the committed reservation before asynchronous generation can settle it.
+    @MockitoBean
+    private GenerationWorkDispatcher dispatcher;
+
+    @Autowired
     private uk.gegc.quizmaker.features.quiz.domain.repository.QuizGenerationJobRepository jobRepository;
 
     private GenerateQuizFromTextRequest validRequest;
 
     @BeforeEach
     void setUp() {
+        when(dispatcher.dispatch()).thenReturn(GenerationWorkDispatcher.Admission.DEFERRED);
         // Clean up existing data first - need to handle foreign key constraints
         // Use deleteAllInBatch() to bypass optimistic locking checks (avoids issues with stale entities)
         // Delete generation jobs first as they reference users (FK on username)
@@ -194,6 +224,121 @@ class QuizControllerGenerateFromTextTest {
                 null, // categoryId
                 null  // tagIds
         );
+    }
+
+    @Test
+    void invalidSettingsLeaveNoCommandDocumentJobOrReservation() throws Exception {
+        var owner = userRepository.findByUsername("testuser").orElseThrow();
+        var author = user(owner.getUsername()).authorities(new SimpleGrantedAuthority("ROLE_ADMIN"),
+                new SimpleGrantedAuthority("QUIZ_CREATE"));
+        long originalReservations = reservations.count();
+        long originalOperations = operations.count();
+        String key = UUID.randomUUID().toString();
+        ObjectNode body = objectMapper.valueToTree(validRequest);
+        body.putObject("questionsPerType").put("MCQ_SINGLE", 10.5);
+        mockMvc.perform(post("/api/v1/quizzes/generate-from-text").with(author)
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsBytes(body)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.parseError").isString());
+        mockMvc.perform(post("/api/v1/quizzes/generate-from-document").with(author)
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"documentId":"%s","difficulty":1,"questionsPerType":{"TRUE_FALSE":1}}
+                                """.formatted(UUID.randomUUID())))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.parseError").isString());
+        mockMvc.perform(multipart("/api/v1/quizzes/generate-from-upload")
+                        .file(new MockMultipartFile("file", "notes.txt", "text/plain",
+                                validRequest.text().getBytes(StandardCharsets.UTF_8)))
+                        .with(author).header("Idempotency-Key", key)
+                        .param("difficulty", "MEDIUM").param("questionsPerType", "{\"MCQ_SINGLE\":10}")
+                        .param("estimatedTimePerQuestion", "11"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.violations[0].field").value("estimatedTimePerQuestion"));
+
+        assertThat(operations.count()).isEqualTo(originalOperations);
+        assertThat(documentRepository.count()).isZero();
+        assertThat(jobRepository.count()).isZero();
+        assertThat(reservations.count()).isEqualTo(originalReservations);
+        var balance = balanceRepository.findByUserId(owner.getId()).orElseThrow();
+        assertThat(balance.getAvailableTokens()).isEqualTo(100000L);
+        assertThat(balance.getReservedTokens()).isZero();
+    }
+
+    @ParameterizedTest
+    @EnumSource(GenerationOperationType.class)
+    void trailingJsonLeavesTheKeyAndBalanceAvailableForTheCorrectedRequest(GenerationOperationType type)
+            throws Exception {
+        // Each route has its own author so successful starts do not share a rate-limit window.
+        var owner = userRepository.findByUsername("testuser").orElseThrow();
+        owner.setUsername("json-" + type.name());
+        userRepository.saveAndFlush(owner);
+        var author = user(owner.getUsername()).authorities(new SimpleGrantedAuthority("ROLE_ADMIN"),
+                new SimpleGrantedAuthority("QUIZ_CREATE"), new SimpleGrantedAuthority("BILLING_READ"),
+                new SimpleGrantedAuthority("BILLING_WRITE"));
+        String key = UUID.randomUUID().toString();
+        String json = objectMapper.writeValueAsString(switch (type) {
+            case TEXT -> validRequest;
+            case UPLOAD -> validRequest.questionsPerType();
+            case DOCUMENT -> {
+                var document = documentProcessingService.uploadAndProcessDocument(owner.getUsername(),
+                        validRequest.text().getBytes(StandardCharsets.UTF_8), "notes.txt",
+                        validRequest.toProcessDocumentRequest());
+                yield validRequest.toGenerateQuizFromDocumentRequest(document.getId());
+            }
+        });
+        long originalDocuments = documentRepository.count();
+        long originalOperations = operations.count();
+        long originalReservations = reservations.count();
+
+        for (String suffix : List.of(" {\"text\":\"second\"}", " {")) {
+            mockMvc.perform(generationRequest(type, json + suffix).with(author).header("Idempotency-Key", key))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.status").value(400));
+
+            assertThat(documentRepository.count()).isEqualTo(originalDocuments);
+            assertThat(operations.count()).isEqualTo(originalOperations);
+            assertThat(jobRepository.count()).isZero();
+            assertThat(reservations.count()).isEqualTo(originalReservations);
+            var balance = balanceRepository.findByUserId(owner.getId()).orElseThrow();
+            assertThat(balance.getAvailableTokens()).isEqualTo(100000L);
+            assertThat(balance.getReservedTokens()).isZero();
+        }
+
+        var response = mockMvc.perform(generationRequest(type, json + " \t\r\n").with(author)
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isAccepted())
+                .andReturn().getResponse();
+        UUID jobId = UUID.fromString(objectMapper.readTree(response.getContentAsByteArray()).required("jobId").asText());
+        assertThat(documentRepository.count()).isEqualTo(1);
+        assertThat(operations.count()).isEqualTo(originalOperations + 1);
+        assertThat(jobRepository.count()).isEqualTo(1);
+        assertThat(reservations.count()).isEqualTo(originalReservations + 1);
+        var operation = operations.findByUserIdAndOperationTypeAndIdempotencyKey(owner.getId(), type, key).orElseThrow();
+        assertThat(operation.getJobId()).isEqualTo(jobId);
+        var job = jobRepository.findById(jobId).orElseThrow();
+        assertThat(documentRepository.existsById(job.getDocumentId())).isTrue();
+        assertThat(job.getBillingReservationId()).isEqualTo(operation.getReservationId());
+        var reservation = reservations.findById(job.getBillingReservationId()).orElseThrow();
+        assertThat(reservation.getJobId()).isEqualTo(jobId);
+        assertThat(reservation.getEstimatedTokens()).isPositive();
+        assertThat(reservation.getCommittedTokens()).isZero();
+        var balance = balanceRepository.findByUserId(owner.getId()).orElseThrow();
+        assertThat(balance.getReservedTokens()).isEqualTo(reservation.getEstimatedTokens());
+        assertThat(balance.getAvailableTokens()).isEqualTo(100000L - reservation.getEstimatedTokens());
+    }
+
+    private MockHttpServletRequestBuilder generationRequest(GenerationOperationType type, String json) {
+        if (type == GenerationOperationType.UPLOAD) {
+            return multipart("/api/v1/quizzes/generate-from-upload")
+                    .file(new MockMultipartFile("file", "notes.txt", MediaType.TEXT_PLAIN_VALUE,
+                            validRequest.text().getBytes(StandardCharsets.UTF_8)))
+                    .param("difficulty", "MEDIUM").param("questionsPerType", json);
+        }
+        String source = type == GenerationOperationType.TEXT ? "text" : "document";
+        return post("/api/v1/quizzes/generate-from-" + source).contentType(MediaType.APPLICATION_JSON).content(json);
     }
 
     @Test

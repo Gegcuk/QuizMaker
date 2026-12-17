@@ -463,39 +463,23 @@ class QuizServiceImplAdditionalTest {
     class DocumentVerificationTests {
 
         @Test
-        @DisplayName("verifyDocumentChunks throws when no chunks available - Line 436")
-        void verifyDocumentChunks_noChunks_throwsRuntimeException() {
-            // Given
+        void delegatesUploadChunkEstimationToTheGenerationFacade() {
             UUID documentId = UUID.randomUUID();
-            GenerateQuizFromUploadRequest request =
-                mock(GenerateQuizFromUploadRequest.class);
+            var request = mock(GenerateQuizFromUploadRequest.class);
 
-            // Configure facade to throw exception (delegation test)
-            doThrow(new RuntimeException("Document has no chunks available for quiz generation"))
-                .when(quizGenerationFacade).verifyDocumentChunks(documentId, request);
+            quizService.verifyDocumentChunks(documentId, request);
 
-            // When & Then - Verifies delegation works and exception propagates
-            assertThatThrownBy(() -> quizService.verifyDocumentChunks(documentId, request))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Document has no chunks available for quiz generation");
+            verify(quizGenerationFacade).verifyDocumentChunks(documentId, request);
         }
 
         @Test
-        @DisplayName("verifyDocumentChunks (text request) throws when no chunks")
-        void verifyDocumentChunks_textRequest_noChunks_throwsRuntimeException() {
-            // Given
+        void delegatesTextChunkEstimationToTheGenerationFacade() {
             UUID documentId = UUID.randomUUID();
-            GenerateQuizFromTextRequest request =
-                mock(GenerateQuizFromTextRequest.class);
+            var request = mock(GenerateQuizFromTextRequest.class);
 
-            // Configure facade to throw exception (delegation test)
-            doThrow(new RuntimeException("Document has no chunks available for quiz generation"))
-                .when(quizGenerationFacade).verifyDocumentChunks(documentId, request);
+            quizService.verifyDocumentChunks(documentId, request);
 
-            // When & Then - Verifies delegation works and exception propagates
-            assertThatThrownBy(() -> quizService.verifyDocumentChunks(documentId, request))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Document has no chunks available for quiz generation");
+            verify(quizGenerationFacade).verifyDocumentChunks(documentId, request);
         }
 
         @Test

@@ -452,6 +452,40 @@ class QuizOpenApiContractTest {
 
     @Test
     @WithMockUser
+    void failureReportingKeepsAllGenerationContractsInFullAndGroupedSpecs() throws Exception {
+        for (String url : List.of("/v3/api-docs", "/v3/api-docs/quizzes")) {
+            var document = specification(url);
+            for (String source : List.of("text", "upload", "document")) {
+                String operation = "/paths/~1api~1v1~1quizzes~1generate-from-" + source + "/post";
+                var start = document.at(operation);
+                assertThat(start.path("description").asText()).contains("without echoing supplied values");
+                assertThat(start.path("security").toString()).contains("bearerAuth");
+                assertThat(start.at("/responses/400/content").findValuesAsText("$ref"))
+                        .contains("#/components/schemas/ProblemDetail");
+                assertThat(start.at("/responses/202/content").findValuesAsText("$ref"))
+                        .contains("#/components/schemas/QuizGenerationResponse");
+                assertIdempotencyHeader(document, operation);
+            }
+            var upload = document.at("/paths/~1api~1v1~1quizzes~1generate-from-upload/post");
+            assertThat(upload.at("/requestBody/content/multipart~1form-data/schema/$ref").asText())
+                    .isEqualTo("#/components/schemas/GenerateQuizFromUploadRequest");
+            var form = document.at("/components/schemas/GenerateQuizFromUploadRequest");
+            assertThat(form.path("required")).extracting(JsonNode::asText)
+                    .containsExactlyInAnyOrder("file", "questionsPerType", "difficulty");
+            assertThat(form.at("/properties/file/type").asText()).isEqualTo("string");
+            assertThat(form.at("/properties/file/format").asText()).isEqualTo("binary");
+            for (var parameter : upload.path("parameters")) {
+                if ("query".equals(parameter.path("in").asText())) {
+                    assertThat(parameter.path("required").asBoolean()).isFalse();
+                }
+            }
+            assertThat(document.at("/components/schemas/QuizGenerationStatus/properties/errorMessage/description")
+                    .asText()).contains("Safe owner-facing explanation");
+        }
+    }
+
+    @Test
+    @WithMockUser
     void queueStatusIsDiscoverableInExactlyOneGroupAndTheFullSpecification() throws Exception {
         var full = objectMapper.readTree(mockMvc.perform(get("/v3/api-docs"))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());

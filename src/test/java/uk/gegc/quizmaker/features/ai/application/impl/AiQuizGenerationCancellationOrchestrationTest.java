@@ -245,13 +245,17 @@ class AiQuizGenerationCancellationOrchestrationTest {
                         any(DocumentChunk.class), any(), any(Difficulty.class),
                         any(UUID.class), anyString());
         doAnswer(invocation -> {
-            throw new QuizGenerationCoverageException("Coverage persistence unavailable");
+            var failure = new QuizGenerationCoverageException("PRIVATE_DATABASE_MESSAGE");
+            failure.addSuppressed(new IllegalStateException("PRIVATE_ROLLBACK"));
+            throw failure;
         }).when(eventPublisher).publishEvent(isA(QuizGenerationCoverageReconciledEvent.class));
 
         assertThatThrownBy(() -> service.generateQuizFromDocumentAsync(
                 fixture.job(), fixture.request()))
                 .isInstanceOf(AiServiceException.class)
-                .hasMessageContaining("Coverage persistence unavailable");
+                .hasMessageContaining("Coverage persistence unavailable")
+                .hasMessageNotContaining("PRIVATE_").hasNoCause();
+        assertThat(fixture.job().getErrorMessage()).isEqualTo("Generation failed: Coverage persistence unavailable");
 
         assertThat(fixture.job().getStatus()).isEqualTo(GenerationStatus.FAILED);
         assertThat(fixture.job().getBillingState()).isEqualTo(BillingState.RELEASED);

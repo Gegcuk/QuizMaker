@@ -47,6 +47,7 @@ import uk.gegc.quizmaker.features.quiz.domain.model.BillingState;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationStatus;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationOperationType;
 import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
+import uk.gegc.quizmaker.features.quiz.domain.model.GenerationFailureMessages;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationJob;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationFinalizationState;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationOperation;
@@ -161,8 +162,8 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                  | DocumentProcessingCapacityExceededException e) {
             throw e;
         } catch (Exception e) {
-            log.error("Failed to start quiz generation from upload for user: {}", username, e);
-            throw new RuntimeException("Failed to generate quiz from upload: " + e.getMessage(), e);
+            log.error("Failed to start quiz generation from upload");
+            throw new RuntimeException("Failed to generate quiz from upload");
         }
     }
 
@@ -189,7 +190,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         }
 
         try {
-            log.info("Starting quiz generation from text for user: {}, text length: {}", username, request.text().length());
+            log.info("Starting quiz generation from text, text length: {}", request.text().length());
             SourceResolution source = resolveOrProcessTextSource(user, request, operation);
             if (source.replayResponse() != null) {
                 return source.replayResponse();
@@ -204,14 +205,14 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException e) {
             throw e;
         } catch (Exception e) {
-            log.error("Failed to start quiz generation from text for user: {}", username, e);
-            throw new RuntimeException("Failed to generate quiz from text: " + e.getMessage(), e);
+            log.error("Failed to start quiz generation from text");
+            throw new RuntimeException("Failed to generate quiz from text");
         }
     }
 
     @Override
     public DocumentDto processDocumentCompletely(String username, MultipartFile file, GenerateQuizFromUploadRequest request) {
-        log.info("Starting document processing for user: {}", username);
+        log.info("Starting document processing for generation");
         DocumentDto document = documentProcessingService.uploadAndProcessDocument(
                 username,
                 file,
@@ -227,7 +228,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         log.info("Verifying document chunks for document: {}", documentId);
         int totalChunks = aiQuizGenerationService.calculateTotalChunks(documentId, request.toGenerateQuizFromDocumentRequest(documentId));
         if (totalChunks <= 0) {
-            throw new RuntimeException("Document has no chunks available for quiz generation. Please try processing the document again.");
+            throw new IllegalStateException("Generation chunk estimate must be positive");
         }
         log.info("Document verification successful: {} chunks available", totalChunks);
     }
@@ -238,7 +239,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         log.info("Verifying document chunks for document: {}", documentId);
         int totalChunks = aiQuizGenerationService.calculateTotalChunks(documentId, request.toGenerateQuizFromDocumentRequest(documentId));
         if (totalChunks <= 0) {
-            throw new RuntimeException("Document has no chunks available for quiz generation. Please try processing the document again.");
+            throw new IllegalStateException("Generation chunk estimate must be positive");
         }
         log.info("Document verification successful: {} chunks available", totalChunks);
     }
@@ -247,7 +248,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
     @Transactional
     public DocumentDto processTextAsDocument(String username, GenerateQuizFromTextRequest request) {
         try {
-            log.info("Starting text processing for user: {}", username);
+            log.info("Starting text processing for generation");
             byte[] textBytes = request.text().getBytes(StandardCharsets.UTF_8);
             String filename = "text-input.txt";
             DocumentDto document = documentProcessingService.uploadAndProcessDocument(
@@ -259,7 +260,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             log.info("Text processed successfully: {} with {} chunks", document.getId(), document.getTotalChunks());
             return document;
         } catch (Exception e) {
-            throw new RuntimeException("Failed to process text as document: " + e.getMessage(), e);
+            throw new RuntimeException("Failed to process text as document", e);
         }
     }
 
@@ -305,7 +306,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                 EstimationDto estimation = estimateQuizGeneration(operation, request);
                 long estimatedTokens = estimation.estimatedBillingTokens();
 
-                log.info("Estimated {} billing tokens for quiz generation for user {}", estimatedTokens, ownerUsername);
+                log.info("Estimated {} billing tokens for quiz generation", estimatedTokens);
 
                 String reservationIdempotencyKey = "quiz-generation:reserve:" + operation.getId();
 
@@ -313,11 +314,10 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                 try {
                     reservation = internalBillingService.reserve(
                             user.getId(), estimatedTokens, "quiz-generation", reservationIdempotencyKey);
-                    log.info("Reserved {} tokens for user {} (reservationId={})",
-                            estimatedTokens, ownerUsername, reservation.id());
+                    log.info("Reserved {} tokens for quiz generation", estimatedTokens);
                 } catch (InsufficientTokensException e) {
                     throw new InsufficientTokensException(
-                            "Insufficient tokens to start quiz generation. " + e.getMessage(),
+                            "Insufficient tokens to start quiz generation.",
                             e.getEstimatedTokens(), e.getAvailableTokens(), e.getShortfall(), e.getReservationTtl());
                 }
 
@@ -345,7 +345,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                                         objectMapper.writeValueAsString(request), totalChunks, estimatedSeconds);
                                 log.info("Successfully created job after auto-cancelling stale job");
                             } catch (Exception retryEx) {
-                                log.error("Retry of job creation failed after auto-cancel", retryEx);
+                                log.error("Retry of job creation failed after auto-cancel");
                                 throw new ValidationException("User already has an active generation job. Please try again.");
                             }
                         } else {
@@ -369,15 +369,14 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                 internalBillingService.attachReservationToJob(user.getId(), reservation.id(), job.getId());
                 idempotencyService.linkStartedGeneration(operation, job.getId(), reservation.id(), estimatedSeconds);
 
-                log.info("Updated job {} for user {} with reservation {}, starting async generation",
-                        job.getId(), ownerUsername, reservation.id());
+                log.info("Updated job {}, starting async generation", job.getId());
 
                 generationWorkService.enroll(job);
                 applicationEventPublisher.publishEvent(new QuizGenerationRequestedEvent(this, job.getId(), request));
 
                 return QuizGenerationResponse.started(job.getId(), (long) estimatedSeconds);
             } catch (JsonProcessingException e) {
-                throw new ValidationException("Failed to serialize request data: " + e.getMessage());
+                throw new ValidationException("Failed to serialize request data");
             }
         });
     }
@@ -606,7 +605,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             jobRepository.save(job);
             log.info("Released billing reservation {} for cancelled job {}", job.getBillingReservationId(), jobId);
         } catch (Exception billingError) {
-            log.error("Failed to release billing reservation for cancelled job {}", jobId, billingError);
+            log.error("Failed to release billing reservation for cancelled job {}", jobId);
             job.setLastBillingError("{\"reason\":\"Cancellation release pending\"}");
             jobRepository.save(job);
         }
@@ -839,7 +838,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                 internalBillingService.release(lockedJob.getBillingReservationId(), "commit-remainder", "quiz-generation", null);
             } catch (Exception ex) {
                 log.warn("Failed to explicitly release remainder {} for reservation {} [correlationId={}]",
-                        remainder, lockedJob.getBillingReservationId(), correlationId, ex);
+                        remainder, lockedJob.getBillingReservationId(), correlationId);
             }
         }
 
@@ -938,7 +937,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             transactionTemplate.executeWithoutResult(status -> markFinalizationReservationReleased(jobId, releaseIdempotencyKey));
             log.info("Released reservation for failed quiz-generation finalization {}", jobId);
         } catch (Exception exception) {
-            log.error("Reservation release is pending for failed quiz-generation finalization {}", jobId, exception);
+            log.error("Reservation release is pending for failed quiz-generation finalization {}", jobId);
             transactionTemplate.executeWithoutResult(status -> markFinalizationReleasePending(jobId));
         }
     }
@@ -1018,7 +1017,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             }
             releaseFinalizationReservation(jobId, decision.failureReleaseCandidate());
         } catch (Exception exception) {
-            log.error("Unable to reconcile apparently uncheckpointed quiz-generation job {}", jobId, exception);
+            log.error("Unable to reconcile apparently uncheckpointed quiz-generation job {}", jobId);
         }
     }
 
@@ -1067,12 +1066,12 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             transactionTemplate.executeWithoutResult(status -> createQuizCollectionFromCheckpointInTransaction(jobId));
             log.info("Recovered checkpointed quiz-generation finalization for job {}", jobId);
         } catch (Exception exception) {
-            log.error("Checkpointed quiz-generation recovery failed for job {}", jobId, exception);
+            log.error("Checkpointed quiz-generation recovery failed for job {}", jobId);
             try {
                 handleQuizGenerationFinalizationFailure(jobId);
             } catch (Exception compensationFailure) {
                 log.error("Unable to compensate checkpointed quiz-generation finalization for job {}",
-                        jobId, compensationFailure);
+                        jobId);
             }
         }
         return true;
@@ -1120,7 +1119,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             try {
                 handleQuizGenerationFinalizationFailure(jobId);
             } catch (Exception exception) {
-                log.error("Unable to reconcile failed quiz-generation finalization for job {}", jobId, exception);
+                log.error("Unable to reconcile failed quiz-generation finalization for job {}", jobId);
             }
         }
     }
@@ -1145,7 +1144,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             return FailureReleaseCandidate.none();
         }
 
-        job.markFailed("Generation could not be finalized. No quiz was created; any reserved balance will be released automatically.");
+        job.markFailed(GenerationFailureMessages.FINALIZATION);
         job.markFinalizationFailed("Finalization failed; reservation release is pending or complete.", LocalDateTime.now());
         jobRepository.save(job);
         checkpointService.delete(jobId);
@@ -1212,7 +1211,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             keys.put(operation, idempotencyKey);
             job.setBillingIdempotencyKeys(objectMapper.writeValueAsString(keys));
         } catch (Exception e) {
-            log.warn("Failed to update billing idempotency keys for job {}: {}", job.getId(), e.getMessage());
+            log.warn("Failed to update billing idempotency keys for job {}", job.getId());
         }
     }
 
@@ -1227,7 +1226,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             );
             return keys.containsKey(operation);
         } catch (Exception e) {
-            log.warn("Failed to check billing idempotency keys for job {}: {}", job.getId(), e.getMessage());
+            log.warn("Failed to check billing idempotency keys for job {}", job.getId());
             return false;
         }
     }

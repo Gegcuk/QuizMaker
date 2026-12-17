@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.quiz.api;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -288,7 +289,224 @@ class QuizControllerGenerateFromUploadValidationTest {
         verifyNoInteractions(documentValidationService, rateLimitService, quizService);
     }
 
+    @Test
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void invalidUploadCountNamesTheFieldWithoutQuotingTheChapter() throws Exception {
+        var response = mockMvc.perform(uploadRequest("{\"MCQ_SINGLE\":\"PRIVATE_CHAPTER\"}", "MEDIUM"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("questionsPerType")))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_CHAPTER", "Jackson", "java.lang");
+        verifyNoInteractions(rateLimitService, quizService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"text", "document"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void invalidJsonMetadataNeverEchoesParserInput(String source) throws Exception {
+        String input = source.equals("text") ? "\"text\":\"PRIVATE_SOURCE\"" :
+                "\"documentId\":\"" + UUID.randomUUID() + "\"";
+        var response = mockMvc.perform(post("/api/v1/quizzes/generate-from-" + source)
+                        .contentType(MediaType.APPLICATION_JSON).with(csrf())
+                        .content("{" + input + ",\"questionsPerType\":{\"MCQ_SINGLE\":1},"
+                                + "\"difficulty\":\"PRIVATE_DIFFICULTY\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_", "java.lang", "uk.gegc");
+        verifyNoInteractions(rateLimitService, quizService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "null", "{\"TRUE_FALSE\":0}", "{\"TRUE_FALSE\":11}", "{\"PRIVATE_KEY\":1}"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void invalidUploadCountsCannotReachGeneration(String counts) throws Exception {
+        var response = mockMvc.perform(uploadRequest(counts, "EASY"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_", "java.lang", "uk.gegc");
+        verifyNoInteractions(rateLimitService, quizService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"difficulty", "quizScope", "chunkingStrategy", "maxChunkSize"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void invalidUploadOptionNamesOnlyTheParameter(String field) throws Exception {
+        var request = field.equals("difficulty") ? uploadRequest("{\"TRUE_FALSE\":1}", "PRIVATE_OPTION")
+                : uploadRequest().param(field, "PRIVATE_OPTION");
+        var response = mockMvc.perform(request).andExpect(status().isBadRequest())
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).contains(field).doesNotContain("PRIVATE_OPTION");
+        verifyNoInteractions(rateLimitService, quizService);
+    }
+
+    @Test
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void validationAndMvcRenderingDoNotRepeatPrivateTextEvenAtDebug() throws Exception {
+        String title = "PRIVATE_TITLE".repeat(10);
+        try (var logs = new GenerationLogCapture("org.springframework.web.servlet.mvc.method.annotation.RequestResponseBodyMethodProcessor",
+                "org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver")) {
+            var response = mockMvc.perform(post("/api/v1/quizzes/generate-from-text").with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"text":"PRIVATE_SOURCE","quizTitle":"%s","questionsPerType":{"TRUE_FALSE":1}}
+                                    """.formatted(title)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.fieldErrors[0].field").value("quizTitle"))
+                    .andReturn().getResponse();
+            assertThat(response.getContentAsString()).doesNotContain("PRIVATE_");
+            verifyNoInteractions(rateLimitService, quizService);
+            stubGenerationResponse();
+            mockMvc.perform(uploadRequest()).andExpect(status().isAccepted());
+            logs.assertNoPrivateData();
+        }
+    }
+
+    @Test
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void nestedFailuresAreNotRenderedOrLoggedAndTheNextRequestCanStillRun() throws Exception {
+        var sql = new java.sql.SQLException("PRIVATE_BIND");
+        sql.setNextException(new java.sql.SQLException("PRIVATE_CHAIN"));
+        var failure = new RuntimeException("PRIVATE_SOURCE", sql);
+        failure.addSuppressed(new IllegalStateException("PRIVATE_ROLLBACK"));
+        when(quizService.generateQuizFromUpload(eq(USERNAME), any(), any(), isNull()))
+                .thenThrow(failure).thenReturn(generationResponse());
+        try (var logs = new GenerationLogCapture("uk.gegc.quizmaker.shared.api.advice.GlobalExceptionHandler",
+                "org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver")) {
+            var body = mockMvc.perform(uploadRequest()).andExpect(status().isInternalServerError())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(body).contains("An unexpected error occurred").doesNotContain("PRIVATE_");
+            mockMvc.perform(uploadRequest()).andExpect(status().isAccepted());
+            logs.assertNoPrivateData();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"text,true", "document,true", "upload,true", "text,false", "document,false", "upload,false"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void rejectsASecondJsonValueBeforeDispatch(String source, boolean complete) throws Exception {
+        String suffix = complete ? " {\"text\":\"PRIVATE_SECOND\"}" : " {\"text\":\"PRIVATE_PARTIAL";
+        String counts = "{\"MCQ_SINGLE\":2}";
+        var request = source.equals("upload") ? uploadRequest(counts + suffix, "MEDIUM")
+                : jsonRequest(source, counts, "\"difficulty\":\"MEDIUM\"", suffix);
+
+        var response = mockMvc.perform(request.header("Idempotency-Key", "original-command"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(400))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_", "Jackson", "JsonToken", "java.lang");
+        verifyNoInteractions(documentValidationService, documentProcessingService, rateLimitService, quizService);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"text,10.5", "document,10.5", "upload,10.5",
+            "text,11", "document,11", "upload,11",
+            "text,1.25", "document,1.25", "upload,1.25"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void rejectsInvalidCountsBeforeClaimingTheCommand(String source, String count) throws Exception {
+        String counts = "{\"MCQ_SINGLE\":" + count + "}";
+        var request = source.equals("upload") ? uploadRequest(counts, "MEDIUM")
+                : jsonRequest(source, counts, "\"difficulty\":\"MEDIUM\"");
+        var response = mockMvc.perform(request.header("Idempotency-Key", "original-command"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(400))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_", "java.lang", "Jackson");
+        verifyNoInteractions(rateLimitService, quizService, documentProcessingService);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"text,difficulty,1", "document,difficulty,1", "text,chunkingStrategy,0",
+            "text,quizScope,0", "document,quizScope,0", "text,maxChunkSize,1000.5",
+            "text,estimatedTimePerQuestion,1.5", "document,estimatedTimePerQuestion,1.5",
+            "document,chapterNumber,2.5", "text,chunkIndices,[0.3]"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void rejectsEnumOrdinalsAndFractionalIntegerSettings(String source, String field, String value) throws Exception {
+        var response = mockMvc.perform(jsonRequest(source, "{\"MCQ_SINGLE\":1}", "\"" + field + "\":" + value))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_", "java.lang", "uk.gegc");
+        verifyNoInteractions(rateLimitService, quizService, documentProcessingService);
+    }
+
+    @Test
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void uploadRequiresTheDifficultyNameEvenForAValidOrdinal() throws Exception {
+        mockMvc.perform(uploadRequest("{\"MCQ_SINGLE\":10}", "1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("difficulty")));
+        verifyNoInteractions(documentValidationService, rateLimitService, quizService);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"quizTitle,101", "quizDescription,501", "estimatedTimePerQuestion,0",
+            "estimatedTimePerQuestion,11"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void validatesTheAssembledUploadBeforeStartingGeneration(String field, int limit) throws Exception {
+        String value = field.equals("estimatedTimePerQuestion") ? Integer.toString(limit)
+                : "PRIVATE_" + "x".repeat(limit - "PRIVATE_".length());
+        var response = mockMvc.perform(uploadRequest().param(field, value))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.violations[0].field").value(field))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_");
+        verifyNoInteractions(documentValidationService, rateLimitService, quizService, documentProcessingService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 10})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void acceptsBoundaryValuesWithoutChangingTheRequestedAmount(int count) throws Exception {
+        String counts = "{\"MCQ_SINGLE\":" + count + "}";
+        String settings = "\"difficulty\":\"MEDIUM\",\"estimatedTimePerQuestion\":" + count;
+        var response = generationResponse();
+        when(quizService.startQuizGeneration(eq(USERNAME), any(), isNull())).thenReturn(response);
+        when(quizService.generateQuizFromText(eq(USERNAME), any(), isNull())).thenReturn(response);
+        stubGenerationResponse();
+        mockMvc.perform(jsonRequest("text", counts, settings)).andExpect(status().isAccepted());
+        mockMvc.perform(jsonRequest("document", counts, settings)).andExpect(status().isAccepted());
+        mockMvc.perform(uploadRequest(counts, "MEDIUM").param("quizTitle", "t".repeat(100))
+                        .param("quizDescription", "d".repeat(500)).param("estimatedTimePerQuestion", Integer.toString(count)))
+                .andExpect(status().isAccepted());
+
+        var text = ArgumentCaptor.forClass(GenerateQuizFromTextRequest.class);
+        var document = ArgumentCaptor.forClass(GenerateQuizFromDocumentRequest.class);
+        var upload = ArgumentCaptor.forClass(GenerateQuizFromUploadRequest.class);
+        verify(quizService).generateQuizFromText(eq(USERNAME), text.capture(), isNull());
+        verify(quizService).startQuizGeneration(eq(USERNAME), document.capture(), isNull());
+        verify(quizService).generateQuizFromUpload(eq(USERNAME), any(), upload.capture(), isNull());
+        assertThat(text.getValue().questionsPerType().values()).containsExactly(count);
+        assertThat(document.getValue().questionsPerType().values()).containsExactly(count);
+        assertThat(upload.getValue().questionsPerType().values()).containsExactly(count);
+        assertThat(upload.getValue().estimatedTimePerQuestion()).isEqualTo(count);
+        assertThat(upload.getValue().quizTitle()).hasSize(100);
+        assertThat(upload.getValue().quizDescription()).hasSize(500);
+    }
+
+    private MockHttpServletRequestBuilder jsonRequest(String source, String counts, String settings) {
+        return jsonRequest(source, counts, settings, "");
+    }
+
+    private MockHttpServletRequestBuilder jsonRequest(String source, String counts, String settings, String suffix) {
+        String input = source.equals("text") ? "\"text\":\"PRIVATE_SOURCE\"" :
+                "\"documentId\":\"" + UUID.randomUUID() + "\"";
+        return post("/api/v1/quizzes/generate-from-" + source).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{" + input + ",\"questionsPerType\":" + counts + "," + settings + "}" + suffix);
+    }
+
     private MockHttpServletRequestBuilder uploadRequest() {
+        return uploadRequest("{\"MCQ_SINGLE\":1}", "MEDIUM");
+    }
+
+    private MockHttpServletRequestBuilder uploadRequest(String counts, String difficulty) {
         MockMultipartFile file = new MockMultipartFile(
                 "file",
                 "notes.txt",
@@ -297,8 +515,8 @@ class QuizControllerGenerateFromUploadValidationTest {
         );
         return MockMvcRequestBuilders.multipart("/api/v1/quizzes/generate-from-upload")
                 .file(file)
-                .param("questionsPerType", "{\"MCQ_SINGLE\":1}")
-                .param("difficulty", "MEDIUM")
+                .param("questionsPerType", counts)
+                .param("difficulty", difficulty)
                 .with(csrf());
     }
 

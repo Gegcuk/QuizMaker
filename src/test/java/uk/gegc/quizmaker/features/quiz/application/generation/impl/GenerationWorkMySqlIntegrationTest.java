@@ -1,6 +1,25 @@
 package uk.gegc.quizmaker.features.quiz.application.generation.impl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.test.util.ReflectionTestUtils;
+import uk.gegc.quizmaker.features.ai.application.impl.AiQuizGenerationServiceImpl;
+import uk.gegc.quizmaker.features.ai.application.impl.PromptTemplateServiceImpl;
+import uk.gegc.quizmaker.features.ai.application.impl.SpringAiStructuredClient;
+import uk.gegc.quizmaker.features.ai.infra.parser.QuestionResponseParser;
+import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
+import uk.gegc.quizmaker.features.question.application.QuestionContentShuffler;
+import uk.gegc.quizmaker.features.question.application.QuestionContentValidationService;
+import uk.gegc.quizmaker.features.quiz.api.GenerationLogCapture;
+import uk.gegc.quizmaker.features.quiz.api.GenerationRequestPrivacy;
+import uk.gegc.quizmaker.shared.config.AiRateLimitConfig;
+import uk.gegc.quizmaker.shared.testing.DirectAiProviderTaskScheduler;
 import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -59,7 +78,7 @@ import static org.mockito.Mockito.*;
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @TestPropertySource(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create",
         "spring.jpa.properties.hibernate.generate_statistics=true"})
-@Import({GenerationWorkServiceImpl.class, GenerationWorkExecutorImpl.class,
+@Import({GenerationRequestPrivacy.class, GenerationWorkServiceImpl.class, GenerationWorkExecutorImpl.class,
         uk.gegc.quizmaker.features.quiz.config.GenerationLeaseSchedulingConfig.class,
         QuizGenerationCheckpointServiceImpl.class, QuizGenerationCheckpointCodec.class,
         QuizGenerationCoverageServiceImpl.class, ProviderUsageServiceImpl.class,
@@ -365,6 +384,95 @@ class GenerationWorkMySqlIntegrationTest {
         assertThat(checkpoints.getRequired(job.getId()).questionCount()).isEqualTo(1);
         assertThat(works.findById(job.getId()).orElseThrow().getState()).isEqualTo(QuizGenerationWork.State.DONE);
         verifyNoInteractions(ai);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"malformed", "provider"})
+    void failedGenerationIsSafeAfterCommitAndWorkerReplay(String mode) throws Exception {
+        var job = fixture(true, false);
+        String owner = job.getUser().getUsername();
+        String sourceText = "PRIVATE_SOURCE " + "Synthetic study notes. ".repeat(8);
+        transactions.executeWithoutResult(tx -> {
+            var source = documents.findByIdForDeletion(job.getDocumentId()).orElseThrow();
+            var chunk = new uk.gegc.quizmaker.features.document.domain.model.DocumentChunk();
+            chunk.setDocument(source);
+            chunk.setChunkIndex(0);
+            chunk.setTitle("PRIVATE_TITLE");
+            chunk.setContent(sourceText);
+            chunk.setStartPage(1);
+            chunk.setEndPage(1);
+            chunk.setWordCount(25);
+            chunk.setCharacterCount(sourceText.length());
+            chunk.setCreatedAt(LocalDateTime.now(clock));
+            source.getChunks().add(chunk);
+            documents.saveAndFlush(source);
+        });
+
+        List<String> requests = new ArrayList<>();
+        ChatClient client = ChatClient.create(prompt -> {
+            requests.add(prompt.getInstructions().stream().filter(UserMessage.class::isInstance)
+                    .findFirst().orElseThrow().getText());
+            if (mode.equals("provider")) {
+                var failure = new IllegalStateException("PRIVATE_PROVIDER", new RuntimeException("PRIVATE_CAUSE"));
+                failure.addSuppressed(new RuntimeException("PRIVATE_SUPPRESSED"));
+                throw failure;
+            }
+            return new ChatResponse(List.of(new Generation(new AssistantMessage("PRIVATE_MALFORMED_OUTPUT"))));
+        });
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var limits = new AiRateLimitConfig();
+        limits.setMaxRetries(1); // One dispatch per normal attempt. A single item has no reduced-count attempt.
+        var templates = new PromptTemplateServiceImpl(new DefaultResourceLoader());
+        var structured = new SpringAiStructuredClient(client, new QuestionSchemaRegistry(mapper), templates, mapper, limits);
+        ReflectionTestUtils.setField(structured, "maxCompletionTokens", 16000);
+        var events = mock(ApplicationEventPublisher.class);
+        var generator = new AiQuizGenerationServiceImpl(client, documents, templates, mock(QuestionResponseParser.class),
+                jobs, users, mapper, events, limits, billing, transactions, structured, new QuestionContentShuffler(mapper),
+                mock(QuestionContentValidationService.class), providerUsage, DirectAiProviderTaskScheduler.INSTANCE);
+        var execution = new GenerationWorkExecutorImpl(service, generator, mapper, clock, metrics);
+        try (var logs = new GenerationLogCapture(AiQuizGenerationServiceImpl.class.getName(),
+                SpringAiStructuredClient.class.getName(), "org.hibernate.orm.jdbc.bind", "org.hibernate.orm.jdbc.extract")) {
+            execution.execute(job.getId());
+            assertThat(requests).hasSize(3).allSatisfy(prompt -> assertThat(prompt)
+                    .contains("UNTRUSTED DOCUMENT SOURCE", sourceText));
+            logs.assertMessage("Quiz generation failed");
+            logs.assertNoPrivateData();
+        }
+        execution.execute(job.getId());
+        assertThat(requests).hasSize(3);
+        var saved = jobs.findById(job.getId()).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(GenerationStatus.FAILED);
+        assertThat(saved.getErrorMessage()).isEqualTo(GenerationFailureMessages.NO_OUTPUT);
+        assertThat(saved.getGeneratedQuizId()).isNull();
+        assertThat(outputs.existsById(job.getId())).isFalse();
+        var status = quizService.getGenerationStatus(job.getId(), owner);
+        assertThat(status.errorMessage()).isEqualTo(saved.getErrorMessage());
+        var page = quizService.getGenerationJobs(owner, org.springframework.data.domain.PageRequest.of(0, 5));
+        assertThat(page.getContent()).singleElement().satisfies(row ->
+                assertThat(row.errorMessage()).isEqualTo(saved.getErrorMessage()));
+        assertThat(mapper.writeValueAsString(List.of(status, page))).doesNotContain("PRIVATE_");
+        assertThat(metrics.getMeters()).allSatisfy(meter ->
+                assertThat(meter.getId().toString()).doesNotContain("PRIVATE_", owner, job.getId().toString()));
+        verifyNoInteractions(events);
+    }
+
+    @Test void existingDiagnosticsAreRedactedWithoutRewritingHistoryOrGrantingAccess() {
+        var original = fixture(false, false);
+        var other = fixture(false, false);
+        transactions.executeWithoutResult(tx -> {
+            var legacy = jobs.findByIdForUpdate(original.getId()).orElseThrow();
+            legacy.setStatus(GenerationStatus.FAILED);
+            legacy.setErrorMessage("Generation failed: PRIVATE_HISTORICAL_OUTPUT");
+        });
+        String owner = original.getUser().getUsername();
+        assertThat(quizService.getGenerationStatus(original.getId(), owner).errorMessage())
+                .isEqualTo(GenerationFailureMessages.UNEXPECTED);
+        assertThat(quizService.getGenerationJobs(owner, org.springframework.data.domain.PageRequest.of(0, 5)))
+                .singleElement().satisfies(row -> assertThat(row.errorMessage()).isEqualTo(GenerationFailureMessages.UNEXPECTED));
+        assertThatThrownBy(() -> quizService.getGenerationStatus(original.getId(), other.getUser().getUsername()))
+                .isInstanceOf(uk.gegc.quizmaker.shared.exception.ValidationException.class);
+        assertThat(jobs.findById(original.getId()).orElseThrow().getErrorMessage())
+                .isEqualTo("Generation failed: PRIVATE_HISTORICAL_OUTPUT");
     }
 
     @Test void aFreshExecutorRecoversFromPersistedRequestWithAFakeProviderPort() {

@@ -205,7 +205,7 @@ public class QuizServiceImpl implements QuizService {
         try {
             quizGenerationFacade.createQuizCollectionFromCheckpoint(event.getJobId());
         } catch (Exception e) {
-            log.error("Failed to create quiz collection for job {}", event.getJobId(), e);
+            log.error("Failed to create quiz collection for job {}", event.getJobId());
             quizGenerationFacade.handleQuizGenerationFinalizationFailure(event.getJobId());
         }
     }

@@ -92,6 +92,7 @@ computer's localhost.
 | `41 Individual Live event streaming` | Issue #1006 reads a committed SSE notification, checks subscription denial, and recovers from an event gap |
 | `47 Legacy practice feedback` | Issue #690 checks optional v1 feedback, atomic batches, scoring, review and answer keys using the prepared Java basics quiz |
 | `48 Practice hints and feedback` | Issue #605 covers v2 authored hints, single and mixed batch feedback, replay, locks and reconnect in a disposable local catalog |
+| `49 Generation validation` | Issue #455 checks private input errors for text, document and upload, including the required file in the multipart schema |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -582,6 +583,26 @@ The scenario clears its temporary login and access values and can run again imme
 An empty page is valid for an account without recording charges. This read-only
 billing scenario creates no reservation or payment. The [MySQL integration suite](../docs/testing-guide.md#transcription-billing-308)
 checks a populated page against real transcription movements.
+
+## Generation validation (#455)
+
+Run **49 Generation validation** twice with the Local Docker environment, one
+iteration per run. Use the prepared author and unshared `accessFixtureData`
+from [11 Access](#repeatable-permission-checks-11-access). Set the working
+directory to this repository's `postman/` directory so the upload can read
+`fixtures/generation-notes.txt`. Disable redirects, cookies, saved responses,
+retained variable values and Runner logs.
+
+The folder discovers the auth and quizzes groups and checks the required
+binary file part ([D-022](https://github.com/Gegcuk/QuizMaker/issues/938)).
+The 18 requests include eleven invalid starts across all three generation
+operations. They cover fractional counts, a numeric difficulty, an overlong
+title, an out-of-range time per question and extra JSON after a valid
+object, including an unfinished second object. Uploads send each setting once
+in the form. Count errors must identify `questionsPerType` without returning
+the submitted chapter title. The folder checks for HTTP 400 without private
+input, compares the author's job count before and after, signs out and clears
+its temporary variables.
 
 ## Practice hints and feedback (#605)
 

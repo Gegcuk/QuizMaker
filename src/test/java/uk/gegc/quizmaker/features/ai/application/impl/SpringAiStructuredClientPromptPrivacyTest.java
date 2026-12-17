@@ -240,6 +240,30 @@ class SpringAiStructuredClientPromptPrivacyTest {
             verify(chatClient, times(1)).prompt(any(Prompt.class));
             assertThat(logs.messages()).anyMatch(message -> message.contains(reason + "=3")
                             && message.contains("invalid=1"))
+                    .noneMatch(message -> message.contains("PRIVATE_") || message.contains("MISMATCH="));
+        }
+    }
+
+    @Test
+    void aConfirmedMismatchReportsOnlyCountsAndKeepsTheValidNeighbour() {
+        var mapper = new ObjectMapper();
+        String rejected = "PRIVATE_REJECTED Esta pregunta está escrita en español.";
+        String valid = validResponse("The heart pumps blood.");
+        String invalid = validResponse(rejected);
+        var client = new SpringAiStructuredClient(chatClient, new QuestionSchemaRegistry(mapper),
+                new PromptTemplateServiceImpl(new DefaultResourceLoader()), mapper, rateLimitConfig,
+                SchemaDeliveryMode.OPENAI_STRICT, (text, language) -> rejected.equals(text)
+                        ? OutputLanguageDetector.Observation.MISMATCH : OutputLanguageDetector.Observation.MATCH);
+        stubProviderResponse(valid.substring(0, valid.lastIndexOf(']')) + ", " + invalid.substring(invalid.indexOf('[') + 1));
+        try (LogCapture logs = new LogCapture()) {
+            var result = client.generateQuestions(request("PRIVATE_SOURCE"));
+            assertThat(result.getQuestions()).singleElement()
+                    .satisfies(q -> assertThat(q.getQuestionText()).isEqualTo("The heart pumps blood."));
+            assertThat(result.getRejectedItems()).isOne();
+            assertThat(result.getWarnings().toString()).doesNotContain("PRIVATE_");
+            verify(chatClient).prompt(any(Prompt.class));
+            assertThat(logs.messages()).anyMatch(message -> message.contains("MISMATCH=1")
+                            && message.contains("accepted=1 rejected=1"))
                     .noneMatch(message -> message.contains("PRIVATE_"));
         }
     }

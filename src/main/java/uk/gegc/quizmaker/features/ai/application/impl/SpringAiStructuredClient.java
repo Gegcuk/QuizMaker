@@ -375,9 +375,7 @@ public class SpringAiStructuredClient implements StructuredAiClient {
             Long totalTokens = usage != null && !(usage instanceof EmptyUsage)
                     ? Long.valueOf(usage.getTotalTokens())
                     : null;
-            log.debug("Structured response metadata: model={}, totalTokens={}",
-                    response.getMetadata().getModel(),
-                    totalTokens);
+            log.debug("Structured response metadata: totalTokens={}", totalTokens);
         }
 
         if (rawResponse == null || rawResponse.isBlank()) {

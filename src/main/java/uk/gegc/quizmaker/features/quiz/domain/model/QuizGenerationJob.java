@@ -320,7 +320,7 @@ public class QuizGenerationJob {
      */
     public void markFailed(String errorMessage) {
         this.status = GenerationStatus.FAILED;
-        this.errorMessage = errorMessage;
+        this.errorMessage = GenerationFailureMessages.safe(errorMessage);
         this.completedAt = LocalDateTime.now();
         this.progressPercentage = normalizeProgressPercentageForStatus(progressPercentage, status);
     }
