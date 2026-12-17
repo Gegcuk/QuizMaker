@@ -5,6 +5,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleRead;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -31,6 +32,9 @@ public interface AttemptLifecycleService {
      * unknown commit outcome: reconcile by a fresh read; #599 owns command replay identity.
      */
     LifecycleState save(UUID attemptId, long expectedVersion, State next);
+
+    /** Joins the terminal transaction whose caller uses the same instant to finalize responses. */
+    LifecycleState submitAt(UUID attemptId, long expectedVersion, State next, Instant submittedAt);
 
     /** Joins an existing system-expiry transaction; deadline must come from verified timing. */
     LifecycleState expire(UUID attemptId, long expectedVersion, State next, java.time.Instant deadline);

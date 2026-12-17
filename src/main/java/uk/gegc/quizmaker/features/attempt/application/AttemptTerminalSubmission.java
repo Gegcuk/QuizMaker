@@ -19,7 +19,7 @@ public interface AttemptTerminalSubmission {
     CommandReceipt.Acknowledgement expire(AttemptReadFactsService.Facts facts, long expectedVersion,
             UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant deadline);
 
-    /** The section caller proves the locked layout, closure and effective deadline, if expiring. */
+    /** The section caller proves the locked layout and chooses one consistent submission instant. */
     CommandReceipt.Acknowledgement finishSectioned(AttemptAccessService.Access access, StructuredFormLayout layout,
-            UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant expiryDeadline);
+            UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant submittedAt, boolean expiry);
 }

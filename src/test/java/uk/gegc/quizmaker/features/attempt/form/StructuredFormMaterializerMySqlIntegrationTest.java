@@ -2016,6 +2016,143 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics), clock, metrics, manager);
     }
 
+    @Test
+    void clockRegressionDuringFinishKeepsTheReceiptAndGradeConsistent() {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null, true);
+        authenticateOwner();
+        var sections = progression(at(NOW));
+        openThroughLastSection(fixture, sections);
+        var editAt = at(NOW.plusSeconds(50));
+        var edited = saveSectionResponses(fixture, progression(editAt), editAt, false, 1);
+        var command = finish(fixture, true, "clock-regression");
+        var receivedAt = NOW.plusSeconds(100);
+        var samples = new AtomicInteger();
+        Clock rewind = new Clock() {
+            @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return Clock.fixed(instant(), zone); }
+            @Override public Instant instant() {
+                return samples.getAndIncrement() == 0 ? receivedAt : receivedAt.minusMillis(1);
+            }
+        };
+        var finished = submission(rewind, progression(rewind)).submit(command);
+        assertThat(samples.get()).isGreaterThan(1);
+        var times = sql.queryForMap("""
+                SELECT s.submitted_at, j.effective_at, MAX(a.accepted_at) AS last_acceptance
+                FROM attempt_submission s JOIN attempt_section_step j ON j.command_id=s.command_id
+                JOIN attempt_accepted_response a ON a.attempt_id=s.attempt_id
+                WHERE s.attempt_id=UUID_TO_BIN(?) GROUP BY s.submitted_at, j.effective_at
+                """, fixture.attempt().toString());
+        assertThat(times.get("submitted_at")).isEqualTo(times.get("effective_at"));
+        assertThat(times.get("last_acceptance")).isEqualTo(times.get("submitted_at"));
+        var after = at(receivedAt.plusSeconds(1));
+        var replay = submission(after, progression(after)).submit(command);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.submissionId()).isEqualTo(finished.submissionId());
+        var result = grading(after).finalizeSubmission(finished.submissionId());
+        assertThat(result.items().stream().filter(item -> item.responseId() != null).map(item -> item.formItemId()))
+                .containsExactlyElementsOf(edited.stream().map(StructuredFormLayout.Membership::formItemId).toList());
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 5})
+    void finishRequiresEveryPriorClosureThroughOneBoundedJournalRead(int count) {
+        var fixture = sectionAttempt(count, false, null, null);
+        authenticateOwner();
+        var clock = at(NOW);
+        var sections = progression(clock);
+        openThroughLastSection(fixture, sections);
+        var repository = new JdbcSectionProgressRepository(named);
+        var first = rc().execute(tx -> repository.byVersion(fixture.attempt(), 1).orElseThrow());
+        var command = new AttemptSubmissionService.Command(fixture.attempt(), stateVersion(fixture), true,
+                navigationKey(fixture, "checked-finish"), fixture.section(count - 1), 2L * (count - 1));
+        var receiptsBefore = sectionReceipts(fixture);
+        assertThat(sql.update("DELETE FROM attempt_section_step WHERE attempt_id=UUID_TO_BIN(?) AND section_version=1",
+                fixture.attempt().toString())).isOne();
+        var commands = submission(clock, sections);
+        source.selects.clear();
+        assertThatThrownBy(() -> commands.submit(command)).isInstanceOfSatisfying(AttemptSubmissionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(AttemptSubmissionException.Reason.CORRUPT));
+        assertThat(source.selects).filteredOn(statement -> statement.contains("FROM attempt_section_step"))
+                .singleElement().satisfies(statement -> assertThat(statement).contains("ORDER BY section_version LIMIT ?"));
+        assertThat(stateVersion(fixture)).isEqualTo(command.expectedStateVersion());
+        assertThat(sectionReceipts(fixture)).isEqualTo(receiptsBefore);
+        assertThat(attemptRows("attempt_submission", fixture)).isZero();
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isZero();
+        rc().executeWithoutResult(tx -> repository.append(first));
+        assertThat(commands.submit(command).replayed()).isFalse();
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void savedTerminalExpiryWaitsForConsistentRetiredTimerEvidence(boolean reopened) {
+        var fixture = sectionAttempt(2, false, Duration.ofMinutes(10), null);
+        authenticateOwner();
+        openThroughLastSection(fixture, progression(at(NOW)));
+        var clock = at(NOW.plusSeconds(620));
+        var due = due(fixture, 1, 2);
+        var transition = progression(clock).applyExpiry(due);
+        assertThat(transition.terminalRequestId()).isEqualTo(due.eventId());
+        assertThat(attemptRows("attempt_section_terminal_work", fixture)).isOne();
+        String damage = reopened ? "is_open=TRUE" : "deadline=TIMESTAMPADD(SECOND,1,deadline)";
+        String restore = reopened ? "is_open=FALSE" : "deadline=TIMESTAMPADD(SECOND,-1,deadline)";
+        String target = " WHERE attempt_id=UUID_TO_BIN(?) AND event_id=UUID_TO_BIN(?)";
+        assertThat(sql.update("UPDATE attempt_section_timing SET " + damage + target,
+                fixture.attempt().toString(), due.eventId().toString())).isOne();
+
+        var worker = expiryWorker(clock);
+        assertThatThrownBy(() -> worker.expire(fixture.attempt())).isInstanceOfSatisfying(AttemptExpiryService.Failure.class,
+                failure -> assertThat(failure.reason()).isEqualTo(AttemptExpiryService.Failure.Reason.CORRUPT));
+        assertThat(attemptRows("attempt_section_terminal_work", fixture)).isOne();
+        assertThat(attemptRows("attempt_submission", fixture)).isZero();
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isZero();
+        var recorded = rc().execute(tx -> new JdbcSectionProgressRepository(named).latest(fixture.attempt()).orElseThrow());
+        assertThat(recorded.commandId()).isEqualTo(due.eventId());
+
+        assertThat(sql.update("UPDATE attempt_section_timing SET " + restore + target,
+                fixture.attempt().toString(), due.eventId().toString())).isOne();
+        var applied = worker.expire(fixture.attempt());
+        assertThat(applied.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        assertThat(worker.expire(fixture.attempt()).acknowledgement()).isEqualTo(applied.acknowledgement());
+        assertThat(attemptRows("attempt_section_terminal_work", fixture)).isZero();
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isOne();
+    }
+
+    @Test
+    void exactFinishReplayRejectsAMissingTerminalStep() {
+        var fixture = sectionAttempt(2, false, null, null);
+        authenticateOwner();
+        var clock = at(NOW);
+        var sections = progression(clock);
+        openThroughLastSection(fixture, sections);
+        var command = finish(fixture, true, "checked-replay");
+        var commands = submission(clock, sections);
+        var finished = commands.submit(command);
+        assertThat(commands.submit(command).replayed()).isTrue();
+        var repository = new JdbcSectionProgressRepository(named);
+        var terminal = rc().execute(tx -> repository.latest(fixture.attempt()).orElseThrow());
+        assertThat(sql.update("DELETE FROM attempt_section_step WHERE attempt_id=UUID_TO_BIN(?) AND section_version=?",
+                fixture.attempt().toString(), terminal.progress().version())).isOne();
+        assertThatThrownBy(() -> commands.submit(command)).isInstanceOfSatisfying(AttemptSubmissionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(AttemptSubmissionException.Reason.CORRUPT));
+        assertSectionFailure(SectionCommandException.Reason.CORRUPT, () -> sections.read(fixture.attempt()));
+        assertThat(attemptRows("attempt_submission", fixture)).isOne();
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isOne();
+        rc().executeWithoutResult(tx -> repository.append(terminal));
+        var replay = commands.submit(command);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.submissionId()).isEqualTo(finished.submissionId());
+    }
+
+    private static void openThroughLastSection(SectionFixture fixture, SectionProgressService sections) {
+        for (int index = 0; index < fixture.layout().sections().size() - 1; index++) {
+            sections.submit(fixture.submit(index, 2L * index, true, "prior-close-" + index));
+            sections.continueSection(new SectionProgressService.Continuation(fixture.attempt(), 2L * index + 1,
+                    navigationKey(fixture, "next-open-" + index)));
+        }
+    }
+
     private static AttemptSubmissionService.Command finish(SectionFixture fixture, boolean confirmed, String key) {
         return new AttemptSubmissionService.Command(fixture.attempt(), stateVersion(fixture), confirmed,
                 Key.from(key + "-" + fixture.attempt()), fixture.section(1), 2L);

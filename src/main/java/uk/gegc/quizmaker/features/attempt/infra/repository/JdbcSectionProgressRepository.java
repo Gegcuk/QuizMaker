@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -45,14 +46,23 @@ public class JdbcSectionProgressRepository implements SectionProgressRepository 
                 Map.of("attempt", attemptId.toString(), "command", commandId.toString()));
     }
 
+    @Override public List<Step> history(UUID attemptId, int limit) {
+        return read(attemptId, " ORDER BY section_version LIMIT :limit",
+                Map.of("attempt", attemptId.toString(), "limit", limit));
+    }
+
     private Optional<Step> find(UUID attemptId, String predicate, Map<String, ?> parameters) {
+        return read(attemptId, predicate, parameters).stream().findFirst();
+    }
+
+    private List<Step> read(UUID attemptId, String predicate, Map<String, ?> parameters) {
         try {
             return jdbc.query(SELECT + predicate, parameters, (row, index) -> new Step(
                     UUID.fromString(row.getString("command_id")), attemptId, UUID.fromString(row.getString("form_id")),
                     UUID.fromString(row.getString("section_id")), Transition.valueOf(row.getString("transition_kind")),
                     new SectionProgress(row.getLong("section_version"), row.getInt("closed_count"),
                             Phase.valueOf(row.getString("phase"))),
-                    row.getObject("effective_at", LocalDateTime.class).toInstant(ZoneOffset.UTC))).stream().findFirst();
+                    row.getObject("effective_at", LocalDateTime.class).toInstant(ZoneOffset.UTC)));
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

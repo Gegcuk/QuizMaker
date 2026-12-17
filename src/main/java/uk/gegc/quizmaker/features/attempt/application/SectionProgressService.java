@@ -33,6 +33,9 @@ public interface SectionProgressService {
     Acknowledgement finish(AttemptAccessService.Access captured, AttemptSubmissionService.Command command,
                            UUID commandId, Instant receivedAt);
 
+    /** The replay still needs the committed terminal section transition under the same lock. */
+    void verifyFinishReplay(AttemptAccessService.Access captured, AttemptSubmissionService.Command command, UUID commandId);
+
     /** Called after the worker establishes or reloads the terminal section transition under its root lock. */
     Acknowledgement finishExpired(AttemptAccessService.Access captured, UUID requestId, Instant observedAt);
 

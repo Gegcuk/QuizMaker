@@ -41,21 +41,22 @@ public class AttemptTerminalSubmissionImpl implements AttemptTerminalSubmission 
         require(facts.access().stateVersion() == expectedVersion, STALE);
         require(responses.completion().requireAllAnswers() == facts.policy().submission().requireAllAnswers(), CORRUPT);
         return complete(facts.access(), facts.form().items().stream().map(i -> i.id()).toList(),
-                commandId, responses, deadline);
+                commandId, responses, deadline, deadline != null);
     }
 
     @Override public CommandReceipt.Acknowledgement finishSectioned(AttemptAccessService.Access access,
-            StructuredFormLayout layout, UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant deadline) {
+            StructuredFormLayout layout, UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant submittedAt,
+            boolean expiry) {
         require(layout.formId().equals(access.formId()) && layout.revisionId().equals(access.quizRevisionId()), CORRUPT);
+        require(submittedAt != null, INVALID_INPUT);
         return complete(access, layout.members().stream().map(StructuredFormLayout.Membership::formItemId).toList(),
-                commandId, responses, deadline);
+                commandId, responses, submittedAt, expiry);
     }
 
     private CommandReceipt.Acknowledgement complete(AttemptAccessService.Access access, List<UUID> items,
-            UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant deadline) {
+            UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant submittedAt, boolean expiry) {
         require(commandId != null, INVALID_INPUT);
         var completion = responses.completion();
-        boolean expiry = deadline != null;
         var current = lifecycle.lock(access.attemptId());
         require(current.rowVersion() == access.stateVersion() && current.equals(access.lifecycle()), STALE);
         require(completion.items().stream().map(CompletionFacts.Item::formItemId).toList().equals(items), CORRUPT);
@@ -67,9 +68,11 @@ public class AttemptTerminalSubmissionImpl implements AttemptTerminalSubmission 
         var advance = (AttemptLifecycle.Advance) decision;
         // Conversion must complete in this transaction BEFORE the terminal tuple. No proposal
         // is part of finalizeItems; a conversion exception rolls back every authoritative write.
-        finalizer.finalizeResponses(responses, advance.plan(), deadline);
-        var next = expiry ? lifecycle.expire(current.attemptId(), current.rowVersion(), advance.state(), deadline)
-                : lifecycle.save(current.attemptId(), current.rowVersion(), advance.state());
+        finalizer.finalizeResponses(responses, advance.plan(), submittedAt);
+        LifecycleState next;
+        if (expiry) next = lifecycle.expire(current.attemptId(), current.rowVersion(), advance.state(), submittedAt);
+        else if (submittedAt == null) next = lifecycle.save(current.attemptId(), current.rowVersion(), advance.state());
+        else next = lifecycle.submitAt(current.attemptId(), current.rowVersion(), advance.state(), submittedAt);
         var scope = new ExecutionTrace.Scope(current.attemptId(), access.policySnapshotId(), access.formId());
         for (var event : List.of(ExecutionTrace.Type.ANSWER_LOCKED, expiry ? ExecutionTrace.Type.ATTEMPT_EXPIRED : ExecutionTrace.Type.ATTEMPT_SUBMITTED)) {
             trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), event, expiry ? ExecutionTrace.Actor.SYSTEM : ExecutionTrace.Actor.PARTICIPANT,

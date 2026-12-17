@@ -30,12 +30,21 @@ public class JdbcSectionTimingRepository implements SectionTimingRepository {
     }
 
     @Override public Optional<SectionTiming> findOpen(UUID attemptId) {
+        return find(attemptId, "open_attempt_id=UUID_TO_BIN(:attempt)", Map.of("attempt", attemptId.toString()));
+    }
+
+    @Override public Optional<SectionTiming> findRetired(UUID attemptId, UUID sectionId) {
+        return find(attemptId, "attempt_id=UUID_TO_BIN(:attempt) AND section_id=UUID_TO_BIN(:section) AND is_open=FALSE",
+                Map.of("attempt", attemptId.toString(), "section", sectionId.toString()));
+    }
+
+    private Optional<SectionTiming> find(UUID attemptId, String filter, Map<String, Object> parameters) {
         try {
             return jdbc.query("""
                     SELECT BIN_TO_UUID(form_id) AS form_id, BIN_TO_UUID(section_id) AS section_id,
                            timing_version, BIN_TO_UUID(event_id) AS event_id, eligible_at, break_ends_at, starts_at, deadline
-                    FROM attempt_section_timing WHERE open_attempt_id=UUID_TO_BIN(:attempt)
-                    """, Map.of("attempt", attemptId.toString()), (row, index) -> {
+                    FROM attempt_section_timing WHERE
+                    """ + filter, parameters, (row, index) -> {
                 var breakEndsAt = row.getObject("break_ends_at", LocalDateTime.class);
                 return new SectionTiming(row.getInt("timing_version"), attemptId, UUID.fromString(row.getString("form_id")),
                         UUID.fromString(row.getString("section_id")), UUID.fromString(row.getString("event_id")),

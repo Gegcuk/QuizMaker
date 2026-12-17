@@ -101,7 +101,14 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
                         ? sections.orElseThrow(() -> new AttemptSubmissionException(UNAVAILABLE))
                                 .finish(call.authorized, command, id, CommandReceipt.time(receivedAt))
                         : submitFresh(command, id, receivedAt, branch)),
-                        receipt -> verifyReplay(receipt, call.lockedLifecycle));
+                        receipt -> {
+                            verifyReplay(receipt, call.lockedLifecycle);
+                            if (sectioned) call.checked(() -> {
+                                sections.orElseThrow(() -> new AttemptSubmissionException(UNAVAILABLE))
+                                        .verifyFinishReplay(call.authorized, command, receipt.id());
+                                return receipt;
+                            });
+                        });
             } catch (ReceiptException rejected) {
                 if (call.failure != null && (rejected.reason() == ReceiptException.Reason.ACCESS_DENIED
                         || rejected.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;

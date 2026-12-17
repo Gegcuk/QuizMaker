@@ -1910,7 +1910,11 @@ An independent attempt on the same revision can submit while the first attempt
 holds its transaction. The migration verification starts with a v193 terminal
 request and no expiry work, then verifies one terminal submission after v194.
 For a failed grading-intent write, check that the same request remains queued
-and completes at its saved deadline on retry. Run the standard four-worker
+and completes at its saved deadline on retry. The review regressions also move
+the wall clock backward during final submission, remove an earlier or terminal
+journal step, and reintroduce an open clock or change the retired timer's deadline.
+Verify consistent grading time, one bounded journal query for both two and five
+sections, and recovery only after consistent evidence is present. Run the standard four-worker
 clean verification after the scoped tests. #1079 supplies public section start
 and #711 verifies integrated start and release before activating the flow.
 

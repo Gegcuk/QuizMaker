@@ -265,7 +265,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             UUID commandId, Instant receivedAt) {
         requireTerminalTransaction(captured);
         var evidence = evidence(captured);
-        var previous = progress.latest(captured.attemptId());
+        var previous = lastStep(verifiedHistory(evidence));
         var state = current(evidence, previous);
         require(captured.stateVersion() == command.expectedStateVersion()
                 && state.version() == command.expectedSectionVersion(), STALE);
@@ -279,21 +279,95 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         var saved = step(evidence, commandId, section, Transition.SUBMITTED, state.close(evidence.sections().size(), false), receivedAt);
         progress.append(saved);
         advanceTimer(evidence, saved, timer);
-        return terminal.finishSectioned(captured, evidence.layout(), commandId, prepared, null);
+        // Sample completion once and keep it at or after the section close and prior lifecycle write.
+        // The same instant timestamps any newly finalized answers and the terminal tuple.
+        var submittedAt = now();
+        if (submittedAt.isBefore(receivedAt)) submittedAt = receivedAt;
+        var updatedAt = captured.lifecycle().updatedAt();
+        if (submittedAt.isBefore(updatedAt)) submittedAt = updatedAt;
+        return terminal.finishSectioned(captured, evidence.layout(), commandId, prepared, submittedAt, false);
+    }
+
+    @Override public void verifyFinishReplay(Access captured, AttemptSubmissionService.Command command, UUID commandId) {
+        requireTerminalTransaction(captured);
+        var evidence = evidence(captured);
+        var last = lastStep(verifiedHistory(evidence)).orElseThrow(() -> new SectionCommandException(CORRUPT));
+        require(last.transition() == Transition.SUBMITTED && last.progress().phase() == Phase.COMPLETE
+                && last.commandId().equals(commandId) && last.sectionId().equals(command.sectionId())
+                && last.progress().version() - 1 == command.expectedSectionVersion()
+                && !last.effectiveAt().isAfter(captured.lifecycle().submittedAt()), CORRUPT);
+        require(clocks.findOpen(captured.attemptId()).isEmpty(), CORRUPT);
     }
 
     @Override public CommandReceipt.Acknowledgement finishExpired(Access captured, UUID requestId, Instant observedAt) {
         requireTerminalTransaction(captured);
         var evidence = evidence(captured);
-        var step = progress.latest(captured.attemptId()).orElseThrow(() -> new SectionCommandException(CORRUPT));
-        var state = restore(evidence, step);
+        var history = verifiedHistory(evidence);
+        var step = lastStep(history).orElseThrow(() -> new SectionCommandException(CORRUPT));
+        var state = step.progress();
         require(state.phase() == Phase.TERMINAL_REQUIRED && step.commandId().equals(requestId)
-                && !step.effectiveAt().isAfter(observedAt)
-                && !step.effectiveAt().isBefore(captured.lifecycle().startedAt()), CORRUPT);
+                && !step.effectiveAt().isAfter(observedAt), CORRUPT);
+        var predecessor = lastStep(history.subList(0, history.size() - 1));
+        verifyTerminalExpiry(evidence, predecessor, step, observedAt);
         // EXPIRED already closed its section and finalized eligible drafts in the journal transaction.
         var openSection = state.closedCount() < evidence.sections().size() ? step.sectionId() : null;
         var prepared = prepareResponses(evidence, openSection, state.closedCount(), false);
-        return terminal.finishSectioned(captured, evidence.layout(), requestId, prepared, step.effectiveAt());
+        return terminal.finishSectioned(captured, evidence.layout(), requestId, prepared, step.effectiveAt(), true);
+    }
+
+    private void verifyTerminalExpiry(Evidence evidence, Optional<Step> predecessor, Step recorded, Instant observedAt) {
+        var attempt = evidence.access().attemptId();
+        require(clocks.findOpen(attempt).isEmpty(), CORRUPT);
+        var before = predecessor.map(Step::progress).orElseGet(SectionProgress::initial);
+        SectionTiming timer = null;
+        if (before.phase() == Phase.ACTIVE || before.phase() == Phase.WAITING) {
+            var saved = clocks.findRetired(attempt, recorded.sectionId());
+            boolean timed = evidence.policy().visibleSection(recorded.sectionId()).duration() != null;
+            require(timed == saved.isPresent(), CORRUPT);
+            if (timed) {
+                timer = saved.orElseThrow();
+                verifyTimer(evidence, predecessor, recorded.sectionId(), timer);
+            }
+        }
+        var due = dueEvent(evidence, before, timer, observedAt)
+                .orElseThrow(() -> new SectionCommandException(CORRUPT));
+        require(due.eventId().equals(recorded.commandId()) && due.deadline().equals(recorded.effectiveAt())
+                && due.sectionId().equals(recorded.sectionId())
+                && recorded.transition() == (endsWholeAttempt(evidence, due) ? Transition.TERMINAL_DUE : Transition.EXPIRED),
+                CORRUPT);
+    }
+
+    private List<Step> verifiedHistory(Evidence evidence) {
+        // Each applicable section can open and close once. One extra row detects out-of-contract history.
+        int limit = 2 * evidence.sections().size() + 1;
+        var history = progress.history(evidence.access().attemptId(), limit);
+        require(history.size() < limit, CORRUPT);
+        var state = SectionProgress.initial();
+        var previousAt = evidence.access().lifecycle().startedAt();
+        require(previousAt != null, CORRUPT);
+        for (var step : history) {
+            var candidate = restore(evidence, step);
+            require(!step.effectiveAt().isBefore(previousAt), CORRUPT);
+            SectionProgress expected;
+            try {
+                expected = switch (step.transition()) {
+                    case OPENED -> state.open();
+                    case SUBMITTED -> state.close(evidence.sections().size(), false);
+                    case EXPIRED -> state.close(evidence.sections().size(), true);
+                    case TERMINAL_DUE -> state.terminalDue();
+                };
+            } catch (SectionCommandException invalid) {
+                throw new SectionCommandException(CORRUPT);
+            }
+            require(candidate.equals(expected), CORRUPT);
+            state = candidate;
+            previousAt = step.effectiveAt();
+        }
+        return history;
+    }
+
+    private static Optional<Step> lastStep(List<Step> history) {
+        return history.isEmpty() ? Optional.empty() : Optional.of(history.get(history.size() - 1));
     }
 
     private void requireTerminalTransaction(Access captured) {
@@ -383,8 +457,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     }
 
     private Result applyDue(Evidence evidence, SectionProgress state, SectionTiming timer, Due event, Instant observedAt) {
-        boolean terminalOnly = event.deadline().equals(overallDeadline(evidence)) || evidence.policy().resolution().global().timeoutScope()
-                == TimeoutScope.END_ATTEMPT;
+        boolean terminalOnly = endsWholeAttempt(evidence, event);
         if (!terminalOnly) completeResponses(evidence, event.sectionId(), false, true, event.deadline());
         var saved = step(evidence, event.eventId(), event.sectionId(),
                 terminalOnly ? Transition.TERMINAL_DUE : Transition.EXPIRED,
@@ -401,6 +474,11 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             }
         });
         return result(evidence, saved, false);
+    }
+
+    private static boolean endsWholeAttempt(Evidence evidence, Due event) {
+        return event.deadline().equals(overallDeadline(evidence))
+                || evidence.policy().resolution().global().timeoutScope() == TimeoutScope.END_ATTEMPT;
     }
 
     @Override public void requireWritableItem(UUID attemptId, UUID formItemId, Instant receivedAt) {
@@ -514,7 +592,10 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     }
 
     private SectionProgress current(Evidence evidence, Optional<Step> latest) {
-        return latest.map(saved -> restore(evidence, saved)).orElseGet(SectionProgress::initial);
+        var state = latest.map(saved -> restore(evidence, saved)).orElseGet(SectionProgress::initial);
+        require(evidence.access().lifecycle().state().execution() != AttemptLifecycle.Execution.SUBMITTED
+                || state.phase() == Phase.COMPLETE || state.phase() == Phase.TERMINAL_REQUIRED, CORRUPT);
+        return state;
     }
 
     private SectionProgress restore(Evidence evidence, Step saved) {
