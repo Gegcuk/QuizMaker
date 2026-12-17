@@ -1411,6 +1411,7 @@ public class QuizController {
         try {
             Map<QuestionType, Integer> counts = objectMapper.readerFor(new TypeReference<Map<QuestionType, Integer>>() {})
                     .without(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .readValue(questionsPerTypeJson);
             if (counts == null || counts.isEmpty()) {
                 throw new IllegalArgumentException("Specify at least one question type in questionsPerType.");

@@ -67,6 +67,7 @@ source text or generate factual errors. Local checks do not independently verify
 
 | Observation | What to check |
 | --- | --- |
+| HTTP 400 for trailing JSON | Send exactly one JSON object in the text or document request body, or in the upload field `questionsPerType`. Trailing whitespace is allowed. A second object, even an incomplete one, is rejected before the key is recorded or tokens are reserved. Correct the request and reuse the same key. |
 | HTTP 400 before acceptance | Send integer counts such as `{"MCQ_SINGLE":2}` and use enum names such as `MEDIUM`. Fractional counts and numeric enum ordinals fail before reservation. Multipart settings also enforce the 100-character title, 500-character description and 1–10 minutes per question limits. Errors omit rejected values and parser diagnostics. |
 | HTTP 202 or missing acknowledgement | Poll `GET /api/v1/quizzes/generation-status/{jobId}` as the owner. For a lost start response, retry with the original idempotency key and identical input. Changed input with the same key conflicts. |
 | No content matched the selection | An estimate can use one chunk when a valid selector matches none. For example, selecting index 5 from a document containing only index 0 can return 202 and reserve tokens. The worker rechecks the selection, fails the job before provider dispatch and releases the reservation. Retrying with the same key and input returns the failed job. Use a new key for a corrected selection. |

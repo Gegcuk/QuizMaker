@@ -45201,7 +45201,135 @@
           }
         },
         {
-          "name": "Q455 14 Confirm the job count is unchanged",
+          "name": "Q455 14 Reject two JSON objects in a text request",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"text\":\"Synthetic study notes {{q455Marker}}\",\"difficulty\":\"MEDIUM\",\"questionsPerType\":{\"MCQ_SINGLE\":1}} {\"text\":\"{{q455Marker}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 15 Reject an unfinished second object in a document request",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-document",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"documentId\":\"{{q455Document}}\",\"quizTitle\":\"{{q455Marker}}\",\"difficulty\":\"MEDIUM\",\"questionsPerType\":{\"MCQ_SINGLE\":1}} {",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 16 Reject trailing JSON in upload counts",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"MCQ_SINGLE\":1} {\"TRUE_FALSE\":\"{{q455Marker}}\"}"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 17 Confirm the job count is unchanged",
           "request": {
             "method": "GET",
             "header": [
@@ -45228,7 +45356,7 @@
           }
         },
         {
-          "name": "Q455 15 Sign out",
+          "name": "Q455 18 Sign out",
           "request": {
             "method": "POST",
             "header": [
@@ -45291,8 +45419,8 @@
             "exec": [
               "const v = pm.variables;",
               "const step = pm.info.requestName.split(' ')[1];",
-              "const invalidSettings = Number(step) >= 6 && Number(step) <= 13;",
-              "const expected = step === '15' ? 204 : invalidSettings ? 400 : 200;",
+              "const invalidSettings = Number(step) >= 6 && Number(step) <= 16;",
+              "const expected = step === '18' ? 204 : invalidSettings ? 400 : 200;",
               "pm.test('Documented HTTP status ' + expected, () => pm.response.to.have.status(expected));",
               "if (step === '01') {",
               "    pm.test('Discovery includes both contract groups', () => {",
@@ -45337,7 +45465,7 @@
               "    if (ok) v.set('q455Access', access);",
               "    else pm.execution.setNextRequest(null);",
               "}",
-              "if (step === '05' || step === '14') {",
+              "if (step === '05' || step === '17') {",
               "    const count = pm.response.json().totalElements;",
               "    pm.test('A bounded page returns the job count', () => pm.expect(Number.isInteger(count)).to.equal(true));",
               "    if (step === '05') v.set('q455Count', count);",
@@ -45348,11 +45476,11 @@
               "        const problem = pm.response.json();",
               "        pm.expect(problem.status).to.equal(400);",
               "        pm.expect(typeof problem.detail).to.equal('string');",
-              "        if (step === '08' || step === '11') pm.expect(problem.detail.includes('questionsPerType')).to.equal(true);",
+              "        if (step === '08' || step === '11' || step === '16') pm.expect(problem.detail.includes('questionsPerType')).to.equal(true);",
               "        pm.expect(pm.response.text().includes(v.get('q455Marker'))).to.equal(false);",
               "    });",
               "}",
-              "if (step === '15') {",
+              "if (step === '18') {",
               "    ['Marker', 'LongTitle', 'Document', 'Count', 'Login', 'Access'].forEach(k => v.unset('q455' + k));",
               "}"
             ]

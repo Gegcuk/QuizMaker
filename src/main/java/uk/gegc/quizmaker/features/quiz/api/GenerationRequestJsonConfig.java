@@ -12,7 +12,7 @@ import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest;
 import java.lang.reflect.Type;
 import java.util.List;
 
-/** Reject lossy numeric conversions before validation, idempotency and billing. */
+/** Require a single JSON value and reject lossy numeric conversions before validation and billing. */
 @Configuration(proxyBeanMethods = false)
 public class GenerationRequestJsonConfig implements WebMvcConfigurer {
     @Override
@@ -24,7 +24,8 @@ public class GenerationRequestJsonConfig implements WebMvcConfigurer {
                 .findFirst().orElseThrow();
         var strict = mapper.copy()
                 .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
-                .enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
+                .enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
+                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
         // The worker still reads persisted requests with the original mapper.
         converters.add(0, new MappingJackson2HttpMessageConverter(strict) {

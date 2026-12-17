@@ -595,9 +595,10 @@ retained variable values and Runner logs.
 
 The folder discovers the auth and quizzes groups and checks the required
 binary file part ([D-022](https://github.com/Gegcuk/QuizMaker/issues/938)).
-The 15 requests include eight invalid starts across all three generation
+The 18 requests include eleven invalid starts across all three generation
 operations. They cover fractional counts, a numeric difficulty, an overlong
-title and an out-of-range time per question. Uploads send each setting once
+title, an out-of-range time per question and extra JSON after a valid
+object, including an unfinished second object. Uploads send each setting once
 in the form. Count errors must identify `questionsPerType` without returning
 the submitted chapter title. The folder checks for HTTP 400 without private
 input, compares the author's job count before and after, signs out and clears

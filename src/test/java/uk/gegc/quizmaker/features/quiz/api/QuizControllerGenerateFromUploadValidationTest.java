@@ -385,6 +385,24 @@ class QuizControllerGenerateFromUploadValidationTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"text,true", "document,true", "upload,true", "text,false", "document,false", "upload,false"})
+    @WithMockUser(username = USERNAME, roles = "ADMIN")
+    void rejectsASecondJsonValueBeforeDispatch(String source, boolean complete) throws Exception {
+        String suffix = complete ? " {\"text\":\"PRIVATE_SECOND\"}" : " {\"text\":\"PRIVATE_PARTIAL";
+        String counts = "{\"MCQ_SINGLE\":2}";
+        var request = source.equals("upload") ? uploadRequest(counts + suffix, "MEDIUM")
+                : jsonRequest(source, counts, "\"difficulty\":\"MEDIUM\"", suffix);
+
+        var response = mockMvc.perform(request.header("Idempotency-Key", "original-command"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(400))
+                .andReturn().getResponse();
+        assertThat(response.getContentAsString()).doesNotContain("PRIVATE_", "Jackson", "JsonToken", "java.lang");
+        verifyNoInteractions(documentValidationService, documentProcessingService, rateLimitService, quizService);
+    }
+
+    @ParameterizedTest
     @CsvSource({"text,10.5", "document,10.5", "upload,10.5",
             "text,11", "document,11", "upload,11",
             "text,1.25", "document,1.25", "upload,1.25"})
@@ -473,11 +491,15 @@ class QuizControllerGenerateFromUploadValidationTest {
     }
 
     private MockHttpServletRequestBuilder jsonRequest(String source, String counts, String settings) {
+        return jsonRequest(source, counts, settings, "");
+    }
+
+    private MockHttpServletRequestBuilder jsonRequest(String source, String counts, String settings, String suffix) {
         String input = source.equals("text") ? "\"text\":\"PRIVATE_SOURCE\"" :
                 "\"documentId\":\"" + UUID.randomUUID() + "\"";
         return post("/api/v1/quizzes/generate-from-" + source).with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{" + input + ",\"questionsPerType\":" + counts + "," + settings + "}");
+                .content("{" + input + ",\"questionsPerType\":" + counts + "," + settings + "}" + suffix);
     }
 
     private MockHttpServletRequestBuilder uploadRequest() {
