@@ -167,6 +167,9 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                             .orElseThrow(() -> new DocumentNotFoundException("Document not found: " + request.documentId())));
 
             List<DocumentChunk> chunks = getChunksForScope(document, request);
+            if (chunks.isEmpty()) {
+                throw new ReportedFailure(GenerationFailureMessages.EMPTY_SELECTION, "Empty source selection");
+            }
             Set<Integer> sourceIndexes = new HashSet<>();
             for (DocumentChunk chunk : chunks) {
                 Integer index = chunk.getChunkIndex();

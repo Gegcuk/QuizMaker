@@ -6,6 +6,7 @@ import java.util.Set;
 public final class GenerationFailureMessages {
     public static final String UNEXPECTED = "Generation failed. Please try again later.";
     public static final String NO_OUTPUT = "Generation failed. No usable questions were generated. Check the source and settings.";
+    public static final String EMPTY_SELECTION = "Generation failed. No content matched your selection. Check the selected chapters or chunks.";
     public static final String COVERAGE = "Generation failed: Generated question coverage did not exceed the required threshold";
     public static final String COVERAGE_STORAGE = "Generation failed: Coverage persistence unavailable";
     public static final String DEADLINE = "Generation failed. The time limit was reached before enough questions were ready.";
@@ -13,7 +14,7 @@ public final class GenerationFailureMessages {
     public static final String FINALIZATION = "Generation could not be finalized. No quiz was created; any reserved balance will be released automatically.";
 
     private static final Set<String> KNOWN = Set.of(
-            UNEXPECTED, NO_OUTPUT, COVERAGE, COVERAGE_STORAGE, DEADLINE, INVALID_SOURCE, FINALIZATION,
+            UNEXPECTED, NO_OUTPUT, EMPTY_SELECTION, COVERAGE, COVERAGE_STORAGE, DEADLINE, INVALID_SOURCE, FINALIZATION,
             "AI service unavailable", "AI service temporarily unavailable",
             "Generated question coverage did not exceed the required threshold",
             "Cancelled by user", "Force cancelled by user",

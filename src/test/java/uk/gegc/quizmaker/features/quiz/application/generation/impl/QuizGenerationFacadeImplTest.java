@@ -730,23 +730,6 @@ class QuizGenerationFacadeImplTest {
         }
         
         @Test
-        @DisplayName("No chunks available - throws RuntimeException")
-        void noChunksAvailable_throwsRuntimeException() {
-            // Given
-            when(documentProcessingService.uploadAndProcessDocument(anyString(), any(MultipartFile.class), any()))
-                    .thenReturn(processedDocument);
-            
-            when(aiQuizGenerationService.calculateTotalChunks(eq(processedDocument.getId()), any())).thenReturn(0);
-            
-            // When & Then
-            assertThatThrownBy(() -> facade.generateQuizFromUpload("testuser", mockFile, uploadRequest))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Document has no chunks available for quiz generation");
-            
-            verify(aiQuizGenerationService).calculateTotalChunks(eq(processedDocument.getId()), any());
-        }
-        
-        @Test
         @DisplayName("Insufficient tokens - propagates exception")
         void insufficientTokens_propagatesException() {
             // Given
@@ -1163,21 +1146,6 @@ class QuizGenerationFacadeImplTest {
             // Verify UTF-8 encoding was used (bytes should contain UTF-8 encoded special characters)
             verify(documentProcessingService).uploadAndProcessDocument(eq("testuser"), any(byte[].class), eq("text-input.txt"), any());
         }
-        
-        @Test
-        @DisplayName("Verification fails - throws RuntimeException")
-        void verificationFails_throwsRuntimeException() {
-            // Given
-            when(documentProcessingService.uploadAndProcessDocument(any(), any(), any(), any()))
-                    .thenReturn(processedTextDocument);
-            
-            when(aiQuizGenerationService.calculateTotalChunks(eq(processedTextDocument.getId()), any())).thenReturn(0);
-            
-            // When & Then
-            assertThatThrownBy(() -> facade.generateQuizFromText("testuser", textRequest))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Document has no chunks available for quiz generation");
-        }
     }
     
     // ============================================================================
@@ -1319,128 +1287,51 @@ class QuizGenerationFacadeImplTest {
     class VerifyDocumentChunksTests {
         
         @Test
-        @DisplayName("Valid document with chunks (upload) - no exception")
+        @DisplayName("A positive upload estimate preserves the selected chunk index")
         void validDocument_withChunks_upload_noException() {
             // Given
             UUID docId = UUID.randomUUID();
             uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromUploadRequest uploadRequest = 
                 new uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromUploadRequest(
-                    null, null, QuizScope.ENTIRE_DOCUMENT, null, null, null, "Quiz", null,
+                    null, null, QuizScope.SPECIFIC_CHUNKS, List.of(5), null, null, "Quiz", null,
                     Map.of(uk.gegc.quizmaker.features.question.domain.model.QuestionType.MCQ_SINGLE, 3),
                     Difficulty.MEDIUM, 2, null, List.of(), null
                 );
             
-            when(aiQuizGenerationService.calculateTotalChunks(eq(docId), any())).thenReturn(5);
+            var selection = uploadRequest.toGenerateQuizFromDocumentRequest(docId);
+            when(aiQuizGenerationService.calculateTotalChunks(docId, selection)).thenReturn(1);
             
             // When & Then - no exception
             assertThatNoException().isThrownBy(() -> 
                 facade.verifyDocumentChunks(docId, uploadRequest)
             );
             
-            verify(aiQuizGenerationService).calculateTotalChunks(eq(docId), any());
+            verify(aiQuizGenerationService).calculateTotalChunks(docId, selection);
+            assertThat(selection.chunkIndices()).containsExactly(5);
         }
         
         @Test
-        @DisplayName("Document with no chunks (upload) - throws RuntimeException")
-        void documentWithNoChunks_upload_throwsRuntimeException() {
-            // Given
-            UUID docId = UUID.randomUUID();
-            uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromUploadRequest uploadRequest = 
-                new uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromUploadRequest(
-                    null, null, QuizScope.ENTIRE_DOCUMENT, null, null, null, "Quiz", null,
-                    Map.of(uk.gegc.quizmaker.features.question.domain.model.QuestionType.MCQ_SINGLE, 3),
-                    Difficulty.MEDIUM, 2, null, List.of(), null
-                );
-            
-            when(aiQuizGenerationService.calculateTotalChunks(eq(docId), any())).thenReturn(0);
-            
-            // When & Then
-            assertThatThrownBy(() -> facade.verifyDocumentChunks(docId, uploadRequest))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Document has no chunks available for quiz generation");
-        }
-        
-        @Test
-        @DisplayName("Valid document with chunks (text) - no exception")
+        @DisplayName("A positive text estimate preserves the selected chunk index")
         void validDocument_withChunks_text_noException() {
             // Given
             UUID docId = UUID.randomUUID();
             uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest textRequest = 
                 new uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest(
-                    "Sample text", null, null, null, QuizScope.ENTIRE_DOCUMENT, null, null, null, "Quiz", null,
+                    "Sample text", null, null, null, QuizScope.SPECIFIC_CHUNKS, List.of(5), null, null, "Quiz", null,
                     Map.of(uk.gegc.quizmaker.features.question.domain.model.QuestionType.MCQ_SINGLE, 3),
                     Difficulty.MEDIUM, 2, null, List.of()
                 );
             
-            when(aiQuizGenerationService.calculateTotalChunks(eq(docId), any())).thenReturn(3);
+            var selection = textRequest.toGenerateQuizFromDocumentRequest(docId);
+            when(aiQuizGenerationService.calculateTotalChunks(docId, selection)).thenReturn(1);
             
             // When & Then - no exception
             assertThatNoException().isThrownBy(() -> 
                 facade.verifyDocumentChunks(docId, textRequest)
             );
             
-            verify(aiQuizGenerationService).calculateTotalChunks(eq(docId), any());
-        }
-        
-        @Test
-        @DisplayName("Document with no chunks (text) - throws RuntimeException")
-        void documentWithNoChunks_text_throwsRuntimeException() {
-            // Given
-            UUID docId = UUID.randomUUID();
-            uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest textRequest = 
-                new uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest(
-                    "Sample text", null, null, null, QuizScope.ENTIRE_DOCUMENT, null, null, null, "Quiz", null,
-                    Map.of(uk.gegc.quizmaker.features.question.domain.model.QuestionType.MCQ_SINGLE, 3),
-                    Difficulty.MEDIUM, 2, null, List.of()
-                );
-            
-            when(aiQuizGenerationService.calculateTotalChunks(eq(docId), any())).thenReturn(0);
-            
-            // When & Then
-            assertThatThrownBy(() -> facade.verifyDocumentChunks(docId, textRequest))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Document has no chunks available for quiz generation");
-        }
-        
-        @Test
-        @DisplayName("Negative chunk count - throws RuntimeException")
-        void negativeChunkCount_throwsRuntimeException() {
-            // Given
-            UUID docId = UUID.randomUUID();
-            uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromUploadRequest uploadRequest = 
-                new uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromUploadRequest(
-                    null, null, QuizScope.ENTIRE_DOCUMENT, null, null, null, "Quiz", null,
-                    Map.of(uk.gegc.quizmaker.features.question.domain.model.QuestionType.MCQ_SINGLE, 3),
-                    Difficulty.MEDIUM, 2, null, List.of(), null
-                );
-            
-            when(aiQuizGenerationService.calculateTotalChunks(eq(docId), any())).thenReturn(-1);
-            
-            // When & Then
-            assertThatThrownBy(() -> facade.verifyDocumentChunks(docId, uploadRequest))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Document has no chunks available for quiz generation");
-        }
-        
-        @Test
-        @DisplayName("Chunk calculation fails - propagates exception")
-        void chunkCalculationFails_propagatesException() {
-            // Given
-            UUID docId = UUID.randomUUID();
-            uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest textRequest = 
-                new uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest(
-                    "Sample text", null, null, null, QuizScope.ENTIRE_DOCUMENT, null, null, null, "Quiz", null,
-                    Map.of(uk.gegc.quizmaker.features.question.domain.model.QuestionType.MCQ_SINGLE, 3),
-                    Difficulty.MEDIUM, 2, null, List.of()
-                );
-            
-            when(aiQuizGenerationService.calculateTotalChunks(eq(docId), any()))
-                    .thenThrow(new RuntimeException("Failed to calculate chunks"));
-            
-            // When & Then
-            assertThatThrownBy(() -> facade.verifyDocumentChunks(docId, textRequest))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Failed to calculate chunks");
+            verify(aiQuizGenerationService).calculateTotalChunks(docId, selection);
+            assertThat(selection.chunkIndices()).containsExactly(5);
         }
     }
     

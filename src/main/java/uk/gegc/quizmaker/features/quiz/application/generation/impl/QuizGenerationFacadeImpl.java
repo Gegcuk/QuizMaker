@@ -119,12 +119,6 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         return startQuizGeneration(username, request, idempotencyKey);
     }
 
-    private static final class NoGenerationChunksException extends RuntimeException {
-        private NoGenerationChunksException() {
-            super("Document has no chunks available for quiz generation. Please try processing the document again.");
-        }
-    }
-
     @Override
     public QuizGenerationResponse generateQuizFromUpload(String username, MultipartFile file, GenerateQuizFromUploadRequest request) {
         return generateQuizFromUpload(username, file, request, null);
@@ -158,7 +152,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                     request.toGenerateQuizFromDocumentRequest(source.documentId()),
                     operation.getId()
             );
-        } catch (InsufficientTokensException | NoGenerationChunksException e) {
+        } catch (InsufficientTokensException e) {
             throw e;
         } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException e) {
             throw e;
@@ -206,7 +200,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                     request.toGenerateQuizFromDocumentRequest(source.documentId()),
                     operation.getId()
             );
-        } catch (InsufficientTokensException | NoGenerationChunksException e) {
+        } catch (InsufficientTokensException e) {
             throw e;
         } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException e) {
             throw e;
@@ -234,7 +228,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         log.info("Verifying document chunks for document: {}", documentId);
         int totalChunks = aiQuizGenerationService.calculateTotalChunks(documentId, request.toGenerateQuizFromDocumentRequest(documentId));
         if (totalChunks <= 0) {
-            throw new NoGenerationChunksException();
+            throw new IllegalStateException("Generation chunk estimate must be positive");
         }
         log.info("Document verification successful: {} chunks available", totalChunks);
     }
@@ -245,7 +239,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         log.info("Verifying document chunks for document: {}", documentId);
         int totalChunks = aiQuizGenerationService.calculateTotalChunks(documentId, request.toGenerateQuizFromDocumentRequest(documentId));
         if (totalChunks <= 0) {
-            throw new NoGenerationChunksException();
+            throw new IllegalStateException("Generation chunk estimate must be positive");
         }
         log.info("Document verification successful: {} chunks available", totalChunks);
     }

@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.quiz.api;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -13,7 +14,9 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Valid;
+import jakarta.validation.Validator;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import lombok.RequiredArgsConstructor;
@@ -306,6 +309,7 @@ public class QuizController {
     private final QuizGenerationJobService jobService;
     private final QuizGenerationJobRepository jobRepository;
     private final ObjectMapper objectMapper;
+    private final Validator validator;
     private final RateLimitService rateLimitService;
     private final TrustedProxyUtil trustedProxyUtil;
     private final ModerationService moderationService;
@@ -1002,8 +1006,6 @@ public class QuizController {
         String acceptedLanguage = GenerationLanguagePolicy.requireSupportedOrDefault(language);
 
         var strategy = uploadOption(ProcessDocumentRequest.ChunkingStrategy.class, chunkingStrategy, "chunkingStrategy");
-        documentValidationService.validateFileUpload(file, chunkingStrategy, maxChunkSize);
-
         // Parse questions per type from JSON string
         Map<QuestionType, Integer> questionsPerType = parseQuestionsPerType(questionsPerTypeJson);
 
@@ -1025,7 +1027,13 @@ public class QuizController {
                 acceptedLanguage
         );
 
-        // Process document and start quiz generation
+        // MVC does not apply @Valid to a record assembled from individual multipart parameters.
+        var violations = validator.validate(request);
+        if (!violations.isEmpty()) {
+            throw new ConstraintViolationException(violations);
+        }
+        documentValidationService.validateFileUpload(file, chunkingStrategy, maxChunkSize);
+
         // Rate limit quiz generation starts: 3 per minute per user
         rateLimitService.checkRateLimit("quiz-generation-start", authentication.getName(), 3);
         
@@ -1401,7 +1409,9 @@ public class QuizController {
 
     private Map<QuestionType, Integer> parseQuestionsPerType(String questionsPerTypeJson) {
         try {
-            var counts = objectMapper.readValue(questionsPerTypeJson, new TypeReference<Map<QuestionType, Integer>>() {});
+            Map<QuestionType, Integer> counts = objectMapper.readerFor(new TypeReference<Map<QuestionType, Integer>>() {})
+                    .without(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+                    .readValue(questionsPerTypeJson);
             if (counts == null || counts.isEmpty()) {
                 throw new IllegalArgumentException("Specify at least one question type in questionsPerType.");
             }

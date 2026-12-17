@@ -67,8 +67,9 @@ source text or generate factual errors. Local checks do not independently verify
 
 | Observation | What to check |
 | --- | --- |
-| HTTP 400 before acceptance | Read the problem type and field names. For example, send `{"MCQ_SINGLE":2}` in the multipart `questionsPerType` field. Binding errors omit rejected values and parser diagnostics. |
+| HTTP 400 before acceptance | Send integer counts such as `{"MCQ_SINGLE":2}` and use enum names such as `MEDIUM`. Fractional counts and numeric enum ordinals fail before reservation. Multipart settings also enforce the 100-character title, 500-character description and 1–10 minutes per question limits. Errors omit rejected values and parser diagnostics. |
 | HTTP 202 or missing acknowledgement | Poll `GET /api/v1/quizzes/generation-status/{jobId}` as the owner. For a lost start response, retry with the original idempotency key and identical input. Changed input with the same key conflicts. |
+| No content matched the selection | An estimate can use one chunk when a valid selector matches none. For example, selecting index 5 from a document containing only index 0 can return 202 and reserve tokens. The worker rechecks the selection, fails the job before provider dispatch and releases the reservation. Retrying with the same key and input returns the failed job. Use a new key for a corrected selection. |
 | No usable output | Check source suitability and generation settings. Compare bounded provider, invalid response and validation categories. A single bad question can be dropped while valid questions survive. |
 | Insufficient coverage or deadline reached | Inspect the optional coverage counts and the original execution deadline. Exactly 80% fails. Saving and settlement can continue after expiry for sufficient validated output. |
 | Cancelled or interrupted work | Check the committed job status before retrying. Use [finalization recovery](quiz-generation-finalization.md) for pending reservation release or interrupted execution. |

@@ -5,6 +5,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.*;
+import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
@@ -16,13 +17,18 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.ai.application.AiProviderTaskScheduler;
 import uk.gegc.quizmaker.features.ai.application.AiQuizGenerationService;
+import uk.gegc.quizmaker.features.ai.application.StructuredAiClient;
+import uk.gegc.quizmaker.features.ai.application.impl.AiQuizGenerationServiceImpl;
 import uk.gegc.quizmaker.features.ai.application.impl.PromptTemplateServiceImpl;
+import uk.gegc.quizmaker.features.ai.infra.parser.QuestionResponseParser;
 import uk.gegc.quizmaker.features.billing.application.*;
 import uk.gegc.quizmaker.features.billing.application.impl.*;
 import uk.gegc.quizmaker.features.billing.domain.model.*;
@@ -35,22 +41,29 @@ import uk.gegc.quizmaker.features.document.domain.model.Document;
 import uk.gegc.quizmaker.features.document.domain.model.DocumentChunk;
 import uk.gegc.quizmaker.features.document.domain.repository.DocumentRepository;
 import uk.gegc.quizmaker.features.document.infra.mapping.DocumentMapper;
+import uk.gegc.quizmaker.features.question.application.QuestionContentShuffler;
+import uk.gegc.quizmaker.features.question.application.QuestionContentValidationService;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromDocumentRequest;
+import uk.gegc.quizmaker.features.quiz.api.dto.QuizGenerationStatus;
+import uk.gegc.quizmaker.features.quiz.api.dto.QuizScope;
 import uk.gegc.quizmaker.features.quiz.application.generation.*;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizGenerationJobServiceImpl;
+import uk.gegc.quizmaker.features.quiz.config.GenerationLeaseSchedulingConfig;
 import uk.gegc.quizmaker.features.quiz.config.QuizJobProperties;
 import uk.gegc.quizmaker.features.quiz.domain.events.QuizGenerationRequestedEvent;
 import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.*;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
+import uk.gegc.quizmaker.shared.config.AiRateLimitConfig;
 import uk.gegc.quizmaker.shared.config.FeatureFlags;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -65,6 +78,8 @@ import static org.mockito.Mockito.*;
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @TestPropertySource(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create"})
 @Import({QuizGenerationFacadeImpl.class, QuizGenerationJobServiceImpl.class,
+        AiQuizGenerationServiceImpl.class, GenerationWorkExecutorImpl.class, GenerationLeaseSchedulingConfig.class,
+        AiRateLimitConfig.class, QuestionContentShuffler.class,
         QuizGenerationIdempotencyServiceImpl.class, QuizGenerationRequestCanonicalizer.class,
         GenerationWorkServiceImpl.class, QuizGenerationCheckpointServiceImpl.class, QuizGenerationCheckpointCodec.class,
         BillingServiceImpl.class, InternalBillingServiceImpl.class, EstimationServiceImpl.class,
@@ -130,7 +145,14 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
     @Autowired TransactionTemplate transactions;
     @Autowired EntityManager entityManager;
     @Autowired AcceptanceListener listener;
-    @MockitoBean AiQuizGenerationService ai;
+    @Autowired GenerationWorkExecutor executor;
+    @MockitoSpyBean AiQuizGenerationService ai;
+    @MockitoBean ChatClient chat;
+    @MockitoBean StructuredAiClient structured;
+    @MockitoBean AiProviderTaskScheduler scheduler;
+    @MockitoBean QuestionResponseParser responseParser;
+    @MockitoBean QuestionContentValidationService validation;
+    @MockitoBean ProviderUsageService usage;
     @MockitoBean QuizAssemblyService assembly;
     @MockitoBean BillingMetricsService billingMetrics;
     // Unused ingestion/storage boundaries: acceptance only reads an already processed source.
@@ -167,8 +189,6 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
         });
         request = new GenerateQuizFromDocumentRequest(source.getId(), null, null, null, null, null, null,
                 Map.of(QuestionType.TRUE_FALSE, 1), Difficulty.EASY, null, null, null, "en");
-        when(ai.calculateTotalChunks(eq(source.getId()), eq(request))).thenReturn(1);
-        when(ai.calculateEstimatedGenerationTime(eq(1), eq(request.questionsPerType()))).thenReturn(30);
     }
 
     @AfterEach void cleanup() {
@@ -242,6 +262,57 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
             assertBalance(996, 4);
         });
         verifyGenerationWasNotExecuted();
+    }
+
+    @Test void emptySelectionFailsInTheWorkerAndReleasesTheOriginalReservationExactlyOnce() {
+        var selection = new GenerateQuizFromDocumentRequest(source.getId(), QuizScope.SPECIFIC_CHUNKS, List.of(5),
+                null, null, null, null, request.questionsPerType(), request.difficulty(), 1, null, null, "en");
+        assertThat(documents.findByIdWithChunks(source.getId()).orElseThrow().getChunks())
+                .extracting(DocumentChunk::getChunkIndex).containsExactly(0);
+
+        var accepted = facade.startQuizGeneration(owner.getUsername(), selection, key);
+        UUID jobId = accepted.jobId();
+        assertThat(accepted.status()).isEqualTo(GenerationStatus.PROCESSING);
+        inNewTransaction(() -> {
+            var job = jobs.findById(jobId).orElseThrow();
+            assertThat(job.getStatus()).isEqualTo(GenerationStatus.PENDING);
+            assertThat(job.getTotalChunks()).isOne();
+            assertThat(works.findById(jobId).orElseThrow().getState()).isEqualTo(QuizGenerationWork.State.READY);
+            var reservation = reservations.findById(job.getBillingReservationId()).orElseThrow();
+            assertThat(reservation.getState()).isEqualTo(ReservationState.ACTIVE);
+            assertThat(reservation.getEstimatedTokens()).isEqualTo(3L);
+            assertBalance(997, 3);
+        });
+
+        executor.execute(jobId);
+        inNewTransaction(() -> {
+            var failed = jobs.findById(jobId).orElseThrow();
+            assertThat(failed.getStatus()).isEqualTo(GenerationStatus.FAILED);
+            assertThat(failed.getErrorMessage()).isEqualTo(GenerationFailureMessages.EMPTY_SELECTION);
+            assertThat(QuizGenerationStatus.fromEntity(failed, true).errorMessage())
+                    .contains("No content matched your selection");
+            assertThat(failed.getGeneratedQuizId()).isNull();
+            assertThat(failed.getBillingState()).isEqualTo(BillingState.RELEASED);
+            var reservation = reservations.findById(failed.getBillingReservationId()).orElseThrow();
+            assertThat(reservation.getId()).isEqualTo(listener.reservationId);
+            assertThat(reservation.getState()).isEqualTo(ReservationState.RELEASED);
+            assertThat(reservation.getCommittedTokens()).isZero();
+            assertBalance(1000, 0);
+        });
+
+        var replay = facade.startQuizGeneration(owner.getUsername(), selection, key);
+        assertThat(replay.jobId()).isEqualTo(jobId);
+        assertThat(replay.status()).isEqualTo(GenerationStatus.FAILED);
+        executor.execute(jobId);
+        inNewTransaction(() -> {
+            var work = works.findById(jobId).orElseThrow();
+            assertThat(work.getState()).isEqualTo(QuizGenerationWork.State.DONE);
+            assertThat(work.getExecutions()).isOne();
+            assertThat(ledger.findByUserId(owner.getId())).extracting(entry -> entry.getType())
+                    .containsExactlyInAnyOrder(TokenTransactionType.RESERVE, TokenTransactionType.RELEASE);
+            assertBalance(1000, 0);
+        });
+        verifyNoInteractions(chat, structured, scheduler, usage, assembly);
     }
 
     @Test void acceptedRequestCommitsJobWorkReservationAndOperationLinkTogether() {
