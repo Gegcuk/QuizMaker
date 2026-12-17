@@ -52,7 +52,7 @@ public final class AssignmentPublishDto {
 
     @Schema(name = "AssignmentPublicationFinding")
     public enum ValidationFinding { INVALID_REFERENCE, RELEASE_RULE_REQUIRED, CONFLICTING_RELEASE_RULES, INVALID_RELEASE_RULE,
-        RELEASE_BEFORE_EXAM_CLOSE, INVALID_EXAM_BANK, ATTEMPT_POLICY_FIXED }
+        RELEASE_BEFORE_EXAM_CLOSE, INVALID_EXAM_BANK, ATTEMPT_POLICY_FIXED, MANUAL_RELEASE_REQUIRES_ORGANIZATION }
 
     @Schema(name = "PublishedFormalExam", description = "FORMAL_EXAM/v1 uses a precomputed RANDOM_COUNT form, sequential one-at-a-time delivery, answer before next, no skip or backtracking, binary points, no pause or grace and detailed review disabled.")
     public record PublishedExam(@NotNull String presetId, int presetVersion, int questionCount,

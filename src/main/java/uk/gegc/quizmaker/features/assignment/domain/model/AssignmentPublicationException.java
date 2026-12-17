@@ -8,7 +8,7 @@ public final class AssignmentPublicationException extends RuntimeException {
         UNSUPPORTED_TRANSACTION, PERSISTENCE_UNAVAILABLE, INVALID_FORMAL_POLICY }
     public enum FormalFinding {
         RELEASE_RULE_REQUIRED, CONFLICTING_RELEASE_RULES, INVALID_RELEASE_RULE, RELEASE_BEFORE_EXAM_CLOSE,
-        INVALID_EXAM_BANK, ATTEMPT_POLICY_FIXED
+        INVALID_EXAM_BANK, ATTEMPT_POLICY_FIXED, MANUAL_RELEASE_REQUIRES_ORGANIZATION
     }
     private final Reason reason;
     private final FormalFinding finding;

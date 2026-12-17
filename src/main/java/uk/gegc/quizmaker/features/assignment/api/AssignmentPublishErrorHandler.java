@@ -61,6 +61,7 @@ public class AssignmentPublishErrorHandler {
             case RELEASE_RULE_REQUIRED -> "Choose an explicit result release rule before publishing the exam.";
             case CONFLICTING_RELEASE_RULES -> "The policy and assignment specify different release configurations. Resolve the conflict before publishing.";
             case INVALID_RELEASE_RULE -> "Choose a valid manual or scheduled release configuration for this quiz revision.";
+            case MANUAL_RELEASE_REQUIRES_ORGANIZATION -> "Manual result release requires an organizational assignment. Choose scheduled release for this personal assignment.";
             case RELEASE_BEFORE_EXAM_CLOSE -> "Results are scheduled before the exam closes. Choose the earliest release time shown or a later time.";
             case INVALID_EXAM_BANK -> "The saved exam revision must contain at least 20 questions using the supported automatic scoring families.";
             case ATTEMPT_POLICY_FIXED -> "The assignment-wide attempt limit and cooldown are fixed after the first committed start or adjustment. Retain both values to publish a correction.";

@@ -108,7 +108,7 @@ def example(operation, name=None):
         value = content.get('example')
         if value is None:
             value = next(iter(content['examples'].values()))['value']
-    return json.loads(value) if isinstance(value, str) else value
+    return json.loads(value) if isinstance(value, str) else copy.deepcopy(value)
 
 
 def seed(root, catalog):
@@ -150,6 +150,9 @@ def seed(root, catalog):
             body.update(commandId=str(uuid.uuid4()), expectedVersion=version, rule=example(preview))
             body['rule']['schedule']['localTime'] = f'2026-12-18T{hour}:00:00'
             release_ids.append(local.api('POST', route, body, token)['id'])
+        manual = example(publication)
+        manual.update(commandId=str(uuid.uuid4()), expectedVersion=len(release_ids))
+        manual_id = local.api('POST', route, manual, token)['id']
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     keys = ','.join(map(local.identifier, (assignment, author['id'], revision, learner['id'], roster)))
@@ -159,7 +162,8 @@ def seed(root, catalog):
         INSERT INTO fixture_formal_scope VALUES({keys});
         """, catalog)
     data = {'baseUrl': local.BASE_URL, 'assignmentId': assignment, 'quizRevisionId': revision,
-            'sourceVersionId': roster, 'memberId': learner['id'], 'earlyConfig': release_ids[0], 'exactConfig': release_ids[1]}
+            'sourceVersionId': roster, 'memberId': learner['id'], 'earlyConfig': release_ids[0],
+            'exactConfig': release_ids[1], 'manualConfig': manual_id}
     for prefix, account in [('owner', author), ('foreign', foreign)]:
         data.update({prefix + field.capitalize(): account[field] for field in ('username', 'password')})
     local.save_private(root / 'runner.private.json', {

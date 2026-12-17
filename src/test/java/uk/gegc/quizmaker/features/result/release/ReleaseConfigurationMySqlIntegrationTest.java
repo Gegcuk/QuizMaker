@@ -322,6 +322,8 @@ class ReleaseConfigurationMySqlIntegrationTest {
             }
         };
         var root = (Logger) LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME);
+        var jdbcLogger = (Logger) LoggerFactory.getLogger(JdbcTemplate.class);
+        var jdbcLevel = jdbcLogger.getLevel();
         var loggers = List.of((Logger) LoggerFactory.getLogger(TransactionInterceptor.class),
                 (Logger) LoggerFactory.getLogger(TransactionTemplate.class),
                 (Logger) LoggerFactory.getLogger(DataSourceTransactionManager.class));
@@ -329,6 +331,8 @@ class ReleaseConfigurationMySqlIntegrationTest {
         captured.setContext(root.getLoggerContext()); captured.start(); root.addAppender(captured);
         loggers.forEach(logger -> { levels.put(logger, logger.getLevel()); logger.setLevel(Level.TRACE); });
         try {
+            // Ordinary JDBC statement logging can inherit DEBUG from an earlier Spring test context.
+            jdbcLogger.setLevel(Level.INFO);
             faults.read = read;
             assertThatThrownBy(() -> AttemptTransactions.readCommitted(transactions).executeWithoutResult(status -> {
                 jdbc.update("UPDATE quizzes SET title='before caught authorization failure' WHERE quiz_id=UUID_TO_BIN(?)", quiz.toString());
@@ -360,6 +364,7 @@ class ReleaseConfigurationMySqlIntegrationTest {
             assertThat(proxied.read(quiz, revision, saved.id())).isEqualTo(saved);
         } finally {
             faults.read = null;
+            jdbcLogger.setLevel(jdbcLevel);
             loggers.forEach(logger -> logger.setLevel(levels.get(logger)));
             root.detachAppender(captured); captured.stop();
         }

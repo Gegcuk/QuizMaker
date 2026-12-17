@@ -1592,8 +1592,8 @@ Use the verified JAR in `target/` and the idle dedicated localhost stack.
 The fixture runs the collection folder through local Newman 6.2.1 from the npm
 cache. It loads the exact verified JAR, creates a disposable MySQL catalog, and
 seeds synthetic users and a 40-question quiz. The exact author, audience and
-assignment authority applies only to this fixture catalog. It publishes early
-and exact-deadline release configurations through the author API.
+assignment authority applies only to this fixture catalog. It publishes manual,
+early scheduled and exact-deadline configurations through the author API.
 
 ```bash
 run_dir=$(mktemp -d /private/tmp/quizmaker-1066-postman-XXXXXX)
@@ -1601,8 +1601,9 @@ python3 -B postman/fixtures/formal_assignment.py run "$run_dir"
 ```
 
 The folder reads live discovery and the grouped OpenAPI before creating a
-draft. It checks that 17:00 cannot be used for an 18:00 exam close, corrects the
-draft, publishes using the exact 18:00 rule, repeats the original publish
+draft. It rejects a 17:00 release for an 18:00 exam close and a manual rule for
+the personal assignment. It corrects the draft, publishes using the exact
+18:00 rule, repeats the original publish
 command and checks a conflicting replay and foreign-author denial. It signs
 out both users and clears run variables. The fixture verifies one durable
 publication, one publication receipt and zero starts, restores the previous

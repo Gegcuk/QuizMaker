@@ -45548,6 +45548,9 @@
                   "    pm.expect(validation.schema.$ref).to.match(/AssignmentPublicationValidationProblem$/);",
                   "    pm.expect((typeof early === 'string' ? JSON.parse(early) : early).validationFindings)",
                   "        .to.eql(['RELEASE_BEFORE_EXAM_CLOSE']);",
+                  "    const manual = validation.examples['Manual release on a personal assignment'].value;",
+                  "    pm.expect((typeof manual === 'string' ? JSON.parse(manual) : manual).validationFindings)",
+                  "        .to.eql([\"MANUAL_RELEASE_REQUIRES_ORGANIZATION\"]);",
                   "    pm.expect(sample.configuration.policy.presetId).to.equal('FORMAL_EXAM');",
                   "    sample.assignmentId = pm.environment.get('assignmentId');",
                   "    sample.commandId = pm.variables.replaceIn('{{$guid}}');",
@@ -45779,6 +45782,119 @@
           ]
         },
         {
+          "name": "07a Save the personal draft with a manual rule",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/draft",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066ManualDraft}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const draft = JSON.parse(pm.variables.get('q1066Draft'));",
+                  "const settings = draft.configuration.policy.formalExam;",
+                  "delete settings.policyReleaseConfigurationId;",
+                  "settings.assignmentReleaseConfigurationId = pm.environment.get('manualConfig');",
+                  "const previous = JSON.parse(pm.variables.get('q1066EarlyBody'));",
+                  "pm.variables.set('q1066ManualDraft', JSON.stringify({",
+                  "    commandId: pm.variables.replaceIn('{{$guid}}'), expectedVersion: previous.expectedVersion, configuration: draft.configuration",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The personal draft saves the proposed manual configuration', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const draft = pm.response.json();",
+                  "    pm.expect(draft.configuration.policy.formalExam.assignmentReleaseConfigurationId)",
+                  "        .to.equal(pm.environment.get('manualConfig'));",
+                  "    pm.variables.set('q1066ManualBody', JSON.stringify({expectedVersion: draft.version}));",
+                  "    pm.variables.set('q1066ManualKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07b Reject manual release for a personal assignment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066ManualKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066ManualBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Manual release requires an organizational assignment', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.validationFindings).to.eql([\"MANUAL_RELEASE_REQUIRES_ORGANIZATION\"]);",
+                  "    pm.expect(problem.detail).to.equal(\"Manual result release requires an organizational assignment. Choose scheduled release for this personal assignment.\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "08 Save the correction to the exact deadline",
           "request": {
             "method": "PUT",
@@ -45814,7 +45930,7 @@
                 "exec": [
                   "const draft = JSON.parse(pm.variables.get('q1066Draft'));",
                   "draft.configuration.policy.formalExam.policyReleaseConfigurationId = pm.environment.get('exactConfig');",
-                  "const previous = JSON.parse(pm.variables.get('q1066EarlyBody'));",
+                  "const previous = JSON.parse(pm.variables.get('q1066ManualBody'));",
                   "pm.variables.set('q1066Correction', JSON.stringify({",
                   "    commandId: pm.variables.replaceIn('{{$guid}}'), expectedVersion: previous.expectedVersion, configuration: draft.configuration",
                   "}));"
@@ -46098,7 +46214,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('The owner session ends', () => pm.response.to.have.status(204));",
-                  "for (const suffix of ['Owner', 'Draft', 'EarlyKey', 'PublishKey', 'EarlyBody', 'Correction', 'PublishBody', 'Ack', 'Changed']) {",
+                  "for (const suffix of ['Owner', 'Draft', 'EarlyKey', 'PublishKey', 'EarlyBody', 'ManualDraft', 'ManualBody', 'ManualKey', 'Correction', 'PublishBody', 'Ack', 'Changed']) {",
                   "    pm.variables.unset('q1066' + suffix);",
                   "}"
                 ]

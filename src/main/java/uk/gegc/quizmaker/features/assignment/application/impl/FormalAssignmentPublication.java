@@ -2,6 +2,8 @@ package uk.gegc.quizmaker.features.assignment.application.impl;
 
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Definition;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.PolicyReference;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Scope;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.ScopeKind;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy.ReleaseBinding;
@@ -9,6 +11,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy.Sourc
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationReader;
 import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationService.Publication;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
 import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfigurationException;
 
 import java.time.ZoneId;
@@ -27,7 +30,7 @@ final class FormalAssignmentPublication {
         this.releases = releases;
     }
 
-    Definition bind(Definition draft) {
+    Definition bind(Definition draft, Scope scope) {
         var policy = draft.policy();
         var exam = policy.formalExam();
         if (exam == null) return draft;
@@ -48,6 +51,7 @@ final class FormalAssignmentPublication {
         UUID configuration = fromPolicy == null ? fromAssignment : fromPolicy;
         var publication = readRelease(source, draft.quizRevisionId(), configuration);
         if (!ReleaseBinding.supports(publication.rule())) throw new AssignmentPublicationException(INVALID_RELEASE_RULE);
+        requireReleaseScope(scope, publication.rule());
         var schedule = publication.rule().schedule();
         var close = draft.availability().closesAt();
         if (schedule != null && schedule.instant().isBefore(close)) {
@@ -57,6 +61,12 @@ final class FormalAssignmentPublication {
         var binding = new ReleaseBinding(publication.id(), publication.publicationVersion(),
                 fromPolicy == null ? Source.ASSIGNMENT : Source.POLICY, publication.rule());
         return draft.withPolicy(new PolicyReference(policy.schemaVersion(), policy.preset(), exam.bind(binding)));
+    }
+
+    static void requireReleaseScope(Scope scope, ReleaseConfiguration rule) {
+        if (scope.kind() == ScopeKind.PERSONAL && rule.triggers().contains(ReleaseConfiguration.Trigger.MANUAL)) {
+            throw new AssignmentPublicationException(MANUAL_RELEASE_REQUIRES_ORGANIZATION);
+        }
     }
 
     void verifyAttemptTerms(UUID assignmentId, FormalExamPolicy previous, FormalExamPolicy next) {

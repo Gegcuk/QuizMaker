@@ -62,6 +62,11 @@ public class AssignmentPublishController {
              "releaseTimeFinding":{"field":"release.schedule.localTime","earliestReleaseAt":"2026-12-18T18:00:00Z",
               "examTimeZone":"Europe/London"}}
             """;
+    private static final String PERSONAL_MANUAL_RELEASE_EXAMPLE = """
+            {"type":"https://quizzence.com/docs/errors/invalid-argument","title":"Unprocessable Entity","status":422,
+             "detail":"Manual result release requires an organizational assignment. Choose scheduled release for this personal assignment.",
+             "validationFindings":["MANUAL_RELEASE_REQUIRES_ORGANIZATION"]}
+            """;
 
     private final AssignmentPublicationService assignments;
 
@@ -79,6 +84,7 @@ public class AssignmentPublishController {
                     + "An authorized exact replay returns the original acknowledgement, even after a later publication. "
                     + "Online only. Supports FREE_PRACTICE/v1 and the rostered FORMAL_EXAM/v1. "
                     + "Publish a formal exam with one explicit revision-bound manual or scheduled release rule. "
+                    + "Manual release requires an organizational assignment. Personal assignments require scheduled release. "
                     + "A scheduled instant must be at or after close. The first committed start or adjustment fixes the base attempt limit and cooldown. "
                     + "Publication stores the policy and release evidence without executing either.",
             parameters = @Parameter(name = IDEMPOTENCY_KEY, in = ParameterIn.HEADER, required = true,
@@ -101,7 +107,8 @@ public class AssignmentPublishController {
     @ApiResponse(responseCode = "422", description = "An exact draft reference could not be validated for publication.",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE,
                     schema = @Schema(implementation = ValidationProblem.class),
-                    examples = @ExampleObject(name = "Release scheduled before exam close", value = EARLY_RELEASE_EXAMPLE)))
+                    examples = {@ExampleObject(name = "Release scheduled before exam close", value = EARLY_RELEASE_EXAMPLE),
+                            @ExampleObject(name = "Manual release on a personal assignment", value = PERSONAL_MANUAL_RELEASE_EXAMPLE)}))
     @ApiResponse(responseCode = "500", description = "Retained assignment evidence is inconsistent.",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "503", description = "Publication could not be confirmed. Retry with the original key and body.",

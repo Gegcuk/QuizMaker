@@ -112,6 +112,8 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
             Head next;
             if(head.draftId().equals(head.publishedDraftId())) {
                 published=snapshot(head,head.publicationId(),Status.PUBLISHED); next=head;
+                var exam = published.snapshot().definition().policy().formalExam();
+                if (exam != null) FormalAssignmentPublication.requireReleaseScope(head.scope(), exam.release().rule());
             } else {
                 var previous = head.publicationId() == null ? null : snapshot(head, head.publicationId(), Status.PUBLISHED).snapshot();
                 var definition = draft.snapshot().definition();
@@ -119,7 +121,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                         previous == null ? null : previous.definition().policy().formalExam(), definition.policy().formalExam());
                 int number = previous == null ? 1 : Math.addExact(previous.version(), 1);
                 published=new Captured(new Snapshot(UUID.randomUUID(),head.assignmentId(),number,1,Status.PUBLISHED,
-                        head.ownerId(),head.scope(),formal.bind(definition),now),labels);
+                        head.ownerId(),head.scope(),formal.bind(definition, head.scope()),now),labels);
                 repository.insert(published);
                 next=new Head(head.assignmentId(),head.ownerId(),head.scope(),Math.addExact(head.version(),1),head.draftId(),
                         published.snapshot().id(),head.draftId());

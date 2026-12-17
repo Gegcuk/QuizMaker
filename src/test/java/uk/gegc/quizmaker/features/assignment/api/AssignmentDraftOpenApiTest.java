@@ -380,6 +380,9 @@ class AssignmentDraftOpenApiTest {
             assertThat(value.at("/formalExam/release/schedule/instant").asText()).isEqualTo("2026-12-18T18:00:00Z");
             assertThat(spec.at("/components/schemas/AssignmentPublicationSummary/properties/formalExam/$ref").asText())
                     .endsWith("/PublishedFormalExam");
+            var manual = publish.at("/responses/422/content/application~1problem+json/examples/Manual release on a personal assignment/value");
+            var problem = manual.isTextual() ? json.readTree(manual.asText()) : manual;
+            assertThat(problem.at("/validationFindings/0").asText()).isEqualTo("MANUAL_RELEASE_REQUIRES_ORGANIZATION");
         }
         when(assignments.publish(any())).thenThrow(new AssignmentPublicationException(
                 OffsetDateTime.parse("2026-12-18T18:00:00Z"), "Europe/London"));
@@ -390,6 +393,19 @@ class AssignmentDraftOpenApiTest {
                 .andExpect(jsonPath("$.releaseTimeFinding.field").value("release.schedule.localTime"))
                 .andExpect(jsonPath("$.releaseTimeFinding.earliestReleaseAt").value("2026-12-18T18:00:00Z"))
                 .andExpect(jsonPath("$.releaseTimeFinding.examTimeZone").value("Europe/London"));
+    }
+
+    @Test
+    @WithMockUser
+    void personalManualReleaseReturnsAnActionablePublicationFinding() throws Exception {
+        when(assignments.publish(any())).thenThrow(new AssignmentPublicationException(
+                AssignmentPublicationException.FormalFinding.MANUAL_RELEASE_REQUIRES_ORGANIZATION));
+        mvc.perform(post(PUBLISH).header(KEY, VALID_KEY).contentType("application/json").content(PUBLISH_BODY))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.validationFindings[0]").value("MANUAL_RELEASE_REQUIRES_ORGANIZATION"))
+                .andExpect(jsonPath("$.detail").value("Manual result release requires an organizational assignment. Choose scheduled release for this personal assignment."))
+                .andExpect(jsonPath("$.releaseTimeFinding").doesNotExist());
     }
 
     @Test

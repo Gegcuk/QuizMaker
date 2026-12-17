@@ -2854,8 +2854,11 @@ time alone provides no rule. For an exam closing at 18:00 in Europe/London,
 a scheduled 17:00 returns `422 RELEASE_BEFORE_EXAM_CLOSE` in
 `validationFindings`. The `releaseTimeFinding` identifies the schedule field,
 18:00 and the exam zone. Exactly 18:00 is valid. Later instants and the
-configuration's captured zone and offset are preserved. Manual publication
-retains the requirement for separate release authority.
+configuration's captured zone and offset are preserved. Manual release
+requires an organizational assignment under #633 and retains the separate
+release authority. A personal assignment selecting manual release gets
+`422 MANUAL_RELEASE_REQUIRES_ORGANIZATION` in `validationFindings`; its draft
+can be corrected to use scheduled release.
 
 The assignment head lock covers policy changes and the current authority
 checks. A committed start in `attempt_assignment_start_binding` or an
