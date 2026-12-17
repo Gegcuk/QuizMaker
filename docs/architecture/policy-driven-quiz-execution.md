@@ -2832,6 +2832,51 @@ source integrations. Before enabling cross-origin browser clients, the CORS depl
 must allow `Idempotency-Key`, which the current default allowlist omits. Starting attempts from
 the published version remains #534.
 
+### Formal exam publication (#1066)
+
+A draft can select the versioned `FORMAL_EXAM/v1` reference with a nonempty
+authenticated roster, an exact flat quiz revision, a closing instant and
+`policy.formalExam` settings. The exam selects 20 questions with
+`RANDOM_COUNT/selection-seed-v1`, uses sequential one-at-a-time delivery with
+answer before next, scores one binary point per item and passes at 7,000 basis
+points. The timer is 1,800 seconds, bounded by the assignment close, with no
+pause or grace. Detailed review is disabled. Publication validates that the
+bank has at least 20 items and uses the five supported automatic question
+families. The D38 test bank has 40 items. Its exact selected composition is
+evidence from the seeded selector and start in #1070/#668.
+
+Send `attemptLimit`, `cooldownSeconds` and `examTimeZone` with the formal
+settings. A valid explicit `policyReleaseConfigurationId` in the selected
+policy is sufficient. Use `assignmentReleaseConfigurationId` when the policy
+leaves the choice open. Different references are a conflict. The configuration
+must belong to the same content owner, quiz and immutable revision. A close
+time alone provides no rule. For an exam closing at 18:00 in Europe/London,
+a scheduled 17:00 returns `422 RELEASE_BEFORE_EXAM_CLOSE` in
+`validationFindings`. The `releaseTimeFinding` identifies the schedule field,
+18:00 and the exam zone. Exactly 18:00 is valid. Later instants and the
+configuration's captured zone and offset are preserved. Manual publication
+retains the requirement for separate release authority.
+
+The assignment head lock covers policy changes and the current authority
+checks. A committed start in `attempt_assignment_start_binding` or an
+individual adjustment recorded in `assignment_attempt_policy_freezes` fixes
+both base attempt terms for the whole assignment. #1070 uses the shared head
+lock and commits the start binding with the attempt. #1071 must use the same
+head lock, recheck the current publication and insert the freeze marker in the
+same transaction as its first committed adjustment. A permitted correction
+with equal base terms can publish without resetting any learner's history.
+
+V192 adds formal settings and a bound release snapshot to the existing
+immutable draft and version tables. Versions, head changes and receipts
+commit together. Existing practice writers use the original discriminator and
+a null formal payload. Older readers reject the new discriminator. Keep the
+draft, publication and release-configuration endpoints gated until the
+installation supplies current scoped management, source and roster authority.
+Use the original key and body after an uncertain outcome. Deploy the additive
+migration before enabling authoring and repair committed versions forward.
+Actual start, result visibility after deadline extensions and rollout evidence
+remain with #1070, #1068 and #668.
+
 ### Assignment revocation and emergency cancellation (#798)
 
 An ordinary revoke uses `ASSIGNMENT_REVOKE` on the exact assignment. It takes the

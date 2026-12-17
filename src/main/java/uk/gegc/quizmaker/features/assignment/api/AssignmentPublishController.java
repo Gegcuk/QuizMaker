@@ -44,6 +44,25 @@ public class AssignmentPublishController {
              "validationFindings":[]}
             """;
 
+    private static final String FORMAL_VERSION_EXAMPLE = """
+            {"assignmentId":"44444444-4444-4444-8444-444444444444",
+             "publicationId":"77777777-7777-4777-8777-777777777777","version":8,"publicationNumber":1,
+             "quizRevisionId":"22222222-2222-4222-8222-222222222222","publishedAt":"2026-12-01T10:00:00Z",
+             "validationFindings":[],"formalExam":{"presetId":"FORMAL_EXAM","presetVersion":1,"questionCount":20,
+              "selectionVersion":"selection-seed-v1","durationSeconds":1800,"passBasisPoints":7000,"attemptLimit":1,
+              "cooldownSeconds":0,"examTimeZone":"Europe/London","closesAt":"2026-12-18T18:00:00Z",
+              "release":{"configurationId":"88888888-8888-4888-8888-888888888888","publicationVersion":1,
+               "ruleVersion":1,"source":"POLICY","trigger":"SCHEDULED","categories":["TOTAL_SCORE","PASS_FAIL"],
+               "schedule":{"instant":"2026-12-18T18:00:00Z","localTime":"2026-12-18T18:00:00","zoneId":"Europe/London","offset":"Z"}}}}
+            """;
+    private static final String EARLY_RELEASE_EXAMPLE = """
+            {"type":"https://quizzence.com/docs/errors/invalid-argument","title":"Unprocessable Entity","status":422,
+             "detail":"Results are scheduled before the exam closes. Choose the earliest release time shown or a later time.",
+             "validationFindings":["RELEASE_BEFORE_EXAM_CLOSE"],
+             "releaseTimeFinding":{"field":"release.schedule.localTime","earliestReleaseAt":"2026-12-18T18:00:00Z",
+              "examTimeZone":"Europe/London"}}
+            """;
+
     private final AssignmentPublicationService assignments;
 
     public AssignmentPublishController(AssignmentPublicationService assignments) {
@@ -58,13 +77,17 @@ public class AssignmentPublishController {
                     + "Publishing the same draft with a fresh key and current version reuses its publication. "
                     + "After an uncertain write, retry with the original assignment ID, Idempotency-Key and body. "
                     + "An authorized exact replay returns the original acknowledgement, even after a later publication. "
-                    + "Online only. The supported policy reference is FREE_PRACTICE/v1.",
+                    + "Online only. Supports FREE_PRACTICE/v1 and the rostered FORMAL_EXAM/v1. "
+                    + "Publish a formal exam with one explicit revision-bound manual or scheduled release rule. "
+                    + "A scheduled instant must be at or after close. The first committed start or adjustment fixes the base attempt limit and cooldown. "
+                    + "Publication stores the policy and release evidence without executing either.",
             parameters = @Parameter(name = IDEMPOTENCY_KEY, in = ParameterIn.HEADER, required = true,
                     description = "One UUID per command. Reuse it with identical input for an exact retry.",
                     schema = @Schema(type = "string", format = "uuid"), example = "55555555-5555-4555-8555-555555555555"))
     @ApiResponse(responseCode = "200", description = "Immutable publication summary and validation findings.",
             content = @Content(schema = @Schema(implementation = View.class),
-                    examples = @ExampleObject(name = "Publication acknowledgement", value = VERSION_EXAMPLE)))
+                    examples = {@ExampleObject(name = "Publication acknowledgement", value = VERSION_EXAMPLE),
+                            @ExampleObject(name = "Formal exam publication", value = FORMAL_VERSION_EXAMPLE)}))
     @ApiResponse(responseCode = "400", description = "Malformed request, invalid ID or missing Idempotency-Key.",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required.",
@@ -77,7 +100,8 @@ public class AssignmentPublishController {
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "422", description = "An exact draft reference could not be validated for publication.",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE,
-                    schema = @Schema(implementation = ValidationProblem.class)))
+                    schema = @Schema(implementation = ValidationProblem.class),
+                    examples = @ExampleObject(name = "Release scheduled before exam close", value = EARLY_RELEASE_EXAMPLE)))
     @ApiResponse(responseCode = "500", description = "Retained assignment evidence is inconsistent.",
             content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     @ApiResponse(responseCode = "503", description = "Publication could not be confirmed. Retry with the original key and body.",

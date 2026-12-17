@@ -1,13 +1,16 @@
 package uk.gegc.quizmaker.features.assignment.api;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.PositiveOrZero;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
+import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Result;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Save;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
@@ -79,7 +82,8 @@ public final class AssignmentDraftDto {
     ) {
         private Save command(UUID assignmentId, long expectedVersion, UUID commandId) {
             var definition = new Definition(quizRevisionId, contentSchemaVersion,
-                    new PolicyReference(policy.schemaVersion(), new PresetReference(policy.presetId(), policy.presetVersion())),
+                    new PolicyReference(policy.schemaVersion(), new PresetReference(policy.presetId(), policy.presetVersion()),
+                            policy.formalExam() == null ? null : policy.formalExam().toPolicy()),
                     new Audience(audience.schemaVersion(), audience.kind(), audience.sourceVersionId(), audience.memberIds()),
                     new Availability(availability.opensAt(), availability.closesAt()),
                     new Capacity(capacity.limit(), capacity.enforcement()),
@@ -92,7 +96,8 @@ public final class AssignmentDraftDto {
             var def = snapshot.definition();
             return new Configuration(new DraftScope(snapshot.scope().kind(), snapshot.scope().organizationId()),
                     def.quizRevisionId(), def.contentSchemaVersion(),
-                    new DraftPolicy(def.policy().schemaVersion(), def.policy().preset().id(), def.policy().preset().version()),
+                    new DraftPolicy(def.policy().schemaVersion(), def.policy().preset().id(), def.policy().preset().version(),
+                            FormalExam.from(def.policy().formalExam())),
                     new DraftAudience(def.audience().schemaVersion(), def.audience().kind(),
                             def.audience().sourceVersionId(), def.audience().memberIds()),
                     new DraftAvailability(def.availability().opensAt(), def.availability().closesAt()),
@@ -112,12 +117,40 @@ public final class AssignmentDraftDto {
     ) { }
 
     @Schema(name = "AssignmentDraftPolicy", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
-            description = "Exact policy schema/preset reference. The delivered tuple is schema 1, FREE_PRACTICE, version 1.")
+            description = "Exact schema 1 reference to FREE_PRACTICE/v1 or FORMAL_EXAM/v1. Only FORMAL_EXAM requires formalExam.")
     public record DraftPolicy(
             @NotNull @Positive @Schema(minimum = "1", maximum = "1") Integer schemaVersion,
-            @NotBlank @Size(max = 128) @Schema(allowableValues = "FREE_PRACTICE") String presetId,
-            @NotNull @Positive @Schema(minimum = "1", maximum = "1") Integer presetVersion
+            @NotBlank @Size(max = 128) @Schema(allowableValues = {"FREE_PRACTICE", "FORMAL_EXAM"}) String presetId,
+            @NotNull @Positive @Schema(minimum = "1", maximum = "1") Integer presetVersion,
+            @Valid @JsonInclude(JsonInclude.Include.NON_NULL) FormalExam formalExam
     ) { }
+
+    @Schema(name = "FormalExamDraftSettings", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
+            description = "Authenticated rostered exam. A supported exact release configuration is required before publication.")
+    public record FormalExam(
+            @NotNull @Positive @Schema(description = "Base maximum per learner. Fixed across publications after the first committed start or adjustment.")
+            Long attemptLimit,
+            @NotNull @PositiveOrZero @Schema(description = "Whole seconds from the prior attempt's terminal instant. Fixed together with attemptLimit.")
+            Long cooldownSeconds,
+            @NotBlank @Size(max = 100) @Schema(example = "Europe/London", description = "Exam IANA time zone used for deadline guidance.")
+            String examTimeZone,
+            @Schema(description = "Exact published configuration selected by the policy. Sufficient on its own.")
+            UUID policyReleaseConfigurationId,
+            @Schema(description = "Exact published configuration selected for this assignment. A different policy configuration conflicts.")
+            UUID assignmentReleaseConfigurationId
+    ) {
+        FormalExamPolicy toPolicy() {
+            return FormalExamPolicy.draft(attemptLimit, cooldownSeconds, examTimeZone,
+                    policyReleaseConfigurationId, assignmentReleaseConfigurationId);
+        }
+
+        static FormalExam from(FormalExamPolicy policy) {
+            return policy == null ? null : new FormalExam(policy.attemptLimit(), policy.cooldownSeconds(),
+                    policy.examTimeZone(), policy.policyReleaseConfigurationId(), policy.assignmentReleaseConfigurationId());
+        }
+
+        @Override public String toString() { return "FormalExamDraftSettings[redacted]"; }
+    }
 
     @Schema(name = "AssignmentDraftAudience", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record DraftAudience(

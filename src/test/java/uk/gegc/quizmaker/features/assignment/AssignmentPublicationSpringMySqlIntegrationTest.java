@@ -58,6 +58,8 @@ import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentAdmi
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
 import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
+import uk.gegc.quizmaker.features.result.application.impl.ReleaseConfigurationReaderImpl;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcReleaseConfigurationRepository;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -105,6 +107,7 @@ import static uk.gegc.quizmaker.features.user.domain.model.PermissionName.*;
 @TestExecutionListeners(listeners=AssignmentPublicationSpringMySqlIntegrationTest.SchemaCleanup.class,
         mergeMode=TestExecutionListeners.MergeMode.MERGE_WITH_DEFAULTS)
 @Import({AssignmentPublicationServiceImpl.class,JdbcAssignmentPublicationRepository.class,
+        ReleaseConfigurationReaderImpl.class, JdbcReleaseConfigurationRepository.class,
         AssignmentAdministrationServiceImpl.class,JdbcAssignmentAdministrationRepository.class,
         ExecutionAuditServiceImpl.class,JdbcExecutionAuditRepository.class,
         AuthenticatedUserLookupImpl.class,TransactionConfig.class,AssignmentPublicationSpringMySqlIntegrationTest.Config.class})

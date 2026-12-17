@@ -12,7 +12,10 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContractException;
+import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfigurationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
@@ -122,8 +125,11 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         try {
             var audience = new Audience(rs.getInt("audience_schema_version"), AudienceKind.valueOf(rs.getString("audience_kind")),
                     uuid(rs,"audience_source_version_id"), json(rs.getString("audience_members"),new TypeReference<List<UUID>>(){}));
+            String formal = rs.getString("formal_exam");
             var definition = new Definition(uuid(rs,"quiz_revision_id"),rs.getInt("content_schema_version"),
-                    new PolicyReference(rs.getInt("policy_schema_version"),new PresetReference(rs.getString("preset_id"),rs.getInt("preset_version"))),
+                    new PolicyReference(rs.getInt("policy_schema_version"),
+                            new PresetReference(rs.getString("preset_id"),rs.getInt("preset_version")),
+                            formal == null ? null : json(formal, new TypeReference<FormalExamPolicy>() {})),
                     audience,new Availability(instant(rs,"opens_at"),instant(rs,"closes_at")),
                     new Capacity(rs.getObject("capacity_limit",Integer.class), rs.getString("capacity_enforcement") == null ? null
                             : CapacityEnforcement.valueOf(rs.getString("capacity_enforcement"))),
@@ -133,7 +139,8 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
             return new Captured(new Snapshot(id,assignmentId,rs.getInt("version"),rs.getInt("schema_version"),status,
                     uuid(rs,"owner_id"),new Scope(ScopeKind.valueOf(rs.getString("scope_kind")),uuid(rs,"organization_id")),
                     definition,instant(rs,"recorded_at")),readDesignations(rs.getString("participant_designations")));
-        } catch (AssignmentPublicationException | PresetResolutionException invalidSnapshot) {
+        } catch (AssignmentPublicationException | AssignmentContractException | PresetResolutionException
+                 | ReleaseConfigurationException invalidSnapshot) {
             // These invariants describe persisted evidence, so a caller cannot repair them by resubmitting.
             throw new AssignmentPublicationException(CORRUPT);
         }
@@ -156,6 +163,26 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         return safe(() -> !sql.query("SELECT id FROM quiz_revisions WHERE id=UUID_TO_BIN(:id) AND schema_version=:version FOR SHARE",
                 ids(id).addValue("version",version),(rs,row)->rs.getBytes(1)).isEmpty());
     }
+    @Override public Optional<FormalSource> formalSource(UUID revisionId) {
+        return safe(() -> sql.query("""
+                SELECT r.owner_id, r.quiz_id, COUNT(i.id) AS question_count,
+                       COUNT(CASE WHEN q.question_type IN ('MCQ_SINGLE','MCQ_MULTI','TRUE_FALSE','FILL_GAP','ORDERING')
+                                  THEN 1 END) AS supported_count
+                FROM quiz_revisions r
+                LEFT JOIN quiz_revision_items i ON i.quiz_revision_id=r.id
+                LEFT JOIN question_revisions q ON q.id=i.question_revision_id
+                WHERE r.id=UUID_TO_BIN(:id) AND r.schema_version=1
+                GROUP BY r.owner_id, r.quiz_id
+                """, ids(revisionId), (rs, row) -> new FormalSource(uuid(rs, "owner_id"), uuid(rs, "quiz_id"),
+                rs.getLong("question_count"), rs.getLong("supported_count"))).stream().findFirst());
+    }
+
+    @Override public boolean attemptPolicyFixed(UUID assignmentId) {
+        return safe(() -> Boolean.TRUE.equals(sql.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM attempt_assignment_start_binding WHERE assignment_id=UUID_TO_BIN(:id))
+                    OR EXISTS(SELECT 1 FROM assignment_attempt_policy_freezes WHERE assignment_id=UUID_TO_BIN(:id))
+                """, ids(assignmentId), Boolean.class)));
+    }
     @Override public void insert(Captured capture) {
         safe(() -> {
             var s=capture.snapshot(); var d=s.definition(); var a=d.audience(); var p=d.policy();
@@ -171,14 +198,15 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                     .addValue("opens",timestamp(d.availability().opensAt())).addValue("closes",timestamp(d.availability().closesAt()))
                     .addValue("capacity",d.capacity().limit()).addValue("enforcement",d.capacity().enforcement()==null?null:d.capacity().enforcement().name())
                     .addValue("guest",d.guests().enabled()).addValue("name",d.guests().displayName().name()).addValue("email",d.guests().email().name())
-                    .addValue("time",timestamp(s.recordedAt()));
+                    .addValue("time",timestamp(s.recordedAt()))
+                    .addValue("formal", p.formalExam() == null ? null : PrivateSqlText.of(json(p.formalExam())));
             sql.update("INSERT INTO " + table(s.status()) + """
                     (id,assignment_id,version,schema_version,status,owner_id,scope_kind,organization_id,quiz_revision_id,content_schema_version,
                     policy_schema_version,preset_id,preset_version,audience_schema_version,audience_kind,audience_source_version_id,audience_members,
-                    participant_designations,opens_at,closes_at,capacity_limit,capacity_enforcement,guest_access,guest_display_name,guest_email,recorded_at)
+                    participant_designations,opens_at,closes_at,capacity_limit,capacity_enforcement,guest_access,guest_display_name,guest_email,recorded_at,formal_exam)
                     VALUES(UUID_TO_BIN(:id),UUID_TO_BIN(:assignment),:number,:schema,:status,UUID_TO_BIN(:owner),:scope,UUID_TO_BIN(:org),
                     UUID_TO_BIN(:revision),:contentVersion,:policyVersion,:preset,:presetVersion,:audienceVersion,:audienceKind,UUID_TO_BIN(:source),
-                    :members,:labels,:opens,:closes,:capacity,:enforcement,:guest,:name,:email,:time)
+                    :members,:labels,:opens,:closes,:capacity,:enforcement,:guest,:name,:email,:time,:formal)
                     """,values);
             return null;
         });

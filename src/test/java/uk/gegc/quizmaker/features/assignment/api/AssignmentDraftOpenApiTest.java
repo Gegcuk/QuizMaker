@@ -44,6 +44,7 @@ import uk.gegc.quizmaker.shared.config.SecurityConfig;
 import uk.gegc.quizmaker.shared.util.TrustedProxyUtil;
 
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -357,6 +358,38 @@ class AssignmentDraftOpenApiTest {
                 .andReturn().getResponse().getContentAsString();
         assertThat(json.readTree(actual)).isEqualTo(json.readTree(example(operation, "/responses/200/content/application~1json")));
         verify(assignments).publish(new Publish(ID, 7, UUID.fromString(VALID_KEY)));
+    }
+
+    @Test
+    @WithMockUser
+    void formalExamplesAndEarlyScheduleFindingAreDiscoverableInBothSpecifications() throws Exception {
+        for (String specPath : List.of("/v3/api-docs/assignments", "/v3/api-docs")) {
+            var spec = specification(specPath);
+            String path = "/requestBody/content/application~1json/examples/Formal exam/value";
+            var request = spec.path("paths").path(CREATE).path("post").at(path);
+            var command = json.readValue(request.isTextual() ? request.asText() : request.toString(),
+                    AssignmentDraftDto.CreateRequest.class).command();
+            assertThat(command.definition().policy().preset().id()).isEqualTo("FORMAL_EXAM");
+            assertThat(command.definition().policy().formalExam().attemptLimit()).isEqualTo(1);
+            assertThat(command.definition().policy().formalExam().policyReleaseConfigurationId()).isNotNull();
+
+            var publish = spec.path("paths").path(PUBLISH_PATH).path("post");
+            var response = publish.at("/responses/200/content/application~1json/examples/Formal exam publication/value");
+            var value = response.isTextual() ? json.readTree(response.asText()) : response;
+            assertThat(value.at("/formalExam/release/source").asText()).isEqualTo("POLICY");
+            assertThat(value.at("/formalExam/release/schedule/instant").asText()).isEqualTo("2026-12-18T18:00:00Z");
+            assertThat(spec.at("/components/schemas/AssignmentPublicationSummary/properties/formalExam/$ref").asText())
+                    .endsWith("/PublishedFormalExam");
+        }
+        when(assignments.publish(any())).thenThrow(new AssignmentPublicationException(
+                OffsetDateTime.parse("2026-12-18T18:00:00Z"), "Europe/London"));
+        mvc.perform(post(PUBLISH).header(KEY, VALID_KEY).contentType("application/json").content(PUBLISH_BODY))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.validationFindings[0]").value("RELEASE_BEFORE_EXAM_CLOSE"))
+                .andExpect(jsonPath("$.releaseTimeFinding.field").value("release.schedule.localTime"))
+                .andExpect(jsonPath("$.releaseTimeFinding.earliestReleaseAt").value("2026-12-18T18:00:00Z"))
+                .andExpect(jsonPath("$.releaseTimeFinding.examTimeZone").value("Europe/London"));
     }
 
     @Test
