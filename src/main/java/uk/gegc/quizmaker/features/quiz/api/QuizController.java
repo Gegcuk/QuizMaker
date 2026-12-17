@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.quiz.api;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
@@ -32,6 +33,7 @@ import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
+import uk.gegc.quizmaker.shared.api.advice.RedactRequestValues;
 import uk.gegc.quizmaker.shared.security.annotation.RequirePermission;
 import org.springframework.security.core.Authentication;
 import org.springframework.validation.annotation.Validated;
@@ -82,6 +84,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -108,6 +111,8 @@ public class QuizController {
             + "Default limits are four active jobs and two concurrent chunks per job; completion order may differ. "
             + "AI generation has a five-minute deadline from first execution, excluding queue wait and retained across restart. "
             + "On expiry, strictly more than 80% validated coverage may complete under the existing billing tariff; otherwise the job fails without charge. "
+            + "Invalid generation settings return a 400 problem without echoing supplied values. After acceptance, "
+            + "check generation status for a safe failure description. "
             + "Finalization can finish after the deadline. Jobs already started before this policy was introduced retain their previous deadline behavior.";
 
     private static final String BULK_QUIZ_UPDATE_REQUEST_EXAMPLE = """
@@ -854,6 +859,7 @@ public class QuizController {
                     )
             }
     )
+    @RedactRequestValues
     @PostMapping("/generate-from-document")
     @RequirePermission(PermissionName.QUIZ_CREATE)
     public ResponseEntity<QuizGenerationResponse> generateQuizFromDocument(
@@ -878,6 +884,8 @@ public class QuizController {
     @Operation(
             summary = "Upload document and generate quiz in one operation (Async)",
             description = "Upload a PDF, EPUB, or UTF-8 text document, process it, and start quiz generation in one operation. "
+                    + "Send file, difficulty and questionsPerType as multipart fields. Use a JSON object for questionsPerType. "
+                    + "Send each setting once. Existing query parameters for settings remain supported. "
                     + "The server streams the upload into bounded staging and verifies the staged content bytes; a filename and multipart content type alone never determine the accepted type. "
                     + "Client-extracted selected text is supported when sent as UTF-8 text with a .txt or .text filename. "
                     + "Reuse the same Idempotency-Key only for a retry of the same upload command; the actual file bytes and material settings are bound to the key, so a different same-size file returns 409. "
@@ -946,6 +954,7 @@ public class QuizController {
                     )
             }
     )
+    @RedactRequestValues
     @PostMapping(value = "/generate-from-upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @RequirePermission(PermissionName.QUIZ_CREATE)
     public ResponseEntity<QuizGenerationResponse> generateQuizFromUpload(
@@ -992,7 +1001,7 @@ public class QuizController {
     ) {
         String acceptedLanguage = GenerationLanguagePolicy.requireSupportedOrDefault(language);
 
-        // Validate file upload
+        var strategy = uploadOption(ProcessDocumentRequest.ChunkingStrategy.class, chunkingStrategy, "chunkingStrategy");
         documentValidationService.validateFileUpload(file, chunkingStrategy, maxChunkSize);
 
         // Parse questions per type from JSON string
@@ -1000,16 +1009,16 @@ public class QuizController {
 
         // Create the combined request DTO
         GenerateQuizFromUploadRequest request = new GenerateQuizFromUploadRequest(
-                chunkingStrategy != null ? ProcessDocumentRequest.ChunkingStrategy.valueOf(chunkingStrategy.toUpperCase()) : null,
+                strategy,
                 maxChunkSize,
-                quizScope != null ? QuizScope.valueOf(quizScope.toUpperCase()) : null,
+                uploadOption(QuizScope.class, quizScope, "quizScope"),
                 chunkIndices,
                 chapterTitle,
                 chapterNumber,
                 quizTitle,
                 quizDescription,
                 questionsPerType,
-                Difficulty.valueOf(difficulty.toUpperCase()),
+                uploadOption(Difficulty.class, difficulty, "difficulty"),
                 estimatedTimePerQuestion,
                 categoryId,
                 tagIds,
@@ -1078,6 +1087,7 @@ public class QuizController {
                     )
             }
     )
+    @RedactRequestValues
     @PostMapping("/generate-from-text")
     @RequirePermission(PermissionName.QUIZ_CREATE)
     public ResponseEntity<QuizGenerationResponse> generateQuizFromText(
@@ -1380,14 +1390,24 @@ public class QuizController {
         }
     }
 
-    /**
-     * Parse questions per type from JSON string
-     */
+    private static <E extends Enum<E>> E uploadOption(Class<E> type, String value, String field) {
+        if (value == null) return null;
+        try {
+            return Enum.valueOf(type, value.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("Choose a supported value for " + field + ".");
+        }
+    }
+
     private Map<QuestionType, Integer> parseQuestionsPerType(String questionsPerTypeJson) {
         try {
-            return objectMapper.readValue(questionsPerTypeJson, new TypeReference<Map<QuestionType, Integer>>() {});
-        } catch (Exception e) {
-            throw new IllegalArgumentException("Invalid questionsPerType JSON format: " + e.getMessage());
+            var counts = objectMapper.readValue(questionsPerTypeJson, new TypeReference<Map<QuestionType, Integer>>() {});
+            if (counts == null || counts.isEmpty()) {
+                throw new IllegalArgumentException("Specify at least one question type in questionsPerType.");
+            }
+            return counts;
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalArgumentException("Provide questionsPerType as a JSON object with question types and counts from 1 to 10.");
         }
     }
 

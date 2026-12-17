@@ -43,15 +43,19 @@ public class GenerationWorkExecutorImpl implements GenerationWorkExecutor {
     @Override
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void execute(UUID jobId) {
-        workService.claim(jobId).ifPresent(this::executeClaim);
+        try (var ignored = GenerationDiagnostics.protect()) {
+            workService.claim(jobId).ifPresent(this::executeClaim);
+        }
     }
 
     @Override
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public boolean executeNext() {
-        var claim = workService.claimNext();
-        claim.ifPresent(this::executeClaim);
-        return claim.isPresent();
+        try (var ignored = GenerationDiagnostics.protect()) {
+            var claim = workService.claimNext();
+            claim.ifPresent(this::executeClaim);
+            return claim.isPresent();
+        }
     }
 
     private void executeClaim(GenerationWorkClaim claim) {

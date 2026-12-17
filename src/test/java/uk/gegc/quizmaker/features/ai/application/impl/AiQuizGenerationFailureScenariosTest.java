@@ -893,7 +893,10 @@ class AiQuizGenerationFailureScenariosTest {
             verify(internalBillingService, never()).release(any(), anyString(), anyString(), anyString());
         } else {
             verify(eventPublisher, never()).publishEvent(any(QuizGenerationCompletedEvent.class));
-            verify(internalBillingService).release(eq(fixture.reservationId()), anyString(), anyString(), anyString());
+            String reason = "Generation failed. The time limit was reached before enough questions were ready.";
+            assertThat(fixture.job().getErrorMessage()).isEqualTo(reason);
+            verify(internalBillingService).release(eq(fixture.reservationId()), eq(reason),
+                    eq(fixture.job().getId().toString()), eq("quiz:" + fixture.job().getId() + ":release"));
         }
     }
 

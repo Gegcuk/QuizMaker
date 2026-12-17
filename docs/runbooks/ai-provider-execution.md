@@ -43,6 +43,49 @@ two reduced-count attempts. Redistribution retains its existing separate invocat
 budgets. There is no aggregate `2 × planned batches` ceiling. The deadline can
 interrupt remaining attempts, but never extends them or changes fallback eligibility.
 
+## Generation input and failure reporting (#455)
+
+The three `POST /api/v1/quizzes/generate-from-{text,upload,document}` operations
+require `QUIZ_CREATE`. The text and upload paths process the source first. All
+three paths use the owned document and the selected chunks. Only four request
+values enter the trusted question templates.
+
+| Value | Source and bounds |
+| --- | --- |
+| Question type | A supported `QuestionType` key, rendered by enum name |
+| Number of questions | An integer from 1 to 10 per requested type and chunk. The server determines the count for each retry and redistribution. |
+| Difficulty | A `Difficulty` enum. JSON requests default to `MEDIUM`. Upload requires a value. |
+| Target language | An exact supported lowercase ISO 639-1 code. Omitted or null defaults to `en`. |
+
+Titles, descriptions, filenames and chapter selectors are not trusted prompt
+substitutions. The system message stays separate. Trusted instructions and
+the question contract are rendered before appending source text between
+unique, non-colliding markers. Unresolved required placeholders stop dispatch.
+Text resembling instructions or placeholders inside the source remains data.
+This separation reduces prompt injection risk. A model can still follow misleading
+source text or generate factual errors. Local checks do not independently verify facts.
+
+| Observation | What to check |
+| --- | --- |
+| HTTP 400 before acceptance | Read the problem type and field names. For example, send `{"MCQ_SINGLE":2}` in the multipart `questionsPerType` field. Binding errors omit rejected values and parser diagnostics. |
+| HTTP 202 or missing acknowledgement | Poll `GET /api/v1/quizzes/generation-status/{jobId}` as the owner. For a lost start response, retry with the original idempotency key and identical input. Changed input with the same key conflicts. |
+| No usable output | Check source suitability and generation settings. Compare bounded provider, invalid response and validation categories. A single bad question can be dropped while valid questions survive. |
+| Insufficient coverage or deadline reached | Inspect the optional coverage counts and the original execution deadline. Exactly 80% fails. Saving and settlement can continue after expiry for sufficient validated output. |
+| Cancelled or interrupted work | Check the committed job status before retrying. Use [finalization recovery](quiz-generation-finalization.md) for pending reservation release or interrupted execution. |
+| Unrecognized failure, including historical diagnostics | The owner sees a generic failure on both status and listing. Historical rows remain unchanged. Investigate using bounded outcomes and authorized job correlation. |
+
+Use `status` for lifecycle decisions. The wording of `errorMessage` is for
+display. The generation worker uses server-authored reasons for failure and
+reservation release. Never paste request bodies, filenames, prompts, generated
+questions, provider bodies or exception chains into incident reports. Binding,
+ORM and transport diagnostics can include these even at DEBUG. Keep detailed
+request logging disabled. Do not put job IDs or source identifiers in metric labels.
+
+Only a confirmed output-language mismatch rejects an item on language grounds.
+Inconclusive, unsupported and failed checks are reported separately and consume
+no extra provider attempt by themselves. The validation and replacement rules
+belong to #444. The regression checks for #455 cover their reporting.
+
 ## Configuration
 
 | Property | Default | Unit | Meaning |

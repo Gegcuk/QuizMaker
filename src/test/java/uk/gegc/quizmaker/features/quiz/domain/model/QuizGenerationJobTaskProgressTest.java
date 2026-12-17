@@ -267,13 +267,13 @@ class QuizGenerationJobTaskProgressTest {
         job.setProgressPercentage(50.0); // Set explicitly
         
         // When
-        job.markFailed("Test error");
+        job.markFailed("Generation failed: PRIVATE_PROVIDER_DETAIL");
         
         // Then: keeps partial progress (doesn't recalculate to 0)
         assertEquals(GenerationStatus.FAILED, job.getStatus());
         assertEquals(10, job.getCompletedTasks());
         assertEquals(50.0, job.getProgressPercentage());
-        assertEquals("Test error", job.getErrorMessage());
+        assertEquals("Generation failed. Please try again later.", job.getErrorMessage());
     }
 
     @Test

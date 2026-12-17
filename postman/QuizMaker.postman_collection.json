@@ -44693,6 +44693,416 @@
           }
         }
       ]
+    },
+    {
+      "name": "49 Generation validation",
+      "description": "#455. Verify quizzes.generateQuizFromText, generateQuizFromDocument and generateQuizFromUpload validation contracts and check that getGenerationJobs has no new entry. Uses the prepared local author, synthetic metadata and no provider calls.",
+      "item": [
+        {
+          "name": "Q455 01 Discover the auth and quizzes groups",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 02 Check the session contract",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/auth",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 03 Check the generation contracts",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 04 Sign in as the prepared author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q455Login}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 05 Count existing jobs",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generation-jobs?page=0&size=1",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 06 Reject invalid text settings",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"text\":\"Synthetic study notes {{q455Marker}}\",\"difficulty\":\"{{q455Marker}}\",\"questionsPerType\":{\"MCQ_SINGLE\":1}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 07 Reject invalid document settings",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-document",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"documentId\":\"{{q455Document}}\",\"questionsPerType\":{\"MCQ_SINGLE\":\"{{q455Marker}}\"},\"difficulty\":\"MEDIUM\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 08 Reject a chapter title in the question count",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"MCQ_SINGLE\":\"{{q455Marker}}\"}"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 09 Confirm the job count is unchanged",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generation-jobs?page=0&size=1",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Q455 10 Sign out",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json, application/problem+json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q455Access}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const v = pm.variables;",
+              "const step = pm.info.requestName.split(' ')[1];",
+              "if (step === '01') {",
+              "    v.set('q455Marker', 'PRIVATE_CHAPTER_' + v.replaceIn('{{$guid}}'));",
+              "    v.set('q455Document', v.replaceIn('{{$guid}}'));",
+              "}",
+              "if (step === '04') {",
+              "    const data = JSON.parse(pm.environment.get('accessFixtureData') || 'null');",
+              "    const cfg = Array.isArray(data) ? data[0] : data;",
+              "    if (!cfg || cfg.authorUsername !== 'qmfx_author_a' || !cfg.authorPassword) {",
+              "        pm.execution.skipRequest();",
+              "        throw new Error('Set the private local author fixture.');",
+              "    }",
+              "    v.set('q455Login', JSON.stringify({username: cfg.authorUsername, password: cfg.authorPassword}));",
+              "}",
+              "if (Number(step) > 4 && !v.get('q455Access')) {",
+              "    pm.execution.skipRequest();",
+              "    throw new Error('Missing local author session.');",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const v = pm.variables;",
+              "const step = pm.info.requestName.split(' ')[1];",
+              "const expected = step === '10' ? 204 : ['06', '07', '08'].includes(step) ? 400 : 200;",
+              "pm.test('Documented HTTP status ' + expected, () => pm.response.to.have.status(expected));",
+              "if (step === '01') {",
+              "    pm.test('Discovery includes both contract groups', () => {",
+              "        const paths = pm.response.json().groups.map(g => g.specUrl);",
+              "        pm.expect(paths).to.include.members(['/v3/api-docs/auth', '/v3/api-docs/quizzes']);",
+              "    });",
+              "}",
+              "if (step === '02') {",
+              "    pm.test('Auth documents login and session revocation', () => {",
+              "        const paths = pm.response.json().paths;",
+              "        pm.expect(paths['/api/v1/auth/login'].post.responses).to.have.property('200');",
+              "        pm.expect(paths['/api/v1/auth/logout'].post.responses).to.have.property('204');",
+              "    });",
+              "}",
+              "if (step === '03') {",
+              "    const paths = pm.response.json().paths;",
+              "    for (const source of ['text', 'document', 'upload']) {",
+              "        pm.test('Authenticated ' + source + ' generation documents acceptance and safe rejection', () => {",
+              "            const op = paths['/api/v1/quizzes/generate-from-' + source].post;",
+              "            pm.expect(op.security.some(s => s.bearerAuth)).to.equal(true);",
+              "            pm.expect(op.responses).to.have.property('202');",
+              "            pm.expect(JSON.stringify(op.responses['400'].content)).to.include('#/components/schemas/ProblemDetail');",
+              "            pm.expect(op.description).to.include('without echoing supplied values');",
+              "        });",
+              "    }",
+              "    pm.test('D-022 Upload declares a required binary file part', () => {",
+              "        const upload = paths['/api/v1/quizzes/generate-from-upload'].post;",
+              "        const schema = upload.requestBody.content['multipart/form-data'].schema;",
+              "        const form = pm.response.json().components.schemas[schema.$ref.split('/').pop()];",
+              "        pm.expect(form.required).to.include('file');",
+              "        pm.expect(form.required).to.include.members(['difficulty', 'questionsPerType']);",
+              "        pm.expect((upload.parameters || []).some(p => p.in === 'query' && p.required)).to.equal(false);",
+              "        pm.expect(form.properties.file.type).to.equal('string');",
+              "        pm.expect(form.properties.file.format).to.equal('binary');",
+              "    });",
+              "}",
+              "if (step === '04') {",
+              "    v.unset('q455Login');",
+              "    const access = pm.response.json().accessToken;",
+              "    const ok = typeof access === 'string' && access.length > 0;",
+              "    pm.test('Author signed in', () => pm.expect(ok).to.equal(true));",
+              "    if (ok) v.set('q455Access', access);",
+              "    else pm.execution.setNextRequest(null);",
+              "}",
+              "if (step === '05' || step === '09') {",
+              "    const count = pm.response.json().totalElements;",
+              "    pm.test('A bounded page returns the job count', () => pm.expect(Number.isInteger(count)).to.equal(true));",
+              "    if (step === '05') v.set('q455Count', count);",
+              "    else pm.test('Rejected requests created no job', () => pm.expect(count).to.equal(Number(v.get('q455Count'))));",
+              "}",
+              "if (['06', '07', '08'].includes(step)) {",
+              "    pm.test('Invalid settings return a problem without the submitted value', () => {",
+              "        const problem = pm.response.json();",
+              "        pm.expect(problem.status).to.equal(400);",
+              "        pm.expect(typeof problem.detail).to.equal('string');",
+              "        if (step === '08') pm.expect(problem.detail.includes('questionsPerType')).to.equal(true);",
+              "        pm.expect(pm.response.text().includes(v.get('q455Marker'))).to.equal(false);",
+              "    });",
+              "}",
+              "if (step === '10') {",
+              "    ['Marker', 'Document', 'Count', 'Login', 'Access'].forEach(k => v.unset('q455' + k));",
+              "}"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

@@ -40,11 +40,14 @@ import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromDocumentRequest;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizScope;
 import uk.gegc.quizmaker.features.quiz.application.generation.GenerationCoverageSnapshot;
+import uk.gegc.quizmaker.features.quiz.application.generation.GenerationDiagnostics;
 import uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkerContext;
 import uk.gegc.quizmaker.features.quiz.application.generation.GenerationLeaseLostException;
 import uk.gegc.quizmaker.features.quiz.domain.events.QuizGenerationCompletedEvent;
 import uk.gegc.quizmaker.features.quiz.domain.events.QuizGenerationCoverageReconciledEvent;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationCoverageOutcome;
+import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationCoverageException;
+import uk.gegc.quizmaker.features.quiz.domain.model.GenerationFailureMessages;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationStatus;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationJob;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizGenerationJobRepository;
@@ -124,6 +127,15 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
         generateQuizFromDocumentAsync(job, request);
     }
 
+    private static final class ReportedFailure extends AiServiceException {
+        private final String publicMessage;
+
+        private ReportedFailure(String publicMessage, String diagnostic) {
+            super(diagnostic);
+            this.publicMessage = publicMessage;
+        }
+    }
+
     @Override
     public void generateQuizFromDocumentAsync(QuizGenerationJob job, GenerateQuizFromDocumentRequest request) {
         GenerationLanguagePolicy.requireSupportedOrDefault(request.language());
@@ -137,7 +149,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
         ChunkFutureCancellationGroup chunkCancellationGroup = new ChunkFutureCancellationGroup(jobId);
         GenerationProgress progress = new GenerationProgress();
 
-        try {
+        try (var ignored = GenerationDiagnostics.protect()) {
             // Get the job from database and update status in a short transaction
             log.info("Attempting to find job {} in database from thread {}", jobId, Thread.currentThread().getName());
             
@@ -159,7 +171,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             for (DocumentChunk chunk : chunks) {
                 Integer index = chunk.getChunkIndex();
                 if (index == null || index < 0 || !sourceIndexes.add(index)) {
-                    throw new AiServiceException("Invalid or ambiguous source chunk index");
+                    throw new ReportedFailure(GenerationFailureMessages.INVALID_SOURCE, "Invalid or ambiguous source chunk index");
                 }
             }
             progress.setTotalChunks(chunks.size());
@@ -249,7 +261,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             throwIfJobCancelled(jobId);
 
             if (chunkQuestions.isEmpty()) {
-                throw new AiServiceException("Failed to generate any questions for job " + jobId + ". All generation attempts failed.");
+                throw new ReportedFailure(ProviderDeadline.isExpired() ? GenerationFailureMessages.DEADLINE
+                        : GenerationFailureMessages.NO_OUTPUT, "No usable questions were generated");
             }
 
             GenerationCoveragePolicy.Decision initialCoverage = GenerationCoveragePolicy.selectAttemptsAndEvaluate(
@@ -312,7 +325,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                         String.format("Generation failed coverage: %d/%d accepted",
                                 coverage.acceptedTotal(), coverage.requestedTotal())
                 );
-                throw new AiServiceException(String.format(
+                throw new ReportedFailure(ProviderDeadline.isExpired() ? GenerationFailureMessages.DEADLINE
+                        : GenerationFailureMessages.COVERAGE, String.format(
                         "Generated question coverage %d/%d does not exceed the required %d%% threshold",
                         coverage.acceptedTotal(),
                         coverage.requestedTotal(),
@@ -358,7 +372,10 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 finishCancelledGeneration(jobId);
                 return;
             }
-            log.error("Quiz generation failed for job {}", jobId, e);
+            String reason = e instanceof ReportedFailure failure ? failure.publicMessage
+                    : e instanceof QuizGenerationCoverageException ? GenerationFailureMessages.COVERAGE_STORAGE
+                    : GenerationFailureMessages.UNEXPECTED;
+            log.error("Quiz generation failed: {}", reason);
 
             GenerationWorkerContext.runWrite(jobId, () -> {
                 transactionTemplate.executeWithoutResult(status -> {
@@ -369,14 +386,14 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                                     jobId, failedJob.getStatus());
                             return;
                         }
-                        failedJob.markFailed("Generation failed: " + e.getMessage());
+                        failedJob.markFailed(reason);
 
                         if (failedJob.getBillingReservationId() != null && failedJob.getBillingState() == BillingState.RESERVED) {
                             try {
                                 String releaseIdempotencyKey = "quiz:" + jobId + ":release";
                                 internalBillingService.release(
                                         failedJob.getBillingReservationId(),
-                                        "Generation failed: " + e.getMessage(),
+                                        reason,
                                         jobId.toString(),
                                         releaseIdempotencyKey
                                 );
@@ -384,8 +401,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                                 failedJob.addBillingIdempotencyKey("release", releaseIdempotencyKey);
                                 log.info("Released billing reservation {} for failed job {}", failedJob.getBillingReservationId(), jobId);
                             } catch (Exception billingError) {
-                                log.error("Failed to release billing reservation for job {}", jobId, billingError);
-                                failedJob.setLastBillingError("{\"error\":\"Failed to release reservation: " + billingError.getMessage() + "\"}");
+                                log.error("Failed to release billing reservation for job {}", jobId);
+                                failedJob.setLastBillingError("{\"reason\":\"Generation reservation release pending\"}");
                             }
                         }
 
@@ -396,13 +413,14 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
 
             if (progress != null) {
                 progress.setCompleted(true);
-                progress.addError("Generation failed: " + e.getMessage());
+                progress.addError(reason);
             }
             
             // Clean up progress map to prevent memory leaks
             generationProgress.remove(jobId, progress);
 
-            throw new AiServiceException("Failed to generate quiz: " + e.getMessage(), e);
+            throw new AiServiceException("Failed to generate quiz: "
+                    + (e instanceof ReportedFailure failure ? failure.getMessage() : reason));
         } finally {
             chunkCancellationGroup.cancelIncomplete();
             generationProgress.remove(jobId, progress);
@@ -436,7 +454,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             List<Question> allQuestions = new ArrayList<>();
             List<String> chunkErrors = new ArrayList<>();
 
-            try {
+            try (var ignored = GenerationDiagnostics.protect()) {
                 throwIfJobCancelled(jobId);
 
                 // Validate chunk content
@@ -522,9 +540,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 GenerationWorkerContext.rethrowIfLost(e);
                 propagateProviderUsagePersistenceFailure(e);
                 propagateGenerationCancellation(e);
-                log.error("Error generating questions for chunk {}", chunk.getChunkIndex(), e);
-                throw new AiServiceException("Failed to generate questions for chunk " +
-                        chunk.getChunkIndex() + ": " + e.getMessage(), e);
+                log.error("Error generating questions for chunk {}", chunk.getChunkIndex());
+                throw new AiServiceException("Failed to generate questions for chunk " + chunk.getChunkIndex());
             }
         }));
     }
@@ -640,8 +657,8 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             propagateProviderUsagePersistenceFailure(e);
             throwIfJobCancelled(jobId);
             log.error("Error generating {} questions of type {} using structured client",
-                    questionCount, questionType, e);
-            throw new AiServiceException("Failed to generate questions: " + e.getMessage(), e);
+                    questionCount, questionType);
+            throw new AiServiceException("Failed to generate questions");
         }
     }
 
@@ -822,8 +839,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 propagateProviderUsagePersistenceFailure(e);
                 ProviderDeadline.check();
                 throwIfJobCancelled(jobId);
-                log.warn("Strategy 1 (normal) attempt {} failed for {} chunk {}: {}", 
-                        attempt, questionType, chunkIndex, e.getMessage());
+                log.warn("Strategy 1 (normal) attempt {} failed for {} chunk {}", attempt, questionType, chunkIndex);
                 updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " attempt " + attempt + " failed, retrying...");
                 if (providerAttemptBudget.isExhausted()) {
                     logProviderAttemptBudgetExhausted(questionType, chunkIndex, providerAttemptBudget);
@@ -884,8 +900,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                     propagateProviderUsagePersistenceFailure(e);
                     ProviderDeadline.check();
                     throwIfJobCancelled(jobId);
-                    log.warn("Strategy 2 (reduced count) attempt {} failed for {} chunk {}: {}", 
-                            attempt, questionType, chunkIndex, e.getMessage());
+                    log.warn("Strategy 2 (reduced count) attempt {} failed for {} chunk {}", attempt, questionType, chunkIndex);
                     updateJobStatusSafely(jobId, "Chunk " + chunkIndex + ": " + questionType + " reduced count attempt " + attempt + " failed");
                     if (providerAttemptBudget.isExhausted()) {
                         logProviderAttemptBudgetExhausted(questionType, chunkIndex, providerAttemptBudget);
@@ -1140,7 +1155,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             return chunks.size();
         } catch (Exception e) {
             GenerationWorkerContext.rethrowIfLost(e);
-            log.error("Error calculating total chunks for document: {}", documentId, e);
+            log.error("Error calculating total chunks for document: {}", documentId);
             // Return a reasonable default if calculation fails
             return 1;
         }
@@ -1185,7 +1200,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             return jobRepository.save(job);
 
         } catch (JsonProcessingException e) {
-            log.error("Failed to serialize request data for job creation", e);
+            log.error("Failed to serialize request data for job creation");
             throw new AiServiceException("Failed to create generation job", e);
         }
     }
@@ -1261,7 +1276,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                  }
              } catch (Exception e) {
                  GenerationWorkerContext.rethrowIfLost(e);
-                 log.error("Failed to update job status for job {}: {}", jobId, statusMessage, e);
+                 log.error("Failed to update job status for job {}: {}", jobId, statusMessage);
              }
 
         });
@@ -1291,7 +1306,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                  });
              } catch (Exception e) {
                  GenerationWorkerContext.rethrowIfLost(e);
-                 log.error("Failed to update task progress for job {}: {}", jobId, statusMessage, e);
+                 log.error("Failed to update task progress for job {}: {}", jobId, statusMessage);
              }
 
         });
@@ -1318,7 +1333,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                  });
              } catch (Exception e) {
                  GenerationWorkerContext.rethrowIfLost(e);
-                 log.error("Failed to update chunk progress for job {}: {}", jobId, statusMessage, e);
+                 log.error("Failed to update chunk progress for job {}: {}", jobId, statusMessage);
              }
 
         });
@@ -1358,8 +1373,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 List<DocumentChunk> sectionChunks = allChunks.stream()
                         .filter(chunk -> matchesSection(chunk, request.chapterTitle(), request.chapterNumber()))
                         .collect(Collectors.toList());
-                log.debug("Filtered to {} chunks for section: title={}, number={}", 
-                        sectionChunks.size(), request.chapterTitle(), request.chapterNumber());
+                log.debug("Filtered to {} chunks for requested section", sectionChunks.size());
                 return sectionChunks;
 
             default:
@@ -1604,7 +1618,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
             return job.get().getStatus() == GenerationStatus.CANCELLED;
         } catch (Exception e) {
             GenerationWorkerContext.rethrowIfLost(e);
-            log.error("Error checking cancellation status for job {}", jobId, e);
+            log.error("Error checking cancellation status for job {}", jobId);
             return false; // On error, continue processing rather than aborting
         }
     }
@@ -1751,7 +1765,7 @@ public class AiQuizGenerationServiceImpl implements AiQuizGenerationService {
                 });
             } catch (Exception e) {
                 GenerationWorkerContext.rethrowIfLost(e);
-                log.error("Error recording AI call start for job {}", jobId, e);
+                log.error("Error recording AI call start for job {}", jobId);
                 // Don't fail the generation if tracking fails
             }
 

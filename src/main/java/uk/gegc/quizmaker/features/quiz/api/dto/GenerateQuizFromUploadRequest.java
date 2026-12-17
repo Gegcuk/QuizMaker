@@ -55,7 +55,7 @@ public record GenerateQuizFromUploadRequest(
         @Size(min = 1, message = "At least one question type must be specified")
         Map<QuestionType, Integer> questionsPerType,
 
-        @Schema(description = "Difficulty level for the generated questions (defaults to MEDIUM if not provided)", example = "MEDIUM", defaultValue = "MEDIUM")
+        @Schema(description = "Required difficulty level for the generated questions", example = "MEDIUM")
         Difficulty difficulty,
 
         @Schema(description = "Estimated time per question in minutes", example = "2")

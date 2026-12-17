@@ -21,7 +21,9 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 import uk.gegc.quizmaker.features.auth.domain.exception.AuthSessionStoreUnavailableException;
@@ -710,18 +712,19 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
                 "One or more validation constraints were violated",
                 request
         );
+        boolean redact = redactValues(request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE));
         List<ViolationDetail> violations = ex.getConstraintViolations().stream()
-                .map(this::toViolationDetail)
+                .map(violation -> toViolationDetail(violation, redact))
                 .collect(Collectors.toList());
         problem.setProperty("violations", violations);
         return ResponseEntity.badRequest().body(problem);
     }
 
-    private ViolationDetail toViolationDetail(ConstraintViolation<?> violation) {
+    private ViolationDetail toViolationDetail(ConstraintViolation<?> violation, boolean redact) {
         return new ViolationDetail(
                 violation.getPropertyPath().toString(),
                 violation.getMessage(),
-                violation.getInvalidValue()
+                redact ? null : violation.getInvalidValue()
         );
     }
 
@@ -740,7 +743,8 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         );
         problem.setProperty("parameter", param);
         problem.setProperty("expectedType", requiredType);
-        problem.setProperty("providedValue", ex.getValue());
+        boolean redact = redactValues(request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE));
+        problem.setProperty("providedValue", redact ? null : ex.getValue());
         return ResponseEntity.badRequest().body(problem);
     }
 
@@ -751,7 +755,9 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             @NonNull HttpStatusCode status,
             @NonNull WebRequest request
     ) {
-        String msg = ex.getMostSpecificCause() != null ? ex.getMostSpecificCause().getMessage() : ex.getMessage();
+        String msg = redactValues(request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE, WebRequest.SCOPE_REQUEST))
+                ? "Check the field types, question counts, difficulty and quiz scope."
+                : ex.getMostSpecificCause() != null ? ex.getMostSpecificCause().getMessage() : ex.getMessage();
         ProblemDetail problem = ProblemDetailBuilder.create(
                 HttpStatus.BAD_REQUEST,
                 ErrorTypes.MALFORMED_JSON,
@@ -770,10 +776,11 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             @NonNull HttpStatusCode status,
             @NonNull WebRequest request
     ) {
+        boolean redact = redactValues(request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE, WebRequest.SCOPE_REQUEST));
         List<FieldValidationError> fieldErrors = ex.getBindingResult()
                 .getFieldErrors()
                 .stream()
-                .map(error -> new FieldValidationError(error.getField(), error.getDefaultMessage(), error.getRejectedValue()))
+                .map(error -> new FieldValidationError(error.getField(), error.getDefaultMessage(), redact ? null : error.getRejectedValue()))
                 .toList();
         ProblemDetail problem = ProblemDetailBuilder.create(
                 HttpStatus.BAD_REQUEST,
@@ -797,6 +804,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
                 request
         );
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(problem);
+    }
+
+    private static boolean redactValues(Object handler) {
+        return handler instanceof HandlerMethod method && method.hasMethodAnnotation(RedactRequestValues.class);
     }
 
     private record ViolationDetail(String field, String message, Object invalidValue) {

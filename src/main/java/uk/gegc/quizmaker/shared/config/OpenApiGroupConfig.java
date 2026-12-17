@@ -47,6 +47,11 @@ public class OpenApiGroupConfig {
     }
 
     @Bean
+    public org.springdoc.core.customizers.GlobalOpenApiCustomizer generationUploadContract() {
+        return new uk.gegc.quizmaker.features.quiz.api.GenerationUploadOpenApiCustomizer();
+    }
+
+    @Bean
     public GroupedOpenApi quizzesGroup() {
         return GroupedOpenApi.builder()
                 .group("quizzes")

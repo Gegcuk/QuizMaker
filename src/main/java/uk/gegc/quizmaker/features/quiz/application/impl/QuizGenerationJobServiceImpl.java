@@ -56,8 +56,7 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
             throw new IllegalArgumentException("Estimated time must be positive");
         }
         
-        log.info("Creating quiz generation job for user: {}, document: {}, chunks: {}",
-                user.getUsername(), documentId, totalChunks);
+        log.info("Creating quiz generation job with {} chunks", totalChunks);
 
         QuizGenerationJob job = new QuizGenerationJob();
         job.setUser(user);
@@ -87,14 +86,13 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
     @Override
     @Transactional(readOnly = true)
     public QuizGenerationJob getJobByIdAndUsername(UUID jobId, String username) {
-        log.debug("Getting job by ID: {} for user: {}", jobId, username);
+        log.debug("Getting job by ID: {}", jobId);
 
         QuizGenerationJob job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Quiz generation job not found with ID: " + jobId));
 
         if (!job.getUser().getUsername().equals(username)) {
-            log.warn("User {} attempted to access job {} owned by user {}",
-                    username, jobId, job.getUser().getUsername());
+            log.warn("Denied generation job access for a different owner");
             throw new ValidationException("Access denied: job does not belong to user");
         }
 
@@ -174,7 +172,7 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
             throw new IllegalArgumentException("Error message cannot be empty");
         }
         
-        log.error("Marking job as failed: {}, error: {}", jobId, errorMessage);
+        log.error("Marking generation job as failed: {}", jobId);
 
         QuizGenerationJob job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Quiz generation job not found with ID: " + jobId));
@@ -200,7 +198,7 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
             throw new IllegalArgumentException("Username cannot be empty");
         }
         
-        log.info("Cancelling job: {} for user: {}", jobId, username);
+        log.info("Cancelling job: {}", jobId);
 
         QuizGenerationJob job = getJobByIdAndUsername(jobId, username);
 
@@ -230,7 +228,7 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
             throw new IllegalArgumentException("Pageable cannot be null");
         }
         
-        log.debug("Getting jobs for user: {} with pagination", username);
+        log.debug("Getting generation jobs with pagination");
         return jobRepository.findByUser_UsernameOrderByStartedAtDesc(username, pageable);
     }
 
@@ -288,10 +286,9 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
                         log.info("Released billing reservation {} for stale job {}", 
                                 job.getBillingReservationId(), job.getId());
                     } catch (Exception billingError) {
-                        log.error("Failed to release billing reservation for stale job {}", job.getId(), billingError);
+                        log.error("Failed to release billing reservation for stale job {}", job.getId());
                         // Store billing error but don't abort cleanup
-                        job.setLastBillingError("{\"error\":\"Failed to release reservation: " + 
-                                billingError.getMessage() + "\"}");
+                        job.setLastBillingError("{\"reason\":\"Generation reservation release pending\"}");
                     }
                 }
                 
@@ -347,7 +344,7 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
             throw new IllegalArgumentException("Username cannot be empty");
         }
         
-        log.debug("Getting job statistics for user: {}", username);
+        log.debug("Getting generation job statistics");
 
         // Simplified statistics using available repository methods
         List<QuizGenerationJob> userJobs = jobRepository.findByUser_UsernameOrderByStartedAtDesc(username);
@@ -421,7 +418,7 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
             throw new IllegalArgumentException("Username cannot be null or empty");
         }
 
-        log.debug("Looking for stale pending jobs for user: {}", username);
+        log.debug("Looking for stale pending generation jobs");
         
         int timeoutMinutes = quizJobProperties.getPendingActivationTimeoutMinutes();
         LocalDateTime cutoffTime = LocalDateTime.now().minusMinutes(timeoutMinutes);
@@ -431,8 +428,8 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
 
         if (staleJob.isPresent()) {
             QuizGenerationJob job = staleJob.get();
-            log.info("Found stale pending job {} for user {}, started at: {}. Cancelling it.",
-                    job.getId(), username, job.getStartedAt());
+            log.info("Found stale pending job {}, started at: {}. Cancelling it.",
+                    job.getId(), job.getStartedAt());
 
             // Release billing reservation if present
             if (job.getBillingReservationId() != null && job.getBillingState() == BillingState.RESERVED) {
@@ -449,9 +446,8 @@ public class QuizGenerationJobServiceImpl implements QuizGenerationJobService {
                     log.info("Released billing reservation {} for auto-cancelled job {}",
                             job.getBillingReservationId(), job.getId());
                 } catch (Exception billingError) {
-                    log.error("Failed to release billing reservation for auto-cancelled job {}", job.getId(), billingError);
-                    job.setLastBillingError("{\"error\":\"Failed to release reservation: " +
-                            billingError.getMessage() + "\"}");
+                    log.error("Failed to release billing reservation for auto-cancelled job {}", job.getId());
+                    job.setLastBillingError("{\"reason\":\"Generation reservation release pending\"}");
                 }
             }
 
