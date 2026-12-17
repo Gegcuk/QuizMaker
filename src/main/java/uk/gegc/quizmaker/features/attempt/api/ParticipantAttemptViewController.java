@@ -43,7 +43,8 @@ public class ParticipantAttemptViewController {
             + "Enabled personal practice exposes item locks, allowed actions and hint use. Only accepted items may return permitted feedback. "
             + "Item accessibility metadata follows the visibility of its enclosing item. Section accessibility metadata identifies delivered or readback content by a stable instruction code and the visible sectionId. "
             + "When HOTSPOT presentation is enabled, visible items return the original optional descriptions and stable region geometry. A released review retains permitted content if its original image is temporarily unavailable. "
-            + "Requires ATTEMPT_READ and current quiz ownership or full question editing authority. Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access. "
+            + "Requires ATTEMPT_READ. Formal exams require current access to the captured assignment publication. Practice requires current quiz ownership or full question editing authority. "
+            + "Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access. "
             + "Assessed attempt details can include legacyStatus for a saved active state or matching voluntary submission. Expiry and missing matching submission evidence omit this field. Use result for grading and release and allowedActions for command availability. "
             + "TIMED views report the saved deadline and server time without asserting terminal processing. Online only; read-only, no idempotency key, pagination or sorting. Cache-Control: no-store. Disabled by default pending separate activation.")
     @ApiResponse(responseCode = "200", description = "Attempt details returned",

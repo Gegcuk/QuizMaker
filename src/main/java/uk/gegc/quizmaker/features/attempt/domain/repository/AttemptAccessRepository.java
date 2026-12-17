@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.domain.repository;
 
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 
 import java.util.Optional;
@@ -15,10 +16,14 @@ public interface AttemptAccessRepository {
     Optional<Evidence> lockNavigationEvidence(UUID attemptId, UUID trustedUserId);
 
     record Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
-                    UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned) {
+                    UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned, Binding formalAssignment) {
         public Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
                         UUID policySnapshotId, LifecycleState lifecycle) {
-            this(quizId, contentOwnerId, revisionId, formId, policySnapshotId, lifecycle, false);
+            this(quizId, contentOwnerId, revisionId, formId, policySnapshotId, lifecycle, false, null);
+        }
+        public Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
+                        UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned) {
+            this(quizId, contentOwnerId, revisionId, formId, policySnapshotId, lifecycle, sectioned, null);
         }
         @Override public String toString() { return "AttemptAccessEvidence"; }
     }

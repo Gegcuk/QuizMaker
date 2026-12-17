@@ -40,7 +40,8 @@ public class AttemptSubmissionController {
     @PostMapping(value = "/{attemptId}/submit", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "submitAttempt", summary = "Submit an attempt once",
             description = "Online authenticated flat practice. With a saved editable policy, the state version must match the current saved responses; eligible editable responses are finalized and pending proposals remain unanswered. When branching is enabled, the path must first reach terminal readiness " +
-                    "and require-all applies to the delivered form. Requires ATTEMPT_CREATE, the bound participant and current quiz ownership/full question editing authority. " +
+                    "and require-all applies to the delivered form. Requires ATTEMPT_CREATE and the bound participant. " +
+                    "Formal exams require current access to the captured assignment publication. Practice requires current quiz ownership or full question editing authority. " +
                     "No caller user, policy, scope, deadline or answer payload is accepted. Use the current optimistic state version and explicitly confirm completion, including unanswered items. " +
                     "The saved require-all setting is authoritative: when enabled, missing answers deny without writes; otherwise omissions remain unanswered. " +
                     "Idempotency-Key is case-sensitive, 1–200 printable ASCII characters without whitespace, scoped to the authenticated user across commands. " +

@@ -7,11 +7,15 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Scope;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.ScopeKind;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.Kind;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -32,6 +36,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
               WHERE fs.form_id=f.id AND fs.revision_id=r.id)
             """;
     private enum FormKind { FLAT, BRANCH, SECTION, NAVIGATION }
+    private record AccessRow(Evidence evidence, boolean verifyPreset) { }
     private final NamedParameterJdbcTemplate jdbc;
 
     public JdbcAttemptAccessRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -58,7 +63,8 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
 
     private Optional<Evidence> lockEvidence(UUID attemptId, UUID trustedUserId, Kind activityKind, FormKind formKind) {
         try {
-            var parameters = Map.of("attempt", attemptId.toString(), "user", trustedUserId.toString(),
+            var parameters = Map.of("attempt", PrivateSqlText.of(attemptId.toString()),
+                    "user", PrivateSqlText.of(trustedUserId.toString()),
                     "kind", activityKind.name());
             // Check the own binding before touching other roots. A joined locking read, or a primary-key
             // lookup followed by a user filter, can wait on a foreign row and disclose it via lock timeout.
@@ -79,12 +85,27 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
             return jdbc.query("""
                     SELECT BIN_TO_UUID(r.quiz_id) quiz_id, BIN_TO_UUID(r.owner_id) owner_id,
                       BIN_TO_UUID(r.id) revision_id, BIN_TO_UUID(f.id) form_id,
-                      BIN_TO_UUID(p.id) policy_id, r.schema_version AS revision_version, l.*
+                      BIN_TO_UUID(p.id) policy_id, r.schema_version AS revision_version, l.*,
+                      BIN_TO_UUID(b.assignment_id) assignment_id, BIN_TO_UUID(v.id) assignment_version_id,
+                      v.version assignment_version, BIN_TO_UUID(v.owner_id) assignment_owner_id,
+                      v.scope_kind, BIN_TO_UUID(v.organization_id) organization_id,
+                      (b.formal_participant_id IS NOT NULL OR BINARY v.preset_id='FORMAL_EXAM') formal,
+                      (practice.user_id=UUID_TO_BIN(:user) AND practice.revision_id=r.id
+                        AND practice.schema_version=1) practice_start,
+                      (b.formal_participant_id=UUID_TO_BIN(:user) AND r.schema_version=1 AND l.activity_kind='GRADED'
+                        AND v.schema_version=1 AND BINARY v.status='PUBLISHED' AND v.content_schema_version=1
+                        AND v.quiz_revision_id=r.id AND v.policy_schema_version=1
+                        AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
+                        AND v.audience_schema_version=1 AND BINARY v.audience_kind='ROSTER'
+                        AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_formal_binding
                     FROM attempt_lifecycle_state l FORCE INDEX (PRIMARY)
                     JOIN attempt_trace_stream s ON s.attempt_id=l.attempt_id
                     JOIN attempt_form f ON f.id=s.form_id
                     JOIN attempt_policy_snapshot p ON p.id=s.policy_snapshot_id AND p.quiz_revision_id=f.quiz_revision_id
                     JOIN quiz_revisions r ON r.id=f.quiz_revision_id
+                    LEFT JOIN attempt_assignment_start_binding b ON b.attempt_id=l.attempt_id
+                    LEFT JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
+                    LEFT JOIN attempt_start_binding practice ON practice.attempt_id=l.attempt_id
                     WHERE l.attempt_id=UUID_TO_BIN(:attempt)
                       AND l.activity_kind=:kind
                       AND s.schema_version=1 AND s.last_sequence>=2 AND f.schema_version=1
@@ -107,16 +128,46 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                             AttemptLifecycle.AnswerCollection.valueOf(row.getString("answer_collection_state")));
                     var lifecycle = new LifecycleState(attemptId, row.getLong("row_version"), state,
                             time(row, "created_at"), time(row, "updated_at"), time(row, "started_at"), time(row, "submitted_at"));
-                    return new Evidence(id(row, "quiz_id"), id(row, "owner_id"), id(row, "revision_id"),
-                            id(row, "form_id"), id(row, "policy_id"), lifecycle, switch (row.getInt("revision_version")) {
-                                case 2, 3 -> true;
-                                default -> false;
-                            });
+                    var formal = formalBinding(row, trustedUserId);
+                    int revisionVersion = row.getInt("revision_version");
+                    boolean practiceStart = row.getBoolean("practice_start");
+                    if (formal != null && practiceStart) throw new AttemptAccessException(DENIED);
+                    boolean verifyPreset = formal != null || (activityKind == Kind.GRADED && revisionVersion == 1 && !practiceStart);
+                    var evidence = new Evidence(id(row, "quiz_id"), id(row, "owner_id"), id(row, "revision_id"),
+                            id(row, "form_id"), id(row, "policy_id"), lifecycle,
+                            revisionVersion == 2 || revisionVersion == 3, formal);
+                    return new AccessRow(evidence, verifyPreset);
                 } catch (RuntimeException invalidEvidence) { throw new AttemptAccessException(DENIED); }
-            }).stream().findFirst();
+            }).stream().findFirst().map(this::verifyPreset);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
+    }
+
+    private Evidence verifyPreset(AccessRow row) {
+        var evidence = row.evidence();
+        if (!row.verifyPreset()) return evidence;
+        // Only formal and unclassified flat starts need this check. Ordinary committed starts
+        // retain the bounded metadata path with no read or parse of the canonical payload.
+        var matches = jdbc.queryForObject("""
+                SELECT CASE WHEN BINARY JSON_UNQUOTE(JSON_EXTRACT(canonical_json,'$.preset.id'))='FORMAL_EXAM'
+                    THEN :formal AND JSON_EXTRACT(canonical_json,'$.preset.version')=1
+                    ELSE NOT :formal END
+                FROM attempt_policy_snapshot WHERE id=UUID_TO_BIN(:policy)
+                """, Map.of("formal", evidence.formalAssignment() != null,
+                "policy", PrivateSqlText.of(evidence.policySnapshotId().toString())), Boolean.class);
+        if (!Boolean.TRUE.equals(matches)) throw new AttemptAccessException(DENIED);
+        return evidence;
+    }
+
+    private static Binding formalBinding(ResultSet row, UUID userId) throws SQLException {
+        if (!row.getBoolean("formal")) return null;
+        if (!row.getBoolean("valid_formal_binding")) throw new AttemptAccessException(DENIED);
+        var organization = row.getString("organization_id");
+        var scope = new Scope(ScopeKind.valueOf(row.getString("scope_kind")),
+                organization == null ? null : UUID.fromString(organization));
+        return new Binding(id(row, "assignment_id"), id(row, "assignment_version_id"),
+                row.getInt("assignment_version"), userId, id(row, "assignment_owner_id"), scope);
     }
 
     private static UUID id(ResultSet row, String column) throws SQLException {

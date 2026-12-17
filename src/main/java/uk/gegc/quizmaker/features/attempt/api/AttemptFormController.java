@@ -26,7 +26,8 @@ public class AttemptFormController {
 
     @GetMapping(value = "/{attemptId}/form", produces = "application/json")
     @Operation(operationId = "readAttemptForm", summary = "Read the saved flat attempt form",
-            description = "Requires authentication, ATTEMPT_READ, the bound participant, and current quiz ownership or full question editing authority. " +
+            description = "Requires authentication, ATTEMPT_READ and the bound participant. Formal exams require current access to the captured assignment publication. " +
+                    "Practice requires current quiz ownership or full question editing authority. " +
                     "Active flat ALL_AT_ONCE returns the complete permitted form; ONE_AT_A_TIME returns only its current permitted item and navigation version. Returns immutable content for the five baseline families, OPEN and MATCHING with publication-resolved inline images, " +
                     "stable item/option IDs and order; author edits do not replace saved content. No answer keys, correctness, explanations or private provenance. " +
                     "When HOTSPOT presentation is enabled, its saved image and regions appear in content, including any original optional descriptions. An unavailable image prevents active delivery. " +

@@ -44,7 +44,8 @@ public class ResponseAcceptanceController {
 
     @PostMapping(value = "/{attemptId}/responses", produces = "application/json", consumes = "application/json")
     @Operation(operationId = "acceptAttemptResponse", summary = "Accept one immutable response",
-            description = "Requires authentication, ATTEMPT_CREATE, the bound participant and current quiz ownership/full question editing authority. " +
+            description = "Requires authentication, ATTEMPT_CREATE and the bound participant. Formal exams require current access to the captured assignment publication. " +
+                    "Practice requires current quiz ownership or full question editing authority. " +
                     "Online immediate-lock for untimed ALL_AT_ONCE practice. When branching is enabled, only questions already delivered on the bound " +
                     "scenario path accept responses. Uses saved form-item and option UUIDs, never display positions. " +
                     "The expectedStateVersion is the optimistic counter returned by the attempt view. The exact case-sensitive Idempotency-Key " +

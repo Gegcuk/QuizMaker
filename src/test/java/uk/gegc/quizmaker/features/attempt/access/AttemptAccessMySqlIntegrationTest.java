@@ -610,7 +610,8 @@ class AttemptAccessMySqlIntegrationTest {
 
     private AttemptStartService.Result start() { return starts.start(command(prepared(), AnswerOrder.AUTHORED, "access")); }
     private AttemptAccessService restarted() {
-        return new AttemptAccessServiceImpl(identity, new JdbcAttemptAccessRepository(new NamedParameterJdbcTemplate(source)), sources, manager, metrics);
+        return new AttemptAccessServiceImpl(identity, new JdbcAttemptAccessRepository(new NamedParameterJdbcTemplate(source)),
+                sources, manager, metrics, List.of());
     }
     private void revoke(UUID userId, String permission) {
         tx.executeWithoutResult(status -> sql.update("""
