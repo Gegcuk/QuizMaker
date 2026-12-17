@@ -313,7 +313,7 @@ class BranchingAttemptMySqlIntegrationTest {
         return MockMvcBuilders.standaloneSetup(new ParticipantAttemptViewController(participantViews, Optional.empty()),
                         new BranchProgressController(branches),
                         new ResponseAcceptanceController(responses, httpJson, Optional.empty(), validator, Optional.of(participantCommands)),
-                        new AttemptSubmissionController(submissions, Optional.empty(), validator, Optional.of(participantCommands)))
+                        new AttemptSubmissionController(submissions, Optional.empty(), validator, Optional.of(participantCommands), false))
                 .setControllerAdvice(new ParticipantAttemptViewErrorHandler(), new BranchProgressErrorHandler(),
                         new ResponseAcceptanceErrorHandler(), new AttemptSubmissionErrorHandler())
                 .setMessageConverters(converters.toArray(HttpMessageConverter[]::new)).build();

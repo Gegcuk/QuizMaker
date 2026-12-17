@@ -4373,15 +4373,28 @@ The existing expiry worker scans bounded indexed pages of overall and section de
 With the attempt lifecycle lock held, it rechecks saved timing and applies the earliest
 due event. The overall deadline wins a tie. A section-only event uses the real section
 closure and response-finalization paths. A whole-attempt event or last unclosed section
-expiry leaves one terminal request in the section journal for the completion consumer.
-This journal records the effective time and event identity without question or answer data.
+expiry records one terminal request in the section journal. The expiry worker uses that
+request to commit the canonical submission and one grading intent. The journal owns the
+effective time and event identity. V194 indexes pending requests separately so the same
+worker can recover requests already journaled by a delivery check or an older writer,
+even after the corresponding clock work is gone. The new work and its acknowledgement
+are reconciled under the attempt lock. A failed finalization does not discard pending work.
 The existing polling configuration, independent worker transaction and flat expiry path
 remain in effect. Candidate count per page, oldest due age at the start of a sweep and
 committed section expiry lag use bounded metric labels. Retired section timers remain
 with detailed attempt evidence and follow its retention boundary.
 
-The existing gated progress read can return the named optional `sectionTiming` object.
-It contains the clock status, server time, scheduled or actual start, effective deadline,
+On the last applicable section, progress advertises `FINISH_QUIZ` when final submission
+is enabled. Map progress's `activeSectionId` and `sectionVersion` to `sectionId` and
+`expectedSectionVersion`. Map the participant view's `stateVersion` to `expectedStateVersion`
+in `POST /api/v2/attempts/{attemptId}/submit`.
+Confirm once with `completionConfirmed: true`. After a lost response, replay the same
+body and `Idempotency-Key` to retrieve the original submission acknowledgement after
+current authorization. An acknowledgement represents committed submission. Result
+disclosure remains governed by the captured policy and the existing release facts.
+
+The gated progress read can return the named optional `sectionTiming` object. It contains
+the clock status, server time, scheduled or actual start, effective deadline,
 and the break deadline while on a break. It reveals neither the next section ID nor
 question content and does not process expiry. The internal delivery timing check shares
 the worker's expiry path and must run before content is projected. Its decision covers

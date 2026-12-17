@@ -10,5 +10,5 @@ public interface SubmittedAttemptRepository {
     List<AcceptedResponseRepository.Value> responses(UUID attemptId);
     record Header(AttemptSubmissionRepository.Submission submission, UUID revisionOwnerId,
                   UUID boundPolicyId, UUID boundFormId, int submissionVersion, int intentVersion,
-                  int streamVersion, int subjectVersion, String subjectType) { }
+                  int streamVersion, int subjectVersion, String subjectType, boolean sectioned) { }
 }

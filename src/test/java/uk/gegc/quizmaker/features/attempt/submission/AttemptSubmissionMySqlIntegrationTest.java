@@ -730,7 +730,7 @@ class AttemptSubmissionMySqlIntegrationTest {
         new AttemptSubmissionJsonConfig().extendMessageConverters(converters);
         return MockMvcBuilders.standaloneSetup(new ParticipantAttemptViewController(viewReader, branch),
                         new ResponseAcceptanceController(responses, json, branch, validator, java.util.Optional.empty()),
-                        new AttemptSubmissionController(submissions, branch, validator, java.util.Optional.empty()))
+                        new AttemptSubmissionController(submissions, branch, validator, java.util.Optional.empty(), false))
                 .setControllerAdvice(new ParticipantAttemptViewErrorHandler(), new ResponseAcceptanceErrorHandler(),
                         new AttemptSubmissionErrorHandler())
                 .setMessageConverters(converters.toArray(HttpMessageConverter[]::new)).build();
@@ -1448,7 +1448,9 @@ class AttemptSubmissionMySqlIntegrationTest {
     private AttemptSubmissionService recreated(io.micrometer.core.instrument.MeterRegistry meter) {
         return new AttemptSubmissionServiceImpl(context.getBean(AuthenticatedSubjectResolver.class), access,
                 context.getBean(AcceptedResponseRepository.class), lifecycle,
-                facts, finalizer, terminal, new CommandReceiptServiceImpl(
+                facts, finalizer, terminal,
+                java.util.Optional.of(context.getBean(uk.gegc.quizmaker.features.attempt.application.SectionProgressService.class)),
+                new CommandReceiptServiceImpl(
                         context.getBean(CommandReceiptRepository.class),
                         manager, context.getBean(Clock.class), metrics), context.getBean(AttemptSubmissionRepository.class),
                 meter, context.getBean(Clock.class), manager);
@@ -1701,7 +1703,8 @@ class AttemptSubmissionMySqlIntegrationTest {
         var future = Clock.offset(context.getBean(Clock.class), Duration.ofDays(31));
         var receipts = new CommandReceiptServiceImpl(context.getBean(CommandReceiptRepository.class), manager, future, metrics);
         var later = new AttemptSubmissionServiceImpl(context.getBean(AuthenticatedSubjectResolver.class), access,
-                context.getBean(AcceptedResponseRepository.class), lifecycle, facts, finalizer, terminal, receipts,
+                context.getBean(AcceptedResponseRepository.class), lifecycle, facts, finalizer, terminal,
+                java.util.Optional.of(context.getBean(uk.gegc.quizmaker.features.attempt.application.SectionProgressService.class)), receipts,
                 context.getBean(AttemptSubmissionRepository.class), metrics, context.getBean(Clock.class), manager);
         reject(later, request, "EXPIRED");
         Integer purged = tx.execute(s -> receipts.purgeExpired(started.attemptId(), result.stateVersion(), 100));
@@ -1755,7 +1758,7 @@ class AttemptSubmissionMySqlIntegrationTest {
                 new uk.gegc.quizmaker.features.attempt.api.DraftCommandController(commands, json),
                 new uk.gegc.quizmaker.features.attempt.api.EditableResponseController(commands, json),
                 new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionController(submissions,
-                        java.util.Optional.empty(), validator, java.util.Optional.empty()))
+                        java.util.Optional.empty(), validator, java.util.Optional.empty(), false))
                 .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.DraftCommandErrorHandler(),
                         new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionErrorHandler())
                 .setMessageConverters(converters.toArray(org.springframework.http.converter.HttpMessageConverter[]::new)).build();
@@ -2551,7 +2554,8 @@ class AttemptSubmissionMySqlIntegrationTest {
                 new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter()));
         new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionJsonConfig().extendMessageConverters(converters);
         var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-                new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionController(submissions, java.util.Optional.empty(), validator, java.util.Optional.empty()))
+                new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionController(submissions,
+                        java.util.Optional.empty(), validator, java.util.Optional.empty(), false))
                 .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionErrorHandler())
                 .setMessageConverters(converters.toArray(org.springframework.http.converter.HttpMessageConverter[]::new)).build();
         var path = "/api/v2/attempts/" + f.attempt() + "/submit";

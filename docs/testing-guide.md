@@ -1897,11 +1897,22 @@ sections before and after continuation. An opened timed section adds one primary
 lookup for its predecessor. The shared structured form read still scales in rows with
 membership size.
 
-The terminal handoff is verified as a saved section transition and stable request ID.
-The complete terminal command, content delivery and public section start require
-the separate #711 conformance proof. The current local API has no section start
-for a standalone Postman run. The generated MySQL fixture exercises the internal
-composition without providing a public start flow.
+## Final section submission and recovery (#1080)
+
+```sh
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,AttemptSubmissionMySqlIntegrationTest,SectionProgressOpenApiTest,AttemptSubmissionOpenApiTest,AttemptExpiryContractTest,AttemptExpirySchedulerTest
+```
+
+Use the offline JDK 17 environment and disposable MySQL. The structured tests
+exercise the participant receipt transaction, the canonical submission and
+grading writers, an already committed timer request, and the shared expiry worker.
+An independent attempt on the same revision can submit while the first attempt
+holds its transaction. The migration verification starts with a v193 terminal
+request and no expiry work, then verifies one terminal submission after v194.
+For a failed grading-intent write, check that the same request remains queued
+and completes at its saved deadline on retry. Run the standard four-worker
+clean verification after the scoped tests. #1079 supplies public section start
+and #711 verifies integrated start and release before activating the flow.
 
 ## Section submission and continuation (#659)
 

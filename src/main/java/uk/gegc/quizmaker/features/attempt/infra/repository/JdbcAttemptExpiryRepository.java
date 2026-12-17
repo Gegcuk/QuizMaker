@@ -32,8 +32,11 @@ public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
                     UNION DISTINCT
                     (SELECT attempt_id, deadline AS effective_deadline FROM attempt_section_timing FORCE INDEX(ix_section_timing_due)
                      WHERE is_open=TRUE AND deadline<=:now %s ORDER BY deadline, attempt_id LIMIT :limit)
+                    UNION DISTINCT
+                    (SELECT attempt_id, effective_deadline FROM attempt_section_terminal_work FORCE INDEX(ix_section_terminal_due)
+                     WHERE effective_deadline<=:now %s ORDER BY effective_deadline, attempt_id LIMIT :limit)
                 ) candidates ORDER BY effective_deadline, attempt_id LIMIT :limit
-                """.formatted(overallAfter, sectionAfter), p,
+                """.formatted(overallAfter, sectionAfter, overallAfter), p,
                 (r,n) -> new Cursor(r.getObject("effective_deadline", LocalDateTime.class).toInstant(ZoneOffset.UTC), UUID.fromString(r.getString("aid"))));
     }
     @Override public Optional<UUID> lockSubject(UUID attemptId) {
@@ -72,6 +75,22 @@ public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
                     new CommandReceipt.Acknowledgement(1, attemptId, UUID.fromString(r.getString("sid")), r.getLong("state_version")));
         }).stream().findFirst();
     }
+    @Override public Optional<Receipt> sectionReceipt(UUID attemptId) {
+        transaction();
+        // A section-only deadline has no required attempt_timing row. Its immutable journal
+        // and canonical submission together constitute the expiry receipt.
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(s.id) sid, BIN_TO_UUID(s.command_id) cid, s.state_version, j.effective_at
+                FROM attempt_submission s
+                JOIN attempt_section_step j ON j.command_id=s.command_id AND j.attempt_id=s.attempt_id
+                  AND j.form_id=s.form_id AND j.effective_at=s.submitted_at
+                WHERE s.attempt_id=UUID_TO_BIN(:id) AND s.schema_version=1 AND s.completion_cause='EXPIRY'
+                  AND j.phase='TERMINAL_REQUIRED'
+                """, Map.of("id", attemptId.toString()), (r, n) -> new Receipt(1, UUID.fromString(r.getString("cid")),
+                r.getObject("effective_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
+                new CommandReceipt.Acknowledgement(1, attemptId, UUID.fromString(r.getString("sid")),
+                        r.getLong("state_version")))).stream().findFirst();
+    }
     @Override public boolean voluntaryTerminal(UUID attempt, long stateVersion, Instant completedAt) {
         transaction();
         return !jdbc.query("""
@@ -92,5 +111,10 @@ public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
     @Override public void removeWork(UUID attempt) {
         transaction();
         jdbc.update("DELETE FROM attempt_expiry_work WHERE attempt_id=UUID_TO_BIN(:id)", Map.of("id",attempt.toString()));
+    }
+    @Override public void removeSectionWork(UUID attemptId) {
+        transaction();
+        jdbc.update("DELETE FROM attempt_section_terminal_work WHERE attempt_id=UUID_TO_BIN(:id)",
+                Map.of("id", attemptId.toString()));
     }
 }

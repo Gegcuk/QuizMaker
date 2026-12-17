@@ -15,6 +15,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycl
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
+import uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import static uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Failure.Reason.*;
@@ -63,17 +64,21 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
         if(!repository.claim(attempt)) return new Result(Outcome.BUSY,null);
         var state=lifecycle.lock(attempt);
         var previous=repository.receipt(attempt);
+        if (previous.isEmpty() && state.state().execution() == AttemptLifecycle.Execution.SUBMITTED)
+            previous = repository.sectionReceipt(attempt);
         if(previous.isPresent()) {
             var receipt=previous.get();
             check(receipt.version()==1 && state.state().terminal() && receipt.acknowledgement().stateVersion()==state.rowVersion()
                     && receipt.deadline().equals(state.submittedAt()),CORRUPT);
             repository.removeWork(attempt);
+            repository.removeSectionWork(attempt);
             return new Result(Outcome.REPLAYED,receipt.acknowledgement());
         }
         if(state.state().terminal()) {
             check(state.state().execution() == AttemptLifecycle.Execution.CANCELLED
                     || repository.voluntaryTerminal(attempt,state.rowVersion(),state.submittedAt()),CORRUPT);
             repository.removeWork(attempt);
+            repository.removeSectionWork(attempt);
             return new Result(Outcome.ALREADY_TERMINAL,null);
         }
         var flatOrBranch = bindings.lockEvidence(attempt, user).or(() -> bindings.lockBranchEvidence(attempt, user));
@@ -82,11 +87,14 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
         var captured=new AttemptAccessService.Access(attempt,AttemptAccessService.Operation.ANSWER,bound.quizId(),bound.revisionId(),
                 bound.formId(),bound.policySnapshotId(),state.rowVersion(),bound.contentOwnerId(),state,false);
         if (flatOrBranch.isEmpty()) {
-            var result = sections.expireDue(captured, CommandReceipt.time(clock.instant()));
+            var observedAt = CommandReceipt.time(clock.instant());
+            var result = sections.expireDue(captured, observedAt);
             if (result.isEmpty()) return new Result(Outcome.NOT_DUE, null);
-            if (result.get().replayed()) return new Result(Outcome.REPLAYED, null);
-            return new Result(result.get().phase() == Phase.TERMINAL_REQUIRED
-                    ? Outcome.SECTION_TERMINAL_REQUIRED : Outcome.SECTION_CLOSED, null);
+            var transition = result.get();
+            if (transition.phase() != Phase.TERMINAL_REQUIRED) return new Result(Outcome.SECTION_CLOSED, null);
+            var acknowledgement = sections.finishExpired(captured, transition.terminalRequestId(), observedAt);
+            repository.removeSectionWork(attempt);
+            return new Result(Outcome.EXPIRED, acknowledgement);
         }
         var saved=facts.read(captured);
         check(saved!=null && saved.timing()!=null,UNSUPPORTED);
@@ -117,8 +125,7 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
         for(var candidate:page) {
             try {
                 var outcome = expire(candidate.attemptId()).outcome();
-                if (outcome == Outcome.EXPIRED || outcome == Outcome.SECTION_CLOSED
-                        || outcome == Outcome.SECTION_TERMINAL_REQUIRED) expired++;
+                if (outcome == Outcome.EXPIRED || outcome == Outcome.SECTION_CLOSED) expired++;
             }
             catch(Failure failure) {
                 failed++;
@@ -138,6 +145,11 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
     }
     private static Failure safe(RuntimeException failure) {
         if (failure instanceof Failure known) return new Failure(known.reason());
+        if (failure instanceof AttemptSubmissionException submission) return new Failure(switch (submission.reason()) {
+            case UNSUPPORTED -> UNSUPPORTED;
+            case IN_PROGRESS, RETRYABLE, UNAVAILABLE, UNKNOWN_OUTCOME -> UNAVAILABLE;
+            default -> CORRUPT;
+        });
         if (failure instanceof SectionCommandException section) return new Failure(switch (section.reason()) {
             case NOT_FOUND, CORRUPT, CONFLICT, STALE -> CORRUPT;
             case UNSUPPORTED -> UNSUPPORTED;

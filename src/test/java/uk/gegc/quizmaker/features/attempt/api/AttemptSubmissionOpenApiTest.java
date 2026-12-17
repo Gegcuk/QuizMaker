@@ -44,7 +44,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @WebMvcTest(controllers = {AttemptSubmissionController.class, ResponseAcceptanceController.class, ParticipantAttemptViewController.class, ApiDiscoveryController.class})
 @TestPropertySource(properties = {"quizmaker.attempts.submission-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true",
-        "quizmaker.attempts.participant-view-enabled=true", "quizmaker.attempts.ungraded-participant-enabled=true"})
+        "quizmaker.attempts.participant-view-enabled=true", "quizmaker.attempts.ungraded-participant-enabled=true",
+        "quizmaker.attempts.section-commands-enabled=true"})
 @Import({SecurityConfig.class, AttemptSubmissionErrorHandler.class, AttemptSubmissionJsonConfig.class, OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
         AttemptSubmissionOpenApiTest.DocConfig.class})
@@ -72,6 +73,32 @@ class AttemptSubmissionOpenApiTest {
 
 
     private static final String BODY = "{\"expectedStateVersion\":9,\"completionConfirmed\":true}";
+
+    @Test @WithMockUser
+    void aSectionedFinishRequiresBothSectionFieldsAndUsesTheAssessedCommand() throws Exception {
+        var attempt = UUID.randomUUID();
+        var section = UUID.randomUUID();
+        var id = UUID.randomUUID();
+        var pair = json.createObjectNode().put("expectedStateVersion", 9).put("completionConfirmed", true)
+                .put("sectionId", section.toString()).put("expectedSectionVersion", 2);
+        for (var field : List.of("sectionId", "expectedSectionVersion")) {
+            var incomplete = pair.deepCopy();
+            incomplete.remove(field);
+            mvc.perform(post(PATH, attempt).header("Idempotency-Key", "section-finish").contentType("application/json")
+                            .content(incomplete.toString()))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_SUBMISSION_REQUEST"));
+        }
+        verifyNoInteractions(responses, ungraded);
+        when(responses.submit(any())).thenReturn(new uk.gegc.quizmaker.features.attempt.application.AttemptSubmissionService.Result(
+                attempt, id, 10, false));
+        mvc.perform(post(PATH, attempt).header("Idempotency-Key", "section-finish").contentType("application/json")
+                        .content(pair.toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.submissionId").value(id.toString()))
+                .andExpect(jsonPath("$.execution").value("SUBMITTED"));
+        verify(responses).submit(argThat(command -> section.equals(command.sectionId())
+                && command.expectedSectionVersion() == 2 && command.expectedStateVersion() == 9));
+        verifyNoInteractions(ungraded);
+    }
 
     @Test @WithMockUser void commandCarriesNoAnswersAndAcknowledgementIsNotAResult() throws Exception {
         var attempt = UUID.randomUUID(); var submission = UUID.randomUUID();
@@ -174,7 +201,10 @@ class AttemptSubmissionOpenApiTest {
                 assertThat(matchesFormSchema(spec, media.path("schema"), example, 0)).isTrue();
             }
             for (String name : List.of("AttemptSubmitRequest", "AttemptSubmitAcknowledgement", "AttemptSubmitProblem")) assertThat(schemas.has(name)).isTrue();
-            assertThat(schemas.path("AttemptSubmitRequest").path("properties").size()).isEqualTo(2);
+            var request = schemas.path("AttemptSubmitRequest");
+            assertThat(request.path("properties").size()).isEqualTo(4);
+            assertThat(request.at("/properties/sectionId/format").asText()).isEqualTo("uuid");
+            assertThat(request.at("/properties/expectedSectionVersion/minimum").asLong()).isZero();
             assertThat(schemas.path("AttemptSubmitRequest").path("additionalProperties").booleanValue()).isFalse();
             assertThat(schemas.path("AttemptSubmitRequest").path("required")).hasSize(2);
             var acknowledgement = schemas.path("AttemptSubmitAcknowledgement");
@@ -187,6 +217,9 @@ class AttemptSubmissionOpenApiTest {
                 assertThat(op.path("responses").path(code).findValuesAsText("$ref")).contains("#/components/schemas/AttemptSubmitProblem");
             var requestExample = op.at("/requestBody/content/application~1json/example");
             if (requestExample.isMissingNode()) requestExample = op.at("/requestBody/content/application~1json/examples").elements().next().path("value");
+            var sectionExample = op.at("/requestBody/content/application~1json/examples/Last section/value");
+            assertThat(matchesFormSchema(spec, request, sectionExample, 0)).isTrue();
+            assertThat(sectionExample.path("expectedSectionVersion").asLong()).isEqualTo(2);
             var media = op.at("/responses/200/content/application~1json");
             var responseExample = media.at("/examples/graded/value");
             assertThat(matchesFormSchema(spec, schemas.path("AttemptSubmitRequest"), requestExample, 0)).isTrue();

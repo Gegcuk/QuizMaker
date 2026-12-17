@@ -11,9 +11,11 @@ public interface AttemptExpiryRepository {
     Optional<UUID> lockSubject(UUID attemptId);
     boolean claim(UUID attemptId);
     Optional<Receipt> receipt(UUID attemptId);
+    Optional<Receipt> sectionReceipt(UUID attemptId);
     boolean voluntaryTerminal(UUID attemptId, long stateVersion, Instant completedAt);
     void record(UUID attemptId, Instant deadline, Instant recordedAt, UUID commandId, CommandReceipt.Acknowledgement acknowledgement);
     void removeWork(UUID attemptId);
+    void removeSectionWork(UUID attemptId);
     record Receipt(int version, UUID commandId, Instant deadline, CommandReceipt.Acknowledgement acknowledgement) {
         @Override public String toString() { return "ExpiryReceipt[redacted]"; }
     }

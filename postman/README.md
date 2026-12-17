@@ -94,6 +94,7 @@ computer's localhost.
 | `48 Practice hints and feedback` | Issue #605 covers v2 authored hints, single and mixed batch feedback, replay, locks and reconnect in a disposable local catalog |
 | `49 Generation validation` | Issue #455 checks private input errors for text, document and upload, including the required file in the multipart schema |
 | `50 Formal exam publication` | Issue #1066 binds an exact formal policy and release rule, verifies the closing boundary, and exercises replay and scoped access |
+| `51 Sectioned attempt completion` | Issue #1080 verifies a confirmed final section, exact replay, and terminal resume |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1614,3 +1615,23 @@ interrupted before cleanup, run
 `python3 -B postman/fixtures/formal_assignment.py cleanup "$run_dir"` against
 the original directory. To capture only the live contract for analysis, use
 `contract` in place of `run` with a fresh scratch directory.
+
+## Sectioned attempt completion (#1080)
+
+Run **51 Sectioned attempt completion** with the verified JDK 17 JAR and the idle
+localhost stack. The fixture opens a disposable catalog and seeds one attempt
+through the real section policy, form, participant, and timing services while
+public section start is tracked by #1079.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1080-postman-XXXXXX)
+python3 -B postman/fixtures/section_completion.py run "$run_dir"
+```
+
+The folder reads live discovery and OpenAPI, closes Grammar, opens Vocabulary,
+checks the final action and rejects an unconfirmed finish. The next request
+commits one submission. The exact replay returns the same acknowledgement,
+changed input conflicts, and resume shows the terminal state. Logout clears the
+session. The helper checks one committed submission and grading intent, restores
+the app, and removes the disposable catalog. Use a fresh directory for a second
+iteration. For an interrupted run, use `cleanup` with the original directory.
