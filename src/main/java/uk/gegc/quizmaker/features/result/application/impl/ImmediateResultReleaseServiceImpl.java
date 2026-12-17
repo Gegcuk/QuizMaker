@@ -49,6 +49,8 @@ public class ImmediateResultReleaseServiceImpl implements ImmediateResultRelease
             var ack = committed.acknowledgement();
             outcome = ack.replayed() ? "replayed" : "released";
             if (!ack.replayed()) {
+                ResultNotificationMetrics.written(metrics,
+                        uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration.Trigger.IMMEDIATE);
                 try { metrics.summary("quizmaker.result.release.lag", "version", "1").record(committed.lagMillis()); }
                 catch (RuntimeException ignored) { /* Only committed releases contribute lag. */ }
                 try { metrics.counter("quizmaker.result.notification.event", "version", "1", "kind", "result_opened").increment(); }

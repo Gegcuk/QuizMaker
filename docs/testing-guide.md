@@ -3107,9 +3107,9 @@ parents; inspect its primary-key range plan and absence of grade/answer/content 
 New reads are JDBC scalars, so JPA
 relationship N+1 does not apply; existing multi-parent participant projections still run.
 
-The initial integration enables immediate release only. Scheduled release remains functional but
-creates no #837 event until its separately owned producer gate is met. There is no email provider,
-participant event endpoint, historical backfill or read-time deletion.
+Immediate release is the original #837 producer. #1069 adds the manual and scheduled producers
+through the internal service boundary. First availability has no email channel, participant event
+endpoint, historical backfill or read-time deletion.
 
 After final implementation inputs are stable, use a fresh output directory:
 
@@ -3120,6 +3120,36 @@ python3 tools/testing/context_benchmark.py verify --workers 4 \
 
 Record the launcher's actual evidence and source fingerprint, then match them to the candidate
 inputs/tree before committing. A source fingerprint is not itself proof that a test passed.
+
+## Formal first-release notifications (#1069)
+
+Run `ResultNotificationEventTest` and `ImmediateResultReleaseMySqlIntegrationTest` on JDK 17 with
+the offline environment and disposable MySQL. The manual, scheduled and notice tests exercise
+the real release, event and consumer paths. Manual tests use the existing controlled source of
+captured assignment rules and scoped grants. Scheduled tests use real committed binary results and
+recorded rules. These are component-level integrations. #668 owns the formal start-to-release
+path, including roster access and release timing.
+
+At one microsecond before the saved instant, verify that the release and notice are absent. At
+the instant, verify that the same scheduled identity yields exactly one persisted event and
+one notice. Confirm the exact captured categories and fail closed on a mismatched stored mask.
+After reaching the event insert, inject a write failure and use fresh reads to verify the
+release, trace, event and applicable audit/receipt or scheduled completion rolled back. Repeat
+the original operation. Reconcile a lost acknowledgement from committed evidence without
+resending the notice. Two participants can commit independently on the same revision and read
+only their own notice. Revoked access denies read and mark-read. Verify absence of mail under
+both preference settings and retain the immediate-practice regression.
+
+The event scan uses a bounded SQL page with indexed release, work, receipt and configuration
+lookups. Compare scans after adding larger result fixtures. The queries select scalar references
+and bounded rule metadata without reading result items or responses. This path uses JDBC and
+does not load JPA relationships. Corrupt the release trace for each formal mode before consuming
+and after delivering its notice. Verify denial at the result and notice boundaries and retention of
+read state after repair. Corrupt the category mask of a real scheduled event at the look-ahead
+position. Verify that the previous and following notices commit, that the corrupt event remains
+unacknowledged, and that a fresh pass consumes it once after repair. Assert bounded mode/outcome
+meters, pending counts and first-consumption lag through the actual worker. Finish with the
+standard four-worker clean verification and match its source fingerprint to the reviewed tree.
 
 ## Scheduled result release (#634)
 

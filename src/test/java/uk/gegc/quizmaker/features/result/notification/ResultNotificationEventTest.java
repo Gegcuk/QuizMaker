@@ -13,6 +13,8 @@ import uk.gegc.quizmaker.features.result.domain.model.*;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure.Category;
 import uk.gegc.quizmaker.features.result.domain.model.notification.*;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration;
+import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfiguration.Trigger;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent.*;
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvents.*;
 import static org.assertj.core.api.Assertions.*;
@@ -50,6 +52,17 @@ class ResultNotificationEventTest {
         assertThat(resultChange(source(SourceKind.SELECTED_RESULT, 1), TARGET, AT, visible(70), visible(75))).isEqualTo(first);
         assertThat(resultChange(source(SourceKind.SELECTED_RESULT, 3), TARGET, AT, visible(80), visible(70)))
                 .extracting(ResultNotificationEvent::kind).containsExactly(Kind.TOTAL_SCORE_CHANGED);
+    }
+    @Test void formalOpeningUsesTheRecordedTriggerAndOnlyNotificationCategories() {
+        var release = new ResultRelease(UUID.randomUUID(), 1, TARGET, AT, true);
+        var rule = ReleaseConfiguration.formal(1, Set.of(Trigger.MANUAL), Set.of(Category.PASS_FAIL, Category.EXPLANATION), null);
+        var event = formalFirstRelease(release, Trigger.MANUAL, rule);
+        assertThat(event.id()).isEqualTo(release.id());
+        assertThat(event.targetId()).isEqualTo(TARGET);
+        assertThat(event.occurredAt()).isEqualTo(release.releasedAt());
+        assertThat(event.categories()).containsExactly(Category.PASS_FAIL);
+        assertThatThrownBy(() -> formalFirstRelease(release, Trigger.SCHEDULED, rule))
+                .isInstanceOfSatisfying(ResultEventException.class, error -> assertThat(error.reason()).isEqualTo(ResultEventException.Reason.CORRUPT));
     }
     @Test void hiddenUnchangedAndInternalOnlyVersionsDoNotBecomeScoreEvents() {
         var source = source(SourceKind.SELECTED_RESULT, 2);

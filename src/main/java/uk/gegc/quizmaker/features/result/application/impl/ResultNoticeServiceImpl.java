@@ -7,6 +7,7 @@ import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
@@ -20,6 +21,7 @@ import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotific
 import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNotificationEvent.Kind;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository.Recipient;
+import uk.gegc.quizmaker.features.result.domain.repository.ResultNotificationEventRepository.Candidate;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.shared.security.AppPermissionEvaluator;
@@ -35,6 +37,7 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     private final AppPermissionEvaluator principal;
     private final Optional<ResultNoticeEventFacts> additionalSource;
     private final ResultNoticeIntake intake;
+    private final ResultNotificationMetrics notificationMetrics;
     private final Clock clock;
     private final PlatformTransactionManager transactions;
     private final TransactionTemplate tx;
@@ -42,7 +45,7 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     public ResultNoticeServiceImpl(ResultNotificationEventReader events, ResultNoticeRepository notices,
             AttemptAccessRepository attempts, QuizPracticeSourceService quizzes, AppPermissionEvaluator principal,
             Clock clock, PlatformTransactionManager transactions,
-            Optional<ResultNoticeEventFacts> additionalSource, ResultNoticeIntake intake) {
+            Optional<ResultNoticeEventFacts> additionalSource, ResultNoticeIntake intake, ResultNotificationMetrics notificationMetrics) {
         this.events = events;
         this.notices = notices;
         this.attempts = attempts;
@@ -50,6 +53,7 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
         this.principal = principal;
         this.additionalSource = additionalSource;
         this.intake = intake;
+        this.notificationMetrics = notificationMetrics;
         this.clock = clock;
         this.transactions = transactions;
         this.tx = AttemptTransactions.readCommitted(transactions);
@@ -58,7 +62,11 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     @Override public Receipt consume(UUID eventId) {
         ResultEventException.require(eventId != null, INVALID_INPUT);
         return inTransaction(() -> {
-            var receipt = events.find(eventId).map(this::consumeOpening)
+            var receipt = events.findOpening(eventId).map(opening -> {
+                        var outcome = consumeOpening(opening.event());
+                        notificationMetrics.afterConsumption(opening.mode(), outcome, opening.event().occurredAt());
+                        return outcome;
+                    })
                     .orElseGet(() -> additionalSource.flatMap(source -> source.findAuthorized(eventId))
                             .map(fact -> consumeAdditional(eventId, fact)).orElse(Receipt.SOURCE_UNAVAILABLE));
             if (receipt != Receipt.CREATED) intake.recordOutcome(receipt);
@@ -67,8 +75,24 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     }
 
     @Override public Batch consumePage(UUID after, int limit) {
-        var page = events.scan(after, limit);
-        return new Batch(page.events().stream().map(item -> consume(item.id())).toList(), page.nextCursor());
+        ResultEventException.require(!TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
+        var page = events.scanCandidates(after, limit);
+        var results = page.candidates().stream().map(this::consumeCandidate).toList();
+        if (after == null) {
+            try { notificationMetrics.updatePending(events.pending()); }
+            catch (ResultEventException ignored) { /* Keep the last observed snapshot. */ }
+        }
+        return new Batch(results, page.nextCursor());
+    }
+
+    private Receipt consumeCandidate(Candidate candidate) {
+        try {
+            return consume(candidate.id());
+        } catch (ResultEventException failure) {
+            var outcome = failure.reason() == UNAVAILABLE ? Receipt.UNAVAILABLE : Receipt.INVALID_EVIDENCE;
+            notificationMetrics.recordFailure(candidate.mode(), outcome);
+            return outcome;
+        }
     }
 
     private Receipt consumeOpening(ResultNotificationEvent event) {

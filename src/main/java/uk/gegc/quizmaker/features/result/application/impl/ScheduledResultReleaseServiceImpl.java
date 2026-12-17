@@ -26,15 +26,16 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
     private final ScheduledReleaseRepository work;
     private final ReleaseConfigurationReader configurations;
     private final ResultReleaseRepository releases;
+    private final ResultNotificationEventRepository events;
     private final ExecutionTraceService trace;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate write, read;
 
     public ScheduledResultReleaseServiceImpl(ScheduledReleaseRepository work, ReleaseConfigurationReader configurations,
-            ResultReleaseRepository releases, ExecutionTraceService trace, Clock clock, MeterRegistry metrics,
+            ResultReleaseRepository releases, ResultNotificationEventRepository events, ExecutionTraceService trace, Clock clock, MeterRegistry metrics,
             PlatformTransactionManager transactions) {
-        this.work=work; this.configurations=configurations; this.releases=releases; this.trace=trace;
+        this.work=work; this.configurations=configurations; this.releases=releases; this.events=events; this.trace=trace;
         this.clock=clock; this.metrics=metrics;
         write=AttemptTransactions.readCommitted(transactions);
         write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -75,6 +76,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         }
         count(result.outcome().name().toLowerCase(Locale.ROOT));
         if(result.outcome()==Outcome.RELEASED) {
+            ResultNotificationMetrics.written(metrics, ReleaseConfiguration.Trigger.SCHEDULED);
             try { metrics.summary("quizmaker.result.scheduled.release_lag_ms","version","1")
                     .record(Duration.between(hint.dueAt(),result.release().releasedAt()).toMillis()); }
             catch(RuntimeException ignored) { /* Only acknowledged committed transitions contribute lag. */ }
@@ -106,6 +108,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
                         new ExecutionTrace.Data(saved.resultId(),null,null,null,ExecutionTrace.ReasonCode.RELEASED)));
         releases.insert(release);
         work.update(saved,saved.released());
+        events.insertFormal(release, ReleaseConfiguration.Trigger.SCHEDULED);
         return new Result(Outcome.RELEASED,release,null);
     }
     private Result recover(ScheduledRelease attempted, ResultReleaseException.Reason reason) {
