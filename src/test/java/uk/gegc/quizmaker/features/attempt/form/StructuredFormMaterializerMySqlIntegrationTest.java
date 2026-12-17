@@ -2459,7 +2459,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private AttemptAccessServiceImpl participantAccess(AuthenticatedSubjectResolverImpl identity, AttemptAccessRepository accessRepo) {
         QuizPracticeSourceService quizzes = proxy(new QuizPracticeSourceServiceImpl(new JdbcQuizPracticeSourceRepository(named), revisions));
-        return new AttemptAccessServiceImpl(identity, accessRepo, quizzes, manager, metrics);
+        return new AttemptAccessServiceImpl(identity, accessRepo, quizzes, manager, metrics, List.of());
     }
 
     private SectionProgressService progression(Clock clock) {

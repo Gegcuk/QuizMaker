@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.assignment.application;
 
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 
 import java.util.UUID;
 
@@ -18,5 +19,19 @@ public interface AssignmentParticipantAuthority {
      */
     Access lockAccess(Binding binding, UUID quizRevisionId);
 
+    /**
+     * Verify the exact operation permission and current scoped access to a committed attempt's
+     * captured publication. The same transaction and diagnostic rules as lockAccess apply.
+     * Use the caller's existing lifecycle lock order. Do not acquire the assignment head here:
+     * administrative cancellation acquires it before the lifecycle. Current participant rights
+     * must come from their authoritative scope, independently of availability for new starts.
+     */
+    default AttemptAccess lockAttemptAccess(Binding binding, UUID quizRevisionId, PermissionName required) {
+        return null;
+    }
+
     record Access(Verification resourceAccess, Verification visibility, Verification organizationMembership) { }
+
+    /** canCreateAttempt independently describes current answer/submit authority for view actions. */
+    record AttemptAccess(Access access, boolean canCreateAttempt) { }
 }

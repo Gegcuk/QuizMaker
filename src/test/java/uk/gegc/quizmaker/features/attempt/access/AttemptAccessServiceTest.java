@@ -45,7 +45,7 @@ class AttemptAccessServiceTest {
 
     AttemptAccessService service(MeterRegistry registry) {
         when(transactions.getTransaction(any())).thenAnswer(invocation -> new SimpleTransactionStatus());
-        return new AttemptAccessServiceImpl(identity, attempts, quizzes, transactions, registry);
+        return new AttemptAccessServiceImpl(identity, attempts, quizzes, transactions, registry, java.util.List.of());
     }
 
     @AfterEach void close() { metrics.close(); }

@@ -140,6 +140,9 @@ class AttemptSubmissionOpenApiTest {
             var op = spec.path("paths").path(PATH).path("post"); var schemas = spec.at("/components/schemas");
             assertThat(op.path("tags")).isEqualTo(json.valueToTree(List.of("Policy-driven Attempts")));
             assertThat(op.path("operationId").asText()).isEqualTo("submitAttempt");
+            assertThat(op.path("description").asText())
+                    .contains("supported formal exams", "before its saved effective deadline", "captured assignment publication", "#668")
+                    .doesNotContain("new guest/assignment/timing support");
             assertThat(op.path("security").get(0).has("bearerAuth")).isTrue();
             assertThat(op.at("/requestBody/content/application~1json/schema/$ref").asText()).isEqualTo("#/components/schemas/AttemptSubmitRequest");
             for (var variant : List.of(

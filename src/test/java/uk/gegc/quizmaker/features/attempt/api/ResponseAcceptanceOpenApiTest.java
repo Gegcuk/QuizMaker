@@ -413,6 +413,9 @@ class ResponseAcceptanceOpenApiTest {
             for (var example : operation.at("/responses/200/content/application~1json/examples"))
                 assertThat(matchesFormSchema(spec, schemas.path("AcceptedResponseAcknowledgement"), example.path("value"), 0)).isTrue();
             assertThat(operation.path("operationId").asText()).isEqualTo("acceptAttemptResponse");
+            assertThat(operation.path("description").asText())
+                    .contains("ONE_AT_A_TIME", "current delivered item", "before its saved effective deadline", "#668")
+                    .doesNotContain("untimed ALL_AT_ONCE practice");
             assertThat(operation.path("security").get(0).has("bearerAuth")).isTrue();
             assertThat(operation.at("/requestBody/content/application~1json/schema/$ref").asText()).isEqualTo("#/components/schemas/AcceptResponseRequest");
             assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText()).isEqualTo("#/components/schemas/AcceptedResponseAcknowledgement");

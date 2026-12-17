@@ -5888,6 +5888,34 @@ versions cannot execute formal starts. Keep the migration and committed history
 and repair forward once starts have been recorded. A consumed attempt concerns
 one learner. #1065 owns occupied assignment places.
 
+### Formal participant access after start (#1090)
+
+The authenticated v2 participant checks the V193 binding against the committed
+subject, captured publication, roster, quiz revision and formal policy version.
+The assignment's captured scope and exact revision are passed to
+`AssignmentParticipantAuthority.lockAttemptAccess`. The installation adapter
+confirms current scoped resource access, visibility, applicable organization
+membership and the requested permission. Views, navigation and results require
+`ATTEMPT_READ`; answering and submitting require `ATTEMPT_CREATE`. Action
+projections use the separately verified current `ATTEMPT_CREATE` fact. Missing,
+ambiguous or inconsistent authority denies access before serving protected data
+or inspecting a command receipt. Practice and legacy use their existing authority.
+
+An ordinary revoke closes new starts. Anna can resume her already committed
+exam against its original publication after a correction or ordinary revoke
+while her participant access holds. Emergency cancellation stops fresh and
+replayed answer, navigation and submit commands. The current lifecycle lock
+serializes those commands with cancellation. The adapter protects current
+participant rights through the caller's READ_COMMITTED transaction without
+taking the assignment head after the lifecycle. Result disclosure still checks
+its own committed release evidence and allowed categories.
+
+The lookup uses the attempt binding's primary key and reads one captured
+publication. It checks membership in that row's roster in SQL and returns only
+the scoped metadata. It does not load a roster or an assignment-wide attempt
+list into the application. #668 owns public activation and validation with the
+installation's authority adapter and the full D38 scenario.
+
 ### Internal retake eligibility calculation (#548)
 
 `RetakeEligibilityService` evaluates current server-verified immutable facts without reading or

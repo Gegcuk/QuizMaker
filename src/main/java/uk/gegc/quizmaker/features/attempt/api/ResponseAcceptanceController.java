@@ -44,15 +44,18 @@ public class ResponseAcceptanceController {
 
     @PostMapping(value = "/{attemptId}/responses", produces = "application/json", consumes = "application/json")
     @Operation(operationId = "acceptAttemptResponse", summary = "Accept one immutable response",
-            description = "Requires authentication, ATTEMPT_CREATE, the bound participant and current quiz ownership/full question editing authority. " +
-                    "Online immediate-lock for untimed ALL_AT_ONCE practice. When branching is enabled, only questions already delivered on the bound " +
+            description = "Requires authentication, ATTEMPT_CREATE and the bound participant. Formal exams require current access to the captured assignment publication. " +
+                    "Practice requires current quiz ownership or full question editing authority. " +
+                    "Online immediate-lock answers follow the saved delivery policy. In ONE_AT_A_TIME delivery, a fresh answer must target the current delivered item. " +
+                    "A fresh answer for a timed attempt must reach the server before its saved effective deadline. When branching is enabled, only questions already delivered on the bound " +
                     "scenario path accept responses. Uses saved form-item and option UUIDs, never display positions. " +
                     "The expectedStateVersion is the optimistic counter returned by the attempt view. The exact case-sensitive Idempotency-Key " +
                     "contains 1–200 printable ASCII characters without whitespace and is scoped to the authenticated user. Identical retries return " +
                     "the original acceptance/version after current authorization; changed key input or a second answer conflicts. Reuse the exact " +
                     "request after an unknown outcome. No automatic retries or partial writes. The five baseline response families, OPEN and MATCHING; arrays at most 100, " +
                     "strings at most 10000 characters and normalized response JSON at most 65536 UTF-8 bytes. Empty multi-choice/order/gap arrays retain v1 validation semantics. " +
-                    "Enabled personal practice may include feedback after acceptance. No final result is released. Legacy /answers remains unchanged. Disabled by default pending #609 activation.",
+                    "Enabled personal practice may include feedback after acceptance. No final result is released. Legacy /answers remains unchanged. " +
+                    "The route is disabled by default. Practice activation follows #609 and formal exam activation follows #668.",
             parameters = @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true,
                     description = "Exact opaque command identity; do not reuse for different input", schema = @Schema(type = "string")),
             security = @SecurityRequirement(name = "bearerAuth"))

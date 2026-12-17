@@ -39,15 +39,17 @@ public class AttemptSubmissionController {
     }
     @PostMapping(value = "/{attemptId}/submit", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "submitAttempt", summary = "Submit an attempt once",
-            description = "Online authenticated flat practice. With a saved editable policy, the state version must match the current saved responses; eligible editable responses are finalized and pending proposals remain unanswered. When branching is enabled, the path must first reach terminal readiness " +
-                    "and require-all applies to the delivered form. Requires ATTEMPT_CREATE, the bound participant and current quiz ownership/full question editing authority. " +
+            description = "Online voluntary submission for authenticated practice and supported formal exams. A fresh submission for a timed attempt must reach the server before its saved effective deadline. " +
+                    "With a saved editable policy, the state version must match the current saved responses; eligible editable responses are finalized and pending proposals remain unanswered. When branching is enabled, the path must first reach terminal readiness " +
+                    "and require-all applies to the delivered form. Requires ATTEMPT_CREATE and the bound participant. " +
+                    "Formal exams require current access to the captured assignment publication. Practice requires current quiz ownership or full question editing authority. " +
                     "No caller user, policy, scope, deadline or answer payload is accepted. Use the current optimistic state version and explicitly confirm completion, including unanswered items. " +
                     "The saved require-all setting is authoritative: when enabled, missing answers deny without writes; otherwise omissions remain unanswered. " +
                     "Idempotency-Key is case-sensitive, 1–200 printable ASCII characters without whitespace, scoped to the authenticated user across commands. " +
                     "For an assessed attempt, an identical retry rechecks current authorization and the recorded voluntary submission before returning the original version, terminal state and advisory actions. " +
                     "Inconsistent submission evidence returns SUBMISSION_CORRUPT. Changed input or fresh terminal submission conflicts. " +
                     "After an unknown outcome, reconcile by resending the exact same command/key; no automatic retries. The response is not a grading or release acknowledgement. " +
-                    "No partial writes, offline mutations or new guest/assignment/timing support. Disabled by default until #609; legacy /complete and existing web/iOS contracts are unchanged.",
+                    "Submission is atomic. The route is disabled by default. Practice activation follows #609 and formal exam activation follows #668; legacy /complete and existing web/iOS contracts are unchanged.",
             parameters = @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true,
                     description = "Exact opaque command identity; do not reuse for different input", schema = @Schema(type = "string")),
             security = @SecurityRequirement(name = "bearerAuth"))

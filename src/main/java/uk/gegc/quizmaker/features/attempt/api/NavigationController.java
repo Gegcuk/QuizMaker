@@ -25,7 +25,8 @@ public class NavigationController {
 
     @PostMapping(value = "/{attemptId}/navigation", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "navigateAttempt", summary = "Navigate an authorized fixed form",
-            description = "Requires authentication, ATTEMPT_READ, the bound participant and current quiz ownership/full question editing authority. " +
+            description = "Requires authentication, ATTEMPT_READ and the bound participant. Formal exams require current access to the captured assignment publication. " +
+                    "Practice requires current quiz ownership or full question editing authority. " +
                     "Uses captured FREE/SEQUENTIAL rules. ONE_AT_A_TIME forward delivery uses navigation/next; explicit targets only revisit current/earlier stops. SEQUENTIAL defaults to answer-before-next; " +
                     "skip/return and accepted-item revisit require captured authorization. No answer, grade or finality is changed. " +
                     "On a structured form, the target must have been delivered and belong to the active section, or be an accepted item in a closed section with explicitly permitted readback. " +
@@ -65,8 +66,9 @@ public class NavigationController {
 
     @PostMapping(value = "/{attemptId}/navigation/next", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "deliverNextAttemptItem", summary = "Make the next permitted question current",
-            description = "Online ONE_AT_A_TIME advance or explicit first delivery for a structured form. Requires authentication, ATTEMPT_READ, the bound participant and current " +
-                    "quiz ownership/full question editing authority. The server selects the next stop under the captured #525 rules: " +
+            description = "Online ONE_AT_A_TIME advance or explicit first delivery for a structured form. Requires authentication, ATTEMPT_READ and the bound participant. " +
+                    "Formal exams require current access to the captured assignment publication. Practice requires current quiz ownership or full question editing authority. " +
+                    "The server selects the next stop under the captured #525 rules: " +
                     "answer-before-next by default; skip/return only when explicitly captured. No answer is inserted or modified. " +
                     "For a structured form, provide expectedSectionVersion to explicitly request the open eligible section's first delivery. " +
                     "Saved delivery policy selects the first item or the entire section. " +
