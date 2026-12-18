@@ -176,7 +176,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             var acknowledgement = new Result(ack.attemptId(), ack.resultId(), admitted.source.revisionId(),
                     ack.stateVersion(), stored.replayed(), overage ? Warning.ASSIGNMENT_CAPACITY_EXCEEDED : null);
             recordAssignmentStartAfterCompletion(acknowledgement.replayed() ? "replayed" : "success", started,
-                    stored.replayed() ? null : admitted.admission);
+                    capacityOutcome(admitted, stored.replayed()));
             return acknowledgement;
         } catch (AttemptTransactionException failure) {
             recordAssignmentStart(failure.reason().name().toLowerCase(Locale.ROOT), started);
@@ -190,11 +190,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         }
     }
 
-    private void recordAssignmentStartAfterCompletion(String committed, long started, CapacityAdmission admission) {
+    private void recordAssignmentStartAfterCompletion(String committed, long started, String capacityOutcome) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             // The receipt service has already committed its own transaction.
             recordAssignmentStart(committed, started);
-            recordCommittedCapacity(admission);
+            recordCapacity(capacityOutcome);
             return;
         }
         try {
@@ -205,7 +205,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         case STATUS_ROLLED_BACK -> "rolled_back";
                         default -> "unknown_outcome";
                     }, started);
-                    if (status == STATUS_COMMITTED) recordCommittedCapacity(admission);
+                    if (status == STATUS_COMMITTED) recordCapacity(capacityOutcome);
                 }
             });
         } catch (RuntimeException ignored) {
@@ -220,13 +220,13 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         } catch (RuntimeException ignored) { /* Telemetry must not affect transaction outcomes. */ }
     }
 
-    private void recordCommittedCapacity(CapacityAdmission admission) {
-        if (admission != null && admission != CapacityAdmission.UNLIMITED) {
-            recordCapacity(admission.name().toLowerCase(Locale.ROOT));
-        }
+    private static String capacityOutcome(AssignmentInput input, boolean replayed) {
+        if (replayed) return input.replayWarning ? "over_capacity_replayed" : null;
+        return input.admission == CapacityAdmission.UNLIMITED ? null : input.admission.name().toLowerCase(Locale.ROOT);
     }
 
     private void recordCapacity(String outcome) {
+        if (outcome == null) return;
         try {
             metrics.counter("quizmaker.attempt.assignment.capacity", "outcome", outcome).increment();
         } catch (RuntimeException ignored) { /* Telemetry must not affect transaction outcomes. */ }

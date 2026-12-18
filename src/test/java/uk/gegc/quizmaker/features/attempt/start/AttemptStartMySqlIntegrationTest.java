@@ -2253,7 +2253,13 @@ class AttemptStartMySqlIntegrationTest {
         var revision = formalBank();
         var capacity = new Capacity(1, CapacityEnforcement.SOFT);
         var publication = publishFormalDraft(formalDraft(revision, roster, 2, 0, null, personal(), capacity), roster);
-        assertThat(asEntrant(randomStarts(), anna, assignmentCommand(publication, "soft-first")).warning()).isNull();
+        var first = assignmentCommand(publication, "soft-first");
+        double freshOverages = capacityMetric("over_capacity");
+        double replayedOverages = capacityMetric("over_capacity_replayed");
+        assertThat(asEntrant(randomStarts(), anna, first).warning()).isNull();
+        assertThat(asEntrant(restarted(), anna, first).replayed()).isTrue();
+        assertThat(capacityMetric("over_capacity")).isEqualTo(freshOverages);
+        assertThat(capacityMetric("over_capacity_replayed")).isEqualTo(replayedOverages);
         var request = assignmentCommand(publication, "soft-overage");
         var written = new AtomicBoolean();
         var reached = new AtomicBoolean();
@@ -2274,11 +2280,27 @@ class AttemptStartMySqlIntegrationTest {
         }
         assertThat(occupiedSeats(publication)).isEqualTo(committed ? 2 : 1);
         assertThat(count("attempt_command_receipt")).isEqualTo(committed ? 2 : 1);
+        assertThat(capacityMetric("over_capacity")).isEqualTo(freshOverages);
+        assertThat(capacityMetric("over_capacity_replayed")).isEqualTo(replayedOverages);
         var recovered = asEntrant(randomStarts(), boris, request);
         assertThat(recovered.replayed()).isEqualTo(committed);
         assertThat(recovered.warning()).isEqualTo(AttemptStartService.Warning.ASSIGNMENT_CAPACITY_EXCEEDED);
         assertAssignmentBinding(recovered, publication, boris.id());
-        var replay = asEntrant(restarted(), boris, request);
+        double confirmedStarts = freshOverages + (committed ? 0 : 1);
+        double observedReplays = replayedOverages + (committed ? 1 : 0);
+        assertThat(capacityMetric("over_capacity")).isEqualTo(confirmedStarts);
+        assertThat(capacityMetric("over_capacity_replayed")).isEqualTo(observedReplays);
+        tx.executeWithoutResult(status -> {
+            assertThat(asEntrant(restarted(), boris, request).warning()).isEqualTo(recovered.warning());
+            assertThat(capacityMetric("over_capacity_replayed")).isEqualTo(observedReplays);
+            status.setRollbackOnly();
+        });
+        assertThat(capacityMetric("over_capacity_replayed")).isEqualTo(observedReplays);
+        var replay = tx.execute(status -> {
+            var result = asEntrant(restarted(), boris, request);
+            assertThat(capacityMetric("over_capacity_replayed")).isEqualTo(observedReplays);
+            return result;
+        });
         assertThat(replay.replayed()).isTrue();
         assertThat(replay.attemptId()).isEqualTo(recovered.attemptId());
         assertThat(replay.warning()).isEqualTo(recovered.warning());
@@ -2286,9 +2308,29 @@ class AttemptStartMySqlIntegrationTest {
         denied(() -> asEntrant(randomStarts(), boris, assignmentCommand(next, "soft-overage")), CONFLICT);
         changeAssignmentAccess(publication, "can_start", false);
         denied(() -> asEntrant(restarted(), boris, request), ACCESS_DENIED);
-        assertThat(occupiedSeats(next)).isEqualTo(2);
-        assertThat(count("assignment_capacity_seat")).isEqualTo(2);
+        assertThat(capacityMetric("over_capacity")).isEqualTo(confirmedStarts);
+        assertThat(capacityMetric("over_capacity_replayed")).isEqualTo(observedReplays + 1);
+        var assignmentId = next.captured().snapshot().assignmentId().toString();
+        assertThat(sql.queryForMap("""
+                SELECT c.occupied, COUNT(s.participant_id) AS seat_count,
+                       COUNT(s.overage_attempt_id) AS committed_overages
+                FROM assignment_capacity_state c
+                LEFT JOIN assignment_capacity_seat s ON s.assignment_id = c.assignment_id
+                WHERE c.assignment_id = UUID_TO_BIN(?)
+                GROUP BY c.assignment_id, c.occupied
+                """, assignmentId)).containsEntry("occupied", 2L).containsEntry("seat_count", 2L)
+                .containsEntry("committed_overages", 1L);
+        assertThat(sql.queryForList("""
+                SELECT BIN_TO_UUID(overage_attempt_id) FROM assignment_capacity_seat
+                WHERE assignment_id=UUID_TO_BIN(?) AND overage_attempt_id IS NOT NULL
+                """, String.class, assignmentId))
+                .containsExactly(recovered.attemptId().toString());
         assertThat(count("attempt_command_receipt")).isEqualTo(2);
+    }
+
+    private double capacityMetric(String outcome) {
+        var counter = metrics.find("quizmaker.attempt.assignment.capacity").tag("outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
     }
 
     @Test
