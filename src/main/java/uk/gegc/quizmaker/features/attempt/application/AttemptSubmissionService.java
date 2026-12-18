@@ -12,7 +12,12 @@ public interface AttemptSubmissionService {
     Result submit(Command command);
     /** Internal scenario command. Public controllers call the fixed-form operation. */
     interface Scenario { Result submitBranch(Command command); }
-    record Command(UUID attemptId, long expectedStateVersion, boolean completionConfirmed, CommandReceipt.Key key) {
+    record Command(UUID attemptId, long expectedStateVersion, boolean completionConfirmed, CommandReceipt.Key key,
+                   UUID sectionId, Long expectedSectionVersion) {
+        public Command(UUID attemptId, long expectedStateVersion, boolean completionConfirmed, CommandReceipt.Key key) {
+            this(attemptId, expectedStateVersion, completionConfirmed, key, null, null);
+        }
+
         @Override public String toString() { return "AttemptSubmissionCommand[redacted]"; }
     }
     record Result(UUID attemptId, UUID submissionId, long stateVersion, boolean replayed) { }

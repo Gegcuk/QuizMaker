@@ -44,7 +44,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException.require;
@@ -65,6 +64,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     private final AnswerDraftRepository drafts;
     private final QuestionContractRegistry contracts;
     private final SubmissionResponseFinalizer finalizer;
+    private final AttemptTerminalSubmission terminal;
     private final SectionProgressRepository progress;
     private final CommandReceiptService receipts;
     private final SectionExecutionPolicyFormat format = new SectionExecutionPolicyFormat();
@@ -78,7 +78,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             StructuredFormRepository forms, SectionExecutionPolicyRepository policies, PolicySnapshotService snapshots,
             AttemptTimingService timing, SectionTimingRepository clocks, AcceptedResponseRepository answers,
             AnswerDraftRepository drafts, QuestionContractRegistry contracts, SubmissionResponseFinalizer finalizer,
-            SectionProgressRepository progress,
+            AttemptTerminalSubmission terminal, SectionProgressRepository progress,
             CommandReceiptService receipts, PlatformTransactionManager manager, Clock clock, MeterRegistry metrics) {
         this.identity = identity;
         this.access = access;
@@ -94,6 +94,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         this.drafts = drafts;
         this.contracts = contracts;
         this.finalizer = finalizer;
+        this.terminal = terminal;
         this.progress = progress;
         this.receipts = receipts;
         this.clock = clock;
@@ -130,10 +131,12 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             if (evidence.access().canCreateAttempt() && (state.phase() == Phase.ACTIVE || state.phase() == Phase.WAITING)) {
                 boolean continuing = state.phase() == Phase.WAITING;
                 if (permitted(evidence, timer, continuing, observedAt)) {
-                    actions = List.of(continuing ? Action.CONTINUE_SECTION : Action.SUBMIT_SECTION);
+                    actions = List.of(continuing ? Action.CONTINUE_SECTION
+                            : lastSection(evidence, state) ? Action.FINISH_QUIZ : Action.SUBMIT_SECTION);
                 }
             }
-            return new View(attemptId, state.version(), state.phase(), active, actions, timingView(evidence, timer, observedAt));
+            return new View(attemptId, state.version(), presentedPhase(evidence, state), active, actions,
+                    timingView(evidence, timer, observedAt));
         });
     }
 
@@ -189,7 +192,10 @@ public class SectionProgressServiceImpl implements SectionProgressService {
                     require(previous.isEmpty() || !receivedAt.isBefore(previous.get().effectiveAt()), STALE);
                     var timer = currentTimer(evidence, previous, state);
                     require(permitted(evidence, timer, continuing, receivedAt), INACTIVE);
-                    if (!continuing) completeResponses(evidence, section, confirmed, false, receivedAt);
+                    if (!continuing) {
+                        require(!lastSection(evidence, state), INACTIVE);
+                        completeResponses(evidence, section, confirmed, false, receivedAt);
+                    }
                     var next = continuing ? state.open() : state.close(evidence.sections().size(), false);
                     var saved = step(evidence, commandId, section,
                             continuing ? Transition.OPENED : Transition.SUBMITTED, next, receivedAt);
@@ -255,6 +261,131 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         return dueEvent(evidence, state, timer, observedAt).map(event -> applyDue(evidence, state, timer, event, observedAt));
     }
 
+    @Override public CommandReceipt.Acknowledgement finish(Access captured, AttemptSubmissionService.Command command,
+            UUID commandId, Instant receivedAt) {
+        requireTerminalTransaction(captured);
+        var evidence = evidence(captured);
+        var previous = lastStep(verifiedHistory(evidence));
+        var state = current(evidence, previous);
+        require(captured.stateVersion() == command.expectedStateVersion()
+                && state.version() == command.expectedSectionVersion(), STALE);
+        require(state.phase() == Phase.ACTIVE && lastSection(evidence, state), INACTIVE);
+        state.requireActive(command.sectionId(), evidence.sections());
+        require(previous.isEmpty() || !receivedAt.isBefore(previous.get().effectiveAt()), STALE);
+        var timer = currentTimer(evidence, previous, state);
+        require(permitted(evidence, timer, false, receivedAt), INACTIVE);
+        var section = command.sectionId();
+        var prepared = prepareResponses(evidence, section, state.closedCount(), command.completionConfirmed());
+        var saved = step(evidence, commandId, section, Transition.SUBMITTED, state.close(evidence.sections().size(), false), receivedAt);
+        progress.append(saved);
+        advanceTimer(evidence, saved, timer);
+        // Sample completion once and keep it at or after the section close and prior lifecycle write.
+        // The same instant timestamps any newly finalized answers and the terminal tuple.
+        var submittedAt = now();
+        if (submittedAt.isBefore(receivedAt)) submittedAt = receivedAt;
+        var updatedAt = captured.lifecycle().updatedAt();
+        if (submittedAt.isBefore(updatedAt)) submittedAt = updatedAt;
+        return terminal.finishSectioned(captured, evidence.layout(), commandId, prepared, submittedAt, false);
+    }
+
+    @Override public void verifyFinishReplay(Access captured, AttemptSubmissionService.Command command, UUID commandId) {
+        requireTerminalTransaction(captured);
+        var evidence = evidence(captured);
+        var last = lastStep(verifiedHistory(evidence)).orElseThrow(() -> new SectionCommandException(CORRUPT));
+        require(last.transition() == Transition.SUBMITTED && last.progress().phase() == Phase.COMPLETE
+                && last.commandId().equals(commandId) && last.sectionId().equals(command.sectionId())
+                && last.progress().version() - 1 == command.expectedSectionVersion()
+                && !last.effectiveAt().isAfter(captured.lifecycle().submittedAt()), CORRUPT);
+        require(clocks.findOpen(captured.attemptId()).isEmpty(), CORRUPT);
+    }
+
+    @Override public Optional<CommandReceipt.Acknowledgement> finishExpired(Access captured, UUID requestId, Instant observedAt) {
+        requireTerminalTransaction(captured);
+        var evidence = evidence(captured);
+        var history = verifiedHistory(evidence);
+        var step = lastStep(history).orElseThrow(() -> new SectionCommandException(CORRUPT));
+        var state = step.progress();
+        require(state.phase() == Phase.TERMINAL_REQUIRED && step.commandId().equals(requestId), CORRUPT);
+        var predecessor = lastStep(history.subList(0, history.size() - 1));
+        verifyTerminalExpiry(evidence, predecessor, step);
+        if (observedAt.isBefore(step.effectiveAt())) return Optional.empty();
+        // EXPIRED already closed its section and finalized eligible drafts in the journal transaction.
+        var openSection = state.closedCount() < evidence.sections().size() ? step.sectionId() : null;
+        var prepared = prepareResponses(evidence, openSection, state.closedCount(), false);
+        return Optional.of(terminal.finishSectioned(captured, evidence.layout(), requestId, prepared, step.effectiveAt(), true));
+    }
+
+    private void verifyTerminalExpiry(Evidence evidence, Optional<Step> predecessor, Step recorded) {
+        var attempt = evidence.access().attemptId();
+        require(clocks.findOpen(attempt).isEmpty(), CORRUPT);
+        var before = predecessor.map(Step::progress).orElseGet(SectionProgress::initial);
+        SectionTiming timer = null;
+        if (before.phase() == Phase.ACTIVE || before.phase() == Phase.WAITING) {
+            var saved = clocks.findRetired(attempt, recorded.sectionId());
+            boolean timed = evidence.policy().visibleSection(recorded.sectionId()).duration() != null;
+            require(timed == saved.isPresent(), CORRUPT);
+            if (timed) {
+                timer = saved.orElseThrow();
+                verifyTimer(evidence, predecessor, recorded.sectionId(), timer);
+            }
+        }
+        var due = expiryEvent(evidence, before, timer)
+                .orElseThrow(() -> new SectionCommandException(CORRUPT));
+        require(due.eventId().equals(recorded.commandId()) && due.deadline().equals(recorded.effectiveAt())
+                && due.sectionId().equals(recorded.sectionId())
+                && recorded.transition() == (endsWholeAttempt(evidence, due) ? Transition.TERMINAL_DUE : Transition.EXPIRED),
+                CORRUPT);
+    }
+
+    private List<Step> verifiedHistory(Evidence evidence) {
+        // Each applicable section can open and close once. One extra row detects out-of-contract history.
+        int limit = 2 * evidence.sections().size() + 1;
+        var history = progress.history(evidence.access().attemptId(), limit);
+        require(history.size() < limit, CORRUPT);
+        var state = SectionProgress.initial();
+        var previousAt = evidence.access().lifecycle().startedAt();
+        require(previousAt != null, CORRUPT);
+        for (var step : history) {
+            var candidate = restore(evidence, step);
+            require(!step.effectiveAt().isBefore(previousAt), CORRUPT);
+            SectionProgress expected;
+            try {
+                expected = switch (step.transition()) {
+                    case OPENED -> state.open();
+                    case SUBMITTED -> state.close(evidence.sections().size(), false);
+                    case EXPIRED -> state.close(evidence.sections().size(), true);
+                    case TERMINAL_DUE -> state.terminalDue();
+                };
+            } catch (SectionCommandException invalid) {
+                throw new SectionCommandException(CORRUPT);
+            }
+            require(candidate.equals(expected), CORRUPT);
+            state = candidate;
+            previousAt = step.effectiveAt();
+        }
+        return history;
+    }
+
+    private static Optional<Step> lastStep(List<Step> history) {
+        return history.isEmpty() ? Optional.empty() : Optional.of(history.get(history.size() - 1));
+    }
+
+    private void requireTerminalTransaction(Access captured) {
+        require(captured != null && captured.operation() == Operation.ANSWER
+                && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
+        AttemptTransactions.requireCompatible(write.getTransactionManager(), true);
+    }
+
+    private static boolean lastSection(Evidence evidence, SectionProgress state) {
+        return state.closedCount() == evidence.sections().size() - 1;
+    }
+
+    private static Phase presentedPhase(Evidence evidence, SectionProgress state) {
+        return state.phase() == Phase.TERMINAL_REQUIRED
+                && evidence.access().lifecycle().state().execution() == AttemptLifecycle.Execution.SUBMITTED
+                ? Phase.COMPLETE : state.phase();
+    }
+
     @Override public DeliveryEligibility checkDeliveryTiming(UUID attemptId) {
         require(attemptId != null, INVALID_INPUT);
         return inTransaction(write, () -> {
@@ -299,7 +430,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
                 && permitted(evidence, timer, false, observedAt);
         var navigation = new NavigationState(evidence.layout(), base.navigation(), base.delivery().mode(),
                 state.closedCount(), active, attemptOpen, activeOpen, base.answerOrdering());
-        return new DeliveryState(navigation, state.version(), state.phase(), timingView(evidence, timer, observedAt),
+        return new DeliveryState(navigation, state.version(), presentedPhase(evidence, state), timingView(evidence, timer, observedAt),
                 evidence.timing(), observedAt);
     }
 
@@ -326,8 +457,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     }
 
     private Result applyDue(Evidence evidence, SectionProgress state, SectionTiming timer, Due event, Instant observedAt) {
-        boolean terminalOnly = event.deadline().equals(overallDeadline(evidence)) || evidence.policy().resolution().global().timeoutScope()
-                == TimeoutScope.END_ATTEMPT;
+        boolean terminalOnly = endsWholeAttempt(evidence, event);
         if (!terminalOnly) completeResponses(evidence, event.sectionId(), false, true, event.deadline());
         var saved = step(evidence, event.eventId(), event.sectionId(),
                 terminalOnly ? Transition.TERMINAL_DUE : Transition.EXPIRED,
@@ -344,6 +474,11 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             }
         });
         return result(evidence, saved, false);
+    }
+
+    private static boolean endsWholeAttempt(Evidence evidence, Due event) {
+        return event.deadline().equals(overallDeadline(evidence))
+                || evidence.policy().resolution().global().timeoutScope() == TimeoutScope.END_ATTEMPT;
     }
 
     @Override public void requireWritableItem(UUID attemptId, UUID formItemId, Instant receivedAt) {
@@ -374,16 +509,24 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     }
 
     private void completeResponses(Evidence evidence, UUID section, boolean confirmed, boolean expired, Instant effectiveAt) {
+        var prepared = prepareResponses(evidence, section, null, confirmed);
+        finalizer.finalizeResponses(prepared, prepared.completion().sectionPlan(expired), effectiveAt);
+    }
+
+    /** A closure prepares one section. A terminal command accounts for the complete captured form. */
+    private SubmissionResponseFinalizer.Prepared prepareResponses(Evidence evidence, UUID section,
+            Integer closedCount, boolean confirmed) {
         var attempt = evidence.access().attemptId();
         var form = evidence.layout().formId();
-        var accepted = answers.references(attempt).stream().map(reference -> {
-            require(form.equals(reference.formId()), CORRUPT);
-            return reference.formItemId();
-        }).collect(Collectors.toUnmodifiableSet());
+        var accepted = new HashSet<UUID>();
+        for (var reference : answers.references(attempt)) {
+            require(form.equals(reference.formId()) && accepted.add(reference.formItemId()), CORRUPT);
+        }
         boolean editable = evidence.policy().resolution().global().base().answerChange().mode()
                 == AnswerChangeMode.EDIT_UNTIL_SECTION_SUBMISSION;
         var provisional = new HashMap<UUID, AnswerDraft>();
-        for (var draft : drafts.explicitSectionResponses(attempt, form, section)) {
+        var sectionDrafts = section == null ? List.<AnswerDraft>of() : drafts.explicitSectionResponses(attempt, form, section);
+        for (var draft : sectionDrafts) {
             var id = draft.reference().formItemId();
             require(editable && draft.status() == AnswerDraft.Status.PRESENT
                     && draft.reference().attemptId().equals(attempt) && draft.reference().formId().equals(form)
@@ -393,12 +536,13 @@ public class SectionProgressServiceImpl implements SectionProgressService {
                 == AttemptLifecycle.AnswerCollection.IN_PROGRESS, CORRUPT);
         var toFinalize = new HashMap<UUID, AnswerDraft>();
         var items = new ArrayList<CompletionFacts.Item>();
+        var closed = closedCount == null ? Set.<UUID>of() : Set.copyOf(evidence.sections().subList(0, closedCount));
         for (var member : evidence.layout().members()) {
-            if (!member.sectionId().equals(section)) continue;
+            if (closedCount == null && !member.sectionId().equals(section)) continue;
             var id = member.formItemId();
             var draft = provisional.remove(id);
             CompletionFacts.ResponseState state;
-            if (draft == null) state = accepted.contains(id) ? CompletionFacts.ResponseState.ACCEPTED : CompletionFacts.ResponseState.EMPTY;
+            if (draft == null) state = accepted.remove(id) ? CompletionFacts.ResponseState.ACCEPTED : CompletionFacts.ResponseState.EMPTY;
             else if (draft.intent() == AnswerDraft.Intent.EDITABLE) {
                 state = CompletionFacts.ResponseState.EDITABLE;
                 toFinalize.put(id, draft);
@@ -406,16 +550,16 @@ public class SectionProgressServiceImpl implements SectionProgressService {
                 require(draft.intent() == AnswerDraft.Intent.PENDING_CONFIRMATION, CORRUPT);
                 state = CompletionFacts.ResponseState.PENDING_CONFIRMATION;
             }
-            items.add(new CompletionFacts.Item(id, state, CompletionFacts.Scope.APPLICABLE));
+            items.add(new CompletionFacts.Item(id, state, closed.contains(member.sectionId())
+                    ? CompletionFacts.Scope.PERMANENTLY_CLOSED : CompletionFacts.Scope.APPLICABLE));
         }
-        require(!items.isEmpty() && provisional.isEmpty(), CORRUPT);
+        require(!items.isEmpty() && provisional.isEmpty() && (closedCount == null || accepted.isEmpty()), CORRUPT);
         var mode = editable ? CompletionFacts.FinalizationMode.EDIT_UNTIL_SECTION_SUBMISSION
                 : CompletionFacts.FinalizationMode.LOCK_ON_ACCEPTANCE;
-        var completion = new CompletionFacts(1, mode, evidence.policy().visibleSection(section)
+        var completion = new CompletionFacts(1, mode, section != null && evidence.policy().visibleSection(section)
                 .requireAllAnswersForVoluntarySubmission(), confirmed, items);
-        var plan = completion.sectionPlan(expired);
         if (!toFinalize.isEmpty()) validateEditableResponses(attempt, form, section, toFinalize);
-        finalizer.finalizeResponses(new SubmissionResponseFinalizer.Prepared(completion, toFinalize), plan, effectiveAt);
+        return new SubmissionResponseFinalizer.Prepared(completion, toFinalize);
     }
 
     private void validateEditableResponses(UUID attempt, UUID form, UUID section, Map<UUID, AnswerDraft> toFinalize) {
@@ -448,7 +592,10 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     }
 
     private SectionProgress current(Evidence evidence, Optional<Step> latest) {
-        return latest.map(saved -> restore(evidence, saved)).orElseGet(SectionProgress::initial);
+        var state = latest.map(saved -> restore(evidence, saved)).orElseGet(SectionProgress::initial);
+        require(evidence.access().lifecycle().state().execution() != AttemptLifecycle.Execution.SUBMITTED
+                || state.phase() == Phase.COMPLETE || state.phase() == Phase.TERMINAL_REQUIRED, CORRUPT);
+        return state;
     }
 
     private SectionProgress restore(Evidence evidence, Step saved) {
@@ -519,12 +666,16 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     }
 
     private Optional<Due> dueEvent(Evidence evidence, SectionProgress state, SectionTiming timer, Instant observedAt) {
+        return expiryEvent(evidence, state, timer).filter(event -> !event.deadline().isAfter(observedAt));
+    }
+
+    private Optional<Due> expiryEvent(Evidence evidence, SectionProgress state, SectionTiming timer) {
         if (state.phase() == Phase.TERMINAL_REQUIRED
                 || evidence.access().lifecycle().state().execution() != AttemptLifecycle.Execution.IN_PROGRESS)
             return Optional.empty();
         var overall = overallDeadline(evidence);
         var deadline = timer == null ? overall : timer.effectiveDeadline(overall);
-        if (deadline == null || deadline.isAfter(observedAt)) return Optional.empty();
+        if (deadline == null) return Optional.empty();
         var attempt = evidence.access().attemptId();
         UUID event = deadline.equals(overall) ? UUID.nameUUIDFromBytes(
                 ("attempt-section-overall-expiry:" + attempt).getBytes(StandardCharsets.UTF_8)) : timer.eventId();

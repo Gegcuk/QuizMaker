@@ -51,12 +51,13 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         check(s.formId().equals(h.boundFormId()) && s.policySnapshotId().equals(h.boundPolicyId()), CORRUPT);
         var state=lifecycle.lock(s.attemptId());
         check(state.state().terminal() && state.rowVersion()==s.stateVersion() && s.at().equals(state.submittedAt()), CORRUPT);
-        var snapshot=snapshots.readCurrent(h.revisionOwnerId(),s.policySnapshotId());
+        var snapshot = h.sectioned() ? snapshots.readCurrentSection(h.revisionOwnerId(), s.policySnapshotId())
+                : snapshots.readCurrent(h.revisionOwnerId(), s.policySnapshotId());
         var p=snapshot.resolution().policy();
         boolean supportedAnswers = switch (p.answerChange().mode()) {
             case LOCK_ON_ACCEPTANCE -> true;
             case EDIT_UNTIL_FINALIZATION -> p.content().formMode() == FormMode.PRECOMPUTED;
-            case EDIT_UNTIL_SECTION_SUBMISSION -> false;
+            case EDIT_UNTIL_SECTION_SUBMISSION -> h.sectioned() && p.content().formMode() == FormMode.PRECOMPUTED;
         };
         check(p.grading().mode()==GradingMode.BINARY && p.grading().units()==ScoreUnits.EXACT_POINTS_WITH_INTEGER_BASIS_POINTS
                 && supportedAnswers, UNSUPPORTED);
@@ -66,7 +67,11 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         var revision=revisions.findById(h.revisionOwnerId(),s.quizRevisionId()).orElseThrow(() -> new Failure(CORRUPT));
         check(form.size()==1 && form.get(0).quizRevisionId().equals(revision.id()) && !form.get(0).items().isEmpty(),CORRUPT);
         var fixed=form.get(0);
-        if (p.content().formMode() == FormMode.PROGRESSIVE) {
+        if (h.sectioned()) {
+            // The structured materializer validates exclusions and pins the selected membership.
+            // The section writer validates that exact layout before creating the terminal journal.
+            check(p.content().sections() == SectionMode.EXPLICIT && p.content().formMode() == FormMode.PRECOMPUTED, CORRUPT);
+        } else if (p.content().formMode() == FormMode.PROGRESSIVE) {
             var path = branches.head(s.attemptId(), s.formId(), s.quizRevisionId(), s.policySnapshotId());
             check(revision.scenarioGraph() != null && path.formVersion() == fixed.items().size()
                     && (path.terminalReady() || s.cause() == AttemptSubmissionRepository.Cause.EXPIRY), CORRUPT);
@@ -79,7 +84,8 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         var resolved=contracts.resolve(h.revisionOwnerId(),revision.id());
         var responses=repository.responses(s.attemptId());
         check(s.acceptedCount()==responses.size() && (long)s.acceptedCount()+s.unansweredCount()==fixed.items().size()
-                && (s.cause()==AttemptSubmissionRepository.Cause.EXPIRY || !p.submission().requireAllAnswers() || s.unansweredCount()==0),CORRUPT);
+                && (h.sectioned() || s.cause()==AttemptSubmissionRepository.Cause.EXPIRY
+                || !p.submission().requireAllAnswers() || s.unansweredCount()==0),CORRUPT);
         var questions=revision.items().stream().collect(Collectors.toMap(i->i.id(),i->i.question()));
         var items=fixed.items().stream().collect(Collectors.toMap(i->i.id(),i->questions.get(i.sourceItemId())));
         var seen=new HashSet<UUID>();

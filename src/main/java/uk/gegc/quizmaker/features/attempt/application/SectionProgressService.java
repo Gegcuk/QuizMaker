@@ -10,6 +10,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerOrderingPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
+import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Acknowledgement;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy.ClockActivation;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
 import uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming;
@@ -28,6 +29,16 @@ public interface SectionProgressService {
     /** The existing expiry worker calls this with trusted section binding and the attempt write lock held. */
     Optional<Result> expireDue(AttemptAccessService.Access captured, Instant observedAt);
 
+    /** Called in the authorized attempt submission receipt transaction with the attempt root locked. */
+    Acknowledgement finish(AttemptAccessService.Access captured, AttemptSubmissionService.Command command,
+                           UUID commandId, Instant receivedAt);
+
+    /** The replay still needs the committed terminal section transition under the same lock. */
+    void verifyFinishReplay(AttemptAccessService.Access captured, AttemptSubmissionService.Command command, UUID commandId);
+
+    /** Called under the attempt lock. Empty means valid terminal work is not yet due on this clock. */
+    Optional<Acknowledgement> finishExpired(AttemptAccessService.Access captured, UUID requestId, Instant observedAt);
+
     /** Authorized timing gate for a future delivery caller before projecting any items. */
     DeliveryEligibility checkDeliveryTiming(UUID attemptId);
 
@@ -43,7 +54,7 @@ public interface SectionProgressService {
      */
     void requireWritableItem(UUID attemptId, UUID formItemId, Instant receivedAt);
 
-    enum Action { SUBMIT_SECTION, CONTINUE_SECTION }
+    enum Action { SUBMIT_SECTION, CONTINUE_SECTION, FINISH_QUIZ }
     record Submission(UUID attemptId, UUID sectionId, long expectedVersion, boolean completionConfirmed, Key key) {}
     record Continuation(UUID attemptId, long expectedVersion, Key key) {}
     record Due(UUID attemptId, UUID sectionId, long expectedVersion, UUID eventId, Instant deadline) {}

@@ -32,16 +32,24 @@ public class JdbcSubmittedAttemptRepository implements SubmittedAttemptRepositor
                     BIN_TO_UUID(t.form_id) bound_form, i.schema_version intent_version,
                     t.schema_version stream_version, p.schema_version subject_version, p.subject_type,
                     e.schema_version expiry_version, e.effective_deadline expiry_deadline,
-                    BIN_TO_UUID(e.command_id) expiry_command, e.state_version expiry_state_version
+                    BIN_TO_UUID(e.command_id) expiry_command, e.state_version expiry_state_version,
+                    fs.form_id IS NOT NULL sectioned, j.phase section_phase, j.transition_kind section_transition,
+                    j.effective_at section_effective_at
                 FROM attempt_finalization_intent i JOIN attempt_submission s
                     ON s.id=i.submission_id AND s.attempt_id=i.attempt_id
                 JOIN quiz_revisions r ON r.id=s.quiz_revision_id
                 JOIN attempt_trace_stream t ON t.attempt_id=s.attempt_id
                 JOIN attempt_participant_subject p ON p.attempt_id=s.attempt_id
                 LEFT JOIN attempt_expiry_receipt e ON e.submission_id=s.id AND e.attempt_id=s.attempt_id
+                LEFT JOIN attempt_form_structure fs ON fs.form_id=s.form_id AND fs.revision_id=s.quiz_revision_id
+                LEFT JOIN attempt_section_step j ON j.command_id=s.command_id AND j.attempt_id=s.attempt_id
+                  AND j.form_id=s.form_id
                 WHERE i.submission_id=UUID_TO_BIN(:id) FOR UPDATE OF i FOR SHARE OF s
                 """, Map.of("id", submissionId.toString()), (r, n) -> {
-            if ("EXPIRY".equals(r.getString("completion_cause")) && (r.getInt("expiry_version") != 1
+            boolean expiry = "EXPIRY".equals(r.getString("completion_cause"));
+            boolean sectioned = r.getBoolean("sectioned");
+            if (sectioned && !validSectionSubmission(r, expiry)) throw new Failure(Failure.Reason.CORRUPT);
+            if (!sectioned && expiry && (r.getInt("expiry_version") != 1
                     || r.getLong("expiry_state_version") != r.getLong("state_version")
                     || !r.getString("cid").equals(r.getString("expiry_command"))
                     || !r.getObject("submitted_at", LocalDateTime.class).equals(r.getObject("expiry_deadline", LocalDateTime.class))))
@@ -52,8 +60,18 @@ public class JdbcSubmittedAttemptRepository implements SubmittedAttemptRepositor
                         r.getObject("submitted_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
                         AttemptSubmissionRepository.Cause.valueOf(r.getString("completion_cause"))), id(r,"owner_id"),
                 id(r,"bound_policy"),id(r,"bound_form"),r.getInt("schema_version"),r.getInt("intent_version"),
-                r.getInt("stream_version"),r.getInt("subject_version"),r.getString("subject_type"));
+                r.getInt("stream_version"),r.getInt("subject_version"),r.getString("subject_type"),sectioned);
         }).stream().findFirst();
+    }
+
+    private static boolean validSectionSubmission(ResultSet row, boolean expiry) throws SQLException {
+        var phase = row.getString("section_phase");
+        var transition = row.getString("section_transition");
+        var effective = row.getObject("section_effective_at", LocalDateTime.class);
+        var submitted = row.getObject("submitted_at", LocalDateTime.class);
+        if (expiry) return "TERMINAL_REQUIRED".equals(phase) && submitted.equals(effective);
+        return "COMPLETE".equals(phase) && "SUBMITTED".equals(transition)
+                && effective != null && !effective.isAfter(submitted);
     }
 
     @Override public List<AcceptedResponseRepository.Value> responses(UUID attemptId) {

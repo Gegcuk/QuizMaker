@@ -81,14 +81,26 @@ public class AttemptLifecycleServiceImpl implements AttemptLifecycleService {
 
     @Override
     public LifecycleState save(UUID attemptId, long expectedVersion, AttemptLifecycle.State next) {
-        return execute("save", write, () -> {
-            if (expectedVersion < 0 || next == null) throw new LifecycleStateException(INVALID_INPUT);
-            var current = locked(attemptId);
-            if (current.rowVersion() != expectedVersion) throw new LifecycleStateException(STATE_CONFLICT);
-            var value = current.advance(next, clock.instant());
-            if (!repository.compareAndSet(expectedVersion, value)) throw new LifecycleStateException(STATE_CONFLICT);
-            return value;
+        return execute("save", write, () -> advance(attemptId, expectedVersion, next, clock::instant));
+    }
+
+    @Override
+    public LifecycleState submitAt(UUID attemptId, long expectedVersion, AttemptLifecycle.State next, java.time.Instant submittedAt) {
+        return execute("save", mandatory, () -> {
+            if (next == null || next.execution() != AttemptLifecycle.Execution.SUBMITTED || submittedAt == null)
+                throw new LifecycleStateException(INVALID_INPUT);
+            return advance(attemptId, expectedVersion, next, () -> submittedAt);
         });
+    }
+
+    private LifecycleState advance(UUID attemptId, long expectedVersion, AttemptLifecycle.State next,
+                                   Supplier<java.time.Instant> time) {
+        if (expectedVersion < 0 || next == null) throw new LifecycleStateException(INVALID_INPUT);
+        var current = locked(attemptId);
+        if (current.rowVersion() != expectedVersion) throw new LifecycleStateException(STATE_CONFLICT);
+        var value = current.advance(next, time.get());
+        if (!repository.compareAndSet(expectedVersion, value)) throw new LifecycleStateException(STATE_CONFLICT);
+        return value;
     }
 
     private LifecycleState locked(UUID attemptId) {

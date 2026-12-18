@@ -25,6 +25,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.P
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
 
 @RestController
 @RequestMapping("/api/v2/attempts/{attemptId}/sections")
@@ -63,11 +64,18 @@ public class SectionProgressController {
 
     private final SectionProgressService service;
 
-    public SectionProgressController(SectionProgressService service) { this.service = service; }
+    private final boolean finalSubmissionEnabled;
+
+    public SectionProgressController(SectionProgressService service,
+            @Value("${quizmaker.attempts.submission-enabled:false}") boolean finalSubmissionEnabled) {
+        this.service = service;
+        this.finalSubmissionEnabled = finalSubmissionEnabled;
+    }
 
     @GetMapping(value = "/progress", produces = "application/json")
     @Operation(operationId = "readAttemptSectionProgress", summary = "Read saved section progress",
             description = "Requires ATTEMPT_READ, the bound participant and current quiz access. Actions are advisory. "
+                    + "FINISH_QUIZ replaces SUBMIT_SECTION on the last applicable section when final submission is enabled. "
                     + "The active section ID is absent while waiting or when all sections are closed. "
                     + "For an applicable section clock, sectionTiming shows UTC instants, including the earlier "
                     + "of the section and overall deadlines. The clock can run while delivery waits for a request. "
@@ -87,14 +95,17 @@ public class SectionProgressController {
                     """)}))
     public ResponseEntity<SectionProgressResponse> progress(@PathVariable UUID attemptId) {
         var view = service.read(attemptId);
+        var actions = finalSubmissionEnabled ? view.allowedActions()
+                : view.allowedActions().stream().filter(action -> action != Action.FINISH_QUIZ).toList();
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new SectionProgressResponse(
-                view.attemptId(), view.sectionVersion(), view.phase(), view.activeSectionId(), view.allowedActions(),
+                view.attemptId(), view.sectionVersion(), view.phase(), view.activeSectionId(), actions,
                 SectionTimingResponse.from(view.sectionTiming())));
     }
 
     @PostMapping(value = "/{sectionId}/submit", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "submitAttemptSection", summary = "Submit and permanently close the active section",
-            description = "Explicit confirmation is required. The captured completeness rule is enforced." + COMMAND,
+            description = "Explicit confirmation is required. The captured completeness rule is enforced. "
+                    + "Use the attempt submit operation when progress offers FINISH_QUIZ. A fresh section-only submit on the last section conflicts." + COMMAND,
             security = @SecurityRequirement(name = "bearerAuth"))
     @ApiResponse(responseCode = "200", description = "Committed close or identical replay", content = @Content(
             schema = @Schema(implementation = SectionCommandAcknowledgement.class), examples = @ExampleObject(value = CLOSE_EXAMPLE)))

@@ -38,7 +38,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @WebMvcTest(controllers = {SectionProgressController.class, ApiDiscoveryController.class},
-        properties = "quizmaker.attempts.section-commands-enabled=true")
+        properties = {"quizmaker.attempts.section-commands-enabled=true", "quizmaker.attempts.submission-enabled=true"})
 @Import({SecurityConfig.class, SectionProgressErrorHandler.class, ResponseAcceptanceJsonConfig.class, OpenApiConfig.class,
         OpenApiGroupConfig.class, ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, SectionProgressOpenApiTest.DocConfig.class})
@@ -96,6 +96,16 @@ class SectionProgressOpenApiTest {
                 .andExpect(jsonPath("$.replayed").value(true))
                 .andExpect(jsonPath("$.clockHandoff").doesNotExist())
                 .andExpect(jsonPath("$.items").doesNotExist());
+    }
+
+    @Test @WithMockUser
+    void lastSectionProgressAdvertisesTheFinalAttemptAction() throws Exception {
+        when(sections.read(ATTEMPT)).thenReturn(new SectionProgressService.View(ATTEMPT, 2, Phase.ACTIVE, SECTION,
+                List.of(SectionProgressService.Action.FINISH_QUIZ), null));
+        mvc.perform(get(PATH + "/progress", ATTEMPT)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.activeSectionId").value(SECTION.toString()))
+                .andExpect(jsonPath("$.allowedActions.length()").value(1))
+                .andExpect(jsonPath("$.allowedActions[0]").value("FINISH_QUIZ"));
     }
 
     @Test @WithMockUser

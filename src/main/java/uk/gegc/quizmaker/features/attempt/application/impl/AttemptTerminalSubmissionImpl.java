@@ -1,10 +1,12 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import java.util.*;
+import java.time.Instant;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
@@ -34,15 +36,30 @@ public class AttemptTerminalSubmissionImpl implements AttemptTerminalSubmission 
         return complete(facts, expectedVersion, commandId, responses, deadline);
     }
     private CommandReceipt.Acknowledgement complete(AttemptReadFactsService.Facts facts, long expectedVersion,
-            UUID commandId, SubmissionResponseFinalizer.Prepared responses, java.time.Instant deadline) {
-        require(facts != null && responses != null && responses.completion() != null && commandId != null, INVALID_INPUT);
+            UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant deadline) {
+        require(facts != null && responses != null && responses.completion() != null, INVALID_INPUT);
+        require(facts.access().stateVersion() == expectedVersion, STALE);
+        require(responses.completion().requireAllAnswers() == facts.policy().submission().requireAllAnswers(), CORRUPT);
+        return complete(facts.access(), facts.form().items().stream().map(i -> i.id()).toList(),
+                commandId, responses, deadline, deadline != null);
+    }
+
+    @Override public CommandReceipt.Acknowledgement finishSectioned(AttemptAccessService.Access access,
+            StructuredFormLayout layout, UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant submittedAt,
+            boolean expiry) {
+        require(layout.formId().equals(access.formId()) && layout.revisionId().equals(access.quizRevisionId()), CORRUPT);
+        require(submittedAt != null, INVALID_INPUT);
+        return complete(access, layout.members().stream().map(StructuredFormLayout.Membership::formItemId).toList(),
+                commandId, responses, submittedAt, expiry);
+    }
+
+    private CommandReceipt.Acknowledgement complete(AttemptAccessService.Access access, List<UUID> items,
+            UUID commandId, SubmissionResponseFinalizer.Prepared responses, Instant submittedAt, boolean expiry) {
+        require(commandId != null, INVALID_INPUT);
         var completion = responses.completion();
-        boolean expiry = deadline != null;
-        var current = lifecycle.lock(facts.access().attemptId());
-        require(current.rowVersion() == expectedVersion && current.equals(facts.access().lifecycle()), STALE);
-        require(completion.items().stream().map(CompletionFacts.Item::formItemId).toList()
-                .equals(facts.form().items().stream().map(i -> i.id()).toList()), CORRUPT);
-        require(completion.requireAllAnswers() == facts.policy().submission().requireAllAnswers(), CORRUPT);
+        var current = lifecycle.lock(access.attemptId());
+        require(current.rowVersion() == access.stateVersion() && current.equals(access.lifecycle()), STALE);
+        require(completion.items().stream().map(CompletionFacts.Item::formItemId).toList().equals(items), CORRUPT);
         var decision = expiry ? AttemptLifecycle.expire(current.state(), completion)
                 : AttemptLifecycle.evaluate(current.state(), AttemptLifecycle.Event.SUBMIT,
                 AttemptLifecycle.Context.submit(completion));
@@ -51,17 +68,19 @@ public class AttemptTerminalSubmissionImpl implements AttemptTerminalSubmission 
         var advance = (AttemptLifecycle.Advance) decision;
         // Conversion must complete in this transaction BEFORE the terminal tuple. No proposal
         // is part of finalizeItems; a conversion exception rolls back every authoritative write.
-        finalizer.finalizeResponses(responses, advance.plan(), deadline);
-        var next = expiry ? lifecycle.expire(current.attemptId(), current.rowVersion(), advance.state(), deadline)
-                : lifecycle.save(current.attemptId(), current.rowVersion(), advance.state());
-        var scope = new ExecutionTrace.Scope(current.attemptId(), facts.access().policySnapshotId(), facts.form().id());
+        finalizer.finalizeResponses(responses, advance.plan(), submittedAt);
+        LifecycleState next;
+        if (expiry) next = lifecycle.expire(current.attemptId(), current.rowVersion(), advance.state(), submittedAt);
+        else if (submittedAt == null) next = lifecycle.save(current.attemptId(), current.rowVersion(), advance.state());
+        else next = lifecycle.submitAt(current.attemptId(), current.rowVersion(), advance.state(), submittedAt);
+        var scope = new ExecutionTrace.Scope(current.attemptId(), access.policySnapshotId(), access.formId());
         for (var event : List.of(ExecutionTrace.Type.ANSWER_LOCKED, expiry ? ExecutionTrace.Type.ATTEMPT_EXPIRED : ExecutionTrace.Type.ATTEMPT_SUBMITTED)) {
             trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), event, expiry ? ExecutionTrace.Actor.SYSTEM : ExecutionTrace.Actor.PARTICIPANT,
                     new ExecutionTrace.Data(commandId, null, current.state(), next.state(),
                             event == ExecutionTrace.Type.ANSWER_LOCKED ? ExecutionTrace.ReasonCode.LOCKED : expiry ? ExecutionTrace.ReasonCode.EXPIRED : ExecutionTrace.ReasonCode.SUBMITTED)));
         }
-        var value = new AttemptSubmissionRepository.Submission(UUID.randomUUID(), current.attemptId(), facts.form().id(),
-                facts.access().policySnapshotId(), facts.revision().id(), commandId, next.rowVersion(),
+        var value = new AttemptSubmissionRepository.Submission(UUID.randomUUID(), current.attemptId(), access.formId(),
+                access.policySnapshotId(), access.quizRevisionId(), commandId, next.rowVersion(),
                 completion.items().size() - advance.plan().unansweredItems().size(), advance.plan().unansweredItems().size(), next.submittedAt(),
                 expiry ? AttemptSubmissionRepository.Cause.EXPIRY : AttemptSubmissionRepository.Cause.VOLUNTARY);
         submissions.insert(value);

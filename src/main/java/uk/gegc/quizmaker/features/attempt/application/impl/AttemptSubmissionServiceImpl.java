@@ -7,6 +7,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import io.micrometer.core.instrument.*;
 import java.util.Locale;
+import java.util.Optional;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.TransactionException;
@@ -16,6 +17,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.submission.AttemptSubmissionException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
@@ -35,17 +37,20 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
     private final AttemptReadFactsService facts;
     private final SubmissionResponseFinalizer finalizer;
     private final AttemptTerminalSubmission terminal;
+    private final Optional<SectionProgressService> sections;
     private final CommandReceiptService receipts;
     private final AttemptSubmissionRepository submissions;
     private final MeterRegistry metrics;
     private final java.time.Clock clock;
     public AttemptSubmissionServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
             AcceptedResponseRepository answers, AttemptLifecycleService lifecycle, AttemptReadFactsService facts,
-            SubmissionResponseFinalizer finalizer, AttemptTerminalSubmission terminal, CommandReceiptService receipts,
+            SubmissionResponseFinalizer finalizer, AttemptTerminalSubmission terminal, Optional<SectionProgressService> sections,
+            CommandReceiptService receipts,
             AttemptSubmissionRepository submissions, MeterRegistry metrics, java.time.Clock clock, PlatformTransactionManager manager) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.identity = identity; this.access = access; this.answers = answers; this.lifecycle = lifecycle;
-        this.facts = facts; this.finalizer = finalizer; this.terminal = terminal; this.receipts = receipts;
+        this.facts = facts; this.finalizer = finalizer; this.terminal = terminal; this.sections = sections;
+        this.receipts = receipts;
         this.submissions = submissions; this.metrics = metrics; this.clock = clock;
     }
     @Override public Result submit(Command command) { return submit(command, false); }
@@ -60,16 +65,22 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
         try {
             var receivedAt = clock.instant();
             require(command != null && command.attemptId() != null && command.expectedStateVersion() >= 0 && command.key() != null, INVALID_INPUT);
+            boolean sectioned = command.sectionId() != null;
+            require(sectioned == (command.expectedSectionVersion() != null)
+                    && (!sectioned || !branch && command.expectedSectionVersion() >= 0), INVALID_INPUT);
             var subject = read.execute(status -> {
                 try { return identity.resolve(command.attemptId()); }
                 catch (RuntimeException failure) { throw translate(failure); }
             });
+            var input = JsonNodeFactory.instance.objectNode().put("completionConfirmed", command.completionConfirmed());
+            if (sectioned) input.put("sectionId", command.sectionId().toString())
+                    .put("expectedSectionVersion", command.expectedSectionVersion());
             var request = new CommandReceipt.Request(1, subject.userId(), command.attemptId(), AttemptCommands.Type.SUBMIT_ATTEMPT,
-                    command.attemptId(), command.expectedStateVersion(), command.key(), CanonicalCommandInput.fingerprint(1,
-                    JsonNodeFactory.instance.objectNode().put("completionConfirmed", command.completionConfirmed())));
+                    command.attemptId(), command.expectedStateVersion(), command.key(), CanonicalCommandInput.fingerprint(1, input));
             class Invocation {
                 AttemptSubmissionException failure;
                 LifecycleState lockedLifecycle;
+                AttemptAccessService.Access authorized;
                 <T> T checked(java.util.function.Supplier<T> work) {
                     try { return work.get(); }
                     catch (RuntimeException rejected) { failure = translate(rejected); throw failure; }
@@ -81,10 +92,23 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
                 result = receipts.execute(request, () -> call.checked(() -> {
                     require(answers.lockOwnBinding(subject.userId(), command.attemptId()), NOT_FOUND);
                     call.lockedLifecycle = lifecycle.lock(command.attemptId());
-                    return branch ? access.requireBranchAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER)
-                            : access.requireAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER);
-                }), id -> call.checked(() -> submitFresh(command, id, receivedAt, branch)),
-                        receipt -> verifyReplay(receipt, call.lockedLifecycle));
+                    var operation = AttemptAccessService.Operation.ANSWER;
+                    if (sectioned) call.authorized = access.requireSectionAccess(command.attemptId(), operation);
+                    else call.authorized = branch ? access.requireBranchAccess(command.attemptId(), operation)
+                            : access.requireAccess(command.attemptId(), operation);
+                    return call.authorized;
+                }), id -> call.checked(() -> sectioned
+                        ? sections.orElseThrow(() -> new AttemptSubmissionException(UNAVAILABLE))
+                                .finish(call.authorized, command, id, CommandReceipt.time(receivedAt))
+                        : submitFresh(command, id, receivedAt, branch)),
+                        receipt -> {
+                            verifyReplay(receipt, call.lockedLifecycle);
+                            if (sectioned) call.checked(() -> {
+                                sections.orElseThrow(() -> new AttemptSubmissionException(UNAVAILABLE))
+                                        .verifyFinishReplay(call.authorized, command, receipt.id());
+                                return receipt;
+                            });
+                        });
             } catch (ReceiptException rejected) {
                 if (call.failure != null && (rejected.reason() == ReceiptException.Reason.ACCESS_DENIED
                         || rejected.reason() == ReceiptException.Reason.COMMAND_DENIED)) throw call.failure;
@@ -130,6 +154,8 @@ public class AttemptSubmissionServiceImpl implements AttemptSubmissionService, A
     private static AttemptSubmissionException translate(RuntimeException failure) {
         AttemptTransactionException.preserve(failure);
         if (failure instanceof AttemptSubmissionException known) return new AttemptSubmissionException(known.reason(), known.missing());
+        if (failure instanceof SectionCommandException section)
+            return new AttemptSubmissionException(AttemptSubmissionException.Reason.valueOf(section.reason().name()));
         if (failure instanceof SubjectResolutionException identity) return new AttemptSubmissionException(switch (identity.reason()) {
             case UNAUTHENTICATED -> UNAUTHENTICATED; case UNAVAILABLE -> UNAVAILABLE; default -> NOT_FOUND;
         });

@@ -46223,6 +46223,733 @@
           ]
         }
       ]
+    },
+    {
+      "name": "51 Sectioned attempt completion",
+      "description": "Issue #1080. A local synthetic attempt closes an intermediate section and then finishes once through the existing attempts-v2 submit operation. The fixture helper verifies the committed submission and removes the disposable catalog.",
+      "item": [
+        {
+          "name": "01 Discover attempts-v2",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The live API advertises attempts-v2', () => {",
+                  "    pm.expect(pm.response.json().groups.some(group => group.specUrl === '/v3/api-docs/attempts-v2')).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Verify the live section finish contract",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/attempts-v2",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const spec = pm.response.json();",
+                  "const finish = spec.paths['/api/v2/attempts/{attemptId}/submit'].post;",
+                  "const progress = spec.paths['/api/v2/attempts/{attemptId}/sections/progress'].get;",
+                  "pm.test('The submit operation describes the captured section and command identity', () => {",
+                  "    pm.expect(finish.operationId).to.equal('submitAttempt');",
+                  "    pm.expect(progress.operationId).to.equal('readAttemptSectionProgress');",
+                  "    pm.expect(finish.parameters.find(parameter => parameter.name === 'Idempotency-Key').required).to.equal(true);",
+                  "    const media = finish.requestBody.content['application/json'];",
+                  "    pm.expect(media.schema.$ref).to.equal('#/components/schemas/AttemptSubmitRequest');",
+                  "    pm.expect(media.examples['Last section'].value).to.have.keys('expectedStateVersion', 'completionConfirmed', 'sectionId', 'expectedSectionVersion');",
+                  "    pm.expect(spec.components.schemas.SectionProgressResponse.properties.allowedActions.items.enum).to.include('FINISH_QUIZ');",
+                  "    pm.expect(Object.keys(finish.responses)).to.include.members(['200', '409', '422']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Sign in as the fixture participant",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{s1080Login}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('sectionFixtureUsername') || !pm.environment.get('sectionFixturePassword') || !pm.environment.get('sectionFixtureAttempt')) {",
+                  "    pm.execution.skipRequest();",
+                  "    throw new Error('Load the private section completion fixture.');",
+                  "}",
+                  "pm.variables.set('s1080Login', JSON.stringify({username: pm.environment.get('sectionFixtureUsername'), password: pm.environment.get('sectionFixturePassword')}));",
+                  "for (const suffix of ['CloseKey', 'ContinueKey', 'InvalidKey', 'CancelKey', 'FinishKey']) {",
+                  "    pm.variables.set('s1080' + suffix, pm.variables.replaceIn('{{$guid}}'));",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test('The fixture account receives a session', () => pm.expect(typeof token === 'string' && token.length > 0).to.equal(true));",
+                  "pm.variables.set('s1080Token', token);",
+                  "pm.variables.unset('s1080Login');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 Read the active first section",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/sections/progress",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const state = pm.response.json();",
+                  "pm.test('The first section can be submitted separately', () => {",
+                  "    pm.expect(state.attemptId).to.equal(pm.environment.get('sectionFixtureAttempt'));",
+                  "    pm.expect(state.phase).to.equal('ACTIVE');",
+                  "    pm.expect(state.allowedActions).to.eql(['SUBMIT_SECTION']);",
+                  "    pm.expect(state.activeSectionId).to.be.a('string');",
+                  "});",
+                  "pm.variables.set('s1080Section', state.activeSectionId);",
+                  "pm.variables.set('s1080SectionVersion', state.sectionVersion);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Close the first section",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{s1080CloseKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/sections/{{s1080Section}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedSectionVersion\":{{s1080SectionVersion}},\"completionConfirmed\":true}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const result = pm.response.json();",
+                  "pm.test('The first section closes and waits for continuation', () => {",
+                  "    pm.expect(result.phase).to.equal('WAITING');",
+                  "    pm.expect(result.sectionId).to.equal(pm.variables.get('s1080Section'));",
+                  "    pm.expect(result.replayed).to.equal(false);",
+                  "});",
+                  "pm.variables.set('s1080SectionVersion', result.sectionVersion);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "06 Continue to the last section",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{s1080ContinueKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/sections/continue",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedSectionVersion\":{{s1080SectionVersion}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const result = pm.response.json();",
+                  "pm.test('Continuation opens the remaining section', () => {",
+                  "    pm.expect(result.phase).to.equal('ACTIVE');",
+                  "    pm.expect(result.sectionId).to.be.a('string').and.not.equal(pm.variables.get('s1080Section'));",
+                  "});",
+                  "pm.variables.set('s1080Section', result.sectionId);",
+                  "pm.variables.set('s1080SectionVersion', result.sectionVersion);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07 Read the Finish quiz action",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/sections/progress",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const state = pm.response.json();",
+                  "pm.test('The last section offers one Finish quiz action', () => {",
+                  "    pm.expect(state.activeSectionId).to.equal(pm.variables.get('s1080Section'));",
+                  "    pm.expect(state.sectionVersion).to.equal(pm.variables.get('s1080SectionVersion'));",
+                  "    pm.expect(state.allowedActions).to.eql(['FINISH_QUIZ']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "08 Read the current attempt version",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const view = pm.response.json();",
+                  "pm.test('The saved attempt is still in progress', () => {",
+                  "    pm.expect(view.execution).to.equal('IN_PROGRESS');",
+                  "    pm.expect(view.stateVersion).to.be.a('number');",
+                  "});",
+                  "pm.variables.set('s1080FinishBody', JSON.stringify({expectedStateVersion: view.stateVersion, completionConfirmed: true,",
+                  "    sectionId: pm.variables.get('s1080Section'), expectedSectionVersion: pm.variables.get('s1080SectionVersion')}));",
+                  "pm.variables.set('s1080CancelBody', JSON.stringify({...JSON.parse(pm.variables.get('s1080FinishBody')), completionConfirmed: false}));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "09 Reject the section-only final close",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{s1080InvalidKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/sections/{{s1080Section}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedSectionVersion\":{{s1080SectionVersion}},\"completionConfirmed\":true}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The section-only command returns a conflict ProblemDetail', () => pm.expect(pm.response.json().status).to.equal(409));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "10 Require explicit finish confirmation",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{s1080CancelKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{s1080CancelBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 422', () => pm.response.to.have.status(422));",
+                  "pm.test('Unconfirmed submission returns a validation ProblemDetail', () => pm.expect(pm.response.json().status).to.equal(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "11 Confirm Finish quiz",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{s1080FinishKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{s1080FinishBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const saved = pm.response.json();",
+                  "pm.test('One acknowledgement confirms the committed submission', () => {",
+                  "    pm.expect(saved.attemptId).to.equal(pm.environment.get('sectionFixtureAttempt'));",
+                  "    pm.expect(saved.submissionId).to.be.a('string');",
+                  "    pm.expect(saved.execution).to.equal('SUBMITTED');",
+                  "    pm.expect(saved.answerCollection).to.equal('COMPLETE');",
+                  "    pm.expect(saved.allowedActions).to.eql(['VIEW_ATTEMPT']);",
+                  "    pm.expect(saved.replayed).to.equal(false);",
+                  "    pm.expect(saved).to.have.keys('attemptId', 'submissionId', 'stateVersion', 'replayed', 'execution', 'answerCollection', 'allowedActions');",
+                  "});",
+                  "pm.variables.set('s1080Acknowledgement', JSON.stringify(saved));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "12 Replay the identical finish command",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{s1080FinishKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{s1080FinishBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The attempt returns the original submission and version', () => {",
+                  "    const original = JSON.parse(pm.variables.get('s1080Acknowledgement'));",
+                  "    pm.expect(pm.response.json()).to.eql({...original, replayed: true});",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "13 Reject changed input under the completed key",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{s1080FinishKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{s1080CancelBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('Changed input conflicts with the original submission', () => pm.expect(pm.response.json().status).to.equal(409));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "14 Resume saved section progress",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}/sections/progress",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The last section is permanently closed', () => {",
+                  "    const state = pm.response.json();",
+                  "    pm.expect(state.phase).to.equal('COMPLETE');",
+                  "    pm.expect(state.allowedActions).to.eql([]);",
+                  "    pm.expect(state).not.to.have.property('activeSectionId');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "15 Resume the submitted attempt",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{sectionFixtureAttempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The saved attempt resumes at the acknowledged terminal version', () => {",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.execution).to.equal('SUBMITTED');",
+                  "    pm.expect(result.stateVersion).to.equal(JSON.parse(pm.variables.get('s1080Acknowledgement')).stateVersion);",
+                  "    pm.expect(result).not.to.have.property('result');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "16 Sign out and clear transient state",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{s1080Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 204', () => pm.response.to.have.status(204));",
+                  "for (const suffix of ['Token', 'Section', 'SectionVersion', 'CloseKey', 'ContinueKey', 'InvalidKey', 'CancelKey',",
+                  "    'FinishKey', 'FinishBody', 'CancelBody', 'Acknowledgement', 'Login']) {",
+                  "    pm.variables.unset('s1080' + suffix);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
