@@ -52,7 +52,8 @@ public final class AssignmentPublishDto {
 
     @Schema(name = "AssignmentPublicationFinding")
     public enum ValidationFinding { INVALID_REFERENCE, RELEASE_RULE_REQUIRED, CONFLICTING_RELEASE_RULES, INVALID_RELEASE_RULE,
-        RELEASE_BEFORE_EXAM_CLOSE, INVALID_EXAM_BANK, ATTEMPT_POLICY_FIXED, MANUAL_RELEASE_REQUIRES_ORGANIZATION }
+        RELEASE_BEFORE_EXAM_CLOSE, INVALID_EXAM_BANK, ATTEMPT_POLICY_FIXED, MANUAL_RELEASE_REQUIRES_ORGANIZATION,
+        CAPACITY_FIXED }
 
     @Schema(name = "PublishedFormalExam", description = "FORMAL_EXAM/v1 uses a precomputed RANDOM_COUNT form, sequential one-at-a-time delivery, answer before next, no skip or backtracking, binary points, no pause or grace and detailed review disabled.")
     public record PublishedExam(@NotNull String presetId, int presetVersion, int questionCount,
@@ -95,8 +96,12 @@ public final class AssignmentPublishDto {
 
         ValidationProblem(ProblemDetail problem, AssignmentPublicationException failure) {
             super(problem);
-            finding = failure == null || failure.finding() == null ? ValidationFinding.INVALID_REFERENCE
-                    : ValidationFinding.valueOf(failure.finding().name());
+            if (failure != null && failure.reason() == AssignmentPublicationException.Reason.CAPACITY_FIXED) {
+                finding = ValidationFinding.CAPACITY_FIXED;
+            } else {
+                finding = failure == null || failure.finding() == null ? ValidationFinding.INVALID_REFERENCE
+                        : ValidationFinding.valueOf(failure.finding().name());
+            }
             releaseTimeFinding = failure == null || failure.earliestReleaseAt() == null ? null
                     : new ReleaseTimeFinding("release.schedule.localTime", failure.earliestReleaseAt(), failure.examTimeZone());
         }

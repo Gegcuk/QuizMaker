@@ -77,7 +77,13 @@ public interface AttemptStartService {
     record EditableConfiguration(boolean requireAllAnswers) { }
 
     /** References only. No answer material, role, capability or mutable draft is returned. */
-    record Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed) { }
+    enum Warning { ASSIGNMENT_CAPACITY_EXCEEDED }
+
+    record Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed, Warning warning) {
+        public Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed) {
+            this(attemptId, formId, quizRevisionId, stateVersion, replayed, null);
+        }
+    }
 
     /**
      * REQUIRED transaction, shared with all writers. When joining an outer transaction, return is

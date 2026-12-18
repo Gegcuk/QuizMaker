@@ -45534,7 +45534,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Live OpenAPI documents typed formal authoring and early-release validation', () => {",
+                  "pm.test('Live OpenAPI documents formal authoring, release and capacity validation', () => {",
                   "    pm.response.to.have.status(200);",
                   "    const spec = pm.response.json();",
                   "    const create = spec.paths['/api/v1/assignments/drafts'].post;",
@@ -45551,6 +45551,12 @@
                   "    const manual = validation.examples['Manual release on a personal assignment'].value;",
                   "    pm.expect((typeof manual === 'string' ? JSON.parse(manual) : manual).validationFindings)",
                   "        .to.eql([\"MANUAL_RELEASE_REQUIRES_ORGANIZATION\"]);",
+                  "    const capacity = spec.components.schemas.AssignmentDraftCapacity;",
+                  "    pm.expect(capacity.description).to.include('defaults to HARD');",
+                  "    pm.expect(capacity.properties.limit).to.include({minimum: 1, maximum: 10000});",
+                  "    const fixed = validation.examples['Change to published capacity'].value;",
+                  "    pm.expect((typeof fixed === 'string' ? JSON.parse(fixed) : fixed).validationFindings)",
+                  "        .to.eql(['CAPACITY_FIXED']);",
                   "    pm.expect(sample.configuration.policy.presetId).to.equal('FORMAL_EXAM');",
                   "    sample.assignmentId = pm.environment.get('assignmentId');",
                   "    sample.commandId = pm.variables.replaceIn('{{$guid}}');",
@@ -45558,6 +45564,7 @@
                   "    sample.configuration.audience.sourceVersionId = pm.environment.get('sourceVersionId');",
                   "    sample.configuration.audience.memberIds = [pm.environment.get('memberId')];",
                   "    sample.configuration.policy.formalExam.policyReleaseConfigurationId = pm.environment.get('earlyConfig');",
+                  "    sample.configuration.capacity = {limit: 30};",
                   "    pm.variables.set('q1066Draft', JSON.stringify(sample));",
                   "    pm.variables.set('q1066EarlyKey', pm.variables.replaceIn('{{$guid}}'));",
                   "    pm.variables.set('q1066PublishKey', pm.variables.replaceIn('{{$guid}}'));",
@@ -45689,6 +45696,7 @@
                   "    pm.expect(draft.assignmentId).to.equal(pm.environment.get('assignmentId'));",
                   "    pm.expect(draft.configuration.quizRevisionId).to.equal(pm.environment.get('quizRevisionId'));",
                   "    pm.expect(draft.configuration.policy.formalExam.policyReleaseConfigurationId).to.equal(pm.environment.get('earlyConfig'));",
+                  "    pm.expect(draft.configuration.capacity).to.eql({limit: 30, enforcement: 'HARD'});",
                   "    pm.variables.set('q1066EarlyBody', JSON.stringify({expectedVersion: draft.version}));",
                   "});"
                 ]
@@ -46165,6 +46173,161 @@
           ]
         },
         {
+          "name": "12a Save a draft with a larger participant limit",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/draft",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1065LargerDraft}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const correction = JSON.parse(pm.variables.get('q1066Correction'));",
+                  "const published = JSON.parse(pm.variables.get('q1066Ack'));",
+                  "correction.commandId = pm.variables.replaceIn('{{$guid}}');",
+                  "correction.expectedVersion = published.version;",
+                  "correction.configuration.capacity = {limit: 31};",
+                  "pm.variables.set('q1065LargerDraft', JSON.stringify(correction));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The draft can propose a larger limit with the same default mode', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const draft = pm.response.json();",
+                  "    pm.expect(draft.configuration.capacity).to.eql({limit: 31, enforcement: 'HARD'});",
+                  "    pm.variables.set('q1065PublishBody', JSON.stringify({expectedVersion: draft.version}));",
+                  "    pm.variables.set('q1065PublishKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "12b Reject publication of a larger participant limit",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1065PublishKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1065PublishBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A correction cannot change the published capacity', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().validationFindings).to.eql(['CAPACITY_FIXED']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "12c Replay the published exam after the capacity refusal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1066Owner}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1066PublishKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{assignmentId}}/publish",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1066PublishBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The original publication remains replayable after the rejected correction', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.eql(JSON.parse(pm.variables.get('q1066Ack')));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "13 Sign out the foreign author",
           "request": {
             "method": "POST",
@@ -46216,7 +46379,8 @@
                   "pm.test('The owner session ends', () => pm.response.to.have.status(204));",
                   "for (const suffix of ['Owner', 'Draft', 'EarlyKey', 'PublishKey', 'EarlyBody', 'ManualDraft', 'ManualBody', 'ManualKey', 'Correction', 'PublishBody', 'Ack', 'Changed']) {",
                   "    pm.variables.unset('q1066' + suffix);",
-                  "}"
+                  "}",
+                  "for (const key of ['q1065LargerDraft', 'q1065PublishBody', 'q1065PublishKey']) pm.variables.unset(key);"
                 ]
               }
             }

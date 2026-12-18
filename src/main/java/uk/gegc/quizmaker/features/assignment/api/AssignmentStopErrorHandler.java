@@ -36,9 +36,9 @@ public class AssignmentStopErrorHandler {
                     "The command conflicts with a recorded command or current state.", request);
             case INVALID_REFERENCE -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
                     "The assignment has no published version to stop.", request);
-            case PERSISTENCE_UNAVAILABLE -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
+            case PERSISTENCE_UNAVAILABLE, CAPACITY_UNAVAILABLE -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
                     "The outcome could not be confirmed. Retry with the original Idempotency-Key and body.", request);
-            case CORRUPT, UNSUPPORTED_TRANSACTION, INVALID_FORMAL_POLICY -> problem(HttpStatus.INTERNAL_SERVER_ERROR,
+            case CORRUPT, UNSUPPORTED_TRANSACTION, INVALID_FORMAL_POLICY, CAPACITY_FIXED -> problem(HttpStatus.INTERNAL_SERVER_ERROR,
                     ErrorTypes.PROCESSING_FAILED, "The assignment command could not be processed.", request);
         };
     }

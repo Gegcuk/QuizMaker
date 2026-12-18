@@ -3024,10 +3024,12 @@ V143 adds the binding from an attempt to the exact immutable assignment version.
 checks that the persisted form uses the quiz revision captured in that version. V144 rejects
 updates and deletes of committed bindings at the database boundary. The stable subject and
 published version identify the captured participant designation without duplicating personal data.
-Existing records are preserved. The supported internal configuration is flat, authenticated
-`FREE_PRACTICE/v1` without configured assignment capacity. Formal policy and release, capacity
-and allowance integration, guests, revocation/cancellation and participant HTTP access have
-separate delivery gates.
+The internal start supports flat, authenticated `FREE_PRACTICE/v1` and rostered
+`FORMAL_EXAM/v1` under the [formal admission contract](#formal-assignment-admission-1070).
+Both presets enforce [assignment capacity](#assignment-capacity-across-publications-1065)
+when configured. The formal path also applies the learner's saved attempt allowance and
+captures the publication's release rule. Guest starts and public formal activation retain
+their own conformance gates.
 
 Fresh start distinguishes denied access, unavailable identity storage and recoverable database
 contention. The participant authority adapter discards diagnostics within its own transaction
@@ -5969,6 +5971,66 @@ practice bindings and supports older writers of those rows. Older application
 versions cannot execute formal starts. Keep the migration and committed history
 and repair forward once starts have been recorded. A consumed attempt concerns
 one learner. #1065 owns occupied assignment places.
+
+### Assignment capacity across publications (#1065)
+
+The author can omit capacity or set a limit from 1 to 10,000. The draft API
+normalizes an omitted enforcement mode to `HARD` for a configured limit.
+`SOFT` requires explicit selection. A correction keeps the published limit
+and mode. The publish operation rejects a change with `CAPACITY_FIXED` (422)
+and preserves the current publication. A new assignment starts with its own
+capacity.
+
+The internal authenticated start resolves the current participant and exact
+publication under the existing shared head lock. A participant already admitted
+to that assignment keeps their seat across publications and terminal outcomes.
+Personal allowance, cooldown, eligibility and current access still apply.
+New participants on a limited assignment acquire its capacity row after the
+learner allowance guard and before reserving a receipt. Existing seat holders
+and unlimited starts skip the capacity row. Admission uses indexed seat and count
+lookups. One transaction commits the attempt, immutable assignment binding,
+seat, count and command receipt. A failed start consumes neither a seat nor an
+attempt. A hard refusal returns internal `CAPACITY_EXHAUSTED`. A committed soft
+overage records the responsible attempt and returns `ASSIGNMENT_CAPACITY_EXCEEDED`
+on that start and its authorized exact replay, without revealing roster or counts.
+For example, 30 learners with three attempts each occupy 30 seats. A 31st learner
+can start only with `SOFT`, subject to the other eligibility checks.
+
+`quizmaker.attempt.assignment.capacity` with `outcome=over_capacity` counts fresh overages
+after confirmed commit. `outcome=over_capacity_replayed` counts authorized exact replays that
+return the saved warning, including a replay after a lost commit acknowledgement. Several
+retries of one attempt can each emit the replay signal. For the exact number of admitted
+overages, count the persisted `overage_attempt_id` values.
+
+For a reported discrepancy, an authorized operator can bind the affected assignment UUID as
+`:assignment_id` and run this read-only query. The single statement compares the count and
+the matching seat rows in the same database snapshot and returns only aggregate values.
+
+```sql
+SELECT c.occupied, COUNT(s.participant_id) AS seat_count,
+       COUNT(s.overage_attempt_id) AS committed_overages
+FROM assignment_capacity_state c
+LEFT JOIN assignment_capacity_seat s ON s.assignment_id = c.assignment_id
+WHERE c.assignment_id = UUID_TO_BIN(:assignment_id)
+GROUP BY c.assignment_id, c.occupied;
+```
+
+A non-null `occupied` should match `seat_count`. A null value indicates unavailable
+classification. If the count differs or expected state is absent, verify the current publication
+and reconcile the committed assignment bindings and authenticated subjects across its versions.
+Preserve the seat and attempt evidence for a forward fix.
+
+V196 derives occupancy for existing limited assignments from distinct
+authenticated subjects on committed assignment bindings across all historical
+publications. It does not infer seats from rosters or receipts. Unclassifiable
+history produces `CAPACITY_UNAVAILABLE` for fresh admissions. The migration
+adds tables and leaves earlier writers' data contracts intact. Keep the new
+tables and committed evidence after a rollback. Earlier binaries reject
+configured limits and do not serve this capability. If an installation has a
+custom assignment writer, quiesce its publication and start operations during
+the census and replacement. The deployment workflow starts the candidate
+before stopping the old backend. The canonical path remains internal and
+formal and guest activation retain their separately owned conformance gates.
 
 ### Formal participant access after start (#1090)
 

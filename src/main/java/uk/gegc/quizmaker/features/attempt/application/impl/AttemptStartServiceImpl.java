@@ -13,6 +13,7 @@ import io.micrometer.core.instrument.Timer;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService.CapacityAdmission;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
@@ -51,6 +52,7 @@ import java.util.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -160,10 +162,21 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     // A queued duplicate there can block inserts for other learners in its key range.
                     allowance.lockAssignment(formalScope);
                 }
+                // Queue competing new entrants before reserving their receipts. Existing seats
+                // and unlimited assignments do not participate in the assignment-wide lock.
+                service.lockCapacityForStart(context);
                 return new AssignmentInput(context, source, formalScope);
-            }, (authorized, commandId) -> createAssignment(command, subject, service, authorized, commandId));
-            var acknowledgement = result(result.receipt(), result.access().source().revisionId());
-            recordAssignmentStartAfterCompletion(acknowledgement.replayed() ? "replayed" : "success", started);
+            }, (authorized, commandId) -> createAssignment(command, subject, service, authorized, commandId),
+                    (authorized, receipt) -> authorized.replayWarning =
+                            service.replayCapacityWarning(authorized.context, receipt.acknowledgement().attemptId()));
+            var stored = result.receipt();
+            var ack = stored.receipt().acknowledgement();
+            var admitted = result.access();
+            boolean overage = stored.replayed() ? admitted.replayWarning : admitted.admission == CapacityAdmission.OVER_CAPACITY;
+            var acknowledgement = new Result(ack.attemptId(), ack.resultId(), admitted.source.revisionId(),
+                    ack.stateVersion(), stored.replayed(), overage ? Warning.ASSIGNMENT_CAPACITY_EXCEEDED : null);
+            recordAssignmentStartAfterCompletion(acknowledgement.replayed() ? "replayed" : "success", started,
+                    capacityOutcome(admitted, stored.replayed()));
             return acknowledgement;
         } catch (AttemptTransactionException failure) {
             recordAssignmentStart(failure.reason().name().toLowerCase(Locale.ROOT), started);
@@ -171,14 +184,17 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         } catch (RuntimeException failure) {
             var bounded = translate(failure);
             recordAssignmentStart(bounded.reason().name().toLowerCase(Locale.ROOT), started);
+            if (bounded.reason() == CAPACITY_EXHAUSTED) recordCapacity("exhausted");
+            if (bounded.reason() == CAPACITY_UNAVAILABLE) recordCapacity("unavailable");
             throw bounded;
         }
     }
 
-    private void recordAssignmentStartAfterCompletion(String committed, long started) {
+    private void recordAssignmentStartAfterCompletion(String committed, long started, String capacityOutcome) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             // The receipt service has already committed its own transaction.
             recordAssignmentStart(committed, started);
+            recordCapacity(capacityOutcome);
             return;
         }
         try {
@@ -189,6 +205,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         case STATUS_ROLLED_BACK -> "rolled_back";
                         default -> "unknown_outcome";
                     }, started);
+                    if (status == STATUS_COMMITTED) recordCapacity(capacityOutcome);
                 }
             });
         } catch (RuntimeException ignored) {
@@ -203,8 +220,32 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         } catch (RuntimeException ignored) { /* Telemetry must not affect transaction outcomes. */ }
     }
 
-    private record AssignmentInput(AssignmentEligibility.Context context, QuizPracticeSourceService.PublishedRevision source,
-                                   RetakeEligibility.Scope formalScope) { }
+    private static String capacityOutcome(AssignmentInput input, boolean replayed) {
+        if (replayed) return input.replayWarning ? "over_capacity_replayed" : null;
+        return input.admission == CapacityAdmission.UNLIMITED ? null : input.admission.name().toLowerCase(Locale.ROOT);
+    }
+
+    private void recordCapacity(String outcome) {
+        if (outcome == null) return;
+        try {
+            metrics.counter("quizmaker.attempt.assignment.capacity", "outcome", outcome).increment();
+        } catch (RuntimeException ignored) { /* Telemetry must not affect transaction outcomes. */ }
+    }
+
+    private static final class AssignmentInput {
+        private final AssignmentEligibility.Context context;
+        private final QuizPracticeSourceService.PublishedRevision source;
+        private final RetakeEligibility.Scope formalScope;
+        private CapacityAdmission admission;
+        private boolean replayWarning;
+
+        private AssignmentInput(AssignmentEligibility.Context context, QuizPracticeSourceService.PublishedRevision source,
+                RetakeEligibility.Scope formalScope) {
+            this.context = context;
+            this.source = source;
+            this.formalScope = formalScope;
+        }
+    }
 
     private CommandReceipt.Acknowledgement createAssignment(AssignmentCommand command, AttemptSubject subject,
             AssignmentStartContextService service, AssignmentInput input, UUID commandId) {
@@ -212,12 +253,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         try {
             metrics.counter("quizmaker.attempt.assignment.start.eligible", "version", "1").increment();
         } catch (RuntimeException ignored) { /* Eligibility remains valid when telemetry is unavailable. */ }
-        var definition = input.context().assignment().definition();
+        var definition = input.context.assignment().definition();
         var preset = definition.policy().preset();
         boolean formal = FormalExamPolicy.REFERENCE.equals(preset);
         require(definition.policy().schemaVersion() == 1 && (formal || BuiltInPracticePreset.REFERENCE.equals(preset)),
                 UNSUPPORTED_PRESET);
-        require(definition.capacity().limit() == null, UNSUPPORTED_CAPABILITY);
         var closesAt = definition.availability().closesAt();
         AttemptLimitPolicy formalTerms = null;
         if (formal) {
@@ -225,10 +265,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             require(exam != null && exam.release() != null && closesAt != null, ELIGIBILITY_UNAVAILABLE);
             formalTerms = new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, exam.attemptLimit(),
                     Duration.ofSeconds(exam.cooldownSeconds()));
-            allowance.checkAssignment(input.formalScope(), formalTerms);
+            allowance.checkAssignment(input.formalScope, formalTerms);
         }
+        var admission = service.checkCapacity(input.context);
+        require(admission != CapacityAdmission.EXHAUSTED, CAPACITY_EXHAUSTED);
 
-        var source = input.source();
+        var source = input.source;
         contracts.declareScope(source.ownerId(), Set.of(source.revisionId()));
         var revision = sources.readRevision(source);
         require(revision.schemaVersion() == definition.contentSchemaVersion(), UNSUPPORTED_VERSION);
@@ -245,13 +287,14 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 commandId, null, null, null, null, false, false);
         // The binding both spends the formal entrant's allowance and freezes the shared terms
         // for publication. The shared assignment head and entrant guard are held until commit.
-        service.bindAttempt(command.publication(), acknowledgement.attemptId());
+        service.bindAttempt(command.publication(), input.context, acknowledgement.attemptId(), admission);
+        input.admission = admission;
         return acknowledgement;
     }
 
     private static void requireFreshAssignment(AssignmentCommand command, AssignmentStartContextService service,
             AssignmentInput input) {
-        var decision = service.evaluateFreshStart(input.context());
+        var decision = service.evaluateFreshStart(input.context);
         if (decision.outcome() != AssignmentEligibility.Outcome.ALLOW) {
             throw new AttemptStartException(switch (decision.reason()) {
                 case SUPERSEDED -> STALE_PUBLICATION;
@@ -315,6 +358,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
 
     private <T> AuthorizedReceipt<T> execute(CommandReceipt.Request request, Supplier<T> authorize,
             BiFunction<T, UUID, CommandReceipt.Acknowledgement> write) {
+        return execute(request, authorize, write, (access, stored) -> { });
+    }
+
+    private <T> AuthorizedReceipt<T> execute(CommandReceipt.Request request, Supplier<T> authorize,
+            BiFunction<T, UUID, CommandReceipt.Acknowledgement> write, BiConsumer<T, CommandReceipt.Stored> replay) {
         // Invocation-local state: never retained across a retry, thread or process restart.
         class Invocation {
             T access;
@@ -328,7 +376,10 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var call = new Invocation();
         try {
             var receipt = receipts.execute(request, () -> call.checked(() -> call.access = authorize.get()),
-                    id -> call.checked(() -> write.apply(call.access, id)));
+                    id -> call.checked(() -> write.apply(call.access, id)), stored -> call.checked(() -> {
+                        replay.accept(call.access, stored);
+                        return null;
+                    }));
             return new AuthorizedReceipt<>(receipt, call.access);
         } catch (ReceiptException failure) {
             // Restore bounded callback denials only when receipt execution confirms the outcome.
@@ -596,8 +647,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         if (failure instanceof uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException)
             return new AttemptStartException(ACCESS_DENIED);
         if (failure instanceof AssignmentPublicationException assignment)
-            return new AttemptStartException(assignment.reason() == AssignmentPublicationException.Reason.UNAVAILABLE
-                    ? ACCESS_DENIED : PERSISTENCE_UNAVAILABLE);
+            return new AttemptStartException(switch (assignment.reason()) {
+                case UNAVAILABLE -> ACCESS_DENIED;
+                case CAPACITY_UNAVAILABLE -> CAPACITY_UNAVAILABLE;
+                default -> PERSISTENCE_UNAVAILABLE;
+            });
         if (failure instanceof uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTimingException timed)
             return new AttemptStartException(switch (timed.reason()) {
                 case CLOSED -> ENTRY_CLOSED; case INVALID -> INVALID_INPUT; case UNSUPPORTED -> UNSUPPORTED_VERSION;

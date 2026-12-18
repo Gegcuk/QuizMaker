@@ -83,6 +83,77 @@ class AssignmentSchemaMySqlIntegrationTest {
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE version='109' AND success=1", Integer.class)).isEqualTo(1);
     }
 
+    @Test
+    void capacityUpgradeCountsDistinctAuthenticatedStartsAcrossOlderPublications() {
+        String catalog = SCHEMA + "_capacity";
+        admin.execute("CREATE DATABASE " + catalog + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        try {
+            var legacy = new DriverManagerDataSource(source.getUrl().replace(SCHEMA, catalog),
+                    source.getUsername(), source.getPassword());
+            var jdbc = new JdbcTemplate(legacy);
+            Flyway.configure().dataSource(legacy).locations("classpath:db/migration").target("195").load().migrate();
+            for (var actor : List.of(OWNER, MEMBER, OTHER_MEMBER)) {
+                jdbc.update("INSERT INTO users(user_id,username,email,password) VALUES(UUID_TO_BIN(?),?,?,?)",
+                        actor.toString(), actor.toString(), actor + "@example.invalid", "not-a-login");
+            }
+            jdbc.update("""
+                    INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,
+                        estimated_time_min,is_repetition_enabled,is_timer_enabled)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'Capacity quiz','PRIVATE','EASY','DRAFT',5,false,false)
+                    """, LEGACY_QUIZ.toString(), OWNER.toString(), "00000000-0000-0000-0000-000000000001");
+            jdbc.update("""
+                    INSERT INTO quiz_revisions(id,quiz_id,owner_id,schema_version,title,created_at)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,'Capacity revision',?)
+                    """, CONTENT.toString(), LEGACY_QUIZ.toString(), OWNER.toString(), Timestamp.from(TIME));
+            var assignment = UUID.randomUUID().toString();
+            jdbc.update("INSERT INTO assignments VALUES(UUID_TO_BIN(?),?)", assignment, Timestamp.from(TIME));
+            var prior = versionRow("assignment_versions", assignment);
+            prior.put("capacity_limit", null);
+            prior.put("capacity_enforcement", null);
+            var limited = new LinkedHashMap<>(prior);
+            limited.put("id", UUID.randomUUID().toString());
+            limited.put("version", 2);
+            limited.put("capacity_limit", 30);
+            limited.put("capacity_enforcement", "HARD");
+            var draft = new LinkedHashMap<>(limited);
+            draft.put("id", UUID.randomUUID().toString());
+            draft.put("status", "DRAFT");
+            for (var version : List.of(prior, limited, draft)) {
+                version.put("scope_kind", "PERSONAL");
+                version.put("organization_id", null);
+                version.put("audience_kind", "ROSTER");
+                version.put("audience_members", "[\"" + MEMBER + "\",\"" + OTHER_MEMBER + "\"]");
+                version.put("participant_designations", "{\"" + MEMBER + "\":\"Member\",\"" + OTHER_MEMBER + "\":\"Other member\"}");
+                insert(new NamedParameterJdbcTemplate(legacy),
+                        "DRAFT".equals(version.get("status")) ? "assignment_drafts" : "assignment_versions", version);
+            }
+            jdbc.update("""
+                    INSERT INTO assignment_publication_heads(assignment_id,owner_id,scope_kind,row_version,
+                        draft_id,publication_id,published_draft_id)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),'PERSONAL',2,UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?))
+                    """, assignment, OWNER.toString(), draft.get("id"), limited.get("id"), draft.get("id"));
+            for (var participant : List.of(MEMBER, MEMBER, OTHER_MEMBER)) {
+                String attempt = UUID.randomUUID().toString();
+                jdbc.update("""
+                        INSERT INTO attempt_participant_subject VALUES(UUID_TO_BIN(?),1,'AUTHENTICATED_USER',UUID_TO_BIN(?))
+                        """, attempt, participant.toString());
+                jdbc.update("""
+                        INSERT INTO attempt_assignment_start_binding(attempt_id,assignment_id,assignment_version_id)
+                        VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?))
+                        """, attempt, assignment, prior.get("id"));
+            }
+            var migration = Flyway.configure().dataSource(legacy).locations("classpath:db/migration").target("196").load();
+            migration.migrate();
+            assertThat(migration.migrate().migrationsExecuted).isZero();
+            assertThat(jdbc.queryForObject("SELECT occupied FROM assignment_capacity_state", Long.class)).isEqualTo(2);
+            assertThat(jdbc.queryForList("SELECT BIN_TO_UUID(participant_id) FROM assignment_capacity_seat", String.class))
+                    .containsExactlyInAnyOrder(MEMBER.toString(), OTHER_MEMBER.toString());
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM attempt_assignment_start_binding", Integer.class)).isEqualTo(3);
+        } finally {
+            admin.execute("DROP DATABASE " + catalog);
+        }
+    }
+
     @ParameterizedTest @ValueSource(strings = {"assignment_drafts", "assignment_versions"})
     void storesExactVersionAndAllIndependentConfigurationFacts(String table) {
         var row = row(table);
@@ -267,8 +338,11 @@ class AssignmentSchemaMySqlIntegrationTest {
     private static void parent(UUID id) { sql.update("INSERT INTO assignments VALUES(UUID_TO_BIN(?),?)", id.toString(), Timestamp.from(TIME)); }
     private static Map<String, Object> row(String table) {
         UUID parent = UUID.randomUUID(); parent(parent);
+        return versionRow(table, parent.toString());
+    }
+    private static Map<String, Object> versionRow(String table, String assignment) {
         var value = new LinkedHashMap<String, Object>();
-        value.put("id", UUID.randomUUID().toString()); value.put("assignment_id", parent.toString());
+        value.put("id", UUID.randomUUID().toString()); value.put("assignment_id", assignment);
         value.put("version", 1); value.put("schema_version", 1); value.put("status", table.equals("assignment_drafts") ? "DRAFT" : "PUBLISHED");
         value.put("owner_id", OWNER.toString()); value.put("scope_kind", "ORGANIZATION"); value.put("organization_id", ORGANIZATION.toString());
         value.put("quiz_revision_id", CONTENT.toString()); value.put("content_schema_version", 1);
@@ -280,10 +354,13 @@ class AssignmentSchemaMySqlIntegrationTest {
         return value;
     }
     private static void insert(String table, Map<String, Object> row) {
+        insert(named, table, row);
+    }
+    private static void insert(NamedParameterJdbcTemplate jdbc, String table, Map<String, Object> row) {
         Set<String> ids = Set.of("id", "assignment_id", "owner_id", "organization_id", "quiz_revision_id", "audience_source_version_id");
         String columns = String.join(",", row.keySet());
         String values = row.keySet().stream().map(key -> ids.contains(key) ? "UUID_TO_BIN(:" + key + ")" : ":" + key)
                 .collect(java.util.stream.Collectors.joining(","));
-        named.update("INSERT INTO " + table + " (" + columns + ") VALUES (" + values + ")", row);
+        jdbc.update("INSERT INTO " + table + " (" + columns + ") VALUES (" + values + ")", row);
     }
 }

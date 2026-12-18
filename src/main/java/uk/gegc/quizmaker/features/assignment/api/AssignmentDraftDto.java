@@ -86,7 +86,7 @@ public final class AssignmentDraftDto {
                             policy.formalExam() == null ? null : policy.formalExam().toPolicy()),
                     new Audience(audience.schemaVersion(), audience.kind(), audience.sourceVersionId(), audience.memberIds()),
                     new Availability(availability.opensAt(), availability.closesAt()),
-                    new Capacity(capacity.limit(), capacity.enforcement()),
+                    capacity.toCapacity(),
                     new GuestAccess(guests.enabled(), guests.displayName(), guests.email()));
             return new Save(assignmentId, expectedVersion, commandId, new Scope(scope.kind(), scope.organizationId()),
                     definition);
@@ -171,11 +171,16 @@ public final class AssignmentDraftDto {
     ) { }
 
     @Schema(name = "AssignmentDraftCapacity", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
-            description = "Both values are absent/null, or a capacity of 1 through 10000 has an explicit enforcement mode.")
+            description = "Omit both values for unlimited capacity. A limit from 1 through 10000 defaults to HARD when enforcement is omitted or null. Choose SOFT explicitly.")
     public record DraftCapacity(
             @Schema(types = {"integer", "null"}, minimum = "1", maximum = "10000") Integer limit,
             @Schema(types = {"string", "null"}) CapacityEnforcement enforcement
-    ) { }
+    ) {
+        Capacity toCapacity() {
+            var mode = limit != null && enforcement == null ? CapacityEnforcement.HARD : enforcement;
+            return new Capacity(limit, mode);
+        }
+    }
 
     @Schema(name = "AssignmentDraftGuestSettings", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
             description = "Configuration only. Disabled guests require NONE for both identity fields.")

@@ -176,12 +176,14 @@ def check(catalog, assignment):
     key = local.identifier(assignment)
     rows = database(f"""
         SELECT COUNT(*), MIN(preset_id), MIN(JSON_UNQUOTE(JSON_EXTRACT(formal_exam,'$.release.source'))),
+               MIN(capacity_limit), MIN(capacity_enforcement),
                (SELECT COUNT(*) FROM assignment_publication_receipts WHERE assignment_id={key} AND operation='PUBLISH'),
                (SELECT COUNT(*) FROM attempt_assignment_start_binding WHERE assignment_id={key})
         FROM assignment_versions WHERE assignment_id={key};
         """, catalog)
-    local.require(rows == ['1\tFORMAL_EXAM\tPOLICY\t1\t0'], 'The durable publication or receipt differs from the scenario.')
-    print('Observed one formal publication, one publication receipt and zero starts.')
+    local.require(rows == ['1\tFORMAL_EXAM\tPOLICY\t30\tHARD\t1\t0'],
+                  'The durable publication, capacity or receipt differs from the scenario.')
+    print('Observed one formal publication with 30 HARD seats, one publication receipt and zero starts.')
 
 
 def cleanup(root):

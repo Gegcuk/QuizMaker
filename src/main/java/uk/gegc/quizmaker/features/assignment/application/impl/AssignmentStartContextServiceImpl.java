@@ -7,11 +7,13 @@ import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentEligibilityService;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentParticipantAuthority;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.CapacityEnforcement;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Status;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
+import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentCapacityRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
@@ -26,12 +28,15 @@ import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPubli
 @Transactional(propagation = Propagation.MANDATORY)
 public class AssignmentStartContextServiceImpl implements AssignmentStartContextService {
     private final AssignmentPublicationRepository publications;
+    private final AssignmentCapacityRepository capacity;
     private final AssignmentEligibilityService eligibility;
     private final ObjectProvider<AssignmentParticipantAuthority> authorities;
 
     public AssignmentStartContextServiceImpl(AssignmentPublicationRepository publications,
-            AssignmentEligibilityService eligibility, ObjectProvider<AssignmentParticipantAuthority> authorities) {
+            AssignmentEligibilityService eligibility, ObjectProvider<AssignmentParticipantAuthority> authorities,
+            AssignmentCapacityRepository capacity) {
         this.publications = publications;
+        this.capacity = capacity;
         this.eligibility = eligibility;
         this.authorities = authorities;
     }
@@ -81,7 +86,36 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
     }
 
     @Override
-    public void bindAttempt(Reference reference, UUID attemptId) {
+    public void lockCapacityForStart(Context context) {
+        if (context.facts().publication() == Publication.CURRENT && context.assignment().definition().capacity().limit() != null
+                && !capacity.hasSeat(context.assignment().assignmentId(), context.subject().userId())) {
+            capacity.lock(context.assignment().assignmentId());
+        }
+    }
+
+    @Override
+    public CapacityAdmission checkCapacity(Context context) {
+        var configured = context.assignment().definition().capacity();
+        if (configured.limit() == null) return CapacityAdmission.UNLIMITED;
+        var assignmentId = context.assignment().assignmentId();
+        if (capacity.hasSeat(assignmentId, context.subject().userId())) return CapacityAdmission.EXISTING;
+        if (capacity.occupied(assignmentId) < configured.limit()) return CapacityAdmission.ADMITTED;
+        return configured.enforcement() == CapacityEnforcement.HARD
+                ? CapacityAdmission.EXHAUSTED : CapacityAdmission.OVER_CAPACITY;
+    }
+
+    @Override
+    public void bindAttempt(Reference reference, Context context, UUID attemptId, CapacityAdmission admission) {
         require(publications.bindAttempt(reference, attemptId), CORRUPT);
+        if (admission == CapacityAdmission.ADMITTED || admission == CapacityAdmission.OVER_CAPACITY) {
+            capacity.admit(reference.assignmentId(), context.subject().userId(),
+                    admission == CapacityAdmission.OVER_CAPACITY ? attemptId : null);
+        }
+    }
+
+    @Override
+    public boolean replayCapacityWarning(Context context, UUID attemptId) {
+        return context.assignment().definition().capacity().enforcement() == CapacityEnforcement.SOFT
+                && capacity.wasOverage(context.assignment().assignmentId(), context.subject().userId(), attemptId);
     }
 }
