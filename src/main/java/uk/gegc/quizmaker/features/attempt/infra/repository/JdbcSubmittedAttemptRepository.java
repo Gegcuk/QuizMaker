@@ -22,6 +22,14 @@ public class JdbcSubmittedAttemptRepository implements SubmittedAttemptRepositor
     private final NamedParameterJdbcTemplate jdbc;
     public JdbcSubmittedAttemptRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
+    @Override public boolean tryLockPublicPractice(UUID submissionId) {
+        return !jdbc.query("""
+                SELECT 1 FROM attempt_finalization_intent i
+                JOIN attempt_start_binding b ON b.attempt_id=i.attempt_id AND b.public_practice=TRUE
+                WHERE i.submission_id=UUID_TO_BIN(:id) FOR UPDATE OF i SKIP LOCKED
+                """, Map.of("id", submissionId.toString()), (row, index) -> row.getInt(1)).isEmpty();
+    }
+
     @Override public Optional<Header> lock(UUID submissionId) {
         // Only the intent is exclusive: never upgrade shared immutable revision locks.
         return jdbc.query("""

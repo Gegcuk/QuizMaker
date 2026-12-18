@@ -43,8 +43,15 @@ public class AutomaticResultServiceImpl implements AutomaticResultService {
         read=AttemptTransactions.readCommitted(transactions); read.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW); read.setReadOnly(true);
     }
     @Override public AutomaticResult finalizeSubmission(UUID id) {
+        return finalizeSubmission(id, false);
+    }
+    @Override public AutomaticResult finalizePublicPractice(UUID id) {
+        return finalizeSubmission(id, true);
+    }
+    private AutomaticResult finalizeSubmission(UUID id, boolean publicPractice) {
         require(id!=null,INVALID_INPUT);
         return execute("finalize",write,()->{
+            if (publicPractice) source.reservePublicPractice(id);
             var facts=source.lock(id);
             var existing=results.find(id);
             if(existing.isPresent()) { verifyReplay(existing.get(),facts); return existing.get(); }

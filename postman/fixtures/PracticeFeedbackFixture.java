@@ -17,13 +17,14 @@ import uk.gegc.quizmaker.features.question.application.PublishedQuestionContract
 import java.util.List;
 import java.util.UUID;
 
-/** Starts one real #600 attempt on an HTTP-published quiz in the disposable local catalog. */
+/** Prepares #701 bindings and, for #605 only, starts a real #600 attempt in the disposable local catalog. */
 public final class PracticeFeedbackFixture {
     public static void main(String[] args) {
         String catalog = args[0];
-        if (!catalog.matches("quizmaker605[a-f0-9]{12}") || !System.getenv("SPRING_DATASOURCE_URL")
+        boolean publicPractice = catalog.matches("quizmaker609[a-f0-9]{12}");
+        if (!(publicPractice || catalog.matches("quizmaker605[a-f0-9]{12}")) || !System.getenv("SPRING_DATASOURCE_URL")
                 .startsWith("jdbc:mysql://mysql:3306/" + catalog + "?"))
-            throw new IllegalStateException("A disposable #605 catalog is required.");
+            throw new IllegalStateException("A disposable practice fixture catalog is required.");
         var quiz = UUID.fromString(args[1]);
         var revision = UUID.fromString(args[2]);
         try (var app = new SpringApplicationBuilder(QuizMakerApplication.class, FixtureOnly.class).run(
@@ -35,6 +36,10 @@ public final class PracticeFeedbackFixture {
             SecurityContextHolder.getContext().setAuthentication(
                     new UsernamePasswordAuthenticationToken(principal, null, List.of()));
             app.getBean(PublishedQuestionContractService.class).bind(quiz, revision);
+            if (publicPractice) {
+                System.out.println("Q609_BOUND");
+                return;
+            }
             var command = new AttemptStartService.Command(1, quiz,
                     new ContentPolicy(revision, 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED),
                     Long.parseLong(args[3]), CommandReceipt.Key.from("local-q605-" + UUID.randomUUID()),

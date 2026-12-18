@@ -17,6 +17,9 @@ public interface QuizPracticeSourceService {
     /** Requires a caller transaction and a server-authenticated actor ID. Locks access through commit. */
     Access lockAccess(UUID trustedActorId, UUID quizId);
 
+    /** Same source lock and current full-content access, with ATTEMPT_CREATE checked through commit. */
+    Access lockPublicPracticeAccess(UUID trustedActorId, UUID quizId);
+
     /**
      * Current owner/full-editor authority plus ATTEMPT_READ or ATTEMPT_CREATE, in the caller transaction.
      * Returns the content owner and current command permission from the same locked grants. Does not require the attempt's revision to remain the publication head.

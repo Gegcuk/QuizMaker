@@ -39,11 +39,22 @@ public class ImmediateResultReleaseServiceImpl implements ImmediateResultRelease
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
     @Override public Acknowledgement release(UUID submissionId) {
+        return release(submissionId, false);
+    }
+
+    @Override public Acknowledgement releasePublicPractice(UUID submissionId) {
+        return release(submissionId, true);
+    }
+
+    private Acknowledgement release(UUID submissionId, boolean publicPractice) {
         var timer = Timer.start(); String outcome = "unavailable";
         try {
             require(submissionId != null, INVALID_INPUT);
             var committed = transaction.execute(status -> {
-                try { return execute(submissionId); }
+                try {
+                    if (publicPractice) source.reservePublicPractice(submissionId);
+                    return execute(submissionId);
+                }
                 catch (RuntimeException failure) { throw ResultReleaseFailures.safe(failure); }
             });
             var ack = committed.acknowledgement();

@@ -12,12 +12,15 @@ class ResponseAcceptanceActivationTest {
     private final WebApplicationContextRunner runner = new WebApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(ValidationAutoConfiguration.class))
             .withBean(ResponseAcceptanceService.class, () -> mock(ResponseAcceptanceService.class))
+            .withBean(uk.gegc.quizmaker.features.attempt.application.AttemptStartService.class,
+                    () -> mock(uk.gegc.quizmaker.features.attempt.application.AttemptStartService.class))
             .withBean(uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService.class,
                     () -> mock(uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService.class))
             .withBean(com.fasterxml.jackson.databind.ObjectMapper.class, com.fasterxml.jackson.databind.ObjectMapper::new)
             .withBean(uk.gegc.quizmaker.features.attempt.application.PracticeHintService.class,
                     () -> mock(uk.gegc.quizmaker.features.attempt.application.PracticeHintService.class))
-            .withUserConfiguration(PracticeHintController.class, ResponseAcceptanceJsonConfig.class, ResponseAcceptanceController.class, ResponseBatchController.class, ResponseBatchJsonConfig.class);
+            .withUserConfiguration(PracticeHintController.class, ResponseAcceptanceJsonConfig.class, ResponseAcceptanceController.class,
+                    ResponseBatchController.class, ResponseBatchJsonConfig.class, PublicPracticeStartController.class);
 
     @Test void absentOrFalseGateDoesNotRegisterTheEndpoint() {
         runner.run(context -> assertThat(context).doesNotHaveBean(ResponseAcceptanceController.class));
@@ -45,5 +48,13 @@ class ResponseAcceptanceActivationTest {
         runner.withPropertyValues("quizmaker.attempts.response-batch-enabled=true").run(context ->
                 assertThat(context).hasSingleBean(ResponseBatchController.class).hasSingleBean(ResponseBatchJsonConfig.class)
                         .doesNotHaveBean(ResponseAcceptanceController.class));
+    }
+
+    @Test void publicPracticeRouteIsAbsentByDefaultAndStaysRegisteredWhenOnlyStartsArePaused() {
+        runner.run(context -> assertThat(context).doesNotHaveBean(PublicPracticeStartController.class));
+        runner.withPropertyValues("quizmaker.attempts.practice-start-enabled=true")
+                .run(context -> assertThat(context).doesNotHaveBean(PublicPracticeStartController.class));
+        runner.withPropertyValues("quizmaker.attempts.practice-flow-enabled=true", "quizmaker.attempts.practice-start-enabled=false")
+                .run(context -> assertThat(context).hasSingleBean(PublicPracticeStartController.class));
     }
 }

@@ -16,6 +16,8 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
  */
 public interface SubmittedAttemptSource {
     Facts lock(UUID submissionId);
+    /** Reserves a marked #609 intent without waiting behind another processor. */
+    void reservePublicPractice(UUID submissionId);
     /** Read-only current response evidence. Does not lock/claim a finalization intent. */
     List<AcceptedResponseRepository.Value> responses(UUID attemptId);
 
@@ -26,7 +28,7 @@ public interface SubmittedAttemptSource {
     }
 
     final class Failure extends RuntimeException {
-        public enum Reason { INVALID_INPUT, NOT_FOUND, UNSUPPORTED, CORRUPT, UNAVAILABLE }
+        public enum Reason { INVALID_INPUT, NOT_FOUND, UNSUPPORTED, CORRUPT, UNAVAILABLE, BUSY }
         private final Reason reason;
         public Failure(Reason reason) { super("Submitted attempt: " + reason, null, false, true); this.reason = reason; }
         public Reason reason() { return reason; }

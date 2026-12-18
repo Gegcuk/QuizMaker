@@ -641,6 +641,40 @@ python3 -B postman/fixtures/practice_feedback.py cleanup "$run_dir"
 Run cleanup even after a failed iteration. It restores the original localhost application
 and verifies removal of the disposable catalog. Use a fresh directory and fixture for each run.
 
+## Public v2 practice (#609)
+
+Run **52 Public v2 practice** on the idle localhost stack with the JDK 17 JAR from
+the four-worker verification. The shared practice helper uses a fresh catalog,
+publishes a synthetic quiz and prepares its exact #701 response/scoring bindings.
+The fixture verifies that an unprepared revision produces `START_CONTRACT_UNAVAILABLE`
+before applying the real internal publisher-owned bindings. The collection creates the attempt through the
+`attempts-v2/startPublicPracticeAttempt` operation and reads the documented DTOs
+and errors from the live spec. Use one iteration with redirects, cookies and
+payload reporting disabled.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-609-XXXXXX)
+python3 -B postman/fixtures/practice_feedback.py prepare "$run_dir"
+python3 -B postman/fixtures/practice_feedback.py seed "$run_dir"
+postman collection run postman/QuizMaker.postman_collection.json \
+  -e "$run_dir/runner.private.json" -i "52 Public v2 practice" \
+  --delay-request 250 --working-dir "$run_dir" --no-insecure-file-read \
+  --ignore-redirects --no-report-events --no-upload-request-bodies \
+  --no-upload-response-bodies --no-upload-headers
+python3 -B postman/fixtures/practice_feedback.py check "$run_dir"
+python3 -B postman/fixtures/practice_feedback.py cleanup "$run_dir"
+```
+
+The scenario replays the original start, answer and submit bodies with their
+original keys. One submitted answer earns zero and the other earns one. The
+periodic processor publishes a total of `1/6`, and the released review preserves
+four unanswered items. The fixture-only polling interval is one second. The
+collection reports time from the submit acknowledgement to the first observed
+release. The database check verifies one public binding, one result, one release
+and zero legacy attempts. Repeat from a fresh scratch directory. Always run
+cleanup, including after a failed assertion, to restore the local app and remove
+the disposable catalog and private environment.
+
 ## Legacy practice feedback (#690)
 
 Run **47 Legacy practice feedback** as a single folder with one iteration and

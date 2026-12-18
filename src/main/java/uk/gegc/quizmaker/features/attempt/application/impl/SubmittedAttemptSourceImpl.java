@@ -41,6 +41,12 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         this.repository=repository; this.lifecycle=lifecycle; this.snapshots=snapshots;
         this.forms=forms; this.orders=orders; this.revisions=revisions; this.contracts=contracts;
     }
+    @Override public void reservePublicPractice(UUID submissionId) {
+        AttemptTransactions.requireCompatible(transactions, true);
+        check(submissionId != null, INVALID_INPUT);
+        check(repository.tryLockPublicPractice(submissionId), BUSY);
+    }
+
     @Override public Facts lock(UUID submissionId) {
         AttemptTransactions.requireCompatible(transactions, true);
         check(submissionId != null, INVALID_INPUT);

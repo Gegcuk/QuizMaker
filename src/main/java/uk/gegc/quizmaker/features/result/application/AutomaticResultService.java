@@ -10,6 +10,8 @@ import uk.gegc.quizmaker.features.result.domain.model.AutomaticResult;
  */
 public interface AutomaticResultService {
     AutomaticResult finalizeSubmission(UUID submissionId);
+    /** Same writer, restricted to marked public practice and an immediately available intent lock. */
+    AutomaticResult finalizePublicPractice(UUID submissionId);
     /** Bounded recovery discovery in committed creation/ID order; does not claim or mutate work. */
     List<UUID> pending(int limit);
 }

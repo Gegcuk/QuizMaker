@@ -20,7 +20,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
 
-/** Internal authenticated fixed-form start. No controller, routing or participant delivery is activated.
+/** Canonical authenticated fixed-form start.
  * <p>V2 composition requires actual READ_COMMITTED; standalone owners set it explicitly.
  * See {@link uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions}
  * for ownership, rejection and JPA caller obligations. Legacy contracts are separate.
@@ -89,6 +89,13 @@ public interface AttemptStartService {
      * Database conflicts retain #599's RETRYABLE / IN_PROGRESS classification.
      */
     Result start(Command command);
+
+    /** Ordinary #609 practice. The publication is an exact precondition, never an access grant. */
+    Result startPublicPractice(PublicPracticeCommand command, boolean newStartsEnabled);
+
+    record PublicPracticeCommand(UUID quizId, UUID revisionId, long publicationVersion, Key key) {
+        @Override public String toString() { return "PublicPracticeStartCommand[redacted]"; }
+    }
 
     /** Internal authenticated start for one exact published assignment. Policy comes from the publication. */
     Result startAssignment(AssignmentCommand command);

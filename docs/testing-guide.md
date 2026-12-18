@@ -1,5 +1,25 @@
 # QuizMaker Testing Guide
 
+## Public practice start and result processing (#609)
+
+Run with JDK 17, cached Maven dependencies and disposable MySQL 8.4 using the
+offline fixture environment. Start with the HTTP, contract and transaction paths
+owned by public practice, then run the complete four-worker verification.
+
+```sh
+./mvnw -o test '-Dtest=ResponseAcceptanceMySqlIntegrationTest#publicPractice*+publicStart*,ResponseAcceptanceOpenApiTest,ResponseAcceptanceActivationTest,AttemptStartValidationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-609-verify-RUN
+```
+
+The public journey exercises the real start, feedback, resume, submit and release
+writers. Its reached SQL failures prove rollback at start and after a release write.
+A new processor recovers the unreleased committed grade. The competing worker test
+holds the submitted intent for one participant and observes another participant's
+committed release before it unlocks. Internal attempts with the same practice
+preset are excluded by their saved start binding. Legacy HTTP regressions remain
+in `LegacyCompatibilityHttpIntegrationTest` and `LegacyAttemptTimeoutMySqlIntegrationTest`.
+
 ## Recording upload (#317)
 
 Anna sends a bilingual lecture with zero available tokens and no quiz creation

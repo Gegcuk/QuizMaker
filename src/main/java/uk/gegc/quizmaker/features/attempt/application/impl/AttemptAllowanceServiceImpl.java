@@ -73,8 +73,8 @@ public class AttemptAllowanceServiceImpl implements AttemptAllowanceService {
         }, decision.nextEligibleAt());
     }
 
-    @Override public void bind(Scope scope, UUID attemptId, UUID startEventId) {
-        try { repository.bind(scope, attemptId, startEventId); }
+    @Override public void bind(Scope scope, UUID attemptId, UUID startEventId, boolean publicPractice) {
+        try { repository.bind(scope, attemptId, startEventId, publicPractice); }
         catch (DataAccessException failure) { throw storage(failure); }
     }
 

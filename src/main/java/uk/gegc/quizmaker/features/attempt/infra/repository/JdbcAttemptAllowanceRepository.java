@@ -104,17 +104,22 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
         return new Facts(1, scope, Knowledge.COMPLETE, starts, List.of());
     }
 
-    @Override public void bind(Scope scope, UUID attemptId, UUID startEventId) {
+    @Override public void bind(Scope scope, UUID attemptId, UUID startEventId, boolean publicPractice) {
         transaction();
+        // The internal writer keeps the original insert shape. V195 is needed only by the public writer.
+        String originColumn = publicPractice ? ",public_practice" : "";
+        String originValue = publicPractice ? ",TRUE" : "";
         require(sql.update("""
-                INSERT INTO attempt_start_binding (attempt_id,start_event_id,user_id,revision_id,publication_version,schema_version)
-                SELECT :attempt,:event,:user,:revision,:publication,1 FROM attempt_trace_stream t
+                INSERT INTO attempt_start_binding
+                  (attempt_id,start_event_id,user_id,revision_id,publication_version,schema_version%s)
+                SELECT :attempt,:event,:user,:revision,:publication,1%s FROM attempt_trace_stream t
                 JOIN attempt_participant_subject s ON s.attempt_id=t.attempt_id AND s.user_id=:user
                 JOIN attempt_form f ON f.id=t.form_id AND f.quiz_revision_id=:revision
                 JOIN attempt_lifecycle_state l ON l.attempt_id=t.attempt_id AND l.execution_state='IN_PROGRESS'
                 JOIN attempt_trace_event e ON e.event_id=:event AND e.attempt_id=t.attempt_id AND e.event_type='ATTEMPT_STARTED'
                 WHERE t.attempt_id=:attempt
-                """, parameters(scope).addValue("attempt", bytes(attemptId)).addValue("event", bytes(startEventId))) == 1, ELIGIBILITY_UNAVAILABLE);
+                """.formatted(originColumn, originValue),
+                parameters(scope).addValue("attempt", bytes(attemptId)).addValue("event", bytes(startEventId))) == 1, ELIGIBILITY_UNAVAILABLE);
         require(sql.update("""
                 UPDATE attempt_allowance_scope SET start_ids=JSON_ARRAY_APPEND(start_ids,'$',:id)
                 WHERE user_id=:user AND revision_id=:revision AND publication_version=:publication

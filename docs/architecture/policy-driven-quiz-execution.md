@@ -1,5 +1,65 @@
 # Policy-Driven Quiz Execution Architecture
 
+## Public personal practice (#609)
+
+`POST /api/v2/attempts/quizzes/{quizId}` takes an `Idempotency-Key`, `quizRevisionId`
+and `publicationVersion`. Send the revision and version returned by publication.
+The authenticated actor needs current `ATTEMPT_CREATE` and ownership or full
+question and answer editing authority for the quiz. Take-only access and metadata
+editing do not qualify. The server fixes `FREE_PRACTICE/v1` to an untimed `ALL`
+form with `ALL_AT_ONCE`, free navigation and the five initial families
+`MCQ_SINGLE`, `MCQ_MULTI`, `TRUE_FALSE`, `FILL_GAP` and `ORDERING`.
+
+An eligible publication has a complete set of immutable #701 response and scoring
+bindings. The publication API saves the source revision. The publisher-owned
+`PublishedQuestionContractService` prepares those bindings separately. The start
+uses the existing shared binding read and returns `503 START_CONTRACT_UNAVAILABLE`
+for an unprepared revision. Prepare and verify bindings for the intended scope
+before exposing the public start to clients. Full editors consume the same prepared
+revision under their current practice authority.
+
+The published revision precondition applies to fresh starts. An identical replay
+checks current access and returns the original receipt after republication or a
+pause. Changed input for that key conflicts. Reconcile an uncertain start with the
+same request and key and read the returned attempt using the v2 participant view.
+A v2 acknowledgement belongs to v2 for its lifetime. Existing v1 clients keep
+their current requests, responses and legacy engine. Cross-engine routing is #703.
+
+V195 marks the public start binding in the same READ COMMITTED transaction as
+the form, lifecycle, trace and receipt. Existing bindings and previous writers have
+the false default. The periodic processor discovers marked committed submission
+intents. Each grade and immediate release uses its existing independent transaction
+and canonical submission identity. The real intent lock is acquired without waiting
+behind a different processor. The scan advances past busy or failed records and
+wraps when it reaches the end. A restart can begin at the head because both writers
+reconcile immutable output. A committed grade with no release is still discoverable.
+The participant sees per-item feedback on confirmed acceptance and the final total
+only after committed release. The scheduler does not process internal, assignment,
+guest or other feature starts.
+
+Keep `quizmaker.attempts.practice-flow-enabled` off until first-launch evidence is
+approved. Enabling it requires the flat-delivery, participant-view, response-acceptance,
+response-batch, practice-feedback and submission adapters, and explicit
+`quizmaker.attempts.practice-result-batch-size` (1–100) and
+`quizmaker.attempts.practice-result-poll-delay` (positive ISO-8601 duration).
+`quizmaker.attempts.practice-start-enabled` separately opens fresh starts.
+To pause after accepting public attempts, set only the start switch to false.
+Keep reads, answers, completion and result processing available. A fresh authorized
+start returns `503 TARGET_EXECUTION_TEMPORARILY_PAUSED` with `Retry-After: 900`;
+exact committed starts remain recoverable.
+Retain V195 and use forward recovery for already accepted work.
+
+Observe `quizmaker.attempt.start`, `quizmaker.practice.result.work`,
+`quizmaker.practice.result.pending.age`, `quizmaker.result.automatic`, and
+`quizmaker.result.release.lag` by their bounded version, operation and outcome tags.
+Check the actual pool, connection timeout, OSIV, isolation and shared v1/v2 load.
+The batch caps processed submissions per poll. The pending query can examine
+historical intents when work is sparse, so measure examined rows at representative
+history sizes alongside release lag. Initial observation and escalation targets
+require approval after local measurements. Follow the approved R09 incident pause
+and guarded resumption rules in #688/#703. Client opt-in uses the explicit v2 path
+and the `attempts-v2` group in `/api/v1/api-summary`.
+
 ## Captured practice language (#95)
 
 The trusted caller supplies the author's allowed ISO 639-1 languages and mixed-language

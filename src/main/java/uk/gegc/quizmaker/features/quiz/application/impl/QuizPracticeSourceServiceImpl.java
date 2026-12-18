@@ -26,8 +26,17 @@ public class QuizPracticeSourceServiceImpl implements QuizPracticeSourceService 
     }
 
     @Override public Access lockAccess(UUID actor, UUID quizId) {
+        return lockAccess(actor, quizId, false);
+    }
+
+    @Override public Access lockPublicPracticeAccess(UUID actor, UUID quizId) {
+        return lockAccess(actor, quizId, true);
+    }
+
+    private Access lockAccess(UUID actor, UUID quizId, boolean requireCreate) {
         if (actor == null || quizId == null || !source.lockActiveUser(actor)) throw new PublicationException(UNAVAILABLE);
         var permissions = source.lockPermissions(actor);
+        if (requireCreate && !permissions.contains(PermissionName.ATTEMPT_CREATE.name())) throw new PublicationException(UNAVAILABLE);
         var quiz = source.lockSource(quizId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
         boolean owner = actor.equals(quiz.ownerId());
         // Match QuestionController's UPDATE gate and QuestionService's all-associated-quiz edit
