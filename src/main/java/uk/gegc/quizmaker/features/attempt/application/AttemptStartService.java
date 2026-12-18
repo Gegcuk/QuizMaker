@@ -79,7 +79,11 @@ public interface AttemptStartService {
     /** References only. No answer material, role, capability or mutable draft is returned. */
     enum Warning { ASSIGNMENT_CAPACITY_EXCEEDED }
 
-    record Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed, Warning warning) {
+    record Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed, Warning warning,
+                  boolean sectioned) {
+        public Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed, Warning warning) {
+            this(attemptId, formId, quizRevisionId, stateVersion, replayed, warning, false);
+        }
         public Result(UUID attemptId, UUID formId, UUID quizRevisionId, long stateVersion, boolean replayed) {
             this(attemptId, formId, quizRevisionId, stateVersion, replayed, null);
         }
@@ -96,7 +100,7 @@ public interface AttemptStartService {
      */
     Result start(Command command);
 
-    /** Ordinary #609 practice. The publication is an exact precondition, never an access grant. */
+    /** Ordinary practice, including a server-prepared sectioned launch. Publication is an exact precondition. */
     Result startPublicPractice(PublicPracticeCommand command, boolean newStartsEnabled);
 
     record PublicPracticeCommand(UUID quizId, UUID revisionId, long publicationVersion, Key key) {

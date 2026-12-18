@@ -71,6 +71,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final UngradedActivityRepository activities;
     private final PracticeLanguageCapture practiceLanguages;
     private final ObjectProvider<AssignmentStartContextService> assignmentStarts;
+    private final ObjectProvider<SectionedAttemptStart> sectionedStarts;
     private final AttemptTimingService timing;
     private final AuthenticatedSubjectResolver identity;
     private final QuizPracticeSourceService sources;
@@ -96,11 +97,13 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                    uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository navigation, AttemptAllowanceService allowance, AttemptTimingService timing,
                                    UngradedActivityRepository activities, PlatformTransactionManager manager,
                                    PracticeLanguageCapture practiceLanguages,
-                                   ObjectProvider<AssignmentStartContextService> assignmentStarts) {
+                                   ObjectProvider<AssignmentStartContextService> assignmentStarts,
+                                   ObjectProvider<SectionedAttemptStart> sectionedStarts) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.allowance = allowance; this.timing = timing; this.activities = activities;
         this.practiceLanguages = practiceLanguages;
         this.assignmentStarts = assignmentStarts;
+        this.sectionedStarts = sectionedStarts;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
         this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
@@ -332,15 +335,33 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             var request = new CommandReceipt.Request(1, subject.userId(), command.quizId(), AttemptCommands.Type.START,
                     command.content().quizRevisionId(), command.publicationVersion(), command.key(),
                     fingerprint(command, ungraded, language, publicPractice));
-            var result = execute(request, () -> publicPractice
-                            ? sources.lockPublicPracticeAccess(subject.userId(), command.quizId())
-                            : sources.lockAccess(subject.userId(), command.quizId()),
-                    (access, id) -> {
+            var sectionStart = publicPractice ? sectionedStarts.getIfAvailable() : null;
+            boolean requestedSection = sectionStart != null && sectionStart.matches(command.quizId(), command.content().quizRevisionId());
+            var execution = execute(request, () -> {
+                var source = publicPractice
+                        ? sources.lockPublicPracticeAccess(subject.userId(), command.quizId())
+                        : sources.lockAccess(subject.userId(), command.quizId());
+                // Queue same-participant section starts before reserving the receipt's secondary unique key.
+                // A waiting duplicate there can otherwise block an independent participant's insert.
+                if (requestedSection) allowance.lockSectionStart(subject.userId(), command.content().quizRevisionId());
+                return new StartAccess(source);
+            },
+                    (authorized, id) -> {
                         require(channel != StartChannel.PUBLIC_PAUSED, STARTS_PAUSED);
-                        return create(command, subject, access, id, ungraded, language, publicPractice);
-                    }).receipt();
+                        if (requestedSection) {
+                            authorized.sectioned = true;
+                            return createSectioned(command, subject, authorized.source, id, sectionStart);
+                        }
+                        return create(command, subject, authorized.source, id, ungraded, language, publicPractice);
+                    }, (authorized, receipt) -> {
+                        if (sectionStart != null) authorized.sectioned = sectionStart.wasSectioned(
+                                authorized.source.ownerId(), receipt.acknowledgement().resultId());
+                    });
+            var result = execution.receipt();
             outcome = result.replayed() ? "replayed" : "start_returned";
-            return result(result, command.content().quizRevisionId());
+            var ack = result.receipt().acknowledgement();
+            return new Result(ack.attemptId(), ack.resultId(), command.content().quizRevisionId(), ack.stateVersion(),
+                    result.replayed(), null, execution.access().sectioned);
         } catch (RuntimeException failure) {
             var bounded = translate(failure);
             outcome = bounded.reason().name().toLowerCase(Locale.ROOT);
@@ -389,9 +410,30 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         }
     }
 
-    private static Result result(CommandReceipt.Result result, UUID revisionId) {
-        var ack = result.receipt().acknowledgement();
-        return new Result(ack.attemptId(), ack.resultId(), revisionId, ack.stateVersion(), result.replayed());
+    private static final class StartAccess {
+        private final QuizPracticeSourceService.Access source;
+        private boolean sectioned;
+
+        private StartAccess(QuizPracticeSourceService.Access source) {
+            this.source = source;
+        }
+    }
+
+    private CommandReceipt.Acknowledgement createSectioned(Command command, AttemptSubject subject,
+            QuizPracticeSourceService.Access access, UUID commandId, SectionedAttemptStart sectionStart) {
+        sectionStart.requireFreshPublication(access, command.publicationVersion());
+        UUID revisionId = command.content().quizRevisionId();
+        contracts.declareScope(access.ownerId(), Set.of(revisionId));
+        var revision = sources.readPublishedStructure(access, revisionId);
+        require(revision.items().stream().allMatch(item -> PUBLIC_PRACTICE_FAMILIES.contains(item.question().type())),
+                UNSUPPORTED_CAPABILITY);
+        var resolution = sectionStart.resolve(revision);
+        var allowanceScope = new RetakeEligibility.Scope(subject.userId(), RetakeEligibility.ContextKind.SECTION_PUBLICATION,
+                revision.id(), command.publicationVersion());
+        allowance.check(allowanceScope, resolution.policy().attempts());
+        var snapshot = snapshots.createOrReplaySection(access.ownerId(), new PolicySnapshot(UUID.randomUUID(), resolution));
+        var form = sectionStart.materialize(access.ownerId(), revision);
+        return persistFormStart(subject, snapshot, form, commandId, allowanceScope, null, null, null, false, sectionStart);
     }
 
     private CommandReceipt.Acknowledgement create(Command command, AttemptSubject subject,
@@ -484,19 +526,31 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var form = new FixedForm(UUID.randomUUID(), 1, revision.id(), IntStream.range(0, ordered.itemIds().size())
                 .mapToObj(n -> new FixedForm.Item(UUID.randomUUID(), ordered.itemIds().get(n), n)).toList());
         forms.materializeSelected(ownerId, new FixedFormMaterializer.Command(form, selected, ordered, policy.answerOrdering()));
+        return persistFormStart(subject, snapshot, form, commandId, allowanceScope, ungraded, languages, language,
+                publicPractice, null);
+    }
+
+    private CommandReceipt.Acknowledgement persistFormStart(AttemptSubject subject, PolicySnapshot snapshot, FixedForm form,
+            UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
+            PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language,
+            boolean publicPractice, SectionedAttemptStart sectionStart) {
+        var policy = snapshot.resolution().policy();
         subjects.bindOrReplay(subject.userId(), subject);
         if (languages != null) practiceLanguages.save(subject.attemptId(), languages, language);
         var initial = ungraded == null ? lifecycle.initialize(subject.attemptId())
                 : lifecycle.initializeUngraded(subject.attemptId());
-        var decision = AttemptCommands.evaluate(new AttemptCommands.Command(1, AttemptCommands.Type.START),
-                new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, policy, initial.state(), 0, null, null),
-                new AttemptCommands.Metadata(0, commandId, AttemptLifecycle.CommandIdentity.FRESH));
-        require(decision.outcome() == AttemptCommands.Outcome.ALLOWED, UNSUPPORTED_CAPABILITY);
+        if (sectionStart == null) {
+            var decision = AttemptCommands.evaluate(new AttemptCommands.Command(1, AttemptCommands.Type.START),
+                    new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, policy, initial.state(), 0, null, null),
+                    new AttemptCommands.Metadata(0, commandId, AttemptLifecycle.CommandIdentity.FRESH));
+            require(decision.outcome() == AttemptCommands.Outcome.ALLOWED, UNSUPPORTED_CAPABILITY);
+        }
+        // A structured start has already validated its published form and policy; both paths use the same lifecycle transition.
         var transition = AttemptLifecycle.evaluate(initial.state(), AttemptLifecycle.Event.START, AttemptLifecycle.Context.fresh());
         require(transition instanceof AttemptLifecycle.Advance, UNSUPPORTED_CAPABILITY);
         var started = lifecycle.save(subject.attemptId(), 0, ((AttemptLifecycle.Advance) transition).state());
         timing.capture(snapshot, started);
-        if (policy.navigation().mode() == NavigationMode.SEQUENTIAL) {
+        if (sectionStart == null && policy.navigation().mode() == NavigationMode.SEQUENTIAL) {
             require(!form.items().isEmpty(), UNSUPPORTED_CAPABILITY);
             navigation.initialize(subject.attemptId(), new uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor(
                     form.id(), form.items().get(0).id(), 1));
@@ -507,9 +561,10 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var startEventId = UUID.randomUUID();
         trace.append(scope, new ExecutionTrace.Event(1, startEventId, ExecutionTrace.Type.ATTEMPT_STARTED,
                 ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(commandId, null, initial.state(), started.state(), ExecutionTrace.ReasonCode.ACCEPTED)));
-        if (policy.delivery().mode() == DeliveryMode.ONE_AT_A_TIME)
+        if (sectionStart == null && policy.delivery().mode() == DeliveryMode.ONE_AT_A_TIME)
             trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.QUESTION_DELIVERED,
                     ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(commandId, form.items().get(0).id(), null, null, ExecutionTrace.ReasonCode.DELIVERED)));
+        if (sectionStart != null) sectionStart.initializeTiming(subject.attemptId());
         if (allowanceScope != null) {
             allowance.bind(allowanceScope, subject.attemptId(), startEventId, publicPractice);
         } else if (ungraded != null) {
@@ -613,6 +668,13 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         AttemptTransactionException.preserve(failure);
         if (failure instanceof AttemptStartException start) return new AttemptStartException(start.reason(), start.nextEligibleAt());
         if (failure instanceof ActivityContractException) return new AttemptStartException(UNSUPPORTED_CAPABILITY);
+        if (failure instanceof uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException section)
+            return new AttemptStartException(switch (section.reason()) {
+                case NOT_FOUND, UNAUTHENTICATED -> ACCESS_DENIED;
+                case RETRYABLE -> RETRYABLE;
+                case UNSUPPORTED -> UNSUPPORTED_CAPABILITY;
+                default -> PERSISTENCE_UNAVAILABLE;
+            });
         if (failure instanceof SubjectResolutionException subject) return new AttemptStartException(switch (subject.reason()) {
             case UNAUTHENTICATED -> UNAUTHENTICATED;
             case UNAVAILABLE -> PERSISTENCE_UNAVAILABLE;

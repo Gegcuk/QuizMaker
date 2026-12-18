@@ -18,6 +18,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -36,6 +37,20 @@ import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController;
 import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewErrorHandler;
 import uk.gegc.quizmaker.features.attempt.api.SectionProgressController;
 import uk.gegc.quizmaker.features.attempt.api.SectionProgressErrorHandler;
+import uk.gegc.quizmaker.features.attempt.api.PublicPracticeStartController;
+import uk.gegc.quizmaker.features.attempt.api.PublicPracticeStartErrorHandler;
+import uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig;
+import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
+import uk.gegc.quizmaker.features.attempt.application.AttemptAllowanceService;
+import uk.gegc.quizmaker.features.attempt.application.impl.AttemptAllowanceServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.AttemptStartServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.FixedFormMaterializerImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.PracticeLanguageCapture;
+import uk.gegc.quizmaker.features.attempt.application.impl.PublicationAttemptEntryReader;
+import uk.gegc.quizmaker.features.attempt.application.impl.QuestionSelectionServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.RetakeEligibilityServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.SectionedAttemptStart;
+import uk.gegc.quizmaker.features.attempt.config.SectionedStartProperties;
 import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptSubmissionService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptTerminalSubmission;
@@ -104,6 +119,8 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.FormOptionOrderRepos
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptTimingRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.StructuredFormRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.documentProcess.infra.repository.JdbcDocumentTextSelection;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
@@ -130,6 +147,15 @@ import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPublicationRepos
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizPracticeSourceServiceImpl;
 import uk.gegc.quizmaker.features.quiz.application.impl.QuizCaseContentServiceImpl;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
+import uk.gegc.quizmaker.features.quiz.application.QuizSectionAuthoring;
+import uk.gegc.quizmaker.features.quiz.application.impl.QuizRevisionPublicationServiceImpl;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication;
+import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
+import uk.gegc.quizmaker.features.media.application.impl.RetainedImageServiceImpl;
+import uk.gegc.quizmaker.features.media.config.MediaStorageProperties;
+import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
+import uk.gegc.quizmaker.features.question.infra.handler.McqSingleHandler;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPracticeSourceRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizCaseContentRepository;
@@ -146,6 +172,7 @@ import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -239,6 +266,324 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         source.reset();
         contracts = questionContracts();
         materializer = service(contracts);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void startsPublishedGrammarAndRecoversTheSavedFormAfterRepublishing(boolean timed) throws Exception {
+        var launch = publishLaunch(timed ? 2 : 5, timed);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var flat = revisions.findById(OWNER, launch.flat().revision().id()).orElseThrow();
+        contracts.bind(OWNER, flat.id(), bindings(flat));
+        var flatAck = new ObjectMapper().readTree(mvc.perform(startRequest(launch, "flat",
+                        startBody(flat.id(), launch.flat().version())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.sectionProgressUrl").doesNotExist())
+                .andReturn().getResponse().getContentAsString());
+        var ack = new ObjectMapper().readTree(mvc.perform(startRequest(launch, "grammar", body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false))
+                .andExpect(jsonPath("$.stateVersion").value(1)).andReturn().getResponse().getContentAsString());
+        var attempt = UUID.fromString(ack.path("attemptId").asText());
+        var form = UUID.fromString(ack.path("formId").asText());
+        String path = "/api/v2/attempts/" + attempt;
+        assertThat(ack.path("sectionProgressUrl").asText()).isEqualTo(path + "/sections/progress");
+        assertThat(ack.path("quizRevisionId").asText()).isEqualTo(launch.revision().id().toString());
+        var layout = materializer.find(OWNER, form).orElseThrow();
+        var fixture = new SectionFixture(attempt, layout, launch.revision());
+        assertThat(layout.policyId()).isEqualTo(launch.policy());
+        assertThat(layout.sections()).extracting(StructuredFormLayout.Section::sourceId)
+                .containsExactlyElementsOf(launch.revision().sections().stream().map(RevisionSection::id).toList());
+        var grammarCase = launch.revision().caseBlocks().get(0);
+        assertThat(layout.members()).filteredOn(member -> grammarCase.id().equals(member.caseId()))
+                .extracting(StructuredFormLayout.Membership::sourceItemId).containsExactlyElementsOf(grammarCase.itemIds());
+        assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+        assertThat(launchRows(launch, "attempt_section_start_binding")).isOne();
+        assertThat(sectionRows(fixture)).isZero();
+        assertThat(delivered(fixture, fixture.item(0))).isFalse();
+        assertThat(sql.queryForObject("SELECT public_practice FROM attempt_start_binding WHERE attempt_id=UUID_TO_BIN(?)",
+                Boolean.class, flatAck.path("attemptId").asText())).isTrue();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_start_binding WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, attempt.toString())).isZero();
+
+        var later = at(NOW.plusSeconds(180));
+        var restarted = startMvc(launch.settings(false), later, false);
+        var replay = restarted.perform(startRequest(launch, "grammar", body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.attemptId").value(attempt.toString())).andExpect(jsonPath("$.formId").value(form.toString()))
+                .andExpect(jsonPath("$.sectionProgressUrl").value(path + "/sections/progress"))
+                .andExpect(jsonPath("$.replayed").value(true)).andReturn();
+        assertThat(replay.getResponse().getContentAsString()).doesNotContain("Grammar shared case", "Vocabulary", "correctAnswer");
+        startMvc(launch.settings(false), later, true).perform(startRequest(launch, "paused", body))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("TARGET_EXECUTION_TEMPORARILY_PAUSED"));
+        mvc.perform(startRequest(launch, "grammar-duplicate-active", body)).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("START_ACTIVE_ATTEMPT"));
+        var progress = restarted.perform(get(path + "/sections/progress")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.activeSectionId").value(fixture.section(0).toString()))
+                .andExpect(jsonPath("$.sectionVersion").value(0));
+        if (timed) {
+            progress.andExpect(jsonPath("$.sectionTiming.serverTime").value("2026-11-20T12:03:00Z"))
+                    .andExpect(jsonPath("$.sectionTiming.effectiveDeadline").value("2026-11-20T12:10:00Z"));
+            startMvc(launch.settings(true), at(NOW.plusSeconds(600)), true).perform(firstSectionRequest(path, "at-deadline"))
+                    .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("NAVIGATION_INACTIVE"));
+            assertThat(delivered(fixture, fixture.item(0))).isFalse();
+        } else {
+            progress.andExpect(jsonPath("$.sectionTiming").doesNotExist());
+            assertThat(attemptRows("attempt_section_timing", fixture)).isZero();
+        }
+        restarted.perform(get(path)).andExpect(status().isOk()).andExpect(jsonPath("$.items").doesNotExist());
+        restarted.perform(firstSectionRequest(path, "first")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.formItemId").value(fixture.item(0).toString()));
+        var delivered = restarted.perform(get(path)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(delivered).contains("Grammar shared case")
+                .doesNotContain(launch.revision().items().get(2).question().questionText(), "Vocabulary hidden case", "correctAnswer");
+
+        sql.update("UPDATE quizzes SET title=? WHERE quiz_id=UUID_TO_BIN(?)",
+                "Languages revised " + launch.quiz(), launch.quiz().toString());
+        var next = flatPublisher().publish(new QuizPublication.Command(1, launch.quiz(), UUID.randomUUID(),
+                launch.flat().version(), launch.questionIds())).publication();
+        assertThat(next.version()).isEqualTo(launch.flat().version() + 1);
+        mvc.perform(startRequest(launch, "new-stale", body)).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("START_STALE_PUBLICATION"));
+        mvc.perform(startRequest(launch, "grammar", startBody(launch.revision().id(), next.version())))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("START_CONFLICT"));
+        restarted.perform(startRequest(launch, "grammar", body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.formId").value(form.toString()));
+        var mismatched = new SectionedStartProperties(true, launch.quiz(), next.revision().id(), next.version(),
+                launch.revision().id(), launch.policy());
+        startMvc(mismatched, later, true).perform(startRequest(launch, "mismatched-structure",
+                startBody(launch.revision().id(), next.version()))).andExpect(status().isNotFound());
+
+        var reader = launchUser(false);
+        authenticate(reader);
+        mvc.perform(startRequest(launch, "unauthorized", body)).andExpect(status().isNotFound());
+        restarted.perform(get(path + "/sections/progress")).andExpect(status().isNotFound());
+        authenticateOwner();
+        sql.update("""
+                DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id
+                JOIN permissions p ON p.permission_id=rp.permission_id
+                WHERE r.role_name='FORM_STRUCTURE_TEST' AND p.permission_name='ATTEMPT_CREATE'
+                """);
+        try {
+            restarted.perform(startRequest(launch, "grammar", body)).andExpect(status().isNotFound());
+        } finally {
+            grantSectionWrite();
+        }
+        assertThat(launchRows(launch, "attempt_section_start_binding")).isOne();
+        assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"INSERT INTO attempt_trace_stream", "UPDATE attempt_command_receipt SET status='COMMITTED'"})
+    void sectionStartRollsBackReachedWritesAndRecoversWithTheOriginalRequest(String checkpoint) throws Exception {
+        var launch = publishLaunch(2, true);
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var request = startRequest(launch, "rollback", startBody(launch.revision().id(), launch.flat().version()));
+        var reached = new AtomicBoolean();
+        source.beforeSql = (statement, connection) -> {
+            if (!statement.stripLeading().startsWith(checkpoint)) return;
+            assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+            if (checkpoint.startsWith("UPDATE")) {
+                assertThat(sql.queryForObject("""
+                        SELECT COUNT(*) FROM attempt_section_timing t
+                        JOIN attempt_section_start_binding b ON b.attempt_id=t.attempt_id WHERE b.revision_id=UUID_TO_BIN(?)
+                        """, Integer.class, launch.revision().id().toString())).isOne();
+            }
+            reached.set(true);
+            throw new SQLException("Synthetic section launch failure", "08006", 2006);
+        };
+        try {
+            mvc.perform(request).andExpect(status().isServiceUnavailable());
+        } finally {
+            source.reset();
+        }
+        assertThat(reached).isTrue();
+        for (var table : List.of("attempt_form_structure", "attempt_section_start_binding", "attempt_policy_snapshot",
+                "attempt_section_allowance_scope", "attempt_section_start_guard")) {
+            assertThat(launchRows(launch, table)).as(table).isZero();
+        }
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false));
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(true));
+        assertThat(launchRows(launch, "attempt_section_start_binding")).isOne();
+        assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+    }
+
+    @Test
+    void sectionStartSerializesIdenticalCommandsWithoutStallingAnIndependentEditor() throws Exception {
+        var launch = publishLaunch(2, true);
+        var editor = launchUser(true);
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var release = new CountDownLatch(1);
+        var written = new CountDownLatch(1);
+        var duplicateReached = new CountDownLatch(1);
+        var duplicateReserved = new AtomicBoolean();
+        var duplicateThread = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        source.beforeSql = (sqlText, connection) -> {
+            if (Thread.currentThread() != duplicateThread.get()) return;
+            if (sqlText.stripLeading().startsWith("INSERT INTO attempt_section_start_guard")) duplicateReached.countDown();
+            if (sqlText.stripLeading().startsWith("INSERT INTO attempt_command_receipt")) duplicateReserved.set(true);
+        };
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var first = pool.submit(() -> {
+                authenticateOwner();
+                try {
+                    return rc().execute(transaction -> {
+                        var ack = startAcknowledgement(mvc, launch, "same", body, false);
+                        written.countDown();
+                        awaitLaunch(release);
+                        return ack;
+                    });
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            });
+            awaitLaunch(written);
+            var duplicate = pool.submit(() -> {
+                duplicateThread.set(Thread.currentThread());
+                authenticateOwner();
+                try { return startAcknowledgement(mvc, launch, "same", body, true); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            awaitLaunch(duplicateReached);
+            var independent = pool.submit(() -> {
+                authenticate(editor);
+                try { return startAcknowledgement(mvc, launch, "same", body, false); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            var editorAck = independent.get(10, TimeUnit.SECONDS);
+            assertThat(first.isDone()).isFalse();
+            assertThat(duplicate.isDone()).isFalse();
+            assertThat(duplicateReserved).isFalse();
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_section_start_binding WHERE attempt_id=UUID_TO_BIN(?) AND user_id=UUID_TO_BIN(?)
+                    """, Integer.class, editorAck.path("attemptId").asText(), editor.toString())).isOne();
+            release.countDown();
+            var ownerAck = first.get(10, TimeUnit.SECONDS);
+            assertThat(duplicate.get(10, TimeUnit.SECONDS).path("attemptId")).isEqualTo(ownerAck.path("attemptId"));
+            assertThat(duplicateReserved).isTrue();
+            assertThat(editorAck.path("attemptId")).isNotEqualTo(ownerAck.path("attemptId"));
+            assertThat(launchRows(launch, "attempt_form_structure")).isEqualTo(2);
+            assertThat(launchRows(launch, "attempt_section_start_binding")).isEqualTo(2);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+            source.reset();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void sectionStartReconcilesBothUnknownCommitOutcomes(boolean committed) throws Exception {
+        var launch = publishLaunch(2, true);
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var ready = new AtomicBoolean();
+        var reached = new AtomicBoolean();
+        source.beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("UPDATE attempt_command_receipt SET status='COMMITTED'")) ready.set(true);
+        };
+        FormDataSource.CommitHook fault = connection -> {
+            if (!ready.get() || !reached.compareAndSet(false, true)) return;
+            if (!committed) connection.rollback();
+            throw new SQLException("Synthetic lost commit acknowledgement", "08006", 2006);
+        };
+        if (committed) source.afterCommit = fault;
+        else source.beforeCommit = fault;
+        try {
+            mvc.perform(startRequest(launch, "uncertain", body)).andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("START_UNKNOWN_OUTCOME"));
+        } finally {
+            source.reset();
+        }
+        assertThat(reached).isTrue();
+        assertThat(launchRows(launch, "attempt_section_start_binding")).isEqualTo(committed ? 1 : 0);
+        var restarted = startMvc(launch.settings(true), at(NOW.plusSeconds(180)), true);
+        startAcknowledgement(restarted, launch, "uncertain", body, committed);
+        assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+        assertThat(launchRows(launch, "attempt_section_start_binding")).isOne();
+    }
+
+    @Test
+    void sectionStartReadsTheBankInBatchesAndReplayReadsOnlyBoundedEvidence() throws Exception {
+        var small = measureSectionLaunch(2);
+        var large = measureSectionLaunch(12);
+        assertThat(large.freshSelects()).isEqualTo(small.freshSelects());
+        assertThat(large.freshRows()).isGreaterThan(small.freshRows());
+        assertThat(large.replaySelects()).isEqualTo(small.replaySelects());
+        assertThat(large.replayRows()).isEqualTo(small.replayRows());
+        assertThat(large.replayBytes()).isEqualTo(small.replayBytes());
+    }
+
+    @Test
+    void untimedSectionStillHonorsTheSavedOuterDeadline() throws Exception {
+        var outerDuration = Duration.ofMinutes(5);
+        var launch = publishLaunch(2, false, outerDuration);
+        var settings = launch.settings(true);
+        var mvc = startMvc(settings, at(NOW), true);
+        var ack = startAcknowledgement(mvc, launch, "outer-limit",
+                startBody(launch.revision().id(), launch.flat().version()), false);
+        var attempt = UUID.fromString(ack.path("attemptId").asText());
+        AttemptTimingRepository timing = proxy(new JdbcAttemptTimingRepository(named));
+        var saved = rc().execute(transaction -> timing.read(attempt).orElseThrow());
+        assertThat(saved.effectiveDeadline()).isEqualTo(NOW.plus(outerDuration));
+        String path = "/api/v2/attempts/" + attempt;
+        var atDeadline = startMvc(settings, at(NOW.plus(outerDuration)), true);
+        atDeadline.perform(get(path + "/sections/progress")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sectionTiming").doesNotExist());
+        atDeadline.perform(firstSectionRequest(path, "outer-deadline")).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("NAVIGATION_INACTIVE"));
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_trace_event WHERE attempt_id=UUID_TO_BIN(?) AND event_type='QUESTION_DELIVERED'
+                """, Integer.class, attempt.toString())).isZero();
+    }
+
+    private record LaunchReadCost(int freshSelects, long freshRows, int replaySelects, long replayRows, long replayBytes) {}
+
+    private LaunchReadCost measureSectionLaunch(int sectionCount) throws Exception {
+        var launch = publishLaunch(sectionCount, true);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var invalid = new SectionedStartProperties(true, launch.quiz(), launch.flat().revision().id(),
+                launch.flat().version(), launch.revision().id(), UUID.randomUUID());
+        startMvc(invalid, at(NOW), true).perform(startRequest(launch, "bad-policy", body))
+                .andExpect(status().isUnprocessableEntity()).andExpect(jsonPath("$.code").value("START_UNSUPPORTED_CAPABILITY"));
+        assertThat(launchRows(launch, "attempt_form_structure")).isZero();
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        source.reset();
+        source.measureRows = true;
+        startAcknowledgement(mvc, launch, "measured", body, false);
+        int freshSelects = source.selects.size();
+        long freshRows = source.returnedRows.get();
+        source.reset();
+        source.measureRows = true;
+        startAcknowledgement(mvc, launch, "measured", body, true);
+        var cost = new LaunchReadCost(freshSelects, freshRows, source.selects.size(), source.returnedRows.get(),
+                source.returnedBytes.get());
+        assertThat(source.selects).noneMatch(query -> query.contains("quiz_revision_items")
+                || query.contains("section_execution_policies") || query.contains("attempt_form_section_item"));
+        source.reset();
+        return cost;
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode startAcknowledgement(
+            org.springframework.test.web.servlet.MockMvc mvc, LaunchFixture launch, String key, String body, boolean replayed) {
+        try {
+            return new ObjectMapper().readTree(mvc.perform(startRequest(launch, key, body))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(replayed))
+                    .andReturn().getResponse().getContentAsString());
+        } catch (Exception failure) {
+            throw new AssertionError("Section start request failed", failure);
+        }
+    }
+
+    private static void awaitLaunch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Section start rendezvous was interrupted", interrupted);
+        }
     }
 
     @ParameterizedTest
@@ -1355,6 +1700,147 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 .setControllerAdvice(new NavigationErrorHandler()).build();
     }
 
+    private org.springframework.test.web.servlet.MockMvc startMvc(SectionedStartProperties settings, Clock clock,
+            boolean newStartsEnabled) {
+        var beans = new StaticListableBeanFactory();
+        var sections = progression(clock);
+        StructuredFormRepository forms = proxy(new JdbcStructuredFormRepository(named));
+        beans.addBean("sectionedStart", new SectionedAttemptStart(settings, true, true, true,
+                proxy(new JdbcSectionExecutionPolicyRepository(named)), materializer, forms, sections));
+        QuizPracticeSourceService sources = proxy(new QuizPracticeSourceServiceImpl(new JdbcQuizPracticeSourceRepository(named), revisions));
+        AttemptAllowanceService allowance = proxy(new AttemptAllowanceServiceImpl(new JdbcAttemptAllowanceRepository(named),
+                new RetakeEligibilityServiceImpl(clock, metrics), new PublicationAttemptEntryReader()));
+        var fixedForms = new FixedFormMaterializerImpl(revisions, contracts, orderService(contracts), manager,
+                metrics, proxy(new JdbcFixedFormRepository(named)));
+        var starts = new AttemptStartServiceImpl(identity(metrics), sources, new AttemptPresetServiceImpl(), resolver,
+                snapshots(), contracts, new QuestionSelectionServiceImpl(request -> {
+                    throw new AssertionError("Authored section order does not use a seed");
+                }), fixedForms, new AttemptSubjectServiceImpl(new JdbcAttemptSubjectRepository(named), manager, metrics),
+                lifecycle(clock), new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics),
+                new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics), metrics,
+                proxy(new JdbcNavigationRepository(named)), allowance, new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics),
+                new JdbcUngradedActivityRepository(named), manager, mock(PracticeLanguageCapture.class),
+                beans.getBeanProvider(AssignmentStartContextService.class), beans.getBeanProvider(SectionedAttemptStart.class));
+        var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>();
+        converters.add(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(
+                org.springframework.http.converter.json.Jackson2ObjectMapperBuilder.json()
+                        .featuresToDisable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).build()));
+        new ResponseAcceptanceJsonConfig().extendMessageConverters(converters);
+        return MockMvcBuilders.standaloneSetup(new PublicPracticeStartController(starts, newStartsEnabled),
+                        new SectionProgressController(sections, true), new NavigationController(navigator(clock)),
+                        new ParticipantAttemptViewController(sectionReader(clock), Optional.empty()))
+                .setMessageConverters(converters.toArray(org.springframework.http.converter.HttpMessageConverter[]::new))
+                .setControllerAdvice(new PublicPracticeStartErrorHandler(), new SectionProgressErrorHandler(),
+                        new NavigationErrorHandler(), new ParticipantAttemptViewErrorHandler()).build();
+    }
+
+    private record LaunchFixture(UUID quiz, QuizPublication.Current flat, QuizRevision revision,
+                                 List<UUID> questionIds, UUID policy) {
+        SectionedStartProperties settings(boolean enabled) {
+            return new SectionedStartProperties(enabled, quiz, flat.revision().id(), flat.version(), revision.id(), policy);
+        }
+    }
+
+    private LaunchFixture publishLaunch(int sectionCount, boolean timed) {
+        return publishLaunch(sectionCount, timed, null);
+    }
+
+    private LaunchFixture publishLaunch(int sectionCount, boolean timed, Duration outerDuration) {
+        var quiz = UUID.randomUUID();
+        sql.update("""
+                INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,estimated_time_min,
+                    is_repetition_enabled,is_timer_enabled)
+                SELECT UUID_TO_BIN(?),creator_id,category_id,?,'PRIVATE','MEDIUM','DRAFT',10,false,false
+                FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
+                """, quiz.toString(), "Sectioned languages " + quiz, QUIZ.toString());
+        var items = revision(sectionCount, false).items();
+        seedQuestionSources(quiz, items);
+        var questionIds = items.stream().map(item -> item.question().questionId()).toList();
+        authenticateOwner();
+        var flat = flatPublisher().publish(new QuizPublication.Command(1, quiz, UUID.randomUUID(), 0, questionIds));
+        var questionRevisions = flat.revisionItems().questionRevisionIds();
+        var sections = IntStream.range(0, sectionCount).mapToObj(index -> {
+            var members = questionRevisions.subList(2 * index, 2 * index + 2);
+            String name = index == 0 ? "Grammar" : "Vocabulary " + index;
+            var block = new QuizSectionAuthoring.Case(members, true,
+                    new CaseContent.Direct(index == 0 ? "Grammar shared case" : "Vocabulary hidden case " + index));
+            return new QuizSectionAuthoring.Section(name, null, members, List.of(block));
+        }).toList();
+        var structured = caseContent().publish(new QuizSectionAuthoring.Publication(quiz, UUID.randomUUID(),
+                flat.publication().revision().id(), sections));
+        var revision = revisions.findById(OWNER, structured.revisionId()).orElseThrow();
+        contracts.bind(OWNER, revision.id(), bindings(revision));
+        var navigation = new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, false, false));
+        var delivery = DeliveryMode.ONE_AT_A_TIME;
+        var timing = outerDuration == null ? Set.<TimingPolicy>of()
+                : Set.of(new TimingPolicy(TimingMode.TOTAL_ATTEMPT, outerDuration, null));
+        var grant = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(navigation), Set.of(delivery),
+                Set.of(), Set.of(), timing, Set.of());
+        var choices = new ArrayList<Choice>(List.of(new NavigationChoice(navigation), new DeliveryChoice(delivery)));
+        timing.forEach(policy -> choices.add(new TimingChoice(policy)));
+        var author = new SourceOverrides(OverrideSource.AUTHOR, 1, grant, choices);
+        var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(author));
+        var duration = timed ? Duration.ofMinutes(10) : null;
+        var settings = new SectionExecutionPolicyService.Settings(SectionExecutionPolicy.VERSION,
+                new SectionPolicyResolution.GlobalPolicy(base, timed, duration, null, CLOSE_SECTION),
+                SectionExecutionPolicy.CompletionMode.SUBMIT_SECTION, List.of());
+        var policy = new SectionExecutionPolicyServiceImpl(proxy(new JdbcQuizPublicationRepository(named)), revisions,
+                proxy(new JdbcSectionExecutionPolicyRepository(named)), resolver, at(NOW), metrics, manager)
+                .publish(new SectionExecutionPolicyService.Command(quiz, revision.id(), UUID.randomUUID(), settings));
+        return new LaunchFixture(quiz, flat.publication(), revision, questionIds, policy.id());
+    }
+
+    private QuizRevisionPublicationServiceImpl flatPublisher() {
+        var media = new MediaStorageProperties();
+        var retained = new RetainedImageServiceImpl(null, null, null, null, null, at(NOW), manager, media, metrics, null);
+        var content = new PublicationContent(new QuestionHandlerFactory(List.of(new McqSingleHandler())), media);
+        return new QuizRevisionPublicationServiceImpl(proxy(new JdbcQuizPublicationRepository(named)), revisions, retained,
+                content, at(NOW), metrics, manager, proxy(new JdbcQuestionSourceScopeRepository(named)));
+    }
+
+    private static UUID launchUser(boolean fullEditor) {
+        var user = UUID.randomUUID();
+        String role = "Q1079_" + user;
+        sql.update("INSERT INTO users(user_id,username,email,password) VALUES(UUID_TO_BIN(?),?,?,?)",
+                user.toString(), user.toString(), user + "@example.invalid", "fixture");
+        sql.update("INSERT INTO roles(role_name,is_default) VALUES(?,FALSE)", role);
+        var permissions = new ArrayList<>(List.of("ATTEMPT_CREATE", "ATTEMPT_READ"));
+        if (fullEditor) permissions.addAll(List.of("QUESTION_UPDATE", "QUESTION_ADMIN"));
+        for (var permission : permissions) {
+            sql.update("""
+                    INSERT INTO role_permissions(role_id,permission_id)
+                    SELECT role_id,permission_id FROM roles JOIN permissions WHERE role_name=? AND permission_name=?
+                    """, role, permission);
+        }
+        sql.update("INSERT INTO user_roles(user_id,role_id) SELECT UUID_TO_BIN(?),role_id FROM roles WHERE role_name=?",
+                user.toString(), role);
+        return user;
+    }
+
+    private static String startBody(UUID revision, long publicationVersion) {
+        return new ObjectMapper().createObjectNode().put("quizRevisionId", revision.toString())
+                .put("publicationVersion", publicationVersion).toString();
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder startRequest(
+            LaunchFixture launch, String key, String body) {
+        return post("/api/v2/attempts/quizzes/{quizId}", launch.quiz()).header("Idempotency-Key", key + "-" + launch.quiz())
+                .contentType("application/json").content(body);
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder firstSectionRequest(
+            String path, String key) {
+        return post(path + "/navigation/next").header("Idempotency-Key", key + "-" + path.substring(path.lastIndexOf('/') + 1))
+                .contentType("application/json")
+                .content("{\"expectedStateVersion\":1,\"expectedNavigationVersion\":0,\"expectedSectionVersion\":0}");
+    }
+
+    private static int launchRows(LaunchFixture launch, String table) {
+        String column = table.equals("attempt_policy_snapshot") ? "quiz_revision_id" : "revision_id";
+        return sql.queryForObject("SELECT COUNT(*) FROM " + table + " WHERE " + column + "=UUID_TO_BIN(?)",
+                Integer.class, launch.revision().id().toString());
+    }
+
     private org.springframework.test.web.servlet.MockMvc sectionDeliveryMvc(Clock clock) {
         return MockMvcBuilders.standaloneSetup(new ParticipantAttemptViewController(sectionReader(clock), Optional.empty()))
                 .addFilters(new AttemptViewQueryPrivacyFilter()).setControllerAdvice(new ParticipantAttemptViewErrorHandler()).build();
@@ -1384,7 +1870,19 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private QuizRevision publishCaseText(QuizRevision revision, String prefix) {
-        for (var item : revision.items()) {
+        seedQuestionSources(QUIZ, revision.items());
+        var passages = new HashMap<UUID, CaseContent.Source>();
+        for (int index = 0; index < revision.caseBlocks().size(); index++) {
+            passages.put(revision.caseBlocks().get(index).id(), new CaseContent.Direct(prefix + index));
+        }
+        authenticateOwner();
+        caseContent().publish(new CaseContent.Command(revision, passages));
+        contracts.bind(OWNER, revision.id(), bindings(revision));
+        return revision;
+    }
+
+    private static void seedQuestionSources(UUID quiz, List<QuizRevision.Item> items) {
+        for (var item : items) {
             var question = item.question();
             sql.update("""
                     INSERT INTO questions(id,type,difficulty,question,content,source_owner_id)
@@ -1394,16 +1892,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
             sql.update("INSERT INTO question_source_authorities(question_id,owner_id) VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))",
                     question.questionId().toString(), OWNER.toString());
             sql.update("INSERT INTO quiz_questions(quiz_id,question_id) VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))",
-                    QUIZ.toString(), question.questionId().toString());
+                    quiz.toString(), question.questionId().toString());
         }
-        var passages = new HashMap<UUID, CaseContent.Source>();
-        for (int index = 0; index < revision.caseBlocks().size(); index++) {
-            passages.put(revision.caseBlocks().get(index).id(), new CaseContent.Direct(prefix + index));
-        }
-        authenticateOwner();
-        caseContent().publish(new CaseContent.Command(revision, passages));
-        contracts.bind(OWNER, revision.id(), bindings(revision));
-        return revision;
     }
 
     private QuizCaseContentServiceImpl caseContent() {

@@ -215,6 +215,27 @@ public final class CanonicalPolicyFormat {
         return encode(preset, policy, overriddenSources, ResolvedAttemptPolicy.SectionMode.EXPLICIT);
     }
 
+    /** Capture the global rules from an already verified author-published section policy. */
+    public PolicyResolution encodePublishedSection(ResolvedAttemptPolicy policy) {
+        var baseline = BuiltInPracticePreset.V1.bindContent(policy.content());
+        var author = new ValueSource(AUTHOR, 1);
+        var origins = new TreeMap<String, ValueSource>();
+        boolean editable = !policy.answerChange().equals(baseline.answerChange());
+        for (String field : defaultProvenance(policy).keySet()) {
+            if ((field.startsWith("timing.") && !policy.timing().equals(baseline.timing()))
+                    || (field.startsWith("attempts.") && !policy.attempts().equals(baseline.attempts()))
+                    || (field.startsWith("navigation.") && !policy.navigation().equals(baseline.navigation()))
+                    || (field.equals("delivery.mode") && !policy.delivery().equals(baseline.delivery()))
+                    || (field.equals("answerOrdering.mode") && !policy.answerOrdering().equals(baseline.answerOrdering()))
+                    || (field.equals("hints.mode") && !policy.hints().equals(baseline.hints()))
+                    || (field.equals("submission.draftsEnabled") && policy.submission().draftsEnabled())
+                    || (editable && (field.equals("answerChange.mode") || field.equals("submission.requireAllAnswers")))) {
+                origins.put(field, author);
+            }
+        }
+        return encodeSection(BuiltInPracticePreset.REFERENCE, policy, origins);
+    }
+
     private PolicyResolution encode(PresetReference preset, ResolvedAttemptPolicy policy,
                                     Map<String, ValueSource> overriddenSources, ResolvedAttemptPolicy.SectionMode sections) {
         if (preset == null || policy == null || overriddenSources == null

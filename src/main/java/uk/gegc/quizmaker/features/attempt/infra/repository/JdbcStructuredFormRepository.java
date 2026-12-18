@@ -90,6 +90,19 @@ public class JdbcStructuredFormRepository implements StructuredFormRepository {
         }
     }
 
+    @Override
+    public boolean hasStructure(UUID ownerId, UUID formId) {
+        try {
+            return Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM attempt_form_structure s
+                      JOIN quiz_revisions r ON r.id=s.revision_id
+                      WHERE s.form_id=:form AND r.owner_id=:owner)
+                    """, form(formId).addValue("owner", bytes(ownerId)), Boolean.class));
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     private Optional<StructuredFormLayout> load(UUID ownerId, UUID formId) {
         var params = form(formId).addValue("owner", bytes(ownerId));
         var roots = jdbc.query("""

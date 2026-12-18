@@ -17,7 +17,7 @@ public final class RetakeEligibility {
 
     private RetakeEligibility() { }
 
-    public enum ContextKind { PUBLICATION, ASSIGNMENT }
+    public enum ContextKind { PUBLICATION, SECTION_PUBLICATION, ASSIGNMENT }
     public enum Access { VERIFIED, DENIED, MISSING }
     public enum Entry { OPEN, CLOSED, UNKNOWN }
     public enum Knowledge { COMPLETE, UNAVAILABLE, LEGACY_UNCLASSIFIED }

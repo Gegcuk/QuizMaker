@@ -8,7 +8,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
 @Component
 public final class PublicationAttemptEntryReader implements AttemptEntryReader {
     @Override public Entry read(RetakeEligibility.Scope scope) {
-        return new Entry(1, scope != null && scope.kind() == RetakeEligibility.ContextKind.PUBLICATION
+        return new Entry(1, scope != null && (scope.kind() == RetakeEligibility.ContextKind.PUBLICATION
+                || scope.kind() == RetakeEligibility.ContextKind.SECTION_PUBLICATION)
                 ? RetakeEligibility.Entry.OPEN : RetakeEligibility.Entry.UNKNOWN);
     }
 }

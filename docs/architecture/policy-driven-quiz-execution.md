@@ -69,6 +69,57 @@ require approval after local measurements. Follow the approved R09 incident paus
 and guarded resumption rules in #688/#703. Client opt-in uses the explicit v2 path
 and the `attempts-v2` group in `/api/v1/api-summary`.
 
+### Prepared sectioned starts (#1079)
+
+The same authenticated v2 start can use one server-prepared sectioned publication.
+Configure `quizmaker.attempts.sectioned-start` with `quiz-id`, `flat-revision-id`,
+`publication-version`, `structured-revision-id`, and `section-policy-id`. Prepare
+the author-published format-2 or format-3 revision, its exact #696 policy and its
+immutable question contract bindings before enabling fresh starts. This launch
+uses the saved `ALL` selection in authored section order and the five supported
+practice families. It preserves atomic case membership and the saved timing,
+navigation, disclosure and completion settings without moving the flat head.
+The prepared structure must contain the same immutable question revisions as its
+configured base publication.
+
+The client sends the structured `quizRevisionId` and configured base
+`publicationVersion` with the usual `Idempotency-Key`. The fresh command requires
+the current base publication and current #609 launch authority. It records the
+policy snapshot, structured form, participant, lifecycle, start trace, allowance,
+and any initial clock in the receipt owner's writable READ_COMMITTED transaction.
+Both the form and any timer roll back with the receipt. The initial section
+version is zero. The clock uses the persisted start instant and the earlier
+applicable deadline. An untimed section gains no section clock.
+
+V198 keeps the section allowance scope and committed-start evidence separate from
+the flat publication ledger. Its scope is the authenticated participant, exact
+structured revision and expected base publication version. An active flat attempt
+and an active sectioned attempt may coexist for the same participant. An additional
+fresh start in the same section scope must satisfy its saved active-attempt,
+limit and cooldown rules. The migration adds the section start tables without
+backfill.
+The start takes a participant-and-structured-revision guard before reserving
+the command receipt. A waiting duplicate stays out of the receipt key range used
+by independent participants.
+
+The acknowledgement adds `sectionProgressUrl` for a committed structured form.
+Read that resource for live state and any `sectionTiming.serverTime` and
+`effectiveDeadline`. A separate `deliverNextAttemptItem` request with section and
+navigation versions of zero opens the first permitted content. The start, replay
+and progress responses contain no question or case content. A request at the
+saved deadline cannot deliver expired content. Recover an uncertain response by
+repeating the original key and body. Current authority is checked before replay.
+
+`sectioned-start.enabled` defaults to false and only controls fresh sectioned
+starts. The shared practice route and start gates still apply. Enable the
+participant view, navigation and section commands to allow a new sectioned attempt.
+Pause by setting `sectioned-start.enabled=false` while keeping the participant
+routes available. A configured paused start returns
+`503 TARGET_EXECUTION_TEMPORARILY_PAUSED`. A committed retry uses the captured
+form even after the configured publication changes. Sectioned starts stay outside
+the #609 flat-practice result worker. The end-to-end section completion, release
+and production activation evidence belongs to #711.
+
 ## Captured practice language (#95)
 
 The trusted caller supplies the author's allowed ISO 639-1 languages and mixed-language

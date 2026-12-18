@@ -1876,6 +1876,26 @@ The participant fixture verifies delivery and resume through the existing sectio
 Full and grouped OpenAPI checks cover operation discovery, named schemas and examples, plus
 rejection of extra case source fields and an empty `DOCUMENT` ranges array.
 
+## Prepared sectioned starts (#1079)
+
+Use JDK 17, disposable MySQL and the offline provider configuration.
+
+```sh
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,ResponseAcceptanceOpenApiTest,SectionProgressOpenApiTest
+```
+
+Publish a flat quiz, its sectioned revision with an atomic case, and the exact
+timed or untimed section policy through the production services. Start through
+the existing v2 HTTP operation, read saved progress, and explicitly deliver the
+first section. Compare committed form membership, first deadline, authorization
+and hidden future content before and after restart, republication and new-start
+pause. Recover the original body and key after both uncertain commit outcomes.
+Two identical commands converge while a different authorized actor on the same
+revision can commit before the first transaction releases. Inject failures
+after form and clock writes and check durable state from a fresh transaction.
+Check full and grouped OpenAPI, including the optional progress link and the
+flat acknowledgement. Finish with the standard four-worker clean verification.
+
 ## Section-scoped participant delivery (#615)
 
 Use JDK 17 with disposable MySQL and the offline test environment.

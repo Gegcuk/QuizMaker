@@ -41,9 +41,13 @@ public class PublicPracticeStartController {
 
     @PostMapping(value = "/quizzes/{quizId}", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "startPublicPracticeAttempt", summary = "Start or recover a personal practice attempt",
-            description = "Online opt-in to untimed FREE_PRACTICE/v1 with the full fixed form and free navigation. "
+            description = "Online opt-in to FREE_PRACTICE/v1. Ordinary practice is untimed with the full fixed form and free navigation. "
                     + "Requires ATTEMPT_CREATE and current ownership or full question and answer editing rights for this quiz. "
-                    + "A fresh start requires the current exact publication. The server sets the policy, identity, and form. "
+                    + "A fresh start requires the current exact publication. For a server-prepared sectioned launch, send the "
+                    + "structured revision ID and its configured base publication version. The server sets the policy, identity, "
+                    + "and form. Sectioned starts return sectionProgressUrl. Its response gives the section version, allowed "
+                    + "actions and, when timed, server time and deadline. An untimed section has no section clock. "
+                    + "Start and replay never deliver a question. Use the explicit navigation next command for first delivery. "
                     + "After a lost acknowledgement, repeat the same body and case-sensitive key. Exact receipt replay "
                     + "checks current access, works across republication or a new-start pause, and returns the original "
                     + "attempt and initial state version. The receipt is retained until 30 days after terminal completion. "
@@ -55,11 +59,16 @@ public class PublicPracticeStartController {
             description = "One exact key scoped to the authenticated user across v2 commands.")
     @ApiResponse(responseCode = "200", description = "Committed start or exact replay",
             content = @Content(schema = @Schema(implementation = PublicPracticeStartAcknowledgement.class),
-                    examples = @ExampleObject(value = """
+                    examples = {@ExampleObject(name = "Flat start", value = """
                             {"attemptId":"f3a904cd-a2f2-45c0-a935-f694356dbf4e",
                              "formId":"a1a185a3-61d8-46c5-9a0a-c70bb6931044",
                              "quizRevisionId":"a34e07ad-79fd-4273-b831-cd03ad9e3d60","stateVersion":1,"replayed":false}
-                            """)))
+                            """), @ExampleObject(name = "Sectioned start replay", value = """
+                            {"attemptId":"f3a904cd-a2f2-45c0-a935-f694356dbf4e",
+                             "formId":"a1a185a3-61d8-46c5-9a0a-c70bb6931044",
+                             "quizRevisionId":"a34e07ad-79fd-4273-b831-cd03ad9e3d60","stateVersion":1,"replayed":true,
+                             "sectionProgressUrl":"/api/v2/attempts/f3a904cd-a2f2-45c0-a935-f694356dbf4e/sections/progress"}
+                            """)}))
     @ApiResponse(responseCode = "400", description = "Invalid request or key", content = @Content(
             mediaType = "application/problem+json", schema = @Schema(implementation = PublicPracticeStartProblem.class)))
     @ApiResponse(responseCode = "401", description = "Authentication required", content = @Content(
@@ -83,8 +92,9 @@ public class PublicPracticeStartController {
         var key = CommandReceipt.Key.from(keys != null && keys.length == 1 ? keys[0] : null);
         var result = starts.startPublicPractice(new AttemptStartService.PublicPracticeCommand(quizId,
                 request.quizRevisionId(), request.publicationVersion(), key), newStartsEnabled);
+        String progressUrl = result.sectioned() ? "/api/v2/attempts/" + result.attemptId() + "/sections/progress" : null;
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new PublicPracticeStartAcknowledgement(
-                result.attemptId(), result.formId(), result.quizRevisionId(), result.stateVersion(), result.replayed()));
+                result.attemptId(), result.formId(), result.quizRevisionId(), result.stateVersion(), result.replayed(), progressUrl));
     }
 
     @Schema(name = "PublicPracticeStartRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
@@ -96,7 +106,10 @@ public class PublicPracticeStartController {
 
     @Schema(name = "PublicPracticeStartAcknowledgement")
     public record PublicPracticeStartAcknowledgement(@NotNull UUID attemptId, @NotNull UUID formId,
-            @NotNull UUID quizRevisionId, @Positive long stateVersion, boolean replayed) {
+            @NotNull UUID quizRevisionId, @Positive long stateVersion, boolean replayed,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            @Schema(description = "Present for sectioned attempts. Read this path for current section progress and timing.")
+            String sectionProgressUrl) {
         @Override public String toString() { return "PublicPracticeStartAcknowledgement[redacted]"; }
     }
 }

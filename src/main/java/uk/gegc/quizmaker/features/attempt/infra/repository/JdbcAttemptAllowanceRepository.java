@@ -24,21 +24,43 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
     private final CanonicalPolicyFormat format = new CanonicalPolicyFormat();
     public JdbcAttemptAllowanceRepository(NamedParameterJdbcTemplate sql) { this.sql = sql; }
 
+    private enum PublicationLedger {
+        FLAT("attempt_allowance_scope", "attempt_start_binding"),
+        SECTIONED("attempt_section_allowance_scope", "attempt_section_start_binding");
+
+        private final String scopeTable;
+        private final String bindingTable;
+
+        PublicationLedger(String scopeTable, String bindingTable) {
+            this.scopeTable = scopeTable;
+            this.bindingTable = bindingTable;
+        }
+
+        static PublicationLedger forScope(Scope scope) {
+            return switch (scope.kind()) {
+                case PUBLICATION -> FLAT;
+                case SECTION_PUBLICATION -> SECTIONED;
+                case ASSIGNMENT -> throw new AttemptStartException(INVALID_INPUT);
+            };
+        }
+    }
+
     @Override public void lock(Scope scope, AttemptLimitPolicy policy) {
         transaction();
+        var ledger = PublicationLedger.forScope(scope);
         var args = parameters(scope).addValue("maximum", policy.maximumAttempts())
                 .addValue("seconds", policy.cooldown().getSeconds()).addValue("nanos", policy.cooldown().getNano());
         // Insert before lookup avoids absent-key shared gap locks. Only this subject/context contends.
         sql.update("""
-                INSERT INTO attempt_allowance_scope
+                INSERT INTO %1$s
                   (user_id,revision_id,publication_version,schema_version,maximum_attempts,cooldown_seconds,cooldown_nanos,start_ids)
                 VALUES (:user,:revision,:publication,1,:maximum,:seconds,:nanos,JSON_ARRAY())
-                ON DUPLICATE KEY UPDATE user_id=attempt_allowance_scope.user_id
-                """, args);
+                ON DUPLICATE KEY UPDATE user_id=%1$s.user_id
+                """.formatted(ledger.scopeTable), args);
         var saved = sql.queryForObject("""
-                SELECT * FROM attempt_allowance_scope
+                SELECT * FROM %s
                 WHERE user_id=:user AND revision_id=:revision AND publication_version=:publication FOR UPDATE
-                """, args, (r, i) -> {
+                """.formatted(ledger.scopeTable), args, (r, i) -> {
             require(r.getInt("schema_version") == 1, ELIGIBILITY_UNAVAILABLE);
             Long maximum = (Long) r.getObject("maximum_attempts");
             return new AttemptLimitPolicy(maximum == null ? AttemptLimitMode.UNLIMITED : AttemptLimitMode.FIXED_COUNT,
@@ -49,17 +71,20 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
 
     @Override public Facts readCurrent(Scope scope, AttemptLimitPolicy policy) {
         transaction();
+        var ledger = PublicationLedger.forScope(scope);
         var args = parameters(scope);
         // A pre-extension target without durable publication-version evidence is unknown, not empty.
-        var unknown = sql.query("""
-                SELECT user_id FROM attempt_unclassified_publication
-                WHERE user_id=:user AND revision_id=:revision FOR SHARE
-                """, args, (r, i) -> r.getBytes(1));
-        if (!unknown.isEmpty()) return new Facts(1, scope, Knowledge.LEGACY_UNCLASSIFIED, List.of(), List.of());
+        if (ledger == PublicationLedger.FLAT) {
+            var unknown = sql.query("""
+                    SELECT user_id FROM attempt_unclassified_publication
+                    WHERE user_id=:user AND revision_id=:revision FOR SHARE
+                    """, args, (r, i) -> r.getBytes(1));
+            if (!unknown.isEmpty()) return new Facts(1, scope, Knowledge.LEGACY_UNCLASSIFIED, List.of(), List.of());
+        }
         // The directory supplies current point-read keys, including in an older RR snapshot.
         // It is an index, not completeness evidence: verifyComplete must also compare the
         // authoritative binding census before a denial or before the new start can commit.
-        String directory = sql.queryForObject("SELECT CAST(start_ids AS CHAR) FROM attempt_allowance_scope "
+        String directory = sql.queryForObject("SELECT CAST(start_ids AS CHAR) FROM " + ledger.scopeTable + " "
                 + "WHERE user_id=:user AND revision_id=:revision AND publication_version=:publication FOR UPDATE", args, String.class);
         List<byte[]> ids = new ArrayList<>();
         try {
@@ -78,7 +103,7 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                 SELECT b.attempt_id,b.schema_version binding_version,l.*,s.schema_version subject_version,
                        s.user_id,s.subject_type,t.schema_version trace_version,e.schema_version event_version,
                        e.to_execution,e.to_answers,p.canonical_json,p.policy_hash
-                FROM attempt_start_binding b FORCE INDEX (PRIMARY)
+                FROM %s b FORCE INDEX (PRIMARY)
                 JOIN attempt_lifecycle_state l ON l.attempt_id=b.attempt_id
                 LEFT JOIN attempt_participant_subject s ON s.attempt_id=b.attempt_id
                 LEFT JOIN attempt_trace_stream t ON t.attempt_id=b.attempt_id
@@ -86,7 +111,7 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                 LEFT JOIN attempt_policy_snapshot p ON p.id=t.policy_snapshot_id
                 WHERE b.attempt_id IN (:ids) AND b.user_id=:user AND b.revision_id=:revision AND b.publication_version=:publication
                 ORDER BY b.attempt_id FOR SHARE
-                """, args, (r, i) -> {
+                """.formatted(ledger.bindingTable), args, (r, i) -> {
             require(r.getInt("binding_version") == 1 && r.getInt("lifecycle_version") == 1
                     && r.getInt("subject_version") == 1 && r.getInt("trace_version") == 1
                     && r.getInt("event_version") == 1 && "AUTHENTICATED_USER".equals(r.getString("subject_type"))
@@ -94,7 +119,14 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                     && "IN_PROGRESS".equals(r.getString("to_execution"))
                     && "NOT_STARTED".equals(r.getString("to_answers")), ELIGIBILITY_UNAVAILABLE);
             AttemptLimitPolicy captured;
-            try { captured = format.decode(r.getString("canonical_json"), r.getString("policy_hash")).policy().attempts(); }
+            try {
+                String json = r.getString("canonical_json");
+                String hash = r.getString("policy_hash");
+                var resolution = ledger == PublicationLedger.SECTIONED
+                        ? format.decodeSection(json, hash) : format.decode(json, hash);
+                require(scope.contextId().equals(resolution.policy().content().quizRevisionId()), ELIGIBILITY_UNAVAILABLE);
+                captured = resolution.policy().attempts();
+            }
             catch (RuntimeException invalid) { throw new AttemptStartException(ELIGIBILITY_UNAVAILABLE); }
             require(policy.equals(captured), ALLOWANCE_CONFLICT);
             return startFact(r, scope);
@@ -106,44 +138,58 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
 
     @Override public void bind(Scope scope, UUID attemptId, UUID startEventId, boolean publicPractice) {
         transaction();
+        var ledger = PublicationLedger.forScope(scope);
+        require(!publicPractice || ledger == PublicationLedger.FLAT, INVALID_INPUT);
         // The internal writer keeps the original insert shape. V195 is needed only by the public writer.
         String originColumn = publicPractice ? ",public_practice" : "";
         String originValue = publicPractice ? ",TRUE" : "";
+        String structure = ledger == PublicationLedger.SECTIONED
+                ? "JOIN attempt_form_structure fs ON fs.form_id=f.id AND fs.revision_id=f.quiz_revision_id" : "";
         require(sql.update("""
-                INSERT INTO attempt_start_binding
+                INSERT INTO %s
                   (attempt_id,start_event_id,user_id,revision_id,publication_version,schema_version%s)
                 SELECT :attempt,:event,:user,:revision,:publication,1%s FROM attempt_trace_stream t
                 JOIN attempt_participant_subject s ON s.attempt_id=t.attempt_id AND s.user_id=:user
                 JOIN attempt_form f ON f.id=t.form_id AND f.quiz_revision_id=:revision
+                %s
                 JOIN attempt_lifecycle_state l ON l.attempt_id=t.attempt_id AND l.execution_state='IN_PROGRESS'
                 JOIN attempt_trace_event e ON e.event_id=:event AND e.attempt_id=t.attempt_id AND e.event_type='ATTEMPT_STARTED'
                 WHERE t.attempt_id=:attempt
-                """.formatted(originColumn, originValue),
+                """.formatted(ledger.bindingTable, originColumn, originValue, structure),
                 parameters(scope).addValue("attempt", bytes(attemptId)).addValue("event", bytes(startEventId))) == 1, ELIGIBILITY_UNAVAILABLE);
         require(sql.update("""
-                UPDATE attempt_allowance_scope SET start_ids=JSON_ARRAY_APPEND(start_ids,'$',:id)
+                UPDATE %s SET start_ids=JSON_ARRAY_APPEND(start_ids,'$',:id)
                 WHERE user_id=:user AND revision_id=:revision AND publication_version=:publication
-                """, parameters(scope).addValue("id", attemptId.toString())) == 1, ELIGIBILITY_UNAVAILABLE);
+                """.formatted(ledger.scopeTable), parameters(scope).addValue("id", attemptId.toString())) == 1, ELIGIBILITY_UNAVAILABLE);
         verifyComplete(scope);
     }
 
     @Override public void verifyComplete(Scope scope) {
         transaction();
+        var ledger = PublicationLedger.forScope(scope);
         var args = parameters(scope);
         Long indexed = sql.queryForObject("""
-                SELECT JSON_LENGTH(start_ids) FROM attempt_allowance_scope
+                SELECT JSON_LENGTH(start_ids) FROM %s
                 WHERE user_id=:user AND revision_id=:revision AND publication_version=:publication FOR UPDATE
-                """, args, Long.class);
+                """.formatted(ledger.scopeTable), args, Long.class);
         // A locking census sees committed/own writes even inside a stale RR snapshot. On the
         // allowed path it runs AFTER inserting our binding: no empty-range shared gap lock can
         // deadlock independent first inserts. After this check the command only completes its
         // receipt/commit; a rejecting check always rolls back. The scoped covering index avoids
         // scanning/locking other subjects' histories. No counter or guessed history is used.
         Long actual = sql.queryForObject("""
-                SELECT COUNT(*) FROM attempt_start_binding FORCE INDEX (ix_start_binding_scope)
+                SELECT COUNT(*) FROM %s FORCE INDEX (ix_start_binding_scope)
                 WHERE user_id=:user AND revision_id=:revision AND publication_version=:publication FOR SHARE
-                """, args, Long.class);
+                """.formatted(ledger.bindingTable), args, Long.class);
         require(indexed != null && indexed.equals(actual), ELIGIBILITY_UNAVAILABLE);
+    }
+
+    @Override public void lockSectionStart(UUID participantId, UUID structuredRevisionId) {
+        transaction();
+        sql.update("""
+                INSERT INTO attempt_section_start_guard (user_id,revision_id)
+                VALUES (:user,:revision) ON DUPLICATE KEY UPDATE user_id=attempt_section_start_guard.user_id
+                """, new MapSqlParameterSource("user", bytes(participantId)).addValue("revision", bytes(structuredRevisionId)));
     }
 
     @Override public void lockAssignment(Scope scope) {
