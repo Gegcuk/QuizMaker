@@ -50,7 +50,9 @@ import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionTranslationServiceImpl;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.quiz.api.QuizScenarioAuthoringController;
 import uk.gegc.quizmaker.features.quiz.application.QuizRubricAuthoring;
+import uk.gegc.quizmaker.features.quiz.application.impl.QuizScenarioAuthoringService;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Command;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -94,6 +96,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String PUBLICATIONS = API + "/{quizId}/publications";
     private static final String SECTIONED = PUBLICATIONS + "/structured";
     private static final String STRUCTURE = PUBLICATIONS + "/{revisionId}/structure";
+    private static final String SCENARIOS = PUBLICATIONS + "/scenarios";
+    private static final String SCENARIO_PREVIEW = SCENARIOS + "/{revisionId}/preview";
     private static final String RUBRICS = API + "/{quizId}/questions/{questionId}/rubrics";
     private static final String CATALOG = "publication_http_" + UUID.randomUUID().toString().replace("-", "");
     private static final String PORT = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -146,6 +150,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         faults.sectionRollback = false;
         faults.sectionReached = false;
         faults.sectionLostAcknowledgement = false;
+        faults.scenarioMode = null;
+        faults.scenarioWrite = null;
+        faults.scenarioReads = null;
         faults.layoutReads = null;
         faults.gatedThreads.clear();
     }
@@ -223,6 +230,348 @@ class QuizPublicationHttpMySqlIntegrationTest {
                        difficulty, version, estimated_time_min, is_repetition_enabled, is_timer_enabled
                 FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
                 """, target.toString(), source.toString())).isOne();
+    }
+
+    @Test
+    void scenarioPublishesAndPreviewsExactRevisionWithoutAssessmentWrites() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var otherAuthor = author("QUIZ_UPDATE");
+        var learner = persona("ATTEMPT_CREATE");
+        var draft = draft(author, 3, QuestionType.MCQ_SINGLE);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var baseline = state(draft.id());
+        var command = scenarioCommand(flat);
+        var published = body(request(author, post(SCENARIOS, draft.id()), command), 200);
+        UUID revision = uuid(published, "revisionId");
+        assertThat(published.path("revisionSchemaVersion").asInt()).isEqualTo(4);
+        assertThat(published.path("replayed").asBoolean()).isFalse();
+        assertThat(state(draft.id())).isEqualTo(baseline);
+
+        var start = json.createObjectNode();
+        start.putArray("steps");
+        var entry = scenarioPreview(author, draft.id(), revision, start);
+        var options = entry.at("/currentItem/content/options");
+        assertThat(options).hasSize(2);
+        assertThat(options.get(0).path("text").asText()).isEqualTo("Paris");
+        assertThat(options.get(1).path("text").asText()).isEqualTo("London");
+        assertThat(entry.toString()).doesNotContain("correct", "correctOptionId", "sourceKey");
+        var correct = scenarioAnswer(command, options.get(0).path("id").asText());
+        var incorrect = scenarioAnswer(command, options.get(1).path("id").asText());
+        var advanced = scenarioPreview(author, draft.id(), revision, correct);
+        var fallback = scenarioPreview(author, draft.id(), revision, incorrect);
+        assertThat(advanced.at("/currentItem/nodeId").asText()).isEqualTo(command.at("/nodes/1/id").asText());
+        assertThat(fallback.at("/currentItem/nodeId").asText()).isEqualTo(command.at("/nodes/2/id").asText());
+        assertThat(advanced.at("/path/0")).isEqualTo(command.path("entryNodeId"));
+
+        var terminal = correct.deepCopy();
+        terminal.withArray("steps").addObject().set("nodeId", advanced.at("/currentItem/nodeId"));
+        var finished = scenarioPreview(author, draft.id(), revision, terminal);
+        assertThat(finished.path("terminal").asBoolean()).isTrue();
+        assertThat(finished.has("currentItem")).isFalse();
+        var wrongRoute = correct.deepCopy();
+        wrongRoute.withArray("steps").addObject().set("nodeId", fallback.at("/currentItem/nodeId"));
+        scenarioProblem(request(author, post(SCENARIO_PREVIEW, draft.id(), revision), wrongRoute), 422, "INVALID_PREVIEW_STEP");
+        var missingAnswer = json.createObjectNode();
+        missingAnswer.putArray("steps").addObject().set("nodeId", command.path("entryNodeId"));
+        scenarioProblem(request(author, post(SCENARIO_PREVIEW, draft.id(), revision), missingAnswer), 422, "INVALID_PREVIEW_STEP");
+        var wrongOption = scenarioAnswer(command, advanced.at("/currentItem/content/options/0/id").asText());
+        scenarioProblem(request(author, post(SCENARIO_PREVIEW, draft.id(), revision), wrongOption), 422, "INVALID_PREVIEW_STEP");
+
+        for (var denied : List.of(otherAuthor, learner)) {
+            scenarioProblem(request(denied, post(SCENARIOS, draft.id()), command), 404, "UNAVAILABLE");
+            scenarioProblem(request(denied, post(SCENARIO_PREVIEW, draft.id(), revision), correct), 404, "UNAVAILABLE");
+        }
+        expect(request(null, post(SCENARIO_PREVIEW, draft.id(), revision), correct), 401);
+        var reversed = new ArrayList<>(draft.questions());
+        Collections.reverse(reversed);
+        var edited = publishBody(author, draft.id(), UUID.randomUUID(), 1, reversed);
+        var replacement = body(request(author, post(SCENARIOS, draft.id()), scenarioCommand(edited)), 200);
+        assertThat(uuid(replacement, "revisionId")).isNotEqualTo(revision);
+        assertThat(scenarioPreview(author, draft.id(), revision, correct)).isEqualTo(advanced);
+        var replay = body(request(author, post(SCENARIOS, draft.id()), command), 200);
+        assertThat(uuid(replay, "revisionId")).isEqualTo(revision);
+        assertThat(replay.path("replayed").asBoolean()).isTrue();
+        var changed = command.deepCopy();
+        ((ObjectNode) changed.at("/edges/0/condition")).put("score", "NOT_FULL_CREDIT");
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), changed), 409, "COMMAND_CONFLICT");
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()),
+                command.deepCopy().put("commandId", UUID.randomUUID().toString())), 409, "STALE_PUBLICATION");
+        assertThat(fresh(() -> count("attempts", draft.id()))).isZero();
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isEqualTo(2);
+
+        // The same valid actor and payload are denied when the current source is no longer usable.
+        fresh(() -> sql.update("UPDATE questions SET is_deleted=TRUE WHERE id=UUID_TO_BIN(?)", draft.questions().get(0).toString()));
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), command), 404, "UNAVAILABLE");
+        scenarioProblem(request(author, post(SCENARIO_PREVIEW, draft.id(), revision), correct), 404, "UNAVAILABLE");
+    }
+
+    @Test
+    void scenarioRejectsInvalidGraphsBeforeAnyPublicationAndUsesNamedOpenApiContracts() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 3);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        var missingDefault = command.deepCopy();
+        missingDefault.withArray("edges").remove(1);
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), missingDefault), 422, "MISSING_DEFAULT");
+        var cycle = command.deepCopy();
+        ((ObjectNode) cycle.at("/edges/0")).set("to", cycle.path("entryNodeId"));
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), cycle), 422, "CYCLE");
+        var unknown = command.deepCopy();
+        ((ObjectNode) unknown.at("/edges/0/condition")).put("version", 2);
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), unknown), 422, "UNSUPPORTED_CONDITION_VERSION");
+        var invalidSource = command.deepCopy();
+        var foreign = draft(author, 1);
+        var foreignFlat = publishBody(author, foreign.id(), UUID.randomUUID(), 0, foreign.questions());
+        ((ObjectNode) invalidSource.at("/nodes/0")).set("questionRevisionId", foreignFlat.at("/questionRevisionIds/0"));
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), invalidSource), 422, "INVALID_SOURCE");
+        var invalidEntry = command.deepCopy().put("entryNodeId", UUID.randomUUID().toString());
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), invalidEntry), 422, "INVALID_GRAPH");
+        var extra = command.deepCopy();
+        ((ObjectNode) extra.at("/edges/0/condition")).put("operator", "SELECTED_OPTION");
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), extra), 400, "INVALID_INPUT");
+        assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isOne();
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
+
+        var good = request(author, post(SCENARIOS, draft.id()), command);
+        assertThat(good.getResponse().getHeader("Cache-Control")).isEqualTo("no-store");
+        var saved = body(good, 200);
+        var previewBody = json.createObjectNode();
+        previewBody.putArray("steps");
+        var preview = scenarioPreview(author, draft.id(), uuid(saved, "revisionId"), previewBody);
+        assertThat(preview.at("/currentItem/content/kind").asText()).isEqualTo("TRUE_FALSE");
+        assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString()).contains("/v3/api-docs/quizzes");
+        for (String docs : List.of("/v3/api-docs/quizzes", "/v3/api-docs")) {
+            var spec = body(request(null, get(docs), null), 200);
+            var publish = spec.path("paths").path(SCENARIOS).path("post");
+            var simulate = spec.path("paths").path(SCENARIO_PREVIEW).path("post");
+            assertThat(publish.path("operationId").asText()).isEqualTo("publishQuizScenario");
+            assertThat(simulate.path("operationId").asText()).isEqualTo("previewQuizScenario");
+            assertThat(publish.path("security").toString()).contains("bearerAuth");
+            assertThat(simulate.path("security").toString()).contains("bearerAuth");
+            assertThat(publish.at("/requestBody/content/application~1json/schema/$ref").asText()).endsWith("/PublishQuizScenarioRequest");
+            assertThat(simulate.at("/requestBody/content/application~1json/schema/$ref").asText()).endsWith("/QuizScenarioPreviewRequest");
+            assertThat(publish.at("/responses/200/content/application~1json/schema/$ref").asText()).endsWith("/QuizScenarioPublicationResponse");
+            assertThat(simulate.at("/responses/200/content/application~1json/schema/$ref").asText()).endsWith("/QuizScenarioPreviewResponse");
+            assertThat(simulate.at("/responses/422/content/application~1problem+json/schema/$ref").asText()).endsWith("/QuizScenarioProblem");
+            var schemas = spec.at("/components/schemas");
+            for (String name : List.of("PublishQuizScenarioRequest", "QuizScenarioScoreCondition")) {
+                var version = schemas.path(name).at("/properties/version");
+                assertThat(version.path("type").asText()).isEqualTo("integer");
+                assertThat(version.path("minimum").isNumber()).isTrue();
+                assertThat(version.path("minimum").intValue()).isOne();
+                assertThat(version.path("maximum").isNumber()).isTrue();
+                assertThat(version.path("maximum").intValue()).isOne();
+                assertThat(version.has("enum")).isFalse();
+            }
+            assertThat(schemas.at("/QuizScenarioProblem/properties/instance/format").asText()).isEqualTo("uri-reference");
+            assertThat(schemas.at("/QuizScenarioPreviewItem/properties/content").toString()).doesNotContain("Hotspot");
+            var example = publish.at("/requestBody/content/application~1json/example");
+            assertThat(matchesFormSchema(spec, publish.at("/requestBody/content/application~1json/schema"), example, 0)).isTrue();
+            assertThat(matchesFormSchema(spec, publish.at("/responses/200/content/application~1json/schema"), saved, 0)).isTrue();
+            assertThat(matchesFormSchema(spec, simulate.at("/responses/200/content/application~1json/schema"), preview, 0)).isTrue();
+        }
+    }
+
+    @Test
+    void scenarioRollbackAndUncertainAcknowledgementConvergeWithOriginalCommand() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 3);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        faults.scenarioMode = FaultMode.ROLLBACK;
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), command), 503, "PERSISTENCE_UNAVAILABLE");
+        var rolledBack = faults.scenarioWrite;
+        assertThat(rolledBack).isNotNull();
+        assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isOne();
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
+        assertThat(fresh(() -> sql.queryForObject("""
+                SELECT COUNT(*) FROM quiz_scenario_graphs WHERE quiz_revision_id=UUID_TO_BIN(?)
+                """, Integer.class, rolledBack.toString()))).isZero();
+        for (var question : flat.path("questionRevisionIds")) {
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM question_revision_contract_bindings WHERE question_revision_id=UUID_TO_BIN(?)
+                    """, Integer.class, question.asText()))).isZero();
+        }
+
+        faults.scenarioMode = FaultMode.LOSE_ACKNOWLEDGEMENT;
+        scenarioProblem(request(author, post(SCENARIOS, draft.id()), command), 503, "UNKNOWN_OUTCOME");
+        var committed = faults.scenarioWrite;
+        assertThat(committed).isNotEqualTo(rolledBack);
+        assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isEqualTo(2);
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isOne();
+        faults.scenarioMode = null;
+        var reloaded = beans.createBean(QuizScenarioAuthoringService.class);
+        var username = sql.queryForObject("""
+                SELECT u.username FROM users u JOIN quizzes q ON q.creator_id=u.user_id WHERE q.quiz_id=UUID_TO_BIN(?)
+                """, String.class, draft.id().toString());
+        SecurityContextHolder.getContext().setAuthentication(
+                UsernamePasswordAuthenticationToken.authenticated(username, null, List.of()));
+        try {
+            var controller = new QuizScenarioAuthoringController(reloaded, json);
+            var replay = controller.publish(draft.id(),
+                    json.treeToValue(command, QuizScenarioAuthoringController.PublishRequest.class)).getBody();
+            assertThat(replay).isNotNull();
+            assertThat(replay.revisionId()).isEqualTo(committed);
+            assertThat(replay.replayed()).isTrue();
+        } finally {
+            SecurityContextHolder.clearContext();
+            beans.destroyBean(reloaded);
+        }
+    }
+
+    @Test
+    void scenarioConcurrentIdenticalPublicationsStoreOneRevisionAndOneReceipt() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 3);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        faults.contenders = new CyclicBarrier(2);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var first = executor.submit(() -> body(request(author, post(SCENARIOS, draft.id()), command), 200));
+            var second = executor.submit(() -> body(request(author, post(SCENARIOS, draft.id()), command), 200));
+            var firstResult = first.get(45, TimeUnit.SECONDS);
+            var secondResult = second.get(45, TimeUnit.SECONDS);
+            assertThat(faults.gatedThreads).hasSize(2);
+            assertThat(firstResult.path("revisionId")).isEqualTo(secondResult.path("revisionId"));
+            assertThat(firstResult.path("replayed").asBoolean()).isNotEqualTo(secondResult.path("replayed").asBoolean());
+            assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isEqualTo(2);
+            assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isOne();
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void scenarioAndFlatEditSerializeWhileAnIndependentQuizCanPublish() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 3);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        var otherDraft = draft(author, 1);
+        var reachedGraph = new CountDownLatch(1);
+        var releaseGraph = new CountDownLatch(1);
+        var reachedFlatLock = new CountDownLatch(1);
+        var reversed = new ArrayList<>(draft.questions());
+        Collections.reverse(reversed);
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            var scenario = executor.submit(() -> {
+                faults.scenarioReceiptCheckpoint.set(() -> {
+                    reachedGraph.countDown();
+                    assertThat(releaseGraph.await(25, TimeUnit.SECONDS)).isTrue();
+                });
+                try {
+                    return body(request(author, post(SCENARIOS, draft.id()), command), 200);
+                } finally {
+                    faults.scenarioReceiptCheckpoint.remove();
+                }
+            });
+            assertThat(reachedGraph.await(15, TimeUnit.SECONDS)).isTrue();
+            var edit = executor.submit(() -> {
+                faults.draftLockCheckpoint.set(reachedFlatLock::countDown);
+                try {
+                    return publishBody(author, draft.id(), UUID.randomUUID(), 1, reversed);
+                } finally {
+                    faults.draftLockCheckpoint.remove();
+                }
+            });
+            assertThat(reachedFlatLock.await(15, TimeUnit.SECONDS)).isTrue();
+            var independent = executor.submit(() ->
+                    publishBody(author, otherDraft.id(), UUID.randomUUID(), 0, otherDraft.questions()));
+            assertThat(independent.get(12, TimeUnit.SECONDS).path("publicationVersion").asInt()).isOne();
+            assertThat(state(otherDraft.id()).version()).isOne();
+            assertThat(state(draft.id()).revisionId()).isEqualTo(uuid(flat, "quizRevisionId"));
+            assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
+            assertThat(edit.isDone()).isFalse();
+
+            releaseGraph.countDown();
+            var published = scenario.get(15, TimeUnit.SECONDS);
+            assertThat(edit.get(15, TimeUnit.SECONDS).path("publicationVersion").asInt()).isEqualTo(2);
+            assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isOne();
+            assertThat(fresh(() -> sql.queryForList("""
+                    SELECT BIN_TO_UUID(question_revision_id) FROM quiz_revision_items
+                    WHERE quiz_revision_id=UUID_TO_BIN(?) ORDER BY authored_position
+                    """, String.class, uuid(published, "revisionId").toString())))
+                    .containsExactlyElementsOf(java.util.stream.StreamSupport.stream(flat.path("questionRevisionIds").spliterator(), false)
+                            .map(JsonNode::asText).toList());
+        } finally {
+            releaseGraph.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void scenarioPreviewLoadsDifferentGraphSizesWithBatchedStatements(org.junit.jupiter.api.TestReporter reporter) throws Exception {
+        var author = author("QUIZ_UPDATE");
+        List<Wire> samples = new ArrayList<>();
+        for (int size : List.of(3, 21)) {
+            var draft = draft(author, size);
+            var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+            var saved = body(request(author, post(SCENARIOS, draft.id()), scenarioCommand(flat)), 200);
+            faults.scenarioReads = new ArrayList<>();
+            var start = json.createObjectNode();
+            start.putArray("steps");
+            scenarioPreview(author, draft.id(), uuid(saved, "revisionId"), start);
+            assertThat(faults.scenarioReads).hasSize(3);
+            samples.add(new Wire(faults.scenarioReads.stream().mapToLong(Wire::statements).sum(),
+                    faults.scenarioReads.stream().mapToLong(Wire::rows).sum(),
+                    faults.scenarioReads.stream().mapToLong(Wire::bytes).sum()));
+            faults.scenarioReads = null;
+        }
+        assertThat(samples.get(0).statements()).isPositive().isEqualTo(samples.get(1).statements());
+        assertThat(samples.get(1).rows()).isGreaterThan(samples.get(0).rows());
+        assertThat(samples.get(1).bytes()).isGreaterThan(samples.get(0).bytes());
+        reporter.publishEntry("scenarioPreviewSQL", "3 items " + samples.get(0) + ", 21 items " + samples.get(1));
+    }
+
+    private ObjectNode scenarioCommand(JsonNode flat) {
+        var command = json.createObjectNode().put("version", 1)
+                .put("baseRevisionId", flat.path("quizRevisionId").asText())
+                .put("expectedPublicationVersion", flat.path("publicationVersion").asLong())
+                .put("commandId", UUID.randomUUID().toString());
+        var nodes = command.putArray("nodes");
+        var questions = flat.path("questionRevisionIds");
+        for (var question : questions) {
+            nodes.addObject().put("id", UUID.randomUUID().toString()).put("type", "ITEM").set("questionRevisionId", question);
+        }
+        var terminal = nodes.addObject().put("id", UUID.randomUUID().toString()).put("type", "TERMINAL").path("id").asText();
+        var entry = nodes.get(0).path("id").asText();
+        command.put("entryNodeId", entry);
+        var edges = command.putArray("edges");
+        edges.addObject().put("id", UUID.randomUUID().toString()).put("from", entry)
+                .put("to", nodes.get(1).path("id").asText()).putObject("condition").put("version", 1).put("score", "FULL_CREDIT");
+        edges.addObject().put("id", UUID.randomUUID().toString()).put("from", entry).put("to", nodes.get(2).path("id").asText());
+        for (int index = 1; index < questions.size(); index++) {
+            int following = index == 1 ? 3 : index + 1;
+            String next = index == 2 || following == questions.size()
+                    ? terminal : nodes.get(following).path("id").asText();
+            edges.addObject().put("id", UUID.randomUUID().toString())
+                    .put("from", nodes.get(index).path("id").asText()).put("to", next);
+        }
+        return command;
+    }
+
+    private ObjectNode scenarioAnswer(JsonNode command, String optionId) {
+        var preview = json.createObjectNode();
+        preview.putArray("steps").addObject().put("nodeId", command.path("entryNodeId").asText())
+                .putObject("response").put("type", "MCQ_SINGLE").put("selectedOptionId", optionId);
+        return preview;
+    }
+
+    private JsonNode scenarioPreview(Persona author, UUID quiz, UUID revision, JsonNode payload) throws Exception {
+        return body(request(author, post(SCENARIO_PREVIEW, quiz, revision), payload), 200);
+    }
+
+    private JsonNode scenarioProblem(MvcResult result, int status, String code) throws Exception {
+        var failure = body(result, status);
+        assertThat(result.getResponse().getContentType()).startsWith("application/problem+json");
+        assertThat(failure.path("code").asText()).isEqualTo("QUIZ_SCENARIO_" + code);
+        assertThat(failure.toString()).doesNotContain("Exception", "checkpoint", "SQL");
+        return failure;
     }
 
     @Test
@@ -1769,8 +2118,13 @@ class QuizPublicationHttpMySqlIntegrationTest {
         boolean sectionReached;
         boolean sectionLostAcknowledgement;
         List<Wire> layoutReads;
+        FaultMode scenarioMode;
+        UUID scenarioWrite;
+        List<Wire> scenarioReads;
         final Set<Long> gatedThreads = ConcurrentHashMap.newKeySet();
         final ThreadLocal<CountCheckpoint> afterQuestionCount = new ThreadLocal<>();
+        final ThreadLocal<CountCheckpoint> scenarioReceiptCheckpoint = new ThreadLocal<>();
+        final ThreadLocal<Runnable> draftLockCheckpoint = new ThreadLocal<>();
 
         PublicationFaults(JdbcTemplate sql) { this.sql = sql; }
 
@@ -1827,6 +2181,39 @@ class QuizPublicationHttpMySqlIntegrationTest {
             return result;
         }
 
+        @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizScenarioAuthoringRepository.record(..))")
+        Object afterScenarioWrite(ProceedingJoinPoint call) throws Throwable {
+            Object result = call.proceed();
+            var checkpoint = scenarioReceiptCheckpoint.get();
+            if (checkpoint != null) checkpoint.reach();
+            if (scenarioMode == null) return result;
+            var receipt = (uk.gegc.quizmaker.features.quiz.domain.repository.QuizScenarioAuthoringRepository.Receipt) call.getArgs()[3];
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM quiz_scenario_author_receipts r
+                    JOIN quiz_scenario_graphs g ON g.quiz_revision_id=r.revision_id
+                    WHERE r.revision_id=UUID_TO_BIN(?) AND g.entry_node_id IS NOT NULL
+                    """, Integer.class, receipt.revisionId().toString())).isOne();
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM quiz_revision_items i JOIN question_revision_contract_bindings b
+                    ON b.question_revision_id=i.question_revision_id WHERE i.quiz_revision_id=UUID_TO_BIN(?)
+                    """, Integer.class, receipt.revisionId().toString())).isEqualTo(3);
+            scenarioWrite = receipt.revisionId();
+            if (scenarioMode == FaultMode.ROLLBACK) {
+                throw new org.springframework.dao.DataAccessResourceFailureException("Reached scenario write checkpoint");
+            }
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() { throw new IllegalStateException("Lost scenario acknowledgement"); }
+            });
+            return result;
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository.findById(..))"
+                + " || execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepository.lockSources(..))"
+                + " || execution(* uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService.resolve(..))")
+        Object measureScenarioReads(ProceedingJoinPoint call) throws Throwable {
+            return measureReads(call, scenarioReads);
+        }
+
         @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository.findAuthorLayout(..))")
         Object measureLayoutReads(ProceedingJoinPoint call) throws Throwable {
             return measureReads(call, layoutReads);
@@ -1881,6 +2268,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository.draft(..))")
         Object beforeDraftLock(ProceedingJoinPoint call) throws Throwable {
+            var checkpoint = draftLockCheckpoint.get();
+            if (checkpoint != null && Boolean.TRUE.equals(call.getArgs()[1])) checkpoint.run();
             CyclicBarrier barrier = contenders;
             if (barrier != null && Boolean.TRUE.equals(call.getArgs()[1])
                     && gatedThreads.add(Thread.currentThread().getId())) {

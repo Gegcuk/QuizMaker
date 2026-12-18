@@ -95,6 +95,7 @@ computer's localhost.
 | `49 Generation validation` | Issue #455 checks private input errors for text, document and upload, including the required file in the multipart schema |
 | `50 Formal exam publication` | Issue #1066 binds an exact formal policy and release rule, verifies the closing boundary, and exercises replay and scoped access |
 | `51 Sectioned attempt completion` | Issue #1080 verifies a confirmed final section, exact replay, and terminal resume |
+| `53 Scenario publication and preview` | Issue #1074 publishes one immutable scenario and checks both preview branches, replay and author authority |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1672,3 +1673,27 @@ changed input conflicts, and resume shows the terminal state. Logout clears the
 session. The helper checks one committed submission and grading intent, restores
 the app, and removes the disposable catalog. Use a fresh directory for a second
 iteration. For an interrupted run, use `cleanup` with the original directory.
+
+## Scenario publication and preview (#1074)
+
+Run **53 Scenario publication and preview** against the verified JDK 17 JAR and
+the idle dedicated localhost stack. The runner mounts the exact JAR, checks its
+SHA-256, captures discovery and the live `quizzes` OpenAPI, and prepares two
+synthetic authors and one flat publication in an isolated catalog.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1074-postman-XXXXXX)
+python3 -B postman/fixtures/scenario_authoring.py run "$run_dir"
+```
+
+The folder checks the numeric scenario versions in the live schema, publishes
+the graph, and tries the advanced practice and default explanation branches.
+It verifies terminal preview, rejection of a step from the other branch,
+publication replay, a changed-input conflict, and foreign-author denial.
+Both authors sign out. The SQL check requires one sealed scenario, one author
+receipt, one flat publication and zero attempts. The runner restores the
+previous app, removes its catalog and grants, and deletes private fixture
+settings. Use a fresh run directory for the second iteration.
+
+Use `contract` instead of `run` to capture the live contract without seeding
+fixtures. After an interruption, use `cleanup` with the original run directory.

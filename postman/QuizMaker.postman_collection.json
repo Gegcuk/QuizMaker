@@ -48057,6 +48057,659 @@
           ]
         }
       ]
+    },
+    {
+      "name": "53 Scenario publication and preview",
+      "description": "Issue #1074. Verify the live quizzes contract and use a disposable localhost catalog for author publication, preview and replay. The fixture runner restores the local app and removes the catalog.",
+      "item": [
+        {
+          "name": "01 Discover the quizzes API",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The quizzes contract is discoverable', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const group = pm.response.json().groups.find(group => group.group === 'quizzes');",
+                  "    pm.expect(group.specUrl).to.equal('/v3/api-docs/quizzes');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Read the scenario publication and preview contract",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Live OpenAPI describes authorized scenario publication and preview', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const publish = spec.paths['/api/v1/quizzes/{quizId}/publications/scenarios'].post;",
+                  "    const preview = spec.paths['/api/v1/quizzes/{quizId}/publications/scenarios/{revisionId}/preview'].post;",
+                  "    pm.expect(publish.operationId).to.equal('publishQuizScenario');",
+                  "    pm.expect(preview.operationId).to.equal('previewQuizScenario');",
+                  "    pm.expect(publish.security[0]).to.have.property('bearerAuth');",
+                  "    pm.expect(preview.security[0]).to.have.property('bearerAuth');",
+                  "    pm.expect(publish.responses['200'].content['application/json'].schema.$ref).to.include('QuizScenarioPublicationResponse');",
+                  "    pm.expect(publish.responses['409'].content['application/problem+json'].schema.$ref).to.include('QuizScenarioProblem');",
+                  "    pm.expect(preview.responses['200'].content['application/json'].schema.$ref).to.include('QuizScenarioPreviewResponse');",
+                  "    pm.expect(preview.responses['422'].content['application/problem+json'].schema.$ref).to.include('QuizScenarioProblem');",
+                  "});",
+                  "pm.test('Scenario request examples use versions allowed by the numeric OpenAPI schema', () => {",
+                  "    const spec = pm.response.json();",
+                  "    const command = spec.paths['/api/v1/quizzes/{quizId}/publications/scenarios'].post.requestBody.content['application/json'].example;",
+                  "    const schemas = spec.components.schemas;",
+                  "    const versions = [command.version, command.edges[0].condition.version];",
+                  "    for (const [index, model] of ['PublishQuizScenarioRequest', 'QuizScenarioScoreCondition'].entries()) {",
+                  "        const schema = schemas[model].properties.version;",
+                  "        pm.expect(schema.type).to.equal('integer');",
+                  "        pm.expect(versions[index]).to.be.a('number');",
+                  "        pm.expect(versions[index]).to.be.within(schema.minimum, schema.maximum);",
+                  "        pm.expect(schema).not.to.have.property('enum');",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Sign in as the author author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{q1074AuthorUsername}}\",\"password\":\"{{q1074AuthorPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The author author signs in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    pm.expect(token).to.be.a('string').and.not.be.empty;",
+                  "    pm.variables.set('q1074Author', token);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 Sign in as the foreign author",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{q1074ForeignUsername}}\",\"password\":\"{{q1074ForeignPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The foreign author signs in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    pm.expect(token).to.be.a('string').and.not.be.empty;",
+                  "    pm.variables.set('q1074Foreign', token);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Publish the branching revision",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074Command}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The publication commits a format-four scenario', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.quizId).to.equal(pm.environment.get('q1074Quiz'));",
+                  "    pm.expect(receipt.revisionId).to.match(/^[0-9a-f-]{36}$/);",
+                  "    pm.expect(receipt.revisionSchemaVersion).to.equal(4);",
+                  "    pm.expect(receipt.replayed).to.equal(false);",
+                  "    pm.variables.set('q1074Revision', receipt.revisionId);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "06 Open the first item",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios/{{q1074Revision}}/preview",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074First}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The saved entry shows only its own question', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    const entry = JSON.parse(pm.environment.get('q1074Command')).entryNodeId;",
+                  "    pm.expect(result.path).to.deep.equal([entry]);",
+                  "    pm.expect(result.currentItem.nodeId).to.equal(entry);",
+                  "    pm.expect(result.currentItem.content.kind).to.equal('TRUE_FALSE');",
+                  "    pm.expect(JSON.stringify(result)).not.to.contain('Advanced grammar practice');",
+                  "    pm.expect(JSON.stringify(result)).not.to.contain('Review the grammar explanation');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07 Full credit opens advanced practice",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios/{{q1074Revision}}/preview",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074Full}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Full credit opens advanced practice', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const command = JSON.parse(pm.environment.get('q1074Command'));",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.revisionId).to.equal(pm.variables.get('q1074Revision'));",
+                  "    pm.expect(result.terminal).to.equal(false);",
+                  "    pm.expect(result.path).to.deep.equal([command.entryNodeId, command.edges[0].to]);",
+                  "    pm.expect(result.currentItem.nodeId).to.equal(command.edges[0].to);",
+                  "    pm.expect(result.currentItem.questionText).to.equal('Advanced grammar practice');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "08 Lower credit opens the default explanation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios/{{q1074Revision}}/preview",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074Fallback}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Lower credit opens the default explanation', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const command = JSON.parse(pm.environment.get('q1074Command'));",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.revisionId).to.equal(pm.variables.get('q1074Revision'));",
+                  "    pm.expect(result.terminal).to.equal(false);",
+                  "    pm.expect(result.path).to.deep.equal([command.entryNodeId, command.edges[1].to]);",
+                  "    pm.expect(result.currentItem.nodeId).to.equal(command.edges[1].to);",
+                  "    pm.expect(result.currentItem.questionText).to.equal('Review the grammar explanation');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "09 Finish the preview",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios/{{q1074Revision}}/preview",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074Finish}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Terminal preview completes the visited path and omits the current item', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    const command = JSON.parse(pm.environment.get('q1074Command'));",
+                  "    pm.expect(result.path).to.deep.equal([command.entryNodeId, command.edges[0].to, command.nodes[3].id]);",
+                  "    pm.expect(result.terminal).to.equal(true);",
+                  "    pm.expect(result).not.to.have.property('currentItem');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "10 Reject an item from the other branch",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios/{{q1074Revision}}/preview",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074WrongRoute}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The item from the alternate path returns a bounded 422', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.equal('QUIZ_SCENARIO_INVALID_PREVIEW_STEP');",
+                  "    pm.expect(problem.path).to.equal('steps[1]');",
+                  "    pm.expect(problem).not.to.have.property('currentItem');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "11 Replay the original publication",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074Command}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The same command and body return the same publication', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.revisionId).to.equal(pm.variables.get('q1074Revision'));",
+                  "    pm.expect(receipt.replayed).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "12 Reject changed input under the same command",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074Conflict}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Changed input under the original command conflicts', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.json().code).to.equal('QUIZ_SCENARIO_COMMAND_CONFLICT');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "13 Deny a foreign author on the same revision",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Foreign}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios/{{q1074Revision}}/preview",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074First}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A different author cannot preview the saved scenario', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.json().code).to.equal('QUIZ_SCENARIO_UNAVAILABLE');",
+                  "    pm.expect(pm.response.json()).not.to.have.property('currentItem');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "14 End the foreign author session",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Foreign}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The foreign author session ends', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1074Foreign');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "15 End the owner session and clear transient values",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The owner author session ends', () => pm.response.to.have.status(204));",
+                  "for (const key of ['q1074Author', 'q1074Revision']) pm.variables.unset(key);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
