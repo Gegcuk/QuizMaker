@@ -9,7 +9,7 @@ public interface AttemptAllowanceRepository {
     Facts readCurrent(Scope scope, AttemptLimitPolicy policy);
     /** Current authoritative census: use on a rejecting path, or after this command's binding insert. */
     void verifyComplete(Scope scope);
-    void bind(Scope scope, UUID attemptId, UUID startEventId);
+    void bind(Scope scope, UUID attemptId, UUID startEventId, boolean publicPractice);
     void lockAssignment(Scope scope);
     Facts readAssignment(Scope scope, AttemptLimitPolicy policy);
 }

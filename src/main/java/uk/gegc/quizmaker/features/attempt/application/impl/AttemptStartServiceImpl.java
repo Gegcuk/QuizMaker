@@ -41,6 +41,7 @@ import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.ReceiptDatabaseFailure;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
+import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
@@ -59,6 +60,10 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.preset.LegacyPract
 
 @Service
 public class AttemptStartServiceImpl implements AttemptStartService {
+    private static final Set<QuestionType> PUBLIC_PRACTICE_FAMILIES = Set.of(QuestionType.MCQ_SINGLE,
+            QuestionType.MCQ_MULTI, QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
+
+    private enum StartChannel { INTERNAL, PUBLIC_OPEN, PUBLIC_PAUSED }
     private final TransactionTemplate read;
     private final AttemptAllowanceService allowance;
     private final UngradedActivityRepository activities;
@@ -100,19 +105,29 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     }
 
     @Override public Result start(Command command) {
-        return start(command, null, null);
+        return start(command, null, null, StartChannel.INTERNAL);
+    }
+
+    @Override public Result startPublicPractice(PublicPracticeCommand command, boolean newStartsEnabled) {
+        AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
+        require(command != null && command.revisionId() != null, INVALID_INPUT);
+        var content = new ContentPolicy(command.revisionId(), 1, FormMode.PRECOMPUTED,
+                SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
+        var start = new Command(1, command.quizId(), content, command.publicationVersion(), command.key(),
+                BuiltInPracticePreset.REFERENCE, LaunchContext.ORDINARY, "ALL_AT_ONCE", AnswerOrder.AUTHORED);
+        return start(start, null, null, newStartsEnabled ? StartChannel.PUBLIC_OPEN : StartChannel.PUBLIC_PAUSED);
     }
 
     @Override public Result startTranslated(Command command, PracticeTranslationService.Selection language) {
         AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
         require(language != null, INVALID_INPUT);
-        return start(command, null, language);
+        return start(command, null, language, StartChannel.INTERNAL);
     }
 
     @Override public Result startUngraded(Command command, UngradedConfiguration configuration) {
         AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
         require(configuration != null, INVALID_INPUT);
-        return start(command, configuration, null);
+        return start(command, configuration, null, StartChannel.INTERNAL);
     }
 
     @Override public Result startAssignment(AssignmentCommand command) {
@@ -227,7 +242,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 : policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
                         preset, content, List.of()));
         var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution,
-                commandId, null, null, null, null, false);
+                commandId, null, null, null, null, false, false);
         // The binding both spends the formal entrant's allowance and freezes the shared terms
         // for publication. The shared assignment head and entrant guard are held until commit.
         service.bindAttempt(command.publication(), acknowledgement.attemptId());
@@ -255,7 +270,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         });
     }
 
-    private Result start(Command command, UngradedConfiguration ungraded, PracticeTranslationService.Selection language) {
+    private Result start(Command command, UngradedConfiguration ungraded, PracticeTranslationService.Selection language,
+                         StartChannel channel) {
         AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
         Timer.Sample timer = null;
         try { timer = Timer.start(metrics); } catch (RuntimeException ignored) { /* best effort */ }
@@ -269,11 +285,17 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         && language.previewFingerprint().matches("[0-9a-f]{64}"), INVALID_INPUT);
             }
             var subject = resolveSubject();
+            boolean publicPractice = channel != StartChannel.INTERNAL;
             var request = new CommandReceipt.Request(1, subject.userId(), command.quizId(), AttemptCommands.Type.START,
                     command.content().quizRevisionId(), command.publicationVersion(), command.key(),
-                    fingerprint(command, ungraded, language));
-            var result = execute(request, () -> sources.lockAccess(subject.userId(), command.quizId()),
-                    (access, id) -> create(command, subject, access, id, ungraded, language)).receipt();
+                    fingerprint(command, ungraded, language, publicPractice));
+            var result = execute(request, () -> publicPractice
+                            ? sources.lockPublicPracticeAccess(subject.userId(), command.quizId())
+                            : sources.lockAccess(subject.userId(), command.quizId()),
+                    (access, id) -> {
+                        require(channel != StartChannel.PUBLIC_PAUSED, STARTS_PAUSED);
+                        return create(command, subject, access, id, ungraded, language, publicPractice);
+                    }).receipt();
             outcome = result.replayed() ? "replayed" : "start_returned";
             return result(result, command.content().quizRevisionId());
         } catch (RuntimeException failure) {
@@ -324,7 +346,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private CommandReceipt.Acknowledgement create(Command command, AttemptSubject subject,
                                                   QuizPracticeSourceService.Access access, UUID commandId,
                                                   UngradedConfiguration ungraded,
-                                                  PracticeTranslationService.Selection language) {
+                                                  PracticeTranslationService.Selection language, boolean publicPractice) {
         require(command.content().quizRevisionId().equals(access.currentRevisionId())
                 && command.publicationVersion() == access.publicationVersion(), STALE_PUBLICATION);
         require(BuiltInPracticePreset.REFERENCE.equals(command.preset()), UNSUPPORTED_PRESET);
@@ -338,6 +360,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         contracts.declareScope(access.ownerId(), Set.of(command.content().quizRevisionId()));
         var revision = sources.readRevision(access, command.content().quizRevisionId());
         require(revision.schemaVersion() == command.content().revisionSchemaVersion(), UNSUPPORTED_VERSION);
+        if (publicPractice) {
+            require(revision.flat() && revision.scenarioGraph() == null && !revision.items().isEmpty()
+                    && revision.items().stream().allMatch(item -> PUBLIC_PRACTICE_FAMILIES.contains(item.question().type())),
+                    UNSUPPORTED_CAPABILITY);
+        }
         contracts.resolve(access.ownerId(), revision.id());
         var languages = language == null ? null : practiceLanguages.verify(revision, access.publicationVersion(), language);
         var overrides = new ArrayList<SourceOverrides>(command.answerOrder() == AnswerOrder.AUTHORED ? List.<SourceOverrides>of()
@@ -373,13 +400,15 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var resolution = policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
                 command.preset(), command.content(), overrides));
         return persistStart(subject, access.ownerId(), revision, resolution, commandId,
-                ungraded == null ? allowanceScope : null, ungraded, languages, language, command.editable() != null);
+                ungraded == null ? allowanceScope : null, ungraded, languages, language, command.editable() != null,
+                publicPractice);
     }
 
     private CommandReceipt.Acknowledgement persistStart(AttemptSubject subject, UUID ownerId,
             QuizRevision revision, PolicyResolution resolution,
             UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
-            PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language, boolean editable) {
+            PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language, boolean editable,
+            boolean publicPractice) {
         if (allowanceScope != null) allowance.check(allowanceScope, resolution.policy().attempts());
         var snapshot = snapshots.createOrReplay(ownerId, new PolicySnapshot(UUID.randomUUID(), resolution));
         var policy = resolution.policy();
@@ -431,7 +460,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.QUESTION_DELIVERED,
                     ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(commandId, form.items().get(0).id(), null, null, ExecutionTrace.ReasonCode.DELIVERED)));
         if (allowanceScope != null) {
-            allowance.bind(allowanceScope, subject.attemptId(), startEventId);
+            allowance.bind(allowanceScope, subject.attemptId(), startEventId, publicPractice);
         } else if (ungraded != null) {
             bindUngraded(subject.attemptId(), form, ungraded);
         }
@@ -476,7 +505,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     }
 
     private static CommandReceipt.Fingerprint fingerprint(Command c, UngradedConfiguration ungraded,
-            PracticeTranslationService.Selection language) {
+            PracticeTranslationService.Selection language, boolean publicPractice) {
         var json = JsonNodeFactory.instance.objectNode();
         json.put("version", c.version()).put("quiz", c.quizId().toString())
                 .put("revision", c.content().quizRevisionId().toString()).put("publicationVersion", c.publicationVersion())
@@ -484,6 +513,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 .put("sections", c.content().sections().name()).put("cases", c.content().cases().name())
                 .put("preset", c.preset().id()).put("presetVersion", c.preset().version())
                 .put("context", c.context().name()).put("legacyMode", c.legacyMode()).put("answerOrder", c.answerOrder().name());
+        if (publicPractice) json.put("publicPractice", true);
         if (c.delivery() != DeliveryMode.ALL_AT_ONCE) json.put("delivery", c.delivery().name());
         // Preserve exact fingerprints for starts created before #542 with drafts disabled.
         if (c.draftsEnabled()) json.put("draftsEnabled", true);

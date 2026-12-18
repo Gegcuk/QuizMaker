@@ -22,6 +22,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptFormResponse;
 import uk.gegc.quizmaker.features.attempt.application.AttemptDeliveryService;
+import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
 import uk.gegc.quizmaker.features.attempt.application.PracticeHintService;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
@@ -43,8 +44,10 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@WebMvcTest(controllers = {PracticeHintController.class, ResponseAcceptanceController.class, ResponseBatchController.class, ApiDiscoveryController.class})
-@TestPropertySource(properties = {"quizmaker.attempts.practice-feedback-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true", "quizmaker.attempts.response-batch-enabled=true"})
+@WebMvcTest(controllers = {PracticeHintController.class, ResponseAcceptanceController.class, ResponseBatchController.class,
+        PublicPracticeStartController.class, ApiDiscoveryController.class})
+@TestPropertySource(properties = {"quizmaker.attempts.practice-feedback-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true",
+        "quizmaker.attempts.response-batch-enabled=true", "quizmaker.attempts.practice-flow-enabled=true"})
 @Import({SecurityConfig.class, ResponseBatchErrorHandler.class, ResponseBatchJsonConfig.class, ResponseAcceptanceErrorHandler.class, ResponseAcceptanceJsonConfig.class, OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
         ResponseAcceptanceOpenApiTest.DocConfig.class})
@@ -53,6 +56,7 @@ class ResponseAcceptanceOpenApiTest {
     @EnableConfigurationProperties(SpringDocConfigProperties.class)
     static class DocConfig { }
     @MockitoBean PracticeHintService hints;
+    @MockitoBean AttemptStartService starts;
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired List<org.springdoc.core.models.GroupedOpenApi> groups;
@@ -82,6 +86,47 @@ class ResponseAcceptanceOpenApiTest {
     private static final String HINT_BODY = """
             {"formItemId":"00000000-0000-0000-0000-000000000002","expectedStateVersion":1}
             """;
+
+    private static final String PUBLIC_START = "/api/v2/attempts/quizzes/{quizId}";
+    private static final String START_BODY = """
+            {"quizRevisionId":"00000000-0000-0000-0000-000000000002","publicationVersion":1}
+            """;
+
+    @Test void publicPracticeStartRequiresAuthentication() throws Exception {
+        mvc.perform(post(PUBLIC_START, UUID.randomUUID()).contentType("application/json")
+                .header("Idempotency-Key", "start").content(START_BODY)).andExpect(status().isUnauthorized());
+        verifyNoInteractions(starts);
+    }
+
+    @Test @WithMockUser void publicPracticeStartRejectsUnexpectedInputBeforeTheService() throws Exception {
+        String unknown = START_BODY.replace("\"publicationVersion\":1", "\"publicationVersion\":1,\"participantId\":\"ignored\"");
+        mvc.perform(post(PUBLIC_START, UUID.randomUUID()).contentType("application/json")
+                .header("Idempotency-Key", "start").content(unknown)).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("START_INVALID_INPUT"));
+        mvc.perform(post(PUBLIC_START, UUID.randomUUID()).contentType("application/json")
+                .header("Idempotency-Key", "start", "repeat").content(START_BODY)).andExpect(status().isBadRequest());
+        verifyNoInteractions(starts);
+    }
+
+    @Test void publicPracticeStartHasNamedSchemasInExactlyOneGroup() throws Exception {
+        for (String spec : List.of("/v3/api-docs", "/v3/api-docs/attempts-v2")) {
+            var tree = json.readTree(mvc.perform(get(spec)).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString());
+            var operation = tree.path("paths").path(PUBLIC_START).path("post");
+            assertThat(operation.path("operationId").asText()).isEqualTo("startPublicPracticeAttempt");
+            assertThat(operation.at("/requestBody/content/application~1json/schema/$ref").asText())
+                    .endsWith("/PublicPracticeStartRequest");
+            assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .endsWith("/PublicPracticeStartAcknowledgement");
+            assertThat(operation.at("/responses/503/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/PublicPracticeStartProblem");
+            assertThat(operation.path("security").toString()).contains("bearerAuth");
+        }
+        mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.groups[?(@.specUrl == '/v3/api-docs/attempts-v2')]").isNotEmpty());
+        assertThat(groups.stream().filter(group -> group.getPathsToMatch().contains("/api/v2/attempts/**")))
+                .extracting(org.springdoc.core.models.GroupedOpenApi::getGroup).containsExactly("attempts-v2");
+    }
 
     @Test void hintRequiresAuthentication() throws Exception {
         mvc.perform(post(HINT, UUID.randomUUID()).contentType("application/json").header("Idempotency-Key", "hint").content(HINT_BODY))

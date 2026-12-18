@@ -1,4 +1,4 @@
-"""Manage the disposable localhost fixture for the practice feedback scenario."""
+"""Manage disposable localhost fixtures for practice feedback and public practice."""
 
 import hashlib
 import json
@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
+from urllib.request import Request
 import uuid
 import zipfile
 
@@ -15,10 +17,14 @@ sys.path.insert(0, str(FIXTURES.parents[1] / 'tools'))
 import local_api_fixtures as local
 
 if len(sys.argv) != 3 or sys.argv[1] not in ('prepare', 'seed', 'check', 'cleanup'):
-    raise SystemExit('Usage: practice_feedback.py prepare|seed|check|cleanup /private/tmp/quizmaker-605-...')
+    raise SystemExit('Usage: practice_feedback.py prepare|seed|check|cleanup /private/tmp/quizmaker-{605,609}-...')
 ROOT = Path(sys.argv[2]).resolve()
-if ROOT.parent != Path('/private/tmp') or not ROOT.name.startswith('quizmaker-605-') or not ROOT.is_dir():
-    raise SystemExit('Select an existing private scratch directory under /private/tmp with a quizmaker-605- prefix.')
+fixture_name = re.fullmatch(r'quizmaker-(605|609)-[A-Za-z0-9_-]+', ROOT.name)
+if ROOT.parent != Path('/private/tmp') or not fixture_name or not ROOT.is_dir():
+    raise SystemExit('Select a private scratch directory under /private/tmp with a quizmaker-605- or quizmaker-609- prefix.')
+ISSUE = fixture_name[1]
+PUBLIC_PRACTICE = ISSUE == '609'
+CATALOG_PATTERN = rf'quizmaker{ISSUE}[a-f0-9]{{12}}'
 if ROOT.stat().st_mode & 0o077:
     raise SystemExit('Use a scratch directory with mode 700.')
 COMPOSE = ['docker', 'compose', '--env-file', str(local.ROOT / 'server/local/.env'),
@@ -35,7 +41,7 @@ def database(sql, catalog=None):
     args = ['exec', '-i', local.MYSQL, 'sh', '-c',
             'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --user=root --batch --skip-column-names "$@"', 'mysql']
     if catalog:
-        if not re.fullmatch(r'quizmaker605[a-f0-9]{12}', catalog):
+        if not re.fullmatch(CATALOG_PATTERN, catalog):
             raise RuntimeError('Unexpected temporary catalog.')
         args += ['--database', catalog]
     output = local.docker(*args, stdin=sql)
@@ -59,6 +65,7 @@ def prepare():
     artifact = jars[0]
     if STATE.exists():
         raise RuntimeError('Clean up and restore the preceding fixture first.')
+    mounts = [f'{artifact}:/app/app.jar:ro']
     classes = ROOT / 'classes'
     classes.mkdir(exist_ok=True)
     with zipfile.ZipFile(artifact) as archive:
@@ -68,7 +75,8 @@ def prepare():
     java = subprocess.check_output(['/usr/libexec/java_home', '-v', '17'], text=True).strip()
     execute([str(Path(java) / 'bin/javac'), '--release', '17', '-d', str(classes), '-cp',
              f'{ROOT}/BOOT-INF/classes:{ROOT}/BOOT-INF/lib/*', str(FIXTURES / 'PracticeFeedbackFixture.java')], 'compile.log')
-    catalog = 'quizmaker605' + uuid.uuid4().hex[:12]
+    mounts.append(f'{classes}:/q605:ro')
+    catalog = f'quizmaker{ISSUE}' + uuid.uuid4().hex[:12]
     local.save_private(STATE, {'catalog': catalog})
     database(f"CREATE DATABASE `{catalog}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci; "
              f"GRANT ALL PRIVILEGES ON `{catalog}`.* TO 'quizmaker'@'%';")
@@ -79,7 +87,15 @@ def prepare():
             'QUIZMAKER_ATTEMPTS_RESPONSE_ACCEPTANCE_ENABLED': 'true',
             'QUIZMAKER_ATTEMPTS_RESPONSE_BATCH_ENABLED': 'true',
             'QUIZMAKER_ATTEMPTS_PRACTICE_FEEDBACK_ENABLED': 'true'},
-        'volumes': [f'{artifact}:/app/app.jar:ro', f'{classes}:/q605:ro']}}}
+        'volumes': mounts}}}
+    if PUBLIC_PRACTICE:
+        overlay['services']['app']['environment'].update({
+            'QUIZMAKER_ATTEMPTS_FLAT_DELIVERY_ENABLED': 'true',
+            'QUIZMAKER_ATTEMPTS_SUBMISSION_ENABLED': 'true',
+            'QUIZMAKER_ATTEMPTS_PRACTICE_FLOW_ENABLED': 'true',
+            'QUIZMAKER_ATTEMPTS_PRACTICE_START_ENABLED': 'true',
+            'QUIZMAKER_ATTEMPTS_PRACTICE_RESULT_BATCH_SIZE': '4',
+            'QUIZMAKER_ATTEMPTS_PRACTICE_RESULT_POLL_DELAY': 'PT1S'})
     path = ROOT / 'overlay.json'
     path.write_text(json.dumps(overlay))
     execute(COMPOSE + ['-f', str(path), 'up', '-d', '--no-deps', '--no-build', '--wait', '--wait-timeout', '180', 'app'],
@@ -101,6 +117,9 @@ def seed():
     local.require(any(group['specUrl'] == '/v3/api-docs/attempts-v2' for group in summary['groups'])
                   and paths['/api/v2/attempts/{attemptId}/hints']['post']['operationId'] == 'requestPracticeHint',
                   'The practice hint contract must be available.')
+    if PUBLIC_PRACTICE:
+        local.require(paths['/api/v2/attempts/quizzes/{quizId}']['post']['operationId'] == 'startPublicPracticeAttempt',
+                      'The public practice start contract must be available.')
     local.sql = lambda statement: database(statement, catalog)
     local.STATE_PATH = ROOT / 'users.private.json'
     personas, sets = local.load_definitions()
@@ -134,23 +153,61 @@ def seed():
         body = {'commandId': str(uuid.uuid4()), 'expectedPublicationVersion': 0,
                 'questionOrder': list(fixture['questions'].values())}
         publication = local.api('POST', f'/api/v1/quizzes/{quiz}/publications', body, token)
+        if PUBLIC_PRACTICE:
+            check_unbound_start(quiz, publication, token)
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    values = {'baseUrl': local.BASE_URL, 'practiceOwner': owner['username'], 'practicePassword': owner['password']}
     output = local.docker('exec', local.APP, 'java', '-Dloader.path=/q605/', '-Dloader.main=PracticeFeedbackFixture',
                           '-cp', '/app/app.jar', 'org.springframework.boot.loader.launch.PropertiesLauncher',
                           catalog, quiz, publication['quizRevisionId'], str(publication['publicationVersion']), owner['username'])
-    attempt = local.single([line.split()[1] for line in output.splitlines() if line.startswith('Q605_ATTEMPT ')],
-                           'internal attempt start')
-    values = {'baseUrl': local.BASE_URL, 'practiceAttempt': str(uuid.UUID(attempt)),
-              'practiceOwner': owner['username'], 'practicePassword': owner['password']}
-    local.save_private(ROOT / 'runner.private.json', {'name': 'Private #605 loopback fixture',
+    if PUBLIC_PRACTICE:
+        local.require(output.splitlines().count('Q609_BOUND') == 1, 'Published practice bindings were not prepared.')
+        values.update(practiceQuiz=quiz, practiceRevision=publication['quizRevisionId'],
+                      practicePublication=publication['publicationVersion'])
+    else:
+        attempt = local.single([line.split()[1] for line in output.splitlines() if line.startswith('Q605_ATTEMPT ')],
+                               'internal attempt start')
+        values['practiceAttempt'] = str(uuid.UUID(attempt))
+    local.save_private(ROOT / 'runner.private.json', {'name': f'Private #{ISSUE} loopback fixture',
                        'values': [{'key': key, 'value': value, 'enabled': True} for key, value in values.items()],
                        '_postman_variable_scope': 'environment'})
-    print('Prepared a new personal practice attempt.')
+    print('Published a fresh synthetic practice quiz.' if PUBLIC_PRACTICE else 'Prepared a new personal practice attempt.')
+
+
+def check_unbound_start(quiz, publication, token):
+    body = {field: publication[field] for field in ('quizRevisionId', 'publicationVersion')}
+    request = Request(f'{local.BASE_URL}/api/v2/attempts/quizzes/{quiz}', method='POST',
+                      data=json.dumps(body).encode(), headers={'Content-Type': 'application/json',
+                          'Authorization': f'Bearer {token}', 'Idempotency-Key': str(uuid.uuid4())})
+    try:
+        response = local.HTTP.open(request, timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        problem = json.load(response)
+        local.require(response.status == 503 and problem.get('code') == 'START_CONTRACT_UNAVAILABLE',
+                      'Expected a bounded unavailable contract problem for the unprepared publication.')
+    print('The public start requires prepared question contracts (503 START_CONTRACT_UNAVAILABLE).')
 
 
 def check():
     catalog = json.loads(STATE.read_text())['catalog']
+    if PUBLIC_PRACTICE:
+        result = database("""
+            SELECT (SELECT COUNT(*) FROM attempt_start_binding WHERE public_practice=TRUE),
+                   (SELECT COUNT(*) FROM attempt_trace_event WHERE event_type='HINT_REQUESTED'),
+                   (SELECT COUNT(*) FROM attempt_accepted_response),
+                   (SELECT COUNT(*) FROM attempt_practice_feedback),
+                   (SELECT COUNT(*) FROM attempt_submission),
+                   (SELECT COUNT(*) FROM attempt_automatic_result),
+                   (SELECT COUNT(*) FROM attempt_result_release),
+                   (SELECT COUNT(*) FROM attempt_result_notification_event),
+                   (SELECT COUNT(*) FROM attempts);
+            """, catalog)
+        local.require(result == ['1\t1\t2\t2\t1\t1\t1\t1\t0'], 'Unexpected durable public practice outcome.')
+        print('One public attempt, one hint, two scored answers and one released result. No legacy attempt.')
+        return
     result = database("""
         SELECT (SELECT COUNT(*) FROM attempt_trace_event WHERE event_type='HINT_REQUESTED'),
                (SELECT COUNT(*) FROM attempt_accepted_response),
@@ -166,7 +223,7 @@ def cleanup():
         return
     run = json.loads(STATE.read_text())
     catalog = run['catalog']
-    local.require(re.fullmatch(r'quizmaker605[a-f0-9]{12}', catalog), 'Unexpected temporary catalog.')
+    local.require(re.fullmatch(CATALOG_PATTERN, catalog), 'Unexpected temporary catalog.')
     execute(COMPOSE + ['up', '-d', '--no-deps', '--no-build', '--wait', '--wait-timeout', '180', 'app'], 'restore.log')
     execute(COMPOSE + ['restart', 'gateway'], 'gateway-restore.log')
     wait_for_loopback()

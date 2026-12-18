@@ -25,7 +25,7 @@ import uk.gegc.quizmaker.features.attempt.api.SectionProgressController.SubmitSe
 
 /** Strict parsing for this new contract only; legacy JSON coercion remains unchanged. */
 @Configuration(proxyBeanMethods = false)
-@ConditionalOnExpression("${quizmaker.attempts.practice-feedback-enabled:false} or ${quizmaker.attempts.response-acceptance-enabled:false} or ${quizmaker.attempts.draft-commands-enabled:false} or ${quizmaker.attempts.navigation-commands-enabled:false} or ${quizmaker.attempts.branch-participant-enabled:false} or ${quizmaker.attempts.section-commands-enabled:false}")
+@ConditionalOnExpression("${quizmaker.attempts.practice-flow-enabled:false} or ${quizmaker.attempts.practice-feedback-enabled:false} or ${quizmaker.attempts.response-acceptance-enabled:false} or ${quizmaker.attempts.draft-commands-enabled:false} or ${quizmaker.attempts.navigation-commands-enabled:false} or ${quizmaker.attempts.branch-participant-enabled:false} or ${quizmaker.attempts.section-commands-enabled:false}")
 public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
     public static final class InvalidRequest extends RuntimeException {
         public InvalidRequest() { super("Invalid response request"); }
@@ -65,6 +65,7 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
                     }
                     return type.hasRawClass(AcceptResponseRequest.class) || type.hasRawClass(BranchAdvanceRequest.class)
                             || type.hasRawClass(SubmitSectionRequest.class) || type.hasRawClass(ContinueSectionRequest.class)
+                            || type.hasRawClass(PublicPracticeStartController.PublicPracticeStartRequest.class)
                             ? reader.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS) : reader;
                 }
                 @Override public boolean canRead(Class<?> type, MediaType media) {
@@ -90,6 +91,7 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
     private static boolean strictRequest(Type type) {
         return type == PracticeHintController.PracticeHintRequest.class || type == AcceptResponseRequest.class || type == SaveDraftRequest.class || type == NavigationRequest.class
                 || type == NextAttemptItemRequest.class || type == BranchAdvanceRequest.class
-                || type == SubmitSectionRequest.class || type == ContinueSectionRequest.class;
+                || type == SubmitSectionRequest.class || type == ContinueSectionRequest.class
+                || type == PublicPracticeStartController.PublicPracticeStartRequest.class;
     }
 }

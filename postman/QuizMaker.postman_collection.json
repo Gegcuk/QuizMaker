@@ -46950,6 +46950,949 @@
           ]
         }
       ]
+    },
+    {
+      "name": "52 Public v2 practice",
+      "description": "Opt into public v2 practice on a disposable published quiz. Verify exact recovery, item feedback and released review at the localhost API.",
+      "item": [
+        {
+          "name": "Q609 01 Discover attempts v2",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Discovery advertises attempts-v2', () => {",
+                  "    pm.expect(pm.response.json().groups.some(group => group.specUrl === '/v3/api-docs/attempts-v2')).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 02 Read the public practice contract",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/attempts-v2",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The public start names its schemas, security and idempotency header', () => {",
+                  "    const spec = pm.response.json();",
+                  "    const start = spec.paths['/api/v2/attempts/quizzes/{quizId}'].post;",
+                  "    pm.expect(start.operationId).to.equal('startPublicPracticeAttempt');",
+                  "    pm.expect(start.security.some(requirement => Object.hasOwn(requirement, 'bearerAuth'))).to.be.true;",
+                  "    pm.expect(start.parameters.find(parameter => parameter.name === 'Idempotency-Key').required).to.be.true;",
+                  "    pm.expect(start.requestBody.content['application/json'].schema.$ref).to.match(/PublicPracticeStartRequest$/);",
+                  "    pm.expect(start.responses['200'].content['application/json'].schema.$ref).to.match(/PublicPracticeStartAcknowledgement$/);",
+                  "    pm.expect(start.responses['503'].headers['Retry-After']).to.be.an('object');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 03 Deny unsigned start",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609StartKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/quizzes/{{practiceQuiz}}",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q609StartBody', JSON.stringify({",
+                  "    quizRevisionId: pm.environment.get('practiceRevision'),",
+                  "    publicationVersion: Number(pm.environment.get('practicePublication'))",
+                  "}));",
+                  "pm.variables.set('q609StartKey', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 401', () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 04 Sign in the quiz owner",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609Login}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q609Login', JSON.stringify({",
+                  "    username: pm.environment.get('practiceOwner'),",
+                  "    password: pm.environment.get('practicePassword')",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The fixture owner receives a session', () => {",
+                  "    const token = pm.response.json().accessToken;",
+                  "    pm.expect(token).to.be.a('string').and.not.empty;",
+                  "    pm.variables.set('q609Token', token);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 05 Start the published quiz",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609StartKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/quizzes/{{practiceQuiz}}",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const receipt = pm.response.json();",
+                  "pm.test('One fresh start binds the requested immutable revision', () => {",
+                  "    pm.expect(receipt.replayed).to.be.false;",
+                  "    pm.expect(receipt.quizRevisionId).to.equal(pm.environment.get('practiceRevision'));",
+                  "    pm.expect(receipt.attemptId).to.be.a('string').and.not.empty;",
+                  "    pm.expect(receipt.formId).to.be.a('string').and.not.empty;",
+                  "    pm.expect(receipt.stateVersion).to.be.greaterThan(0);",
+                  "});",
+                  "pm.variables.set('q609StartReceipt', JSON.stringify(receipt));",
+                  "pm.variables.set('q609Attempt', receipt.attemptId);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 06 Recover the same start receipt",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609StartKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/quizzes/{{practiceQuiz}}",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The same request recovers the original attempt, form and initial version', () => {",
+                  "    const first = JSON.parse(pm.variables.get('q609StartReceipt'));",
+                  "    pm.expect(pm.response.json()).to.eql({...first, replayed: true});",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 07 Reject changed input with the original key",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609StartKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/quizzes/{{practiceQuiz}}",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609ChangedStartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const original = JSON.parse(pm.variables.get('q609StartBody'));",
+                  "pm.variables.set('q609ChangedStartBody', JSON.stringify({...original, publicationVersion: original.publicationVersion + 1}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('Changed input reports a problem without an attempt receipt', () => {",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json()).not.to.have.property('attemptId');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 08 View the unanswered form",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const view = pm.response.json();",
+                  "const first = view.items.find(item => item.questionText === 'Paris is the capital of France.');",
+                  "const second = view.items.find(item => item.position === 1);",
+                  "pm.test('The fixed practice form is untimed with no answer or total disclosed', () => {",
+                  "    pm.expect(view.timing).to.equal('UNTIMED');",
+                  "    pm.expect(view.items).to.have.lengthOf(6);",
+                  "    pm.expect(first.type).to.equal('TRUE_FALSE');",
+                  "    pm.expect(second.type).to.equal('TRUE_FALSE');",
+                  "    pm.expect(first.practice.canRequestHint).to.be.true;",
+                  "    view.items.forEach(item => pm.expect(item.practice).not.to.have.property('feedback'));",
+                  "    pm.expect(view).not.to.have.property('result');",
+                  "});",
+                  "pm.variables.set('q609First', first.id);",
+                  "pm.variables.set('q609Second', second.id);",
+                  "pm.variables.set('q609Version', view.stateVersion);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 09 Request the authored hint",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609HintKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}/hints",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609HintBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q609HintKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "pm.variables.set('q609HintBody', JSON.stringify({",
+                  "    formItemId: pm.variables.get('q609First'), expectedStateVersion: Number(pm.variables.get('q609Version'))",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('A hint preserves the state version and withholds the solution', () => {",
+                  "    const receipt = pm.response.json();",
+                  "    pm.expect(receipt.hint).to.equal('The city is on the Seine.');",
+                  "    pm.expect(receipt.stateVersion).to.equal(Number(pm.variables.get('q609Version')));",
+                  "    pm.expect(receipt).not.to.have.property('correctAnswer');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 10 Confirm the first answer",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609FirstKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}/responses",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609FirstBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q609FirstKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "pm.variables.set('q609FirstBody', JSON.stringify({",
+                  "    formItemId: pm.variables.get('q609First'), expectedStateVersion: Number(pm.variables.get('q609Version')),",
+                  "    response: {type: 'TRUE_FALSE', answer: false}",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const receipt = pm.response.json();",
+                  "pm.test('The accepted wrong answer reveals its own score and solution', () => {",
+                  "    pm.expect(receipt.replayed).to.be.false;",
+                  "    pm.expect(receipt.feedback).to.include({correctness: false, score: 0, possible: 1});",
+                  "    pm.expect(receipt.feedback.correctAnswer).to.eql({kind: 'BOOLEAN', answer: true});",
+                  "    pm.expect(receipt.feedback.explanation).to.equal('Paris is the capital of France.');",
+                  "    pm.expect(receipt).not.to.have.property('result');",
+                  "});",
+                  "pm.variables.set('q609FirstReceipt', JSON.stringify(receipt));",
+                  "pm.variables.set('q609Version', receipt.stateVersion);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 11 Replay the accepted answer",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609FirstKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}/responses",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609FirstBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Exact answer replay returns the same acceptance and item feedback', () => {",
+                  "    const first = JSON.parse(pm.variables.get('q609FirstReceipt'));",
+                  "    pm.expect(pm.response.json()).to.eql({...first, replayed: true});",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 12 Resume and recover only authorized feedback",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Resume restores the locked first item without revealing the second', () => {",
+                  "    const view = pm.response.json();",
+                  "    const first = view.items.find(item => item.id === pm.variables.get('q609First'));",
+                  "    const second = view.items.find(item => item.id === pm.variables.get('q609Second'));",
+                  "    pm.expect(first.practice).to.include({locked: true, hintUsed: true});",
+                  "    pm.expect(first.practice.feedback).to.eql(JSON.parse(pm.variables.get('q609FirstReceipt')).feedback);",
+                  "    pm.expect(second.practice).not.to.have.property('feedback');",
+                  "    pm.expect(view).not.to.have.property('result');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 13 Confirm an independent correct answer",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609SecondKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}/responses",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609SecondBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q609SecondKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "pm.variables.set('q609SecondBody', JSON.stringify({",
+                  "    formItemId: pm.variables.get('q609Second'), expectedStateVersion: Number(pm.variables.get('q609Version')),",
+                  "    response: {type: 'TRUE_FALSE', answer: true}",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const receipt = pm.response.json();",
+                  "pm.test('The second item receives one point', () => {",
+                  "    pm.expect(receipt.feedback).to.include({correctness: true, score: 1, possible: 1});",
+                  "});",
+                  "pm.variables.set('q609Version', receipt.stateVersion);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 14 Submit the attempt",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609SubmitKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609SubmitBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q609SubmitKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "pm.variables.set('q609SubmitBody', JSON.stringify({",
+                  "    expectedStateVersion: Number(pm.variables.get('q609Version')), completionConfirmed: true",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const receipt = pm.response.json();",
+                  "pm.test('Confirmation submits once without returning a grade', () => {",
+                  "    pm.expect(receipt.execution).to.equal('SUBMITTED');",
+                  "    pm.expect(receipt.replayed).to.be.false;",
+                  "    pm.expect(receipt).not.to.have.property('result');",
+                  "});",
+                  "pm.variables.set('q609SubmitReceipt', JSON.stringify(receipt));",
+                  "pm.variables.set('q609SubmitObservedAt', Date.now());"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 15 Replay the terminal command",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q609SubmitKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}/submit",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q609SubmitBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Exact submit replay retains the submission identity and terminal version', () => {",
+                  "    const first = JSON.parse(pm.variables.get('q609SubmitReceipt'));",
+                  "    pm.expect(pm.response.json()).to.eql({...first, replayed: true});",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 16 Observe the durable result",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const response = pm.response.json();",
+                  "const visits = Number(pm.variables.get('q609PollCount') || 0) + 1;",
+                  "pm.variables.set('q609PollCount', visits);",
+                  "pm.test('The same submitted attempt is visible during result processing', () => {",
+                  "    pm.expect(response.attemptId).to.equal(pm.variables.get('q609Attempt'));",
+                  "    pm.expect(response.execution).to.equal('SUBMITTED');",
+                  "});",
+                  "if (!response.result && visits < 20) {",
+                  "    pm.execution.setNextRequest('Q609 16 Observe the durable result');",
+                  "} else {",
+                  "    pm.test('The periodic worker publishes one point out of six', () => {",
+                  "        pm.expect(response.result.totalScore).to.eql({earned: 1, possible: 6, basisPoints: 1667});",
+                  "        pm.expect(response.result.reviewAvailable).to.be.true;",
+                  "    });",
+                  "    if (response.result) console.log('Release observed after ' + (Date.now() - Number(pm.variables.get('q609SubmitObservedAt'))) + ' ms');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 17 Review the released attempt",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q609Attempt}}/review?includeUserAnswers=true&includeCorrectAnswers=true&includeQuestionContext=true",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('A released review preserves the wrong, correct and unanswered facts', () => {",
+                  "    const result = pm.response.json().result;",
+                  "    const first = result.items.find(item => item.formItemId === pm.variables.get('q609First'));",
+                  "    const second = result.items.find(item => item.formItemId === pm.variables.get('q609Second'));",
+                  "    const unanswered = result.items.filter(item => item.responseState === 'UNANSWERED');",
+                  "    pm.expect(first).to.include({score: 0, correctness: false, responseState: 'ACCEPTED'});",
+                  "    pm.expect(first.submittedAnswer).to.eql({kind: 'BOOLEAN', answer: false});",
+                  "    pm.expect(second).to.include({score: 1, correctness: true, responseState: 'ACCEPTED'});",
+                  "    pm.expect(unanswered).to.have.lengthOf(4);",
+                  "    unanswered.forEach(item => pm.expect(item).not.to.have.property('submittedAnswer'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Q609 18 Sign out and clear local variables",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q609Token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 204', () => pm.response.to.have.status(204));",
+                  "for (const key of ['Token', 'Login', 'StartKey', 'StartBody', 'StartReceipt', 'ChangedStartBody', 'Attempt',",
+                  "    'First', 'Second', 'Version', 'HintKey', 'HintBody', 'FirstKey', 'FirstBody', 'FirstReceipt',",
+                  "    'SecondKey', 'SecondBody', 'SubmitKey', 'SubmitBody', 'SubmitReceipt', 'SubmitObservedAt', 'PollCount']) {",
+                  "    pm.variables.unset('q609' + key);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

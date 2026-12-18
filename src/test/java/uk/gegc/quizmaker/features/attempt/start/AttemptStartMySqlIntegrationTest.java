@@ -3247,16 +3247,23 @@ class AttemptStartMySqlIntegrationTest {
         sql.execute("DROP TABLE attempt_start_binding"); sql.execute("DROP TABLE attempt_allowance_scope"); sql.execute("DROP TABLE attempt_unclassified_publication");
         new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
                 new org.springframework.core.io.ClassPathResource("db/migration/V103__serialize_canonical_attempt_allowances.sql")).execute(source);
-        assertThat(count("attempt_start_binding")).isEqualTo(retainedReceipt ? 1 : 0);
-        assertThat(count("attempt_unclassified_publication")).isEqualTo(retainedReceipt ? 0 : 1);
-        if (retainedReceipt) {
-            assertThat(sql.queryForObject("SELECT publication_version FROM attempt_start_binding", Long.class)).isEqualTo(1);
-            denied(() -> starts.start(command(command.content().quizRevisionId(), AnswerOrder.AUTHORED, "after-upgrade")), ACTIVE_ATTEMPT);
-            assertThat(starts.start(command).attemptId()).isEqualTo(first.attemptId());
-        } else {
-            denied(() -> starts.start(command(command.content().quizRevisionId(), AnswerOrder.AUTHORED, "after-upgrade")), ELIGIBILITY_UNAVAILABLE);
-            assertThat(count("attempt_lifecycle_state")).isEqualTo(1);
+        try {
+            assertThat(count("attempt_start_binding")).isEqualTo(retainedReceipt ? 1 : 0);
+            assertThat(count("attempt_unclassified_publication")).isEqualTo(retainedReceipt ? 0 : 1);
+            if (retainedReceipt) {
+                assertThat(sql.queryForObject("SELECT publication_version FROM attempt_start_binding", Long.class)).isEqualTo(1);
+                denied(() -> starts.start(command(command.content().quizRevisionId(), AnswerOrder.AUTHORED, "after-upgrade")), ACTIVE_ATTEMPT);
+                assertThat(starts.start(command).attemptId()).isEqualTo(first.attemptId());
+            } else {
+                denied(() -> starts.start(command(command.content().quizRevisionId(), AnswerOrder.AUTHORED, "after-upgrade")), ELIGIBILITY_UNAVAILABLE);
+                assertThat(count("attempt_lifecycle_state")).isEqualTo(1);
+            }
+        } finally {
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(new org.springframework.core.io.ClassPathResource(
+                    "db/migration/V195__mark_public_practice_starts.sql")).execute(source);
         }
+        assertThat(sql.queryForList("SELECT public_practice FROM attempt_start_binding", Boolean.class))
+                .containsExactlyElementsOf(retainedReceipt ? List.of(false) : List.of());
     }
 
     @ParameterizedTest @ValueSource(ints = {2})

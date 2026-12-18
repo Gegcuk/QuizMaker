@@ -75,7 +75,7 @@ class AttemptStartValidationTest {
                 uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.ContextKind.PUBLICATION, UUID.randomUUID(), 1);
         var policy = new AttemptLimitPolicy(AttemptLimitMode.UNLIMITED);
         List<Runnable> operations = List.of(() -> repository.lock(scope, policy), () -> repository.readCurrent(scope, policy),
-                () -> repository.verifyComplete(scope), () -> repository.bind(scope, UUID.randomUUID(), UUID.randomUUID()));
+                () -> repository.verifyComplete(scope), () -> repository.bind(scope, UUID.randomUUID(), UUID.randomUUID(), false));
         for (var operation : operations) assertThatThrownBy(operation::run).isInstanceOfSatisfying(AttemptStartException.class,
                 e -> assertThat(e.reason()).isEqualTo(PERSISTENCE_UNAVAILABLE)).hasNoCause();
         verifyNoInteractions(sql);

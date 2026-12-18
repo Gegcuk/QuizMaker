@@ -13,5 +13,5 @@ public interface AttemptAllowanceService {
     /** Evaluates a fresh start after the caller holds the guard and rechecks current entry. */
     void checkAssignment(Scope scope, AttemptLimitPolicy policy);
     /** Called after real lifecycle/form/trace writes, before receipt completion in the same transaction. */
-    void bind(Scope scope, UUID attemptId, UUID startEventId);
+    void bind(Scope scope, UUID attemptId, UUID startEventId, boolean publicPractice);
 }

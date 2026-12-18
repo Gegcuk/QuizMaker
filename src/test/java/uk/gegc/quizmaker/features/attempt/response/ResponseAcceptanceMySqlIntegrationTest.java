@@ -1,6 +1,14 @@
 package uk.gegc.quizmaker.features.attempt.response;
 
+import uk.gegc.quizmaker.features.attempt.api.*;
 import uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService;
+import uk.gegc.quizmaker.features.result.application.PublicPracticeResultWork;
+import uk.gegc.quizmaker.features.result.application.impl.AutomaticResultServiceImpl;
+import uk.gegc.quizmaker.features.result.application.impl.ImmediateResultReleaseServiceImpl;
+import uk.gegc.quizmaker.features.result.application.impl.PublicPracticeResultWorkImpl;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcPublicPracticeResultWorkRepository;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNotificationEventRepository;
+import uk.gegc.quizmaker.features.result.infra.scheduling.PublicPracticeResultScheduler;
 import uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseBatch.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ItemFeedback;
@@ -110,6 +118,9 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class, InitialParticipantViewDisclosureReader.class,
         InitialParticipantViewMediaReader.class, JdbcAttemptSubmissionRepository.class,
         SubmittedAttemptSourceImpl.class, JdbcSubmittedAttemptRepository.class,
+        AttemptSubmissionServiceImpl.class, AttemptTerminalSubmissionImpl.class, AcceptedSubmissionResponseFinalizer.class,
+        JdbcAnswerDraftRepository.class, AutomaticResultServiceImpl.class, ImmediateResultReleaseServiceImpl.class,
+        PublicPracticeResultWorkImpl.class, JdbcPublicPracticeResultWorkRepository.class, JdbcResultNotificationEventRepository.class,
         uk.gegc.quizmaker.features.result.application.impl.ParticipantResultServiceImpl.class,
         uk.gegc.quizmaker.features.result.application.impl.ResultDisclosureServiceImpl.class,
         uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository.class,
@@ -272,6 +283,8 @@ class ResponseAcceptanceMySqlIntegrationTest {
             };
         }
     }
+    @Autowired AttemptSubmissionService submissions;
+    @Autowired PublicPracticeResultWork resultWork;
     @Autowired AttemptAccessService access;
     @Autowired Validator validator;
     @Autowired ResponseAcceptanceService responses;
@@ -292,7 +305,9 @@ class ResponseAcceptanceMySqlIntegrationTest {
     @Autowired SimpleMeterRegistry metrics;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_practice_feedback", "attempt_response_batch_result", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
+    static final List<String> TARGET_TABLES = List.of("attempt_result_notification_event", "attempt_result_release",
+            "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result",
+            "attempt_finalization_intent", "attempt_submission", "attempt_practice_feedback", "attempt_response_batch_result", "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_navigation", "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
     AcceptanceDataSource observer() { return (AcceptanceDataSource) source; }
@@ -1743,6 +1758,337 @@ class ResponseAcceptanceMySqlIntegrationTest {
         assertThat(targetSnapshot()).isEqualTo(snapshot);
     }
 
+
+    @Test void publicPracticeJourneySurvivesPauseAndReleaseWriteFailure() throws Exception {
+        var revision = withHints();
+        var active = publicPracticeMvc(true);
+        var paused = publicPracticeMvc(false);
+        var body = startBody(revision, 1);
+        var started = json.readTree(active.perform(publicStart("public-start", body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false))
+                .andExpect(jsonPath("$.quizRevisionId").value(revision.toString())).andReturn().getResponse().getContentAsString());
+        var attempt = UUID.fromString(started.path("attemptId").asText());
+        assertThat(sql.queryForObject("SELECT public_practice FROM attempt_start_binding WHERE attempt_id=UUID_TO_BIN(?)",
+                Boolean.class, attempt.toString())).isTrue();
+        paused.perform(publicStart("public-start", body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.attemptId").value(attempt.toString())).andExpect(jsonPath("$.replayed").value(true));
+        paused.perform(publicStart("new-while-paused", body)).andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Retry-After", "900"))
+                .andExpect(jsonPath("$.code").value("TARGET_EXECUTION_TEMPORARILY_PAUSED"));
+        paused.perform(publicStart("public-start", startBody(revision, 2))).andExpect(status().isConflict());
+        assertThat(count("attempt_start_binding")).isOne();
+        assertThat(count("attempt_command_receipt")).isOne();
+
+        String path = "/api/v2/attempts/" + attempt;
+        var items = delivery.read(attempt).form().items();
+        var first = items.get(0);
+        paused.perform(get(path)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.result").doesNotExist())
+                .andExpect(jsonPath("$.items[0].practice.feedback").doesNotExist());
+        paused.perform(post(path + "/hints").contentType("application/json").header("Idempotency-Key", "public-hint")
+                .content(json.createObjectNode().put("formItemId", first.id().toString()).put("expectedStateVersion", 1).toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.hint").value("On the Seine"))
+                .andExpect(jsonPath("$.correctAnswer").doesNotExist());
+        var options = ((ParticipantContent.Choices) first.content()).options();
+        var wrong = json.createObjectNode().put("expectedStateVersion", 1).put("formItemId", first.id().toString());
+        wrong.putObject("response").put("type", first.type().name()).put("selectedOptionId", options.get(1).id().toString());
+        var answerPath = path + "/responses";
+        paused.perform(post(answerPath).contentType("application/json").header("Idempotency-Key", "public-answer")
+                .content(wrong.toString())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.feedback.correctness").value(false)).andExpect(jsonPath("$.feedback.score").value(0))
+                .andExpect(jsonPath("$.feedback.explanation").value("protected-explanation"));
+        paused.perform(get(path)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].practice.feedback.correctness").value(false))
+                .andExpect(jsonPath("$.items[1].practice.feedback").doesNotExist());
+        responses.accept(answer(attempt, items.get(2), 2, "public-correct"));
+
+        var confirmation = "{\"expectedStateVersion\":3,\"completionConfirmed\":true}";
+        var submitted = post(path + "/submit").contentType("application/json").header("Idempotency-Key", "public-submit")
+                .content(confirmation);
+        paused.perform(submitted).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false));
+        paused.perform(submitted).andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(true));
+        assertThat(views.read(attempt).result()).isNull();
+        assertThat(count("attempt_submission")).isOne();
+        assertThat(count("attempt_finalization_intent")).isOne();
+
+        var failed = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_result_notification_event")) {
+                failed.set(true);
+                throw new SQLException("synthetic release checkpoint", "08006", 2006);
+            }
+        };
+        try { new PublicPracticeResultScheduler(resultWork, 2, "PT1S").poll(); }
+        finally { observer().reset(); }
+        assertThat(failed).isTrue();
+        assertThat(count("attempt_automatic_result")).isOne();
+        assertThat(count("attempt_result_release")).isZero();
+        assertThat(count("attempt_result_notification_event")).isZero();
+        assertThat(views.read(attempt).result()).isNull();
+
+        // Restart loses the scan cursor. The already committed grade is used without rescoring.
+        var graderCalls = new AtomicInteger();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_automatic_result")) graderCalls.incrementAndGet();
+        };
+        try {
+            var restarted = new PublicPracticeResultScheduler(resultWork, 2, "PT1S");
+            restarted.poll();
+            restarted.poll();
+        } finally { observer().reset(); }
+        assertThat(graderCalls).hasValue(0);
+        paused.perform(get(path + "/review")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.totalScore.earned").value(1))
+                .andExpect(jsonPath("$.result.totalScore.possible").value(5));
+        assertThat(count("attempt_result_release")).isOne();
+        assertThat(count("attempt_result_notification_event")).isOne();
+    }
+
+    @Test void publicStartUsesCurrentContentAuthorityAndRollsBackReachedBinding() throws Exception {
+        var order = new ArrayList<>(FAMILIES.stream().map(this::draft).toList());
+        var revision = publish(0, order);
+        binding.bind(quizId, revision);
+        var body = startBody(revision, 1);
+        var mvc = publicPracticeMvc(true);
+        var delegate = user("delegate", false);
+        grant(delegate, "ATTEMPT_CREATE", "ATTEMPT_READ", "QUIZ_UPDATE");
+        authenticate("delegate");
+        mvc.perform(publicStart("delegated", body)).andExpect(status().isNotFound());
+        assertThat(count("attempt_start_binding")).isZero();
+        grant(delegate, "QUESTION_UPDATE", "QUESTION_ADMIN");
+
+        var reached = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("UPDATE attempt_allowance_scope SET start_ids")) {
+                reached.set(true);
+                throw new SQLException("synthetic start checkpoint", "08006", 2006);
+            }
+        };
+        try { mvc.perform(publicStart("delegated", body)).andExpect(status().isServiceUnavailable()); }
+        finally { observer().reset(); }
+        assertThat(reached).isTrue();
+        assertThat(count("attempt_start_binding")).isZero();
+        assertThat(count("attempt_lifecycle_state")).isZero();
+        assertThat(count("attempt_command_receipt")).isZero();
+        mvc.perform(publicStart("delegated", body)).andExpect(status().isOk());
+        revoke(delegate, "ATTEMPT_CREATE");
+        mvc.perform(publicStart("delegated", body)).andExpect(status().isNotFound());
+        assertThat(count("attempt_start_binding")).isOne();
+
+        authenticate(username);
+        order.add(draft(QuestionType.TRUE_FALSE));
+        var next = publish(1, order);
+        mvc.perform(publicStart("new-stale", body)).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("START_STALE_PUBLICATION"));
+        mvc.perform(publicStart("bad-shape", startBody(next, 2) + "{}"))
+                .andExpect(status().isBadRequest());
+        grant(delegate, "ATTEMPT_CREATE");
+        authenticate("delegate");
+        publicPracticeMvc(false).perform(publicStart("delegated", body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.replayed").value(true)).andExpect(jsonPath("$.quizRevisionId").value(revision.toString()));
+        assertThat(count("attempt_start_binding")).isOne();
+    }
+
+    @Test void publicPracticeWorkerSkipsLockedIntentAndNeverProcessesInternalStart() throws Exception {
+        var revision = prepared();
+        var internal = starts.start(command(revision, AnswerOrder.AUTHORED, "internal")).attemptId();
+        var internalSubmission = submitPractice(internal, "internal-submit");
+        var anna = startPractice(revision, "anna");
+        var annaSubmission = submitPractice(anna, "anna-submit");
+        var borisId = user("work-editor", false);
+        grant(borisId, "ATTEMPT_CREATE", "ATTEMPT_READ", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate("work-editor");
+        var boris = startPractice(revision, "boris");
+        var borisSubmission = submitPractice(boris, "boris-submit");
+        var locked = new CountDownLatch(1);
+        var done = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var holder = worker.submit(() -> tx.executeWithoutResult(status -> {
+                sql.queryForObject("SELECT 1 FROM attempt_finalization_intent WHERE submission_id=UUID_TO_BIN(?) FOR UPDATE",
+                        Integer.class, annaSubmission.toString());
+                locked.countDown();
+                await(done);
+            }));
+            assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+            var scheduler = new PublicPracticeResultScheduler(resultWork, 1, "PT1S");
+            scheduler.poll();
+            scheduler.poll();
+            assertThat(graded(annaSubmission)).isZero();
+            assertThat(graded(borisSubmission)).isOne();
+            assertThat(graded(internalSubmission)).isZero();
+            assertThat(count("attempt_result_release")).isOne();
+            done.countDown();
+            holder.get(10, TimeUnit.SECONDS);
+        } finally {
+            done.countDown();
+            worker.shutdownNow();
+            assertThat(worker.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        new PublicPracticeResultScheduler(resultWork, 2, "PT1S").poll();
+        assertThat(graded(annaSubmission)).isOne();
+        assertThat(graded(internalSubmission)).isZero();
+        assertThat(count("attempt_result_release")).isEqualTo(2);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"QUESTION_UPDATE", "ATTEMPT_READ"})
+    void publicPracticeReleaseWaitsForTheSavedParticipantToRegainAccess(String permission) throws Exception {
+        var revision = prepared();
+        var editorName = "release-editor";
+        var editor = user(editorName, false);
+        grant(editor, "ATTEMPT_CREATE", "ATTEMPT_READ", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate(editorName);
+        var attempt = startPractice(revision, "release-after-revocation");
+        var submission = submitPractice(attempt, "submit-before-revocation");
+        revoke(editor, permission);
+        SecurityContextHolder.clearContext();
+
+        var scheduler = new PublicPracticeResultScheduler(resultWork, 1, "PT1S");
+        var denied = metrics.counter("quizmaker.practice.result.work", "version", "1", "outcome", "access_denied");
+        double previousDenials = denied.count();
+        scheduler.poll();
+        assertThat(graded(submission)).isOne();
+        assertThat(published(submission)).isZero();
+        assertThat(count("attempt_result_notification_event")).isZero();
+        assertThat(denied.count()).isEqualTo(previousDenials + 1);
+        authenticate(editorName);
+        publicPracticeMvc(true).perform(get("/api/v2/attempts/{id}/review", attempt)).andExpect(status().isNotFound());
+
+        grant(editor, permission);
+        SecurityContextHolder.clearContext();
+        scheduler.poll();
+        scheduler.poll();
+        assertThat(graded(submission)).isOne();
+        assertThat(published(submission)).isOne();
+        assertThat(count("attempt_result_notification_event")).isOne();
+        authenticate(editorName);
+        publicPracticeMvc(true).perform(get("/api/v2/attempts/{id}/review", attempt)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.totalScore.earned").value(0));
+    }
+
+    @Test void publicPracticeReleaseHoldsCurrentPermissionUntilCommit() throws Exception {
+        var revision = prepared();
+        var editorName = "release-race-editor";
+        var editor = user(editorName, false);
+        grant(editor, "ATTEMPT_CREATE", "ATTEMPT_READ", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate(editorName);
+        var attempt = startPractice(revision, "release-race-start");
+        var submission = submitPractice(attempt, "release-race-submit");
+
+        var reachedRelease = new CountDownLatch(1);
+        var allowCommit = new CountDownLatch(1);
+        var releaseConnection = new AtomicLong();
+        var threads = Executors.newFixedThreadPool(2);
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_result_release")) {
+                releaseConnection.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reachedRelease.countDown();
+                await(allowCommit, 30);
+            }
+        };
+        try {
+            var release = threads.submit(() -> new PublicPracticeResultScheduler(resultWork, 1, "PT1S").poll());
+            await(reachedRelease, 20);
+            var revocation = threads.submit(() -> revoke(editor, "QUESTION_UPDATE"));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            boolean waiting = false;
+            while (!revocation.isDone() && System.nanoTime() < deadline) {
+                waiting = Boolean.TRUE.equals(sql.queryForObject("""
+                        SELECT EXISTS (SELECT 1 FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.data_locks requesting ON requesting.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        JOIN performance_schema.threads blocking ON blocking.THREAD_ID=w.BLOCKING_THREAD_ID
+                        WHERE requesting.OBJECT_SCHEMA=? AND requesting.OBJECT_NAME='role_permissions'
+                            AND blocking.PROCESSLIST_ID=?)
+                        """, Boolean.class, SCHEMA, releaseConnection.get()));
+                if (waiting) break;
+                Thread.sleep(10);
+            }
+            assertThat(waiting).as("permission revocation waits for the real release transaction").isTrue();
+            assertThat(published(submission)).isZero();
+            allowCommit.countDown();
+            release.get(10, TimeUnit.SECONDS);
+            revocation.get(10, TimeUnit.SECONDS);
+            assertThat(published(submission)).isOne();
+            assertThat(count("attempt_result_notification_event")).isOne();
+            publicPracticeMvc(true).perform(get("/api/v2/attempts/{id}/review", attempt)).andExpect(status().isNotFound());
+        } finally {
+            allowCommit.countDown();
+            threads.shutdownNow();
+            assertThat(threads.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+    }
+
+    @Test void publicPracticeWorkerRevisitsFailedReleaseWhileNewPagesKeepArriving() {
+        var revision = prepared();
+        var clock = (AdjustableClock) context.getBean(Clock.class);
+        var first = submitPractice(startPractice(revision, "backlog-first"), "submit-first");
+        clock.now = clock.now.plusSeconds(1);
+        var second = submitPractice(startPractice(revision, "backlog-second"), "submit-second");
+
+        var scheduler = new PublicPracticeResultScheduler(resultWork, 1, "PT1S");
+        var failed = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_result_notification_event")
+                    && failed.compareAndSet(false, true)) {
+                throw new SQLException("synthetic queued release checkpoint", "08006", 2006);
+            }
+        };
+        try { scheduler.poll(); }
+        finally { observer().reset(); }
+        assertThat(failed).isTrue();
+        assertThat(graded(first)).isOne();
+        assertThat(published(first)).isZero();
+
+        clock.now = clock.now.plusSeconds(1);
+        var third = submitPractice(startPractice(revision, "backlog-third"), "submit-third");
+        scheduler.poll();
+        assertThat(published(second)).isOne();
+        assertThat(published(third)).isZero();
+        clock.now = clock.now.plusSeconds(1);
+        var fourth = submitPractice(startPractice(revision, "backlog-fourth"), "submit-fourth");
+        scheduler.poll();
+        assertThat(published(first)).isOne();
+        assertThat(graded(first)).isOne();
+        assertThat(published(third)).isZero();
+        assertThat(published(fourth)).isZero();
+        scheduler.poll();
+        scheduler.poll();
+        assertThat(published(third)).isOne();
+        assertThat(published(fourth)).isOne();
+        assertThat(count("attempt_result_notification_event")).isEqualTo(4);
+    }
+
+    private int graded(UUID submission) {
+        return sql.queryForObject("SELECT COUNT(*) FROM attempt_automatic_result WHERE submission_id=UUID_TO_BIN(?)",
+                Integer.class, submission.toString());
+    }
+
+    private int published(UUID submission) {
+        return sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_result_release p
+                JOIN attempt_automatic_result r ON r.id=p.result_id WHERE r.submission_id=UUID_TO_BIN(?)
+                """, Integer.class, submission.toString());
+    }
+
+    private UUID startPractice(UUID revision, String key) {
+        return starts.startPublicPractice(new AttemptStartService.PublicPracticeCommand(quizId, revision, 1,
+                CommandReceipt.Key.from(key)), true).attemptId();
+    }
+
+    private UUID submitPractice(UUID attempt, String key) {
+        return submissions.submit(new AttemptSubmissionService.Command(attempt, 1, true,
+                CommandReceipt.Key.from(key))).submissionId();
+    }
+
+    private String startBody(UUID revision, long version) {
+        return json.createObjectNode().put("quizRevisionId", revision.toString()).put("publicationVersion", version).toString();
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder publicStart(String key, String body) {
+        return post("/api/v2/attempts/quizzes/{id}", quizId).contentType("application/json").header("Idempotency-Key", key).content(body);
+    }
+
     private void assertHintRejected(PracticeHintService.Command command, String reason) {
         assertThatThrownBy(() -> hints.request(command)).isInstanceOfSatisfying(ResponseAcceptanceException.class,
                 error -> assertThat(error.reason().name()).isEqualTo(reason)).hasNoCause();
@@ -2251,17 +2597,29 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     private org.springframework.test.web.servlet.MockMvc concurrencyMvc(ParticipantAttemptViewService reader) {
+        return practiceMvc(reader, true);
+    }
+
+    private org.springframework.test.web.servlet.MockMvc publicPracticeMvc(boolean newStartsEnabled) {
+        return practiceMvc(views, newStartsEnabled);
+    }
+
+    private org.springframework.test.web.servlet.MockMvc practiceMvc(ParticipantAttemptViewService reader, boolean newStartsEnabled) {
         var converter = new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter();
         var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>(List.of(converter));
         new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig().extendMessageConverters(converters);
         new uk.gegc.quizmaker.features.attempt.api.ResponseBatchJsonConfig().extendMessageConverters(converters);
+        new AttemptSubmissionJsonConfig().extendMessageConverters(converters);
         return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new PublicPracticeStartController(starts, newStartsEnabled),
+                new AttemptSubmissionController(submissions, Optional.empty(), validator, Optional.empty(), false),
                 new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceController(responses, json, java.util.Optional.empty(), validator, java.util.Optional.empty()),
                 new uk.gegc.quizmaker.features.attempt.api.ResponseBatchController(batches, json),
                 new uk.gegc.quizmaker.features.attempt.api.PracticeHintController(hints),
                 new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController(reader, Optional.empty()),
                 new uk.gegc.quizmaker.features.attempt.api.AttemptFormController(delivery))
-                .setControllerAdvice(new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceErrorHandler(),
+                .setControllerAdvice(new PublicPracticeStartErrorHandler(), new AttemptSubmissionErrorHandler(),
+                        new uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceErrorHandler(),
                         new uk.gegc.quizmaker.features.attempt.api.ResponseBatchErrorHandler(),
                         new uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewErrorHandler(),
                         new uk.gegc.quizmaker.features.attempt.api.AttemptDeliveryErrorHandler())

@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -15,12 +16,36 @@ import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.attempt.application.SubmittedAttemptSource.Failure;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcSubmittedAttemptRepository implements SubmittedAttemptRepository {
     private final NamedParameterJdbcTemplate jdbc;
     public JdbcSubmittedAttemptRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
+
+    @Override public Optional<PublicPracticeParticipant> tryLockPublicPractice(UUID submissionId) {
+        try {
+            return jdbc.query("""
+                    SELECT BIN_TO_UUID(u.user_id), BIN_TO_UUID(q.quiz_id), BIN_TO_UUID(q.owner_id)
+                    FROM attempt_finalization_intent i
+                    JOIN attempt_submission s ON s.id=i.submission_id AND s.attempt_id=i.attempt_id
+                    JOIN attempt_start_binding b ON b.attempt_id=i.attempt_id AND b.public_practice=TRUE AND b.schema_version=1
+                    LEFT JOIN attempt_participant_subject u ON u.attempt_id=i.attempt_id AND u.user_id=b.user_id
+                        AND u.subject_type='AUTHENTICATED_USER' AND u.schema_version=1
+                    LEFT JOIN quiz_revisions q ON q.id=s.quiz_revision_id AND q.id=b.revision_id
+                    WHERE i.submission_id=UUID_TO_BIN(:id) FOR UPDATE OF i SKIP LOCKED
+                    """, Map.of("id", submissionId.toString()), (row, index) -> {
+                String user = row.getString(1);
+                String quiz = row.getString(2);
+                String owner = row.getString(3);
+                if (user == null || quiz == null || owner == null) throw new Failure(Failure.Reason.CORRUPT);
+                return new PublicPracticeParticipant(UUID.fromString(user), UUID.fromString(quiz), UUID.fromString(owner));
+            }).stream().findFirst();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
 
     @Override public Optional<Header> lock(UUID submissionId) {
         // Only the intent is exclusive: never upgrade shared immutable revision locks.

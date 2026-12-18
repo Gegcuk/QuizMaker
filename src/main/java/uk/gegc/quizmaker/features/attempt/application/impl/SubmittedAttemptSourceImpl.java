@@ -15,6 +15,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.ordering.QuestionOrdering
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
+import uk.gegc.quizmaker.features.attempt.domain.repository.SubmittedAttemptRepository.PublicPracticeParticipant;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
@@ -41,6 +42,12 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         this.repository=repository; this.lifecycle=lifecycle; this.snapshots=snapshots;
         this.forms=forms; this.orders=orders; this.revisions=revisions; this.contracts=contracts;
     }
+    @Override public PublicPracticeParticipant reservePublicPractice(UUID submissionId) {
+        AttemptTransactions.requireCompatible(transactions, true);
+        check(submissionId != null, INVALID_INPUT);
+        return repository.tryLockPublicPractice(submissionId).orElseThrow(() -> new Failure(BUSY));
+    }
+
     @Override public Facts lock(UUID submissionId) {
         AttemptTransactions.requireCompatible(transactions, true);
         check(submissionId != null, INVALID_INPUT);
