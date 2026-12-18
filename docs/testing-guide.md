@@ -1881,7 +1881,7 @@ rejection of extra case source fields and an empty `DOCUMENT` ranges array.
 Use JDK 17, disposable MySQL and the offline provider configuration.
 
 ```sh
-./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,ResponseAcceptanceOpenApiTest,SectionProgressOpenApiTest
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,SectionedAttemptStartActivationTest,ResponseAcceptanceOpenApiTest,SectionProgressOpenApiTest
 ```
 
 Publish a flat quiz, its sectioned revision with an atomic case, and the exact
@@ -1893,6 +1893,11 @@ pause. Recover the original body and key after both uncertain commit outcomes.
 Two identical commands converge while a different authorized actor on the same
 revision can commit before the first transaction releases. Inject failures
 after form and clock writes and check durable state from a fresh transaction.
+Remove a saved case-text binding from either the first or a later section in the
+disposable schema. Verify that neither an attempt nor a clock survives the
+rejection, then restore the binding and retry with the original key and body.
+Check that the start gate and Spring controller conditions agree for literal
+true values, an absent flag, and alternate boolean spellings.
 Check full and grouped OpenAPI, including the optional progress link and the
 flat acknowledgement. Finish with the standard four-worker clean verification.
 

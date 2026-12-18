@@ -91,6 +91,13 @@ Both the form and any timer roll back with the receipt. The initial section
 version is zero. The clock uses the persisted start instant and the earlier
 applicable deadline. An untimed section gains no section clock.
 
+Fresh starts require the progress, navigation, and participant-view controllers.
+Their flags must equal `true`, ignoring case, as in the controllers' activation
+conditions. Before creating the form, the service checks the published case-text
+bindings for every selected section in batches. A missing binding returns
+`503 START_MATERIAL_UNAVAILABLE` and rolls back the start. After the binding is
+restored, the same key and body can start with the full configured time.
+
 V198 keeps the section allowance scope and committed-start evidence separate from
 the flat publication ledger. Its scope is the authenticated participant, exact
 structured revision and expected base publication version. An active flat attempt

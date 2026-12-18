@@ -24,6 +24,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.slf4j.LoggerFactory;
@@ -505,6 +506,58 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(launchRows(launch, "attempt_section_start_binding")).isOne();
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void sectionStartRejectsMissingCaseTextBeforeStartingTheClock(int caseIndex) throws Exception {
+        var launch = publishLaunch(2, true);
+        var revisionId = launch.revision().id().toString();
+        var missing = launch.revision().caseBlocks().get(caseIndex);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var tables = List.of("attempt_section_start_guard", "attempt_section_allowance_scope",
+                "attempt_section_start_binding", "attempt_command_receipt", "attempt_policy_snapshot", "attempt_form",
+                "attempt_form_structure", "attempt_lifecycle_state", "attempt_trace_stream", "attempt_timing",
+                "attempt_section_timing");
+        var before = tables.stream().map(table -> sql.queryForObject("SELECT COUNT(*) FROM " + table, Long.class)).toList();
+        // Published bindings are immutable. Simulate a partial loss in this disposable schema only.
+        sql.execute("DROP TRIGGER revision_case_text_no_delete");
+        try {
+            assertThat(sql.update("""
+                    DELETE FROM quiz_revision_case_texts WHERE quiz_revision_id=UUID_TO_BIN(?) AND case_id=UUID_TO_BIN(?)
+                    """, revisionId, missing.id().toString())).isOne();
+        } finally {
+            sql.execute("""
+                    CREATE TRIGGER revision_case_text_no_delete BEFORE DELETE ON quiz_revision_case_texts
+                    FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Published case text is immutable'
+                    """);
+        }
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM quiz_revision_case_texts WHERE quiz_revision_id=UUID_TO_BIN(?)
+                """, Integer.class, revisionId)).isOne();
+
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var denial = mvc.perform(startRequest(launch, "missing-case", body))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("START_MATERIAL_UNAVAILABLE"))
+                .andExpect(jsonPath("$.attemptId").doesNotExist()).andReturn().getResponse().getContentAsString();
+        assertThat(denial).doesNotContain(missing.id().toString(), "Grammar shared case", "Vocabulary hidden case");
+        for (int index = 0; index < tables.size(); index++) {
+            String table = tables.get(index);
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM " + table, Long.class)).as(table).isEqualTo(before.get(index));
+        }
+
+        assertThat(sql.update("""
+                INSERT INTO quiz_revision_case_texts(quiz_revision_id,case_id,stimulus_revision_id,source_kind)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'DIRECT')
+                """, revisionId, missing.id().toString(), missing.stimulusRevisionId().toString())).isOne();
+        var repaired = startMvc(launch.settings(true), at(NOW.plusSeconds(180)), true);
+        var started = startAcknowledgement(repaired, launch, "missing-case", body, false);
+        String path = "/api/v2/attempts/" + started.path("attemptId").asText();
+        repaired.perform(get(path + "/sections/progress")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sectionTiming.serverTime").value("2026-11-20T12:03:00Z"))
+                .andExpect(jsonPath("$.sectionTiming.startsAt").value("2026-11-20T12:03:00Z"))
+                .andExpect(jsonPath("$.sectionTiming.effectiveDeadline").value("2026-11-20T12:13:00Z"));
+        repaired.perform(firstSectionRequest(path, "first-after-repair")).andExpect(status().isOk());
+    }
+
     @Test
     void sectionStartReadsTheBankInBatchesAndReplayReadsOnlyBoundedEvidence() throws Exception {
         var small = measureSectionLaunch(2);
@@ -553,6 +606,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         source.reset();
         source.measureRows = true;
         startAcknowledgement(mvc, launch, "measured", body, false);
+        assertThat(source.selects.stream().filter(query -> query.contains("quiz_revision_case_texts")).toList())
+                .singleElement().satisfies(query -> assertThat(query).startsWith("SELECT c.id\n").doesNotContain("s.passage"));
         int freshSelects = source.selects.size();
         long freshRows = source.returnedRows.get();
         source.reset();
@@ -561,7 +616,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var cost = new LaunchReadCost(freshSelects, freshRows, source.selects.size(), source.returnedRows.get(),
                 source.returnedBytes.get());
         assertThat(source.selects).noneMatch(query -> query.contains("quiz_revision_items")
-                || query.contains("section_execution_policies") || query.contains("attempt_form_section_item"));
+                || query.contains("section_execution_policies") || query.contains("attempt_form_section_item")
+                || query.contains("quiz_revision_case_texts"));
         source.reset();
         return cost;
     }
@@ -1705,8 +1761,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var beans = new StaticListableBeanFactory();
         var sections = progression(clock);
         StructuredFormRepository forms = proxy(new JdbcStructuredFormRepository(named));
-        beans.addBean("sectionedStart", new SectionedAttemptStart(settings, true, true, true,
-                proxy(new JdbcSectionExecutionPolicyRepository(named)), materializer, forms, sections));
+        var environment = new MockEnvironment().withProperty("quizmaker.attempts.section-commands-enabled", "true")
+                .withProperty("quizmaker.attempts.navigation-commands-enabled", "true")
+                .withProperty("quizmaker.attempts.participant-view-enabled", "true");
+        beans.addBean("sectionedStart", new SectionedAttemptStart(settings, environment,
+                proxy(new JdbcSectionExecutionPolicyRepository(named)), materializer, forms, sections, caseContent()));
         QuizPracticeSourceService sources = proxy(new QuizPracticeSourceServiceImpl(new JdbcQuizPracticeSourceRepository(named), revisions));
         AttemptAllowanceService allowance = proxy(new AttemptAllowanceServiceImpl(new JdbcAttemptAllowanceRepository(named),
                 new RetakeEligibilityServiceImpl(clock, metrics), new PublicationAttemptEntryReader()));

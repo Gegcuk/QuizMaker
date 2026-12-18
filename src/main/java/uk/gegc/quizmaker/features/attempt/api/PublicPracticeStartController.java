@@ -79,7 +79,8 @@ public class PublicPracticeStartController {
             content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = PublicPracticeStartProblem.class)))
     @ApiResponse(responseCode = "422", description = "Unsupported saved publication, form or question family",
             content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = PublicPracticeStartProblem.class)))
-    @ApiResponse(responseCode = "503", description = "New starts paused, temporarily unavailable, or commit outcome unknown. Keep the original key and body.",
+    @ApiResponse(responseCode = "503", description = "New starts paused, published case content unavailable, service temporarily "
+            + "unavailable, or commit outcome unknown. Keep the original key and body.",
             headers = @Header(name = "Retry-After", description = "900 seconds for TARGET_EXECUTION_TEMPORARILY_PAUSED",
                     schema = @Schema(type = "integer", example = "900")),
             content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = PublicPracticeStartProblem.class)))

@@ -13,6 +13,6 @@ public interface QuizCaseContentReader {
     /** Resolves the complete requested set, or fails closed. Keep transport-supplied values out of the scope. */
     Map<Binding, Snapshot> read(ReadScope verifiedScope, Set<Binding> authorizedBindings);
 
-    /** Verifies exact captured case bindings before delivery is recorded, without loading passages. */
+    /** Verifies exact captured case bindings without loading passages. */
     void requireAvailable(ReadScope verifiedScope, Set<UUID> authorizedCaseIds);
 }

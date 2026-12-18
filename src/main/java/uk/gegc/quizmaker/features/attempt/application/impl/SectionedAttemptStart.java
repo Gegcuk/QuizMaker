@@ -1,7 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
 import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer;
@@ -17,12 +17,17 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPoli
 import uk.gegc.quizmaker.features.attempt.domain.repository.StructuredFormRepository;
 import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import uk.gegc.quizmaker.features.attempt.infra.policy.SectionExecutionPolicyFormat;
+import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.ReadScope;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionCaseBlock;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.require;
@@ -37,21 +42,23 @@ public class SectionedAttemptStart {
     private final StructuredFormMaterializer materializer;
     private final StructuredFormRepository forms;
     private final SectionProgressService progress;
+    private final QuizCaseContentReader caseContent;
     private final SectionExecutionPolicyFormat policyFormat = new SectionExecutionPolicyFormat();
     private final CanonicalPolicyFormat snapshotFormat = new CanonicalPolicyFormat();
 
-    public SectionedAttemptStart(SectionedStartProperties launch,
-            @Value("${quizmaker.attempts.section-commands-enabled:false}") boolean sectionCommandsEnabled,
-            @Value("${quizmaker.attempts.navigation-commands-enabled:false}") boolean navigationEnabled,
-            @Value("${quizmaker.attempts.participant-view-enabled:false}") boolean participantViewEnabled,
+    public SectionedAttemptStart(SectionedStartProperties launch, Environment environment,
             SectionExecutionPolicyRepository policies, StructuredFormMaterializer materializer,
-            StructuredFormRepository forms, SectionProgressService progress) {
+            StructuredFormRepository forms, SectionProgressService progress, QuizCaseContentReader caseContent) {
         this.launch = launch;
-        this.participantRoutesEnabled = sectionCommandsEnabled && navigationEnabled && participantViewEnabled;
+        // Match @ConditionalOnProperty(havingValue = "true") on the participant controllers.
+        this.participantRoutesEnabled = List.of("quizmaker.attempts.section-commands-enabled",
+                        "quizmaker.attempts.navigation-commands-enabled", "quizmaker.attempts.participant-view-enabled")
+                .stream().allMatch(property -> "true".equalsIgnoreCase(environment.getProperty(property)));
         this.policies = policies;
         this.materializer = materializer;
         this.forms = forms;
         this.progress = progress;
+        this.caseContent = caseContent;
     }
 
     boolean matches(UUID quizId, UUID requestedRevision) {
@@ -80,6 +87,19 @@ public class SectionedAttemptStart {
         } catch (SectionExecutionPolicyException failure) {
             throw new AttemptStartException(failure.reason() == SectionExecutionPolicyException.Reason.UNSUPPORTED_VERSION
                     ? UNSUPPORTED_VERSION : UNSUPPORTED_CAPABILITY);
+        }
+    }
+
+    void requireCaseContent(QuizRevision revision) {
+        if (revision.caseBlocks().isEmpty()) return;
+        var caseIds = revision.caseBlocks().stream().map(RevisionCaseBlock::id).collect(Collectors.toUnmodifiableSet());
+        try {
+            caseContent.requireAvailable(new ReadScope(revision.quizId(), revision.id(), revision.ownerId()), caseIds);
+        } catch (CaseContentException failure) {
+            throw new AttemptStartException(switch (failure.reason()) {
+                case PERSISTENCE_UNAVAILABLE, UNKNOWN_OUTCOME -> PERSISTENCE_UNAVAILABLE;
+                default -> MATERIAL_UNAVAILABLE;
+            });
         }
     }
 

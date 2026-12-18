@@ -431,6 +431,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var allowanceScope = new RetakeEligibility.Scope(subject.userId(), RetakeEligibility.ContextKind.SECTION_PUBLICATION,
                 revision.id(), command.publicationVersion());
         allowance.check(allowanceScope, resolution.policy().attempts());
+        sectionStart.requireCaseContent(revision);
         var snapshot = snapshots.createOrReplaySection(access.ownerId(), new PolicySnapshot(UUID.randomUUID(), resolution));
         var form = sectionStart.materialize(access.ownerId(), revision);
         return persistFormStart(subject, snapshot, form, commandId, allowanceScope, null, null, null, false, sectionStart);
