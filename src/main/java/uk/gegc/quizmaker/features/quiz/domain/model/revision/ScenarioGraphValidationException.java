@@ -21,4 +21,8 @@ public final class ScenarioGraphValidationException extends RuntimeException {
     public Reason reason() { return reason; }
 
     public String path() { return path; }
+
+    public ScenarioGraphValidationException atPath(String authoredPath) {
+        return new ScenarioGraphValidationException(reason, authoredPath);
+    }
 }

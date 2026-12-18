@@ -33,6 +33,9 @@ public interface QuestionRevisionContractService {
      */
     boolean replayIfExact(UUID ownerId, UUID quizRevisionId, List<QuestionContractBinding> bindings);
 
+    /** Bind a complete published revision inside its owning transaction, reusing exact saved bindings when possible. */
+    void bindPublication(UUID ownerId, UUID quizRevisionId, List<QuestionContractBinding> bindings);
+
     void bind(UUID ownerId, UUID quizRevisionId, List<QuestionContractBinding> bindings);
     Map<UUID, ResolvedQuestionContracts> resolve(UUID ownerId, UUID quizRevisionId);
 }

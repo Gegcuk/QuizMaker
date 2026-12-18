@@ -1,5 +1,30 @@
 # QuizMaker Testing Guide
 
+## Author scenario publication and preview (#1074)
+
+With JDK 17 and disposable MySQL in the offline environment, run the author HTTP and
+graph tests before the full verification.
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#scenario*,ScenarioGraphValidatorTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1074-verify-RUN
+```
+
+The HTTP tests publish from a real flat revision and evaluate full-credit and fallback
+branches using option IDs returned by preview. They verify replay after republication,
+current-author and question-source denials, graph validation, live schemas, and concurrent
+requests for one command. Faults after the graph, contracts and receipt were written
+exercise rollback and a lost acknowledgement. Fresh observers check the durable rows.
+The query comparison uses graphs with three and twenty-one question occurrences. Bulk
+content, source authorization and contract reads use the same statement count below
+the batch limits, with returned rows and bytes growing with actual graph size.
+The publication tests measure binding SQL separately for the same sizes on initial
+publication and on a new publication that reuses exact existing bindings. The
+latter requires zero binding writes. Additional HTTP regressions hold real
+question-revision locks, corrupt or remove a committed binding in the disposable
+catalog, and check diagnostic paths against the authored JSON order.
+
 ## Public practice start and result processing (#609)
 
 Run with JDK 17, cached Maven dependencies and disposable MySQL 8.4 using the

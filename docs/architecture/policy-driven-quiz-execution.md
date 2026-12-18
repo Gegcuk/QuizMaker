@@ -7136,6 +7136,40 @@ The controller never receives scenario routing input. Branches, conditions, alte
 questions, and decision provenance remain private. All participant operations retain current
 authorization and the v2 READ_COMMITTED contract. Responses use no-store.
 
+### Author scenario publication and preview (#1074)
+
+The `quizzes` API publishes text-only format-4 scenarios through
+`POST /api/v1/quizzes/{quizId}/publications/scenarios`. An active author sends the
+current flat revision ID and publication version, a new `commandId`, and an ordered
+graph. ITEM nodes reference the `questionRevisionId` returned by that flat publication.
+The server resolves those occurrences and their saved option identities. It validates
+the full graph using #573 and captures the response and scoring contracts used for routing.
+Version 1 supports the existing `SCORE_IS` outcomes and explicit default edges.
+
+A fresh command takes the existing quiz publication lock and checks the current flat
+head. V197 records the author command and exact scenario revision in the same transaction
+as the graph and contract bindings. Existing exact bindings are verified under shared
+question locks. Initial binding uses ordered batches under exclusive question locks.
+The HTTP validation path uses the author's original node and edge indexes, including
+when the stored graph orders edges by source. A temporary SQL conflict returns 503.
+A missing or invalid stored contract required by preview is a server integrity error.
+Replaying the same command and body validates current
+quiz and source authority before returning the stored acknowledgement, even after the
+flat head moves. Changed input with the same command ID and a fresh command targeting a
+replaced base each return 409. The flat head and ordinary publication history use their
+existing records. Historical graph readers continue to use the sealed graph.
+
+An authorized author previews the exact saved revision at
+`POST /api/v1/quizzes/{quizId}/publications/scenarios/{revisionId}/preview`. Submit an
+empty `steps` list for the first item. To advance, append the displayed node ID and a
+sample answer using its saved option IDs. Omitting the answer advances an unconditional
+item only. A conditional fork evaluates the exact saved scoring adapter and waits for an
+answer. The server returns the visited node IDs and the current item or terminal state.
+A path mismatch fails before returning any content. Preview persists no sessions, answers,
+attempts, allowances or results. Assignment consumes the immutable reference in #1075.
+Extended conditions, teacher path inspection and learner activation belong to #1076,
+#1077 and #670 respectively.
+
 ### Executable graph publication validation (#573)
 
 New format-4 publications validate the complete graph under the existing per-revision key before

@@ -138,27 +138,42 @@ public class QuestionRevisionContractServiceImpl implements QuestionRevisionCont
         boolean standalone = !TransactionSynchronizationManager.isActualTransactionActive();
         execute(writeTransaction, () -> {
             if (standalone) declare(ownerId, Collections.singleton(quizRevisionId), ContractScopeIntent.WRITE);
-            var declared = requireRevision(ownerId, quizRevisionId);
-            if (currentScope().intent != ContractScopeIntent.WRITE) throw new ContractResolutionException(SCOPE_VIOLATION);
-            var actual = repository.findQuestionRevisionIds(ownerId, quizRevisionId)
-                    .orElseThrow(() -> new ContractResolutionException(REVISION_UNAVAILABLE));
-            requireMembership(declared, actual);
-            if (bindings == null || bindings.stream().anyMatch(Objects::isNull)) {
-                throw new ContractResolutionException(INVALID_BINDING);
-            }
-            var ids = new HashSet<UUID>();
-            bindings.forEach(binding -> {
-                if (!ids.add(binding.questionRevisionId())) throw new ContractResolutionException(INVALID_BINDING);
-            });
-            if (!ids.equals(actual)) throw new ContractResolutionException(INVALID_BINDING);
-            var ordered = bindings.stream()
-                    .sorted(Comparator.comparing(binding -> binding.questionRevisionId().toString())).toList();
-            for (var binding : ordered) {
+            for (var binding : orderedWriteBindings(ownerId, quizRevisionId, bindings)) {
                 registry.resolve(binding);
                 repository.insert(ownerId, quizRevisionId, binding);
             }
             return null;
         });
+    }
+
+    @Override
+    public void bindPublication(UUID ownerId, UUID quizRevisionId, List<QuestionContractBinding> bindings) {
+        if (replayIfExact(ownerId, quizRevisionId, bindings)) return;
+        declareScope(ownerId, Collections.singleton(quizRevisionId), ContractScopeIntent.WRITE);
+        execute(writeTransaction, () -> {
+            var ordered = orderedWriteBindings(ownerId, quizRevisionId, bindings);
+            ordered.forEach(registry::resolve);
+            repository.insertAll(ownerId, quizRevisionId, ordered);
+            return null;
+        });
+    }
+
+    private List<QuestionContractBinding> orderedWriteBindings(UUID ownerId, UUID quizRevisionId,
+                                                               List<QuestionContractBinding> bindings) {
+        var declared = requireRevision(ownerId, quizRevisionId);
+        if (currentScope().intent != ContractScopeIntent.WRITE) throw new ContractResolutionException(SCOPE_VIOLATION);
+        var actual = repository.findQuestionRevisionIds(ownerId, quizRevisionId)
+                .orElseThrow(() -> new ContractResolutionException(REVISION_UNAVAILABLE));
+        requireMembership(declared, actual);
+        if (bindings == null || bindings.stream().anyMatch(Objects::isNull)) {
+            throw new ContractResolutionException(INVALID_BINDING);
+        }
+        var ids = new HashSet<UUID>();
+        for (var binding : bindings) {
+            if (!ids.add(binding.questionRevisionId())) throw new ContractResolutionException(INVALID_BINDING);
+        }
+        if (!ids.equals(actual)) throw new ContractResolutionException(INVALID_BINDING);
+        return bindings.stream().sorted(Comparator.comparing(binding -> binding.questionRevisionId().toString())).toList();
     }
 
     @Override

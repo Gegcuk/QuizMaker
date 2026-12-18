@@ -58,6 +58,8 @@ public class QuizRevisionPublicationJsonConfig implements WebMvcConfigurer {
         var rubricMapper = strict.copy().enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
         converters.add(0, new PublicationRequestConverter(rubricMapper, validator, SaveRubricDraftRequest.class));
         converters.add(0, new PublicationRequestConverter(rubricMapper, validator, PublishRubricRequest.class));
+        converters.add(0, new PublicationRequestConverter(rubricMapper, validator, QuizScenarioAuthoringController.PublishRequest.class));
+        converters.add(0, new PublicationRequestConverter(rubricMapper, validator, QuizScenarioAuthoringController.PreviewRequest.class));
     }
 
     private static final class PublicationRequestConverter extends MappingJackson2HttpMessageConverter {
