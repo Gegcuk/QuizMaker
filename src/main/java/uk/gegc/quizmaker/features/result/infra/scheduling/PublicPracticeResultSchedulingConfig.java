@@ -15,7 +15,8 @@ public class PublicPracticeResultSchedulingConfig {
         for (String adapter : List.of("flat-delivery", "participant-view", "response-acceptance",
                 "response-batch", "practice-feedback", "submission")) {
             String property = "quizmaker.attempts." + adapter + "-enabled";
-            if (!environment.getProperty(property, Boolean.class, false)) {
+            // Match @ConditionalOnProperty(havingValue = "true") on the corresponding controller.
+            if (!"true".equalsIgnoreCase(environment.getProperty(property))) {
                 throw new IllegalStateException("Public practice requires " + property);
             }
         }

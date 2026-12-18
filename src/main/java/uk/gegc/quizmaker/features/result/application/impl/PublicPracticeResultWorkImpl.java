@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.result.application.impl;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Service;
@@ -39,15 +40,27 @@ public class PublicPracticeResultWorkImpl implements PublicPracticeResultWork {
         scan.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
-    @Override public Cursor processBatch(int limit, Cursor after) {
+    @Override public ScanPosition processBatch(int limit, ScanPosition position) {
         if (limit < 1 || limit > MAX_BATCH) throw new IllegalArgumentException("Invalid public practice result batch size");
-        final var page = scan.execute(status -> pending.pending(limit, after));
-        for (Pending item : page) {
+        var batch = scan.execute(status -> loadBatch(limit, position));
+        for (Pending item : batch.items()) {
             observeAge(item);
             process(item);
         }
-        // Failed and busy records stay durable. Move past them and revisit after wrapping the scan.
-        return page.size() == limit ? page.get(page.size() - 1).cursor() : null;
+        return batch.next();
+    }
+
+    private record Batch(List<Pending> items, ScanPosition next) { }
+
+    private Batch loadBatch(int limit, ScanPosition position) {
+        var through = position == null ? pending.endOfPass().orElse(null) : position.through();
+        if (through == null) return new Batch(List.of(), null);
+
+        var items = pending.pending(limit, position == null ? null : position.after(), through);
+        if (items.size() < limit) return new Batch(items, null);
+        var last = items.get(items.size() - 1).cursor();
+        // Revisit failed and busy rows on the next pass, even if arrivals filled every page.
+        return new Batch(items, last.equals(through) ? null : new ScanPosition(last, through));
     }
 
     private void process(Pending item) {

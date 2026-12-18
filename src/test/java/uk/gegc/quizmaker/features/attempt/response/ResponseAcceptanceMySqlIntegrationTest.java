@@ -1931,9 +1931,144 @@ class ResponseAcceptanceMySqlIntegrationTest {
         assertThat(count("attempt_result_release")).isEqualTo(2);
     }
 
+    @ParameterizedTest @ValueSource(strings = {"QUESTION_UPDATE", "ATTEMPT_READ"})
+    void publicPracticeReleaseWaitsForTheSavedParticipantToRegainAccess(String permission) throws Exception {
+        var revision = prepared();
+        var editorName = "release-editor";
+        var editor = user(editorName, false);
+        grant(editor, "ATTEMPT_CREATE", "ATTEMPT_READ", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate(editorName);
+        var attempt = startPractice(revision, "release-after-revocation");
+        var submission = submitPractice(attempt, "submit-before-revocation");
+        revoke(editor, permission);
+        SecurityContextHolder.clearContext();
+
+        var scheduler = new PublicPracticeResultScheduler(resultWork, 1, "PT1S");
+        var denied = metrics.counter("quizmaker.practice.result.work", "version", "1", "outcome", "access_denied");
+        double previousDenials = denied.count();
+        scheduler.poll();
+        assertThat(graded(submission)).isOne();
+        assertThat(published(submission)).isZero();
+        assertThat(count("attempt_result_notification_event")).isZero();
+        assertThat(denied.count()).isEqualTo(previousDenials + 1);
+        authenticate(editorName);
+        publicPracticeMvc(true).perform(get("/api/v2/attempts/{id}/review", attempt)).andExpect(status().isNotFound());
+
+        grant(editor, permission);
+        SecurityContextHolder.clearContext();
+        scheduler.poll();
+        scheduler.poll();
+        assertThat(graded(submission)).isOne();
+        assertThat(published(submission)).isOne();
+        assertThat(count("attempt_result_notification_event")).isOne();
+        authenticate(editorName);
+        publicPracticeMvc(true).perform(get("/api/v2/attempts/{id}/review", attempt)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.totalScore.earned").value(0));
+    }
+
+    @Test void publicPracticeReleaseHoldsCurrentPermissionUntilCommit() throws Exception {
+        var revision = prepared();
+        var editorName = "release-race-editor";
+        var editor = user(editorName, false);
+        grant(editor, "ATTEMPT_CREATE", "ATTEMPT_READ", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate(editorName);
+        var attempt = startPractice(revision, "release-race-start");
+        var submission = submitPractice(attempt, "release-race-submit");
+
+        var reachedRelease = new CountDownLatch(1);
+        var allowCommit = new CountDownLatch(1);
+        var releaseConnection = new AtomicLong();
+        var threads = Executors.newFixedThreadPool(2);
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_result_release")) {
+                releaseConnection.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reachedRelease.countDown();
+                await(allowCommit, 30);
+            }
+        };
+        try {
+            var release = threads.submit(() -> new PublicPracticeResultScheduler(resultWork, 1, "PT1S").poll());
+            await(reachedRelease, 20);
+            var revocation = threads.submit(() -> revoke(editor, "QUESTION_UPDATE"));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            boolean waiting = false;
+            while (!revocation.isDone() && System.nanoTime() < deadline) {
+                waiting = Boolean.TRUE.equals(sql.queryForObject("""
+                        SELECT EXISTS (SELECT 1 FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.data_locks requesting ON requesting.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        JOIN performance_schema.threads blocking ON blocking.THREAD_ID=w.BLOCKING_THREAD_ID
+                        WHERE requesting.OBJECT_SCHEMA=? AND requesting.OBJECT_NAME='role_permissions'
+                            AND blocking.PROCESSLIST_ID=?)
+                        """, Boolean.class, SCHEMA, releaseConnection.get()));
+                if (waiting) break;
+                Thread.sleep(10);
+            }
+            assertThat(waiting).as("permission revocation waits for the real release transaction").isTrue();
+            assertThat(published(submission)).isZero();
+            allowCommit.countDown();
+            release.get(10, TimeUnit.SECONDS);
+            revocation.get(10, TimeUnit.SECONDS);
+            assertThat(published(submission)).isOne();
+            assertThat(count("attempt_result_notification_event")).isOne();
+            publicPracticeMvc(true).perform(get("/api/v2/attempts/{id}/review", attempt)).andExpect(status().isNotFound());
+        } finally {
+            allowCommit.countDown();
+            threads.shutdownNow();
+            assertThat(threads.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+    }
+
+    @Test void publicPracticeWorkerRevisitsFailedReleaseWhileNewPagesKeepArriving() {
+        var revision = prepared();
+        var clock = (AdjustableClock) context.getBean(Clock.class);
+        var first = submitPractice(startPractice(revision, "backlog-first"), "submit-first");
+        clock.now = clock.now.plusSeconds(1);
+        var second = submitPractice(startPractice(revision, "backlog-second"), "submit-second");
+
+        var scheduler = new PublicPracticeResultScheduler(resultWork, 1, "PT1S");
+        var failed = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.stripLeading().startsWith("INSERT INTO attempt_result_notification_event")
+                    && failed.compareAndSet(false, true)) {
+                throw new SQLException("synthetic queued release checkpoint", "08006", 2006);
+            }
+        };
+        try { scheduler.poll(); }
+        finally { observer().reset(); }
+        assertThat(failed).isTrue();
+        assertThat(graded(first)).isOne();
+        assertThat(published(first)).isZero();
+
+        clock.now = clock.now.plusSeconds(1);
+        var third = submitPractice(startPractice(revision, "backlog-third"), "submit-third");
+        scheduler.poll();
+        assertThat(published(second)).isOne();
+        assertThat(published(third)).isZero();
+        clock.now = clock.now.plusSeconds(1);
+        var fourth = submitPractice(startPractice(revision, "backlog-fourth"), "submit-fourth");
+        scheduler.poll();
+        assertThat(published(first)).isOne();
+        assertThat(graded(first)).isOne();
+        assertThat(published(third)).isZero();
+        assertThat(published(fourth)).isZero();
+        scheduler.poll();
+        scheduler.poll();
+        assertThat(published(third)).isOne();
+        assertThat(published(fourth)).isOne();
+        assertThat(count("attempt_result_notification_event")).isEqualTo(4);
+    }
+
     private int graded(UUID submission) {
         return sql.queryForObject("SELECT COUNT(*) FROM attempt_automatic_result WHERE submission_id=UUID_TO_BIN(?)",
                 Integer.class, submission.toString());
+    }
+
+    private int published(UUID submission) {
+        return sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_result_release p
+                JOIN attempt_automatic_result r ON r.id=p.result_id WHERE r.submission_id=UUID_TO_BIN(?)
+                """, Integer.class, submission.toString());
     }
 
     private UUID startPractice(UUID revision, String key) {

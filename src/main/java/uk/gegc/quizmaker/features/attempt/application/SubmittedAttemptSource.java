@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
 import uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshot;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository.Submission;
+import uk.gegc.quizmaker.features.attempt.domain.repository.SubmittedAttemptRepository.PublicPracticeParticipant;
 import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
@@ -16,8 +17,8 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
  */
 public interface SubmittedAttemptSource {
     Facts lock(UUID submissionId);
-    /** Reserves a marked #609 intent without waiting behind another processor. */
-    void reservePublicPractice(UUID submissionId);
+    /** Reserves a marked #609 intent without waiting and returns its saved subject and quiz scope. */
+    PublicPracticeParticipant reservePublicPractice(UUID submissionId);
     /** Read-only current response evidence. Does not lock/claim a finalization intent. */
     List<AcceptedResponseRepository.Value> responses(UUID attemptId);
 

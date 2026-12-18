@@ -17,7 +17,13 @@ writers. Its reached SQL failures prove rollback at start and after a release wr
 A new processor recovers the unreleased committed grade. The competing worker test
 holds the submitted intent for one participant and observes another participant's
 committed release before it unlocks. Internal attempts with the same practice
-preset are excluded by their saved start binding. Legacy HTTP regressions remain
+preset are excluded by their saved start binding. Revocation before release leaves
+one grade and zero release events, and restoration publishes that grade once.
+A separate test observes a revocation waiting on the grant lock before publication
+commits. The bounded-pass test keeps submitting work during a poll series and
+verifies that the same worker revisits a failed release. Activation tests check
+all six controller flags against absent values and alternate boolean spellings.
+Legacy HTTP regressions remain
 in `LegacyCompatibilityHttpIntegrationTest` and `LegacyAttemptTimeoutMySqlIntegrationTest`.
 
 ## Recording upload (#317)

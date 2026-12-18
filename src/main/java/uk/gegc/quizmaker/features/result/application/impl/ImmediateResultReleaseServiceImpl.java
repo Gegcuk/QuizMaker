@@ -10,6 +10,8 @@ import org.springframework.transaction.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
+import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.result.application.ImmediateResultReleaseService;
 import uk.gegc.quizmaker.features.result.domain.model.*;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
@@ -20,6 +22,7 @@ import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseExcept
 @Service
 public class ImmediateResultReleaseServiceImpl implements ImmediateResultReleaseService {
     private final SubmittedAttemptSource source;
+    private final QuizPracticeSourceService quizzes;
     private final AutomaticResultRepository results;
     private final ResultReleaseRepository releases;
     private final ExecutionTraceService trace;
@@ -28,10 +31,10 @@ public class ImmediateResultReleaseServiceImpl implements ImmediateResultRelease
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
 
-    public ImmediateResultReleaseServiceImpl(SubmittedAttemptSource source, AutomaticResultRepository results,
+    public ImmediateResultReleaseServiceImpl(SubmittedAttemptSource source, QuizPracticeSourceService quizzes, AutomaticResultRepository results,
             ResultReleaseRepository releases, ExecutionTraceService trace, ResultNotificationEventRepository events, Clock clock, MeterRegistry metrics,
             PlatformTransactionManager manager) {
-        this.source = source; this.results = results; this.releases = releases; this.trace = trace; this.events = events;
+        this.source = source; this.quizzes = quizzes; this.results = results; this.releases = releases; this.trace = trace; this.events = events;
         this.clock = clock; this.metrics = metrics;
         transaction = new TransactionTemplate(manager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -52,7 +55,11 @@ public class ImmediateResultReleaseServiceImpl implements ImmediateResultRelease
             require(submissionId != null, INVALID_INPUT);
             var committed = transaction.execute(status -> {
                 try {
-                    if (publicPractice) source.reservePublicPractice(submissionId);
+                    if (publicPractice) {
+                        var participant = source.reservePublicPractice(submissionId);
+                        require(quizzes.findParticipantAccess(participant.userId(), participant.quizId(), PermissionName.ATTEMPT_READ)
+                                .filter(access -> access.ownerId().equals(participant.ownerId())).isPresent(), ACCESS_DENIED);
+                    }
                     return execute(submissionId);
                 }
                 catch (RuntimeException failure) { throw ResultReleaseFailures.safe(failure); }

@@ -30,8 +30,16 @@ the form, lifecycle, trace and receipt. Existing bindings and previous writers h
 the false default. The periodic processor discovers marked committed submission
 intents. Each grade and immediate release uses its existing independent transaction
 and canonical submission identity. The real intent lock is acquired without waiting
-behind a different processor. The scan advances past busy or failed records and
-wraps when it reaches the end. A restart can begin at the head because both writers
+behind a different processor. Before publishing, the worker takes shared locks on
+the saved participant's current `ATTEMPT_READ` and owner/full-editor authority for
+the exact quiz, even when replaying an existing release. Publication and its event
+commit under those locks. If authority is missing, the calculated grade stays pending
+and a later poll can release it after access is restored.
+
+Each scan captures the greatest pending creation-time and submission-ID pair at
+its start. The scan advances past busy or failed records within that bound and starts
+again at the head after the bound is reached or exhausted. New tail work cannot
+delay a retry indefinitely. A restart can begin at the head because both writers
 reconcile immutable output. A committed grade with no release is still discoverable.
 The participant sees per-item feedback on confirmed acceptance and the final total
 only after committed release. The scheduler does not process internal, assignment,
@@ -39,7 +47,8 @@ guest or other feature starts.
 
 Keep `quizmaker.attempts.practice-flow-enabled` off until first-launch evidence is
 approved. Enabling it requires the flat-delivery, participant-view, response-acceptance,
-response-batch, practice-feedback and submission adapters, and explicit
+response-batch, practice-feedback and submission adapter flags to use the literal
+`true` accepted by their controller conditions, and explicit
 `quizmaker.attempts.practice-result-batch-size` (1–100) and
 `quizmaker.attempts.practice-result-poll-delay` (positive ISO-8601 duration).
 `quizmaker.attempts.practice-start-enabled` separately opens fresh starts.

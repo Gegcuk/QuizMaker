@@ -15,7 +15,7 @@ public class PublicPracticeResultScheduler {
     private static final Logger log = LoggerFactory.getLogger(PublicPracticeResultScheduler.class);
     private final PublicPracticeResultWork work;
     private final int batchSize;
-    private PublicPracticeResultWork.Cursor cursor;
+    private PublicPracticeResultWork.ScanPosition position;
 
     public PublicPracticeResultScheduler(PublicPracticeResultWork work,
             @Value("${quizmaker.attempts.practice-result-batch-size}") int batchSize,
@@ -30,7 +30,7 @@ public class PublicPracticeResultScheduler {
 
     @Scheduled(fixedDelayString = "${quizmaker.attempts.practice-result-poll-delay}", scheduler = "publicPracticeResultExecutor")
     public synchronized void poll() {
-        try { cursor = work.processBatch(batchSize, cursor); }
+        try { position = work.processBatch(batchSize, position); }
         catch (RuntimeException failure) { log.warn("Public practice result scan failed: version=1"); }
     }
 }

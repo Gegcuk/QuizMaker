@@ -539,6 +539,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     private ParticipantAttemptView view(UUID id) { return (ParticipantAttemptView) views.read(id); }
     private ImmediateResultReleaseService restarted() {
         return new ImmediateResultReleaseServiceImpl(context.getBean(SubmittedAttemptSource.class),
+                context.getBean(QuizPracticeSourceService.class),
                 new JdbcAutomaticResultRepository(context.getBean(org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate.class)),
                 new JdbcResultReleaseRepository(context.getBean(org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate.class)),
                 context.getBean(ExecutionTraceService.class),

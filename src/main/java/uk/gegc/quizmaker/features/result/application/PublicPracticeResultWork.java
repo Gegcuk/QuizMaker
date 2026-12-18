@@ -7,7 +7,10 @@ import java.util.UUID;
 public interface PublicPracticeResultWork {
     int MAX_BATCH = 100;
 
-    Cursor processBatch(int limit, Cursor after);
+    ScanPosition processBatch(int limit, ScanPosition position);
+
+    /** The upper bound is captured once per pass so continuous arrivals cannot keep it open. */
+    record ScanPosition(Cursor after, Cursor through) { }
 
     record Cursor(Instant createdAt, UUID submissionId) {
         @Override public String toString() { return "PublicPracticeResultCursor[redacted]"; }
