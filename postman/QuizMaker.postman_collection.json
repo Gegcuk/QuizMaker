@@ -48117,6 +48117,9 @@
                   "    pm.expect(preview.security[0]).to.have.property('bearerAuth');",
                   "    pm.expect(publish.responses['200'].content['application/json'].schema.$ref).to.include('QuizScenarioPublicationResponse');",
                   "    pm.expect(publish.responses['409'].content['application/problem+json'].schema.$ref).to.include('QuizScenarioProblem');",
+            "    for (const status of ['500', '503']) {",
+            "        pm.expect(publish.responses[status].content['application/problem+json'].schema.$ref).to.include('QuizScenarioProblem');",
+            "    }",
                   "    pm.expect(preview.responses['200'].content['application/json'].schema.$ref).to.include('QuizScenarioPreviewResponse');",
                   "    pm.expect(preview.responses['422'].content['application/problem+json'].schema.$ref).to.include('QuizScenarioProblem');",
                   "});",
@@ -48216,6 +48219,68 @@
                   "    const token = pm.response.json().accessToken;",
                   "    pm.expect(token).to.be.a('string').and.not.be.empty;",
                   "    pm.variables.set('q1074Foreign', token);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04a Reject an unsupported condition at its original edge index",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1074Author}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1074Quiz}}/publications/scenarios",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1074InvalidCondition}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const command = JSON.parse(pm.environment.get('q1074Command'));",
+                  "command.commandId = pm.variables.replaceIn('{{$guid}}');",
+                  "const index = command.edges.findIndex(edge => edge.condition);",
+                  "const [moved] = command.edges.splice(index, 1);",
+                  "moved.condition.version = 2;",
+                  "command.edges.push(moved);",
+                  "pm.variables.set('q1074InvalidCondition', JSON.stringify(command));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Invalid condition reports the authored edge and public version field', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.equal('QUIZ_SCENARIO_UNSUPPORTED_CONDITION_VERSION');",
+                  "    pm.expect(problem.path).to.equal('edges[3].condition.version');",
                   "});"
                 ]
               }
@@ -48703,7 +48768,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('The owner author session ends', () => pm.response.to.have.status(204));",
-                  "for (const key of ['q1074Author', 'q1074Revision']) pm.variables.unset(key);"
+                  "for (const key of ['q1074Author', 'q1074Revision', 'q1074InvalidCondition']) pm.variables.unset(key);"
                 ]
               }
             }

@@ -57,6 +57,7 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Com
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -153,6 +154,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         faults.scenarioMode = null;
         faults.scenarioWrite = null;
         faults.scenarioReads = null;
+        faults.scenarioBindingQueries = null;
+        faults.observeScenarioContractLock = false;
+        faults.scenarioContractConflict = null;
         faults.layoutReads = null;
         faults.gatedThreads.clear();
     }
@@ -502,6 +506,164 @@ class QuizPublicationHttpMySqlIntegrationTest {
             executor.shutdownNow();
             assertThat(executor.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void scenarioContractLockTimeoutIsRetryableAndPreservesDurableState(boolean preview) throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 3);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        var steps = json.createObjectNode();
+        steps.putArray("steps");
+        UUID published = preview ? uuid(body(request(author, post(SCENARIOS, draft.id()), command), 200), "revisionId") : null;
+        String questionRevision = command.at("/nodes/0/questionRevisionId").asText();
+        String originalBinding = bindingHash(questionRevision);
+        if (preview) assertThat(originalBinding).isNotBlank();
+        else assertThat(originalBinding).isNull();
+        try (var holder = sql.getDataSource().getConnection()) {
+            holder.setAutoCommit(false);
+            String mode = preview ? " FOR UPDATE" : " FOR SHARE";
+            try (var lock = holder.prepareStatement("SELECT id FROM question_revisions WHERE id=UUID_TO_BIN(?)" + mode)) {
+                lock.setString(1, questionRevision);
+                try (var rows = lock.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                }
+                faults.observeScenarioContractLock = true;
+                var failure = preview
+                        ? request(author, post(SCENARIO_PREVIEW, draft.id(), published), steps)
+                        : request(author, post(SCENARIOS, draft.id()), command);
+                assertThat(faults.scenarioContractConflict).isEqualTo(DatabaseConflictException.Kind.LOCK_TIMEOUT);
+                var problem = scenarioProblem(failure, 503, "PERSISTENCE_UNAVAILABLE");
+                assertThat(problem.toString()).doesNotContain(questionRevision, "1205", "LOCK_TIMEOUT");
+                assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isEqualTo(preview ? 2 : 1);
+                assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isEqualTo(preview ? 1 : 0);
+                assertThat(fresh(() -> bindingHash(questionRevision))).isEqualTo(originalBinding);
+            } finally {
+                faults.observeScenarioContractLock = false;
+                holder.rollback();
+            }
+        }
+
+        if (preview) {
+            assertThat(scenarioPreview(author, draft.id(), published, steps).at("/currentItem/nodeId"))
+                    .isEqualTo(command.path("entryNodeId"));
+        } else {
+            var result = body(request(author, post(SCENARIOS, draft.id()), command), 200);
+            assertThat(result.path("replayed").asBoolean()).isFalse();
+            assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isOne();
+        }
+    }
+
+    @Test
+    void scenarioStoredBindingCorruptionFailsClosedUntilTheOriginalEvidenceIsRestored() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 3);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        UUID published = uuid(body(request(author, post(SCENARIOS, draft.id()), command), 200), "revisionId");
+        var steps = json.createObjectNode();
+        steps.putArray("steps");
+        var baseline = scenarioPreview(author, draft.id(), published, steps);
+        String questionRevision = command.at("/nodes/0/questionRevisionId").asText();
+        String savedHash = bindingHash(questionRevision);
+        assertThat(savedHash).isNotBlank();
+        String update = "UPDATE question_revision_contract_bindings SET binding_hash=? WHERE question_revision_id=UUID_TO_BIN(?)";
+        String damagedHash = "0".repeat(64);
+        assertThat(sql.update(update, damagedHash, questionRevision)).isOne();
+
+        var next = command.deepCopy().put("commandId", UUID.randomUUID().toString());
+        var damagedPreview = scenarioProblem(request(author, post(SCENARIO_PREVIEW, draft.id(), published), steps), 500, "INTERNAL_ERROR");
+        var damagedPublish = scenarioProblem(request(author, post(SCENARIOS, draft.id()), next), 500, "INTERNAL_ERROR");
+        assertThat(damagedPreview.toString()).doesNotContain(damagedHash, savedHash, "binding_hash", "UNSUPPORTED_QUESTION");
+        assertThat(damagedPublish.toString()).doesNotContain(damagedHash, savedHash, "binding_hash", "UNSUPPORTED_QUESTION");
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isOne();
+        assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isEqualTo(2);
+        assertThat(bindingHash(questionRevision)).isEqualTo(damagedHash);
+
+        assertThat(sql.update(update, savedHash, questionRevision)).isOne();
+        assertThat(scenarioPreview(author, draft.id(), published, steps)).isEqualTo(baseline);
+        var restored = body(request(author, post(SCENARIOS, draft.id()), next), 200);
+        assertThat(restored.path("replayed").asBoolean()).isFalse();
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isEqualTo(2);
+
+        assertThat(sql.update("DELETE FROM question_revision_contract_bindings WHERE question_revision_id=UUID_TO_BIN(?)",
+                questionRevision)).isOne();
+        scenarioProblem(request(author, post(SCENARIO_PREVIEW, draft.id(), published), steps), 500, "INTERNAL_ERROR");
+        assertThat(bindingHash(questionRevision)).isNull();
+        var mixed = command.deepCopy().put("commandId", UUID.randomUUID().toString());
+        body(request(author, post(SCENARIOS, draft.id()), mixed), 200);
+        assertThat(bindingHash(questionRevision)).isEqualTo(savedHash);
+        assertThat(scenarioPreview(author, draft.id(), published, steps)).isEqualTo(baseline);
+    }
+
+    @Test
+    void scenarioValidationPathsPointToOriginalAuthorFieldsAfterEdgeSorting() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var draft = draft(author, 3);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        var edges = command.withArray("edges");
+        var first = edges.remove(0);
+        edges.add(first);
+        var unsupported = command.deepCopy();
+        ((ObjectNode) unsupported.at("/edges/3/condition")).put("version", 2);
+        var version = scenarioProblem(request(author, post(SCENARIOS, draft.id()), unsupported), 422, "UNSUPPORTED_CONDITION_VERSION");
+        assertThat(version.path("path").asText()).isEqualTo("edges[3].condition.version");
+        var cycle = command.deepCopy();
+        ((ObjectNode) cycle.at("/edges/3")).set("to", cycle.path("entryNodeId"));
+        var cycleProblem = scenarioProblem(request(author, post(SCENARIOS, draft.id()), cycle), 422, "CYCLE");
+        assertThat(cycleProblem.path("path").asText()).isEqualTo("edges[3]");
+        var repeated = command.deepCopy();
+        ((ObjectNode) repeated.at("/nodes/1")).set("questionRevisionId", repeated.at("/nodes/0/questionRevisionId"));
+        var repeatedProblem = scenarioProblem(request(author, post(SCENARIOS, draft.id()), repeated), 422, "REPEATED_ITEM_ON_PATH");
+        assertThat(repeatedProblem.path("path").asText()).isEqualTo("nodes[1].questionRevisionId");
+        assertThat(fresh(() -> count("quiz_revisions", draft.id()))).isOne();
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
+        body(request(author, post(SCENARIOS, draft.id()), command), 200);
+    }
+
+    @Test
+    void scenarioPublicationBatchesInitialBindingsAndSkipsWritesForAnAlreadyBoundRevision(
+            org.junit.jupiter.api.TestReporter reporter) throws Exception {
+        var author = author("QUIZ_UPDATE");
+        List<BindingQueries> initial = new ArrayList<>();
+        List<BindingQueries> alreadyBound = new ArrayList<>();
+        for (int size : List.of(3, 21)) {
+            var draft = draft(author, size);
+            var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+            var command = scenarioCommand(flat);
+            faults.scenarioBindingQueries = new ArrayList<>();
+            var first = body(request(author, post(SCENARIOS, draft.id()), command), 200);
+            var second = body(request(author, post(SCENARIOS, draft.id()),
+                    command.deepCopy().put("commandId", UUID.randomUUID().toString())), 200);
+            assertThat(uuid(second, "revisionId")).isNotEqualTo(uuid(first, "revisionId"));
+            assertThat(second.path("replayed").asBoolean()).isFalse();
+            assertThat(faults.scenarioBindingQueries).hasSize(2);
+            initial.add(faults.scenarioBindingQueries.get(0));
+            alreadyBound.add(faults.scenarioBindingQueries.get(1));
+            faults.scenarioBindingQueries = null;
+            assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isEqualTo(2);
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM quiz_revision_items i JOIN question_revision_contract_bindings b
+                    ON b.question_revision_id=i.question_revision_id WHERE i.quiz_revision_id=UUID_TO_BIN(?)
+                    """, Integer.class, uuid(second, "revisionId").toString()))).isEqualTo(size);
+        }
+        assertThat(initial.get(0).selects()).isBetween(1L, 9L);
+        assertThat(initial.get(0).inserts()).isOne();
+        assertThat(initial.get(1)).isEqualTo(initial.get(0));
+        assertThat(alreadyBound.get(0).selects()).isBetween(1L, initial.get(0).selects());
+        assertThat(alreadyBound.get(0).inserts()).isZero();
+        assertThat(alreadyBound.get(1)).isEqualTo(alreadyBound.get(0));
+        reporter.publishEntry("scenarioPublicationSQL", "3 and 21 items: initial " + initial.get(0)
+                + ", already bound " + alreadyBound.get(0));
+    }
+
+    private String bindingHash(String questionRevision) {
+        return sql.query("""
+                SELECT binding_hash FROM question_revision_contract_bindings WHERE question_revision_id=UUID_TO_BIN(?)
+                """, (row, index) -> row.getString(1), questionRevision).stream().findFirst().orElse(null);
     }
 
     @Test
@@ -2047,6 +2209,11 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private record Item(int schemaVersion, UUID questionId, UUID revisionId) { }
     private record State(long version, UUID revisionId, int revisions, int receipts) { }
     private record Wire(long statements, long rows, long bytes) { }
+    private record BindingQueries(long selects, long inserts) {
+        BindingQueries since(BindingQueries before) {
+            return new BindingQueries(selects - before.selects, inserts - before.inserts);
+        }
+    }
     private enum FaultMode { ROLLBACK, LOSE_ACKNOWLEDGEMENT }
 
     private static final class DiagnosticCapture implements AutoCloseable {
@@ -2121,6 +2288,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         FaultMode scenarioMode;
         UUID scenarioWrite;
         List<Wire> scenarioReads;
+        List<BindingQueries> scenarioBindingQueries;
+        boolean observeScenarioContractLock;
+        DatabaseConflictException.Kind scenarioContractConflict;
         final Set<Long> gatedThreads = ConcurrentHashMap.newKeySet();
         final ThreadLocal<CountCheckpoint> afterQuestionCount = new ThreadLocal<>();
         final ThreadLocal<CountCheckpoint> scenarioReceiptCheckpoint = new ThreadLocal<>();
@@ -2205,6 +2375,42 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 @Override public void afterCommit() { throw new IllegalStateException("Lost scenario acknowledgement"); }
             });
             return result;
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionContractBindingRepository.lockQuestionRevisions(..))")
+        Object observeContractLock(ProceedingJoinPoint call) throws Throwable {
+            if (!observeScenarioContractLock) return call.proceed();
+            int original = sql.queryForObject("SELECT @@SESSION.innodb_lock_wait_timeout", Integer.class);
+            sql.execute("SET SESSION innodb_lock_wait_timeout=2");
+            try {
+                return call.proceed();
+            } catch (RuntimeException failure) {
+                DatabaseConflictException.from(failure).ifPresent(conflict -> scenarioContractConflict = conflict.kind());
+                throw failure;
+            } finally {
+                sql.execute("SET SESSION innodb_lock_wait_timeout=" + original);
+            }
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService.bindPublication(..))")
+        Object measureScenarioPublicationBindings(ProceedingJoinPoint call) throws Throwable {
+            if (scenarioBindingQueries == null) return call.proceed();
+            long connection = sql.queryForObject("SELECT CONNECTION_ID()", Long.class);
+            var observer = admin();
+            var before = bindingQueries(observer, connection);
+            var result = call.proceed();
+            scenarioBindingQueries.add(bindingQueries(observer, connection).since(before));
+            return result;
+        }
+
+        private static BindingQueries bindingQueries(JdbcTemplate observer, long connection) {
+            return observer.queryForObject("""
+                    SELECT SUM(IF(e.EVENT_NAME='statement/sql/select',e.COUNT_STAR,0)) AS selects,
+                           SUM(IF(e.EVENT_NAME='statement/sql/insert',e.COUNT_STAR,0)) AS inserts
+                    FROM performance_schema.threads t
+                    JOIN performance_schema.events_statements_summary_by_thread_by_event_name e USING (THREAD_ID)
+                    WHERE t.PROCESSLIST_ID=?
+                    """, (row, index) -> new BindingQueries(row.getLong("selects"), row.getLong("inserts")), connection);
         }
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository.findById(..))"

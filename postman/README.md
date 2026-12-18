@@ -1686,8 +1686,9 @@ run_dir=$(mktemp -d /private/tmp/quizmaker-1074-postman-XXXXXX)
 python3 -B postman/fixtures/scenario_authoring.py run "$run_dir"
 ```
 
-The folder checks the numeric scenario versions in the live schema, publishes
-the graph, and tries the advanced practice and default explanation branches.
+The folder checks the numeric scenario versions and error schemas in live OpenAPI.
+It rejects an unsupported condition at its original edge index, publishes the
+valid graph, and tries the advanced practice and default explanation branches.
 It verifies terminal preview, rejection of a step from the other branch,
 publication replay, a changed-input conflict, and foreign-author denial.
 Both authors sign out. The SQL check requires one sealed scenario, one author

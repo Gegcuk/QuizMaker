@@ -7148,7 +7148,12 @@ Version 1 supports the existing `SCORE_IS` outcomes and explicit default edges.
 
 A fresh command takes the existing quiz publication lock and checks the current flat
 head. V197 records the author command and exact scenario revision in the same transaction
-as the graph and contract bindings. Replaying the same command and body validates current
+as the graph and contract bindings. Existing exact bindings are verified under shared
+question locks. Initial binding uses ordered batches under exclusive question locks.
+The HTTP validation path uses the author's original node and edge indexes, including
+when the stored graph orders edges by source. A temporary SQL conflict returns 503.
+A missing or invalid stored contract required by preview is a server integrity error.
+Replaying the same command and body validates current
 quiz and source authority before returning the stored acknowledgement, even after the
 flat head moves. Changed input with the same command ID and a fresh command targeting a
 replaced base each return 409. The flat head and ordinary publication history use their

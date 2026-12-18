@@ -199,6 +199,53 @@ public class JdbcQuestionContractBindingRepository implements QuestionContractBi
         if (!saved.get(0).equals(binding)) throw new ContractResolutionException(BINDING_CONFLICT);
     }
 
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void insertAll(UUID ownerId, UUID quizRevisionId, List<QuestionContractBinding> bindings) {
+        try {
+            var expected = bindings.stream().collect(Collectors.toMap(QuestionContractBinding::questionRevisionId, value -> value));
+            var members = findQuestionRevisionIds(ownerId, quizRevisionId)
+                    .orElseThrow(() -> new ContractResolutionException(REVISION_UNAVAILABLE));
+            if (!members.equals(expected.keySet())) throw new ContractResolutionException(REVISION_UNAVAILABLE);
+
+            // The caller has reserved the question identities. Write before reading current
+            // bindings so probes for missing rows do not take gap locks before competing inserts.
+            for (int start = 0; start < bindings.size(); start += SQL_BATCH) {
+                insertBatch(bindings.subList(start, Math.min(start + SQL_BATCH, bindings.size())));
+            }
+            var saved = findForRevision(ownerId, quizRevisionId)
+                    .orElseThrow(() -> new ContractResolutionException(REVISION_UNAVAILABLE));
+            if (!members.equals(saved.questionRevisionIds())) throw new ContractResolutionException(SCOPE_VIOLATION);
+            if (!expected.equals(saved.bindings())) throw new ContractResolutionException(BINDING_CONFLICT);
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private void insertBatch(List<QuestionContractBinding> batch) {
+        var parameters = new MapSqlParameterSource();
+        var values = IntStream.range(0, batch.size()).mapToObj(index -> {
+            var binding = batch.get(index);
+            parameters.addValue("question" + index, bytes(binding.questionRevisionId()))
+                    .addValue("responseId" + index, binding.response().id())
+                    .addValue("responseVersion" + index, binding.response().version())
+                    .addValue("scoringId" + index, binding.scoring().id())
+                    .addValue("scoringVersion" + index, binding.scoring().version())
+                    .addValue("hash" + index, binding.fingerprint());
+            return "(:question%d,:responseId%d,:responseVersion%d,:scoringId%d,:scoringVersion%d,:hash%d)"
+                    .formatted(index, index, index, index, index, index);
+        }).collect(Collectors.joining(","));
+        jdbc.update("""
+                INSERT INTO question_revision_contract_bindings
+                (question_revision_id,response_contract_id,response_contract_version,
+                 scoring_contract_id,scoring_contract_version,binding_hash)
+                VALUES
+                """ + values + """
+
+                ON DUPLICATE KEY UPDATE question_revision_id=question_revision_contract_bindings.question_revision_id
+                """, parameters);
+    }
+
     private static QuestionContractBinding binding(ResultSet row) throws SQLException {
         try {
             var binding = new QuestionContractBinding(uuid(row.getBytes("question_revision_id")),

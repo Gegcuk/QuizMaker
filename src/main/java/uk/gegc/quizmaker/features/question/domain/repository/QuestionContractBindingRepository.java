@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.question.domain.repository;
 import uk.gegc.quizmaker.features.question.domain.model.contract.QuestionContractBinding;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractScopeIntent;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -40,4 +41,7 @@ public interface QuestionContractBindingRepository {
 
     /** Requires the caller's transaction; exposes no replace/delete operation. */
     void insert(UUID ownerId, UUID quizRevisionId, QuestionContractBinding binding);
+
+    /** Insert or verify a whole authorized revision under the caller's exclusive question identity locks. */
+    void insertAll(UUID ownerId, UUID quizRevisionId, List<QuestionContractBinding> bindings);
 }

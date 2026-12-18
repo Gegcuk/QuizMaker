@@ -19,6 +19,11 @@ exercise rollback and a lost acknowledgement. Fresh observers check the durable 
 The query comparison uses graphs with three and twenty-one question occurrences. Bulk
 content, source authorization and contract reads use the same statement count below
 the batch limits, with returned rows and bytes growing with actual graph size.
+The publication tests measure binding SQL separately for the same sizes on initial
+publication and on a new publication that reuses exact existing bindings. The
+latter requires zero binding writes. Additional HTTP regressions hold real
+question-revision locks, corrupt or remove a committed binding in the disposable
+catalog, and check diagnostic paths against the authored JSON order.
 
 ## Public practice start and result processing (#609)
 

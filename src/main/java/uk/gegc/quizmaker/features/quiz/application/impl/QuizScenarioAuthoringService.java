@@ -19,7 +19,6 @@ import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractS
 import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
 import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
-import uk.gegc.quizmaker.features.question.domain.model.contract.ContractScopeIntent;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
 import uk.gegc.quizmaker.features.question.domain.model.contract.QuestionContractBinding;
 import uk.gegc.quizmaker.features.quiz.application.QuizScenarioAuthoring;
@@ -37,6 +36,7 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepo
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizScenarioAuthoringRepository;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -52,6 +52,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static uk.gegc.quizmaker.features.quiz.application.impl.QuizPublicationAccess.authorized;
@@ -64,6 +65,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioAuth
 @Service
 public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
     private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final Pattern EDGE_PATH = Pattern.compile("^edges\\[(\\d+)](.*)$");
 
     private final QuizPublicationRepository quizzes;
     private final QuizRevisionRepository revisions;
@@ -130,16 +132,54 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
         Map<UUID, QuestionContractBinding> bindings = new LinkedHashMap<>();
         for (var item : content.items()) {
             var question = item.question();
-            var binding = SupportedQuestionContracts.binding(question);
-            presentation(question, registry.resolve(binding));
+            var binding = authorBinding(question);
             bindings.put(binding.questionRevisionId(), binding);
         }
-        scenarios.publish(quiz.ownerId(), content);
-        contracts.declareScope(quiz.ownerId(), Set.of(content.id()), ContractScopeIntent.WRITE);
-        contracts.bind(quiz.ownerId(), content.id(), List.copyOf(bindings.values()));
+        try {
+            scenarios.publish(quiz.ownerId(), content);
+        } catch (ScenarioGraphValidationException invalid) {
+            throw invalid.atPath(authorPath(command, content.scenarioGraph(), invalid.path()));
+        }
+        contracts.bindPublication(quiz.ownerId(), content.id(), List.copyOf(bindings.values()));
         receipts.record(quizId, actor.id(), command.commandId(),
                 new QuizScenarioAuthoringRepository.Receipt(content.id(), fingerprint));
         return new Published(quizId, content.id(), content.schemaVersion(), false);
+    }
+
+    private QuestionContractBinding authorBinding(QuestionRevision question) {
+        try {
+            var binding = SupportedQuestionContracts.binding(question);
+            presentation(question, registry.resolve(binding));
+            return binding;
+        } catch (ContractResolutionException failure) {
+            if (failure.reason() == ContractResolutionException.Reason.UNSUPPORTED_CONTRACT) {
+                throw new ScenarioAuthoringException(UNSUPPORTED_QUESTION, "questions");
+            }
+            throw failure;
+        }
+    }
+
+    private static String authorPath(Publication command, ScenarioGraph graph, String path) {
+        var match = EDGE_PATH.matcher(path);
+        if (match.matches()) {
+            var edgeId = graph.edges().get(Integer.parseInt(match.group(1))).id();
+            for (int index = 0; index < command.edges().size(); index++) {
+                if (command.edges().get(index).id().equals(edgeId)) {
+                    String field = switch (match.group(2)) {
+                        case ".conditionVersion" -> ".condition.version";
+                        case ".condition.value" -> ".condition.score";
+                        case ".condition.operator" -> ".condition";
+                        default -> match.group(2);
+                    };
+                    return "edges[" + index + "]" + field;
+                }
+            }
+            return "edges";
+        }
+        if (path.startsWith("nodes[") && path.endsWith(".itemId")) {
+            return path.substring(0, path.length() - ".itemId".length()) + ".questionRevisionId";
+        }
+        return path;
     }
 
     private QuizRevision assemble(QuizRevision base, Publication command) {
@@ -308,7 +348,7 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
                 try {
                     return action.get();
                 } catch (RuntimeException rejected) {
-                    failure.known = safeFailure(rejected);
+                    failure.known = safeFailure(operation, rejected);
                     throw failure.known;
                 }
             });
@@ -328,16 +368,19 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
         }
     }
 
-    private static RuntimeException safeFailure(RuntimeException failure) {
-        if (failure instanceof PublicationException || failure instanceof ScenarioAuthoringException
-                || failure instanceof ScenarioGraphValidationException) return failure;
-        if (failure instanceof DataAccessException || failure instanceof TransactionException)
-            return new PublicationException(PERSISTENCE_UNAVAILABLE);
-        if (failure instanceof ContractResolutionException rejected) {
-            if (rejected.reason() == ContractResolutionException.Reason.PERSISTENCE_UNAVAILABLE)
-                return new PublicationException(PERSISTENCE_UNAVAILABLE);
-            return new ScenarioAuthoringException(UNSUPPORTED_QUESTION, "questions");
+    private static RuntimeException safeFailure(String operation, RuntimeException failure) {
+        if (failure instanceof PublicationException) return failure;
+        if (operation.equals("publish")
+                && (failure instanceof ScenarioAuthoringException || failure instanceof ScenarioGraphValidationException)) {
+            return failure;
         }
+        if (failure instanceof ScenarioAuthoringException rejected && rejected.reason() == INVALID_PREVIEW_STEP) return failure;
+        if (failure instanceof DatabaseConflictException || failure instanceof DataAccessException
+                || failure instanceof TransactionException)
+            return PublicationException.persistenceUnavailable(failure);
+        if (failure instanceof ContractResolutionException rejected
+                && rejected.reason() == ContractResolutionException.Reason.PERSISTENCE_UNAVAILABLE)
+            return new PublicationException(PERSISTENCE_UNAVAILABLE);
         if (failure instanceof RevisionIntegrityException invalid
                 && invalid.reason() == RevisionIntegrityException.Reason.PERSISTENCE_UNAVAILABLE)
             return new PublicationException(PERSISTENCE_UNAVAILABLE);
