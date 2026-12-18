@@ -1639,9 +1639,12 @@ The folder reads live discovery and the grouped OpenAPI before creating a
 draft. It rejects a 17:00 release for an 18:00 exam close and a manual rule for
 the personal assignment. It corrects the draft, publishes using the exact
 18:00 rule, repeats the original publish
-command and checks a conflicting replay and foreign-author denial. It signs
-out both users and clears run variables. The fixture verifies one durable
-publication, one publication receipt and zero starts, restores the previous
+command and checks a conflicting replay and foreign-author denial. The draft
+defaults to 30 `HARD` seats with the enforcement mode omitted. The #1065
+extension saves a draft with 31 seats, checks the `CAPACITY_FIXED` publication
+refusal and replays the original acknowledgement. It signs out both users and
+clears run variables. The fixture verifies one durable publication with 30
+`HARD` seats, one publication receipt and zero starts. It restores the previous
 app configuration and removes the disposable catalog and private settings.
 
 Use a fresh scratch directory for the second iteration. If the process is

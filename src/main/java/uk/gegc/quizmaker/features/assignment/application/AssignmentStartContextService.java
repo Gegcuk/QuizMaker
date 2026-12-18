@@ -13,5 +13,13 @@ public interface AssignmentStartContextService {
 
     Decision evaluateFreshStart(Context context);
 
-    void bindAttempt(Reference reference, UUID attemptId);
+    void lockCapacityForStart(Context context);
+
+    CapacityAdmission checkCapacity(Context context);
+
+    void bindAttempt(Reference reference, Context context, UUID attemptId, CapacityAdmission admission);
+
+    boolean replayCapacityWarning(Context context, UUID attemptId);
+
+    enum CapacityAdmission { UNLIMITED, EXISTING, ADMITTED, OVER_CAPACITY, EXHAUSTED }
 }

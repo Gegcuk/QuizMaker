@@ -5970,6 +5970,42 @@ versions cannot execute formal starts. Keep the migration and committed history
 and repair forward once starts have been recorded. A consumed attempt concerns
 one learner. #1065 owns occupied assignment places.
 
+### Assignment capacity across publications (#1065)
+
+The author can omit capacity or set a limit from 1 to 10,000. The draft API
+normalizes an omitted enforcement mode to `HARD` for a configured limit.
+`SOFT` requires explicit selection. A correction keeps the published limit
+and mode. The publish operation rejects a change with `CAPACITY_FIXED` (422)
+and preserves the current publication. A new assignment starts with its own
+capacity.
+
+The internal authenticated start resolves the current participant and exact
+publication under the existing shared head lock. A participant already admitted
+to that assignment keeps their seat across publications and terminal outcomes.
+Personal allowance, cooldown, eligibility and current access still apply.
+New participants on a limited assignment acquire its capacity row after the
+learner allowance guard and before reserving a receipt. Existing seat holders
+and unlimited starts skip the capacity row. Admission uses indexed seat and count
+lookups. One transaction commits the attempt, immutable assignment binding,
+seat, count and command receipt. A failed start consumes neither a seat nor an
+attempt. A hard refusal returns internal `CAPACITY_EXHAUSTED`. A committed soft
+overage records the responsible attempt and returns `ASSIGNMENT_CAPACITY_EXCEEDED`
+on that start and its authorized exact replay, without revealing roster or counts.
+For example, 30 learners with three attempts each occupy 30 seats. A 31st learner
+can start only with `SOFT`, subject to the other eligibility checks.
+
+V196 derives occupancy for existing limited assignments from distinct
+authenticated subjects on committed assignment bindings across all historical
+publications. It does not infer seats from rosters or receipts. Unclassifiable
+history produces `CAPACITY_UNAVAILABLE` for fresh admissions. The migration
+adds tables and leaves earlier writers' data contracts intact. Keep the new
+tables and committed evidence after a rollback. Earlier binaries reject
+configured limits and do not serve this capability. If an installation has a
+custom assignment writer, quiesce its publication and start operations during
+the census and replacement. The deployment workflow starts the candidate
+before stopping the old backend. The canonical path remains internal and
+formal and guest activation retain their separately owned conformance gates.
+
 ### Formal participant access after start (#1090)
 
 The authenticated v2 participant checks the V193 binding against the committed

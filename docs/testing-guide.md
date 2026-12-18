@@ -4839,6 +4839,25 @@ and different counts of committed starts. The publication suite covers the
 separately written adjustment marker. Run the complete four-worker clean
 verification on the final source inputs.
 
+### Assignment participant capacity (#1065)
+
+Run the scoped author, upgrade and canonical-start checks on disposable MySQL
+with the offline environment and JDK 17.
+
+```bash
+./mvnw -o test '-Dtest=AssignmentDraftOpenApiTest,AssignmentSchemaMySqlIntegrationTest,AssignmentPublicationMySqlIntegrationTest,AttemptStartMySqlIntegrationTest#capacity*'
+```
+
+The start tests inspect committed seats, counts, receipts and attempts. They
+hold a reached occupancy write while a new learner waits on the actual capacity
+row and a learner on another assignment commits. They also cover an exact
+concurrent retry, a reached write failure, caller rollback and both outcomes of
+lost commit acknowledgement. The capacity queries use indexed point lookups
+across roster sizes. The pre-existing eligibility read still loads the captured
+roster. The Flyway fixture applies V196 to historical starts from V195 and
+checks both deduplication and preservation of the immutable bindings. Finish
+with the full four-worker clean verification.
+
 ## Isolated context workers (#897)
 
 The optional `context-forks` profile distributes active Spring-context suites and

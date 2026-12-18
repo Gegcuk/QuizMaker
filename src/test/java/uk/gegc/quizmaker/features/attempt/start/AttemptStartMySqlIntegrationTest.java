@@ -64,6 +64,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationE
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentStop;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentAdministrationRepository;
+import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentCapacityRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentStopRepository;
 import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
@@ -200,7 +201,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         ExecutionTraceServiceImpl.class, JdbcExecutionTraceRepository.class,
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class,
         AssignmentEligibilityServiceImpl.class, AssignmentStartContextServiceImpl.class,
-        AssignmentPublicationServiceImpl.class, JdbcAssignmentPublicationRepository.class,
+        AssignmentPublicationServiceImpl.class, JdbcAssignmentPublicationRepository.class, JdbcAssignmentCapacityRepository.class,
         ReleaseConfigurationReaderImpl.class, JdbcReleaseConfigurationRepository.class,
         AssignmentAdministrationServiceImpl.class, JdbcAssignmentAdministrationRepository.class,
         AssignmentStopServiceImpl.class, JdbcAssignmentStopRepository.class, AttemptSubmissionServiceImpl.class,
@@ -466,7 +467,8 @@ class AttemptStartMySqlIntegrationTest {
     @AfterEach void cleanup() {
         observer().reset(); SecurityContextHolder.clearContext();
         if (count("assignment_versions") > 0) {
-            truncateFixtureTables("assignment_stop_attempts", "assignment_stop_commands",
+            truncateFixtureTables("assignment_capacity_seat", "assignment_capacity_state",
+                    "assignment_stop_attempts", "assignment_stop_commands",
                     "attempt_formal_assignment_allowance_guard", "assignment_attempt_policy_freezes",
                     "attempt_assignment_start_binding", "assignment_publication_receipts",
                     "assignment_publication_heads", "assignment_versions", "assignment_drafts", "assignments");
@@ -2148,6 +2150,217 @@ class AttemptStartMySqlIntegrationTest {
         return revision;
     }
 
+    @Test
+    void capacityRetakesKeepOneSeatAcrossPublishedVersionsAndDoNotFreeIt() {
+        var anna = formalParticipant();
+        var boris = assignmentParticipant();
+        var outsider = assignmentParticipant();
+        var roster = List.of(anna.id(), boris.id());
+        var revision = formalBank();
+        var capacity = new Capacity(1, CapacityEnforcement.HARD);
+        var first = publishFormalDraft(formalDraft(revision, roster, 3, 0, null, personal(), capacity), roster);
+        var request = assignmentCommand(first, "capacity-first");
+        var started = asEntrant(randomStarts(), anna, request);
+        assertThat(started.warning()).isNull();
+        assertAssignmentBinding(started, first, anna.id());
+        assertThat(occupiedSeats(first)).isOne();
+        finishFormal(anna, started, "capacity-first-finish");
+
+        var changed = formalDraft(revision, roster, 3, 0, first, personal(), new Capacity(2, CapacityEnforcement.HARD));
+        assertThatThrownBy(() -> publishFormalDraft(changed, roster)).isInstanceOfSatisfying(
+                AssignmentPublicationException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(AssignmentPublicationException.Reason.CAPACITY_FIXED));
+        assertThat(assignments.current(first.captured().snapshot().assignmentId()).orElseThrow().captured().snapshot().id())
+                .isEqualTo(first.captured().snapshot().id());
+
+        var corrected = publishFormalDraft(formalDraft(revision, roster, 3, 0, changed, personal(), capacity), roster);
+        assertThat(asEntrant(restarted(), anna, request).attemptId()).isEqualTo(started.attemptId());
+        var second = asEntrant(randomStarts(), anna, assignmentCommand(corrected, "capacity-retake"));
+        assertAssignmentBinding(second, corrected, anna.id());
+        finishFormal(anna, second, "capacity-retake-finish");
+        var third = asEntrant(randomStarts(), anna, assignmentCommand(corrected, "capacity-third"));
+        finishFormal(anna, third, "capacity-third-finish");
+        assertThat(occupiedSeats(corrected)).isOne();
+        assertThat(count("assignment_capacity_seat")).isOne();
+        var before = targetSnapshot();
+        denied(() -> asEntrant(randomStarts(), anna, assignmentCommand(corrected, "capacity-fourth")), LIMIT_EXHAUSTED);
+        denied(() -> asEntrant(randomStarts(), boris, assignmentCommand(corrected, "capacity-denied")), CAPACITY_EXHAUSTED);
+        denied(() -> asEntrant(randomStarts(), outsider, assignmentCommand(corrected, "capacity-outsider")), ACCESS_DENIED);
+        assertThat(targetSnapshot()).isEqualTo(before);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void capacityLastSeatSerializesOnlyCompetingAdmissions(boolean exactRetry) throws Exception {
+        var participants = java.util.stream.Stream.of(assignmentParticipant(), assignmentParticipant(), assignmentParticipant())
+                .sorted(Comparator.comparing(person -> person.id().toString())).toList();
+        var peer = participants.get(0);
+        var contender = participants.get(1);
+        var first = participants.get(2);
+        var revision = formalBank();
+        var roster = List.of(first.id(), contender.id());
+        var capacity = new Capacity(1, CapacityEnforcement.HARD);
+        var shared = publishFormalDraft(formalDraft(revision, roster, 1, 0, null, personal(), capacity), roster);
+        var independent = publishFormalDraft(formalDraft(revision, List.of(peer.id()), 1, 0, null, personal(), capacity),
+                List.of(peer.id()));
+        var original = assignmentCommand(shared, "capacity-race-first");
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var firstWrite = new AtomicBoolean(true);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("UPDATE assignment_capacity_state SET occupied=occupied+1") && firstWrite.getAndSet(false)) {
+                    reached.countDown();
+                    awaitAssignmentGate(release);
+                }
+            };
+            var held = pool.submit(() -> asEntrant(randomStarts(), first, original));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var waiting = pool.submit(() -> {
+                if (exactRetry) return asEntrant(randomStarts(), first, original);
+                denied(() -> asEntrant(randomStarts(), contender, assignmentCommand(shared, "capacity-race-other")),
+                        CAPACITY_EXHAUSTED);
+                return null;
+            });
+            awaitAssignmentLock(exactRetry ? "attempt_formal_assignment_allowance_guard" : "assignment_capacity_state", waiting);
+            var other = pool.submit(() -> asEntrant(randomStarts(), peer, assignmentCommand(independent, "capacity-race-peer")));
+            assertAssignmentBinding(other.get(15, TimeUnit.SECONDS), independent, peer.id());
+            assertThat(occupiedSeats(independent)).isOne();
+            assertThat(count("attempt_assignment_start_binding")).isOne();
+            release.countDown();
+            var winningStart = held.get(20, TimeUnit.SECONDS);
+            var retried = waiting.get(20, TimeUnit.SECONDS);
+            if (exactRetry) {
+                assertThat(retried.replayed()).isTrue();
+                assertThat(retried.attemptId()).isEqualTo(winningStart.attemptId());
+            }
+            assertThat(occupiedSeats(shared)).isOne();
+            assertThat(count("assignment_capacity_seat")).isEqualTo(2);
+            assertThat(count("attempt_assignment_start_binding")).isEqualTo(2);
+            assertThat(count("attempt_command_receipt")).isEqualTo(2);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void capacityOverageSurvivesExactRetryAndUncertainCommitWithoutAnotherSeat(boolean committed) {
+        var anna = assignmentParticipant();
+        var boris = assignmentParticipant();
+        var roster = List.of(anna.id(), boris.id());
+        var revision = formalBank();
+        var capacity = new Capacity(1, CapacityEnforcement.SOFT);
+        var publication = publishFormalDraft(formalDraft(revision, roster, 2, 0, null, personal(), capacity), roster);
+        assertThat(asEntrant(randomStarts(), anna, assignmentCommand(publication, "soft-first")).warning()).isNull();
+        var request = assignmentCommand(publication, "soft-overage");
+        var written = new AtomicBoolean();
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("UPDATE assignment_capacity_state SET occupied=occupied+1")) written.set(true);
+        };
+        if (committed) observer().afterCommit = connection -> {
+            if (written.get()) { reached.set(true); throw new SQLException("Synthetic lost acknowledgement", "08006"); }
+        };
+        else observer().beforeCommit = connection -> {
+            if (written.get()) { connection.rollback(); reached.set(true); throw new SQLException("Synthetic lost acknowledgement", "08006"); }
+        };
+        try {
+            denied(() -> asEntrant(randomStarts(), boris, request), UNKNOWN_OUTCOME);
+            assertThat(reached).isTrue();
+        } finally {
+            observer().reset();
+        }
+        assertThat(occupiedSeats(publication)).isEqualTo(committed ? 2 : 1);
+        assertThat(count("attempt_command_receipt")).isEqualTo(committed ? 2 : 1);
+        var recovered = asEntrant(randomStarts(), boris, request);
+        assertThat(recovered.replayed()).isEqualTo(committed);
+        assertThat(recovered.warning()).isEqualTo(AttemptStartService.Warning.ASSIGNMENT_CAPACITY_EXCEEDED);
+        assertAssignmentBinding(recovered, publication, boris.id());
+        var replay = asEntrant(restarted(), boris, request);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.attemptId()).isEqualTo(recovered.attemptId());
+        assertThat(replay.warning()).isEqualTo(recovered.warning());
+        var next = publishFormalDraft(formalDraft(revision, roster, 2, 0, publication, personal(), capacity), roster);
+        denied(() -> asEntrant(randomStarts(), boris, assignmentCommand(next, "soft-overage")), CONFLICT);
+        changeAssignmentAccess(publication, "can_start", false);
+        denied(() -> asEntrant(restarted(), boris, request), ACCESS_DENIED);
+        assertThat(occupiedSeats(next)).isEqualTo(2);
+        assertThat(count("assignment_capacity_seat")).isEqualTo(2);
+        assertThat(count("attempt_command_receipt")).isEqualTo(2);
+    }
+
+    @Test
+    void capacityWriteFailureRollsBackSeatAndAttemptAndTheOriginalCommandCanRetry() {
+        var anna = assignmentParticipant();
+        var roster = List.of(anna.id());
+        var publication = publishFormalDraft(formalDraft(formalBank(), roster, 1, 0, null, personal(),
+                new Capacity(1, CapacityEnforcement.HARD)), roster);
+        var request = assignmentCommand(publication, "capacity-write-fault");
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("UPDATE assignment_capacity_state SET occupied=occupied+1")) {
+                reached.set(true);
+                throw new SQLException("Synthetic failure after the occupied count write", "HY000");
+            }
+        };
+        try {
+            denied(() -> asEntrant(randomStarts(), anna, request), PERSISTENCE_UNAVAILABLE);
+            assertThat(reached).isTrue();
+        } finally {
+            observer().reset();
+        }
+        assertNoTargetRows();
+        assertThat(count("assignment_capacity_state")).isZero();
+        assertThat(count("assignment_capacity_seat")).isZero();
+        tx.executeWithoutResult(status -> {
+            assertAssignmentBinding(asEntrant(randomStarts(), anna, request), publication, anna.id());
+            assertThat(occupiedSeats(publication)).isOne();
+            status.setRollbackOnly();
+        });
+        assertNoTargetRows();
+        assertThat(count("assignment_capacity_seat")).isZero();
+        assertAssignmentBinding(asEntrant(randomStarts(), anna, request), publication, anna.id());
+        assertThat(occupiedSeats(publication)).isOne();
+    }
+
+    @Test
+    void capacityReadsUseTheSamePointLookupsAsRosterAndOccupancyGrow(TestReporter reporter) {
+        var revision = formalBooleanBank();
+        var queryCounts = new ArrayList<Integer>();
+        for (int size : List.of(2, 10)) {
+            var participants = IntStream.range(0, size).mapToObj(i -> assignmentParticipant()).toList();
+            var roster = participants.stream().map(AssignmentParticipant::id).toList();
+            var publication = publishFormalDraft(formalDraft(revision, roster, 1, 0, null, personal(),
+                    new Capacity(10_000, CapacityEnforcement.HARD)), roster);
+            for (int i = 0; i < size - 1; i++) {
+                asEntrant(randomStarts(), participants.get(i), assignmentCommand(publication, "capacity-history-" + i));
+            }
+            var last = participants.get(size - 1);
+            observer().selects.clear();
+            asEntrant(randomStarts(), last, assignmentCommand(publication, "capacity-history-last"));
+            var queries = observer().selects.stream().filter(statement -> statement.contains("FROM assignment_capacity_")).toList();
+            assertThat(queries).hasSize(3);
+            queryCounts.add(queries.size());
+            String assignment = publication.captured().snapshot().assignmentId().toString();
+            for (String query : queries.stream().distinct().toList()) {
+                var args = query.contains("participant_id") ? new Object[]{assignment, last.id().toString()}
+                        : new Object[]{assignment};
+                assertThat(sql.queryForMap("EXPLAIN " + query, args)).containsEntry("key", "PRIMARY");
+                var plan = sql.queryForObject("EXPLAIN ANALYZE " + query, String.class, args);
+                assertThat(plan).contains("rows=1 loops=1");
+            }
+            assertThat(occupiedSeats(publication)).isEqualTo(size);
+        }
+        reporter.publishEntry("capacitySelectCountsForTwoAndTenParticipants", queryCounts.toString());
+    }
+
+    private long occupiedSeats(AssignmentPublication.Result publication) {
+        return sql.queryForObject("SELECT occupied FROM assignment_capacity_state WHERE assignment_id=UUID_TO_BIN(?)",
+                Long.class, publication.captured().snapshot().assignmentId().toString());
+    }
+
     private UUID formalBank() {
         var bank = IntStream.range(0, 40).mapToObj(i -> draft(FAMILIES.get(i % FAMILIES.size()))).toList();
         var revision = publish(0, bank);
@@ -2179,6 +2392,11 @@ class AttemptStartMySqlIntegrationTest {
 
     private AssignmentPublication.Result formalDraft(UUID revision, List<UUID> roster, long limit, long cooldown,
             AssignmentPublication.Result previous, Scope scope) {
+        return formalDraft(revision, roster, limit, cooldown, previous, scope, new Capacity(null, null));
+    }
+
+    private AssignmentPublication.Result formalDraft(UUID revision, List<UUID> roster, long limit, long cooldown,
+            AssignmentPublication.Result previous, Scope scope, Capacity capacity) {
         UUID release = sql.query("""
                 SELECT BIN_TO_UUID(id) FROM result_release_configurations
                 WHERE quiz_id=UUID_TO_BIN(?) AND revision_id=UUID_TO_BIN(?) AND publication_version=1
@@ -2196,7 +2414,7 @@ class AttemptStartMySqlIntegrationTest {
         var definition = new Definition(revision, 1, new PolicyReference(1, FormalExamPolicy.REFERENCE,
                 FormalExamPolicy.draft(limit, cooldown, "UTC", release, null)),
                 new Audience(1, AudienceKind.ROSTER, UUID.randomUUID(), roster),
-                new Availability(StartClock.INITIAL, formalClose()), new Capacity(null, null),
+                new Availability(StartClock.INITIAL, formalClose()), capacity,
                 new GuestAccess(false, DisplayNameRequirement.NONE, EmailRequirement.NONE));
         var id = previous == null ? UUID.randomUUID() : previous.captured().snapshot().assignmentId();
         var save = new AssignmentPublication.Save(id, previous == null ? 0 : previous.version(),

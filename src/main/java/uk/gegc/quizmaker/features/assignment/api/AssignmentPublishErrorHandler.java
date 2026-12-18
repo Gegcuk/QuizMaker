@@ -49,9 +49,11 @@ public class AssignmentPublishErrorHandler {
             case INVALID_REFERENCE -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
                     "A required assignment reference could not be validated for publication.", request);
             case INVALID_FORMAL_POLICY -> formalProblem(failure, request);
+            case CAPACITY_FIXED -> validationProblem(failure,
+                    "Keep the published participant limit and enforcement mode when publishing a correction.", request);
             case CORRUPT, UNSUPPORTED_TRANSACTION -> problem(HttpStatus.INTERNAL_SERVER_ERROR, ErrorTypes.PROCESSING_FAILED,
                     "The assignment could not be processed.", request);
-            case PERSISTENCE_UNAVAILABLE -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
+            case PERSISTENCE_UNAVAILABLE, CAPACITY_UNAVAILABLE -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
                     "Publication could not be confirmed. Retry with the original Idempotency-Key and request body.", request);
         };
     }
@@ -66,6 +68,11 @@ public class AssignmentPublishErrorHandler {
             case INVALID_EXAM_BANK -> "The saved exam revision must contain at least 20 questions using the supported automatic scoring families.";
             case ATTEMPT_POLICY_FIXED -> "The assignment-wide attempt limit and cooldown are fixed after the first committed start or adjustment. Retain both values to publish a correction.";
         };
+        return validationProblem(failure, detail, request);
+    }
+
+    private ResponseEntity<ProblemDetail> validationProblem(AssignmentPublicationException failure, String detail,
+            HttpServletRequest request) {
         var status = HttpStatus.UNPROCESSABLE_ENTITY;
         var body = ProblemDetailBuilder.create(status, ErrorTypes.INVALID_ARGUMENT, status.getReasonPhrase(), detail, request);
         return ResponseEntity.status(status).contentType(MediaType.APPLICATION_PROBLEM_JSON).cacheControl(CacheControl.noStore())

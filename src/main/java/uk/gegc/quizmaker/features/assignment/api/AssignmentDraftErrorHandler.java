@@ -41,11 +41,11 @@ public class AssignmentDraftErrorHandler {
                     "The assignment version is stale. Read the current draft before retrying the edit.", request);
             case CONFLICT -> problem(HttpStatus.CONFLICT, ErrorTypes.IDEMPOTENCY_CONFLICT,
                     "The command ID was already used with different inputs.", request);
-            case INVALID_REFERENCE, INVALID_FORMAL_POLICY -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
+            case INVALID_REFERENCE, INVALID_FORMAL_POLICY, CAPACITY_FIXED -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
                     "A required draft reference could not be validated.", request);
             case CORRUPT, UNSUPPORTED_TRANSACTION -> problem(HttpStatus.INTERNAL_SERVER_ERROR, ErrorTypes.PROCESSING_FAILED,
                     "The assignment draft could not be processed.", request);
-            case PERSISTENCE_UNAVAILABLE -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
+            case PERSISTENCE_UNAVAILABLE, CAPACITY_UNAVAILABLE -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
                     "The assignment draft is temporarily unavailable. Retry a write with the original command ID and input.",
                     request);
         };

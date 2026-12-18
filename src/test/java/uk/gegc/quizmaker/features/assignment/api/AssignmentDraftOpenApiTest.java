@@ -98,6 +98,47 @@ class AssignmentDraftOpenApiTest {
     private static final String VALID_KEY = "55555555-5555-4555-8555-555555555555";
     private static final String PUBLISH_BODY = "{\"expectedVersion\":7}";
 
+    @Test @WithMockUser
+    void capacityDefaultsAtTheDraftBoundaryAndPublicationDocumentsTheFixedCapacityError() throws Exception {
+        var grouped = specification("/v3/api-docs/assignments");
+        var full = specification("/v3/api-docs");
+        var source = grouped.path("paths").path(CREATE).path("post")
+                .at("/requestBody/content/application~1json/examples/Formal exam/value");
+        var draft = (ObjectNode) (source.isTextual() ? json.readTree(source.asText()) : source.deepCopy());
+        var configuration = (ObjectNode) draft.path("configuration");
+        var capacity = configuration.putObject("capacity");
+        for (int limit : List.of(1, 10_000)) {
+            capacity.put("limit", limit);
+            var command = json.treeToValue(draft, AssignmentDraftDto.CreateRequest.class).command();
+            assertThat(command.definition().capacity().enforcement().name()).isEqualTo("HARD");
+            var snapshot = new Snapshot(UUID.randomUUID(), command.assignmentId(), 1, 1, Status.DRAFT,
+                    UUID.randomUUID(), command.scope(), command.definition(), Instant.parse("2026-12-01T10:00:00Z"));
+            var designations = new java.util.HashMap<UUID, String>();
+            command.definition().audience().memberIds().forEach(id -> designations.put(id, "Fixture learner"));
+            when(assignments.create(command)).thenReturn(new Result(1, new Captured(snapshot, designations), false));
+            mvc.perform(post(CREATE).contentType("application/json").content(draft.toString()))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.configuration.capacity.limit").value(limit))
+                    .andExpect(jsonPath("$.configuration.capacity.enforcement").value("HARD"));
+            verify(assignments).create(command);
+        }
+        capacity.put("limit", 10_001);
+        mvc.perform(post(CREATE).contentType("application/json").content(draft.toString()))
+                .andExpect(status().isUnprocessableEntity());
+
+        for (var spec : List.of(grouped, full)) {
+            var publish = spec.path("paths").path(PUBLISH_PATH).path("post");
+            var finding = publish.at("/responses/422/content/application~1problem+json/examples/Change to published capacity/value");
+            var example = finding.isTextual() ? json.readTree(finding.asText()) : finding;
+            assertThat(example.at("/validationFindings/0").asText()).isEqualTo("CAPACITY_FIXED");
+        }
+        when(assignments.publish(any())).thenThrow(new AssignmentPublicationException(CAPACITY_FIXED));
+        mvc.perform(post(PUBLISH).header(KEY, VALID_KEY).contentType("application/json").content(PUBLISH_BODY))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.validationFindings[0]").value("CAPACITY_FIXED"));
+    }
+
     @Test
     void assignmentStopRequiresAuthenticationBeforeTheService() throws Exception {
         mvc.perform(post(PATH + "/" + ID + "/revoke").header(KEY, VALID_KEY)

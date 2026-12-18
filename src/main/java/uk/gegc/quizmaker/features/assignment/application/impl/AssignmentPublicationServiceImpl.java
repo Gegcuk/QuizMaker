@@ -117,6 +117,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
             } else {
                 var previous = head.publicationId() == null ? null : snapshot(head, head.publicationId(), Status.PUBLISHED).snapshot();
                 var definition = draft.snapshot().definition();
+                require(previous == null || previous.definition().capacity().equals(definition.capacity()), CAPACITY_FIXED);
                 formal.verifyAttemptTerms(head.assignmentId(),
                         previous == null ? null : previous.definition().policy().formalExam(), definition.policy().formalExam());
                 int number = previous == null ? 1 : Math.addExact(previous.version(), 1);
