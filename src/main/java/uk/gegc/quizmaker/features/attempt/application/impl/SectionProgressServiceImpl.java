@@ -299,23 +299,23 @@ public class SectionProgressServiceImpl implements SectionProgressService {
         require(clocks.findOpen(captured.attemptId()).isEmpty(), CORRUPT);
     }
 
-    @Override public CommandReceipt.Acknowledgement finishExpired(Access captured, UUID requestId, Instant observedAt) {
+    @Override public Optional<CommandReceipt.Acknowledgement> finishExpired(Access captured, UUID requestId, Instant observedAt) {
         requireTerminalTransaction(captured);
         var evidence = evidence(captured);
         var history = verifiedHistory(evidence);
         var step = lastStep(history).orElseThrow(() -> new SectionCommandException(CORRUPT));
         var state = step.progress();
-        require(state.phase() == Phase.TERMINAL_REQUIRED && step.commandId().equals(requestId)
-                && !step.effectiveAt().isAfter(observedAt), CORRUPT);
+        require(state.phase() == Phase.TERMINAL_REQUIRED && step.commandId().equals(requestId), CORRUPT);
         var predecessor = lastStep(history.subList(0, history.size() - 1));
-        verifyTerminalExpiry(evidence, predecessor, step, observedAt);
+        verifyTerminalExpiry(evidence, predecessor, step);
+        if (observedAt.isBefore(step.effectiveAt())) return Optional.empty();
         // EXPIRED already closed its section and finalized eligible drafts in the journal transaction.
         var openSection = state.closedCount() < evidence.sections().size() ? step.sectionId() : null;
         var prepared = prepareResponses(evidence, openSection, state.closedCount(), false);
-        return terminal.finishSectioned(captured, evidence.layout(), requestId, prepared, step.effectiveAt(), true);
+        return Optional.of(terminal.finishSectioned(captured, evidence.layout(), requestId, prepared, step.effectiveAt(), true));
     }
 
-    private void verifyTerminalExpiry(Evidence evidence, Optional<Step> predecessor, Step recorded, Instant observedAt) {
+    private void verifyTerminalExpiry(Evidence evidence, Optional<Step> predecessor, Step recorded) {
         var attempt = evidence.access().attemptId();
         require(clocks.findOpen(attempt).isEmpty(), CORRUPT);
         var before = predecessor.map(Step::progress).orElseGet(SectionProgress::initial);
@@ -329,7 +329,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
                 verifyTimer(evidence, predecessor, recorded.sectionId(), timer);
             }
         }
-        var due = dueEvent(evidence, before, timer, observedAt)
+        var due = expiryEvent(evidence, before, timer)
                 .orElseThrow(() -> new SectionCommandException(CORRUPT));
         require(due.eventId().equals(recorded.commandId()) && due.deadline().equals(recorded.effectiveAt())
                 && due.sectionId().equals(recorded.sectionId())
@@ -666,12 +666,16 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     }
 
     private Optional<Due> dueEvent(Evidence evidence, SectionProgress state, SectionTiming timer, Instant observedAt) {
+        return expiryEvent(evidence, state, timer).filter(event -> !event.deadline().isAfter(observedAt));
+    }
+
+    private Optional<Due> expiryEvent(Evidence evidence, SectionProgress state, SectionTiming timer) {
         if (state.phase() == Phase.TERMINAL_REQUIRED
                 || evidence.access().lifecycle().state().execution() != AttemptLifecycle.Execution.IN_PROGRESS)
             return Optional.empty();
         var overall = overallDeadline(evidence);
         var deadline = timer == null ? overall : timer.effectiveDeadline(overall);
-        if (deadline == null || deadline.isAfter(observedAt)) return Optional.empty();
+        if (deadline == null) return Optional.empty();
         var attempt = evidence.access().attemptId();
         UUID event = deadline.equals(overall) ? UUID.nameUUIDFromBytes(
                 ("attempt-section-overall-expiry:" + attempt).getBytes(StandardCharsets.UTF_8)) : timer.eventId();

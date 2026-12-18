@@ -2084,6 +2084,40 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(attemptRows("attempt_finalization_intent", fixture)).isOne();
     }
 
+    @Test
+    void pendingTerminalExpirySurvivesAClockRegressionBetweenBatchSelectionAndClaim() {
+        var fixture = sectionAttempt(2, false, Duration.ofSeconds(733), null);
+        authenticateOwner();
+        openThroughLastSection(fixture, progression(at(NOW)));
+        var due = due(fixture, 1, 2);
+        var deadline = due.deadline();
+        assertThat(progression(at(deadline)).applyExpiry(due).terminalRequestId()).isEqualTo(due.eventId());
+        assertThat(attemptRows("attempt_section_terminal_work", fixture)).isOne();
+        assertThat(attemptRows("attempt_expiry_work", fixture)).isZero();
+        var samples = new AtomicInteger();
+        Clock rewind = new Clock() {
+            @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return Clock.fixed(instant(), zone); }
+            @Override public Instant instant() {
+                return samples.getAndIncrement() == 0 ? deadline : deadline.minusMillis(1);
+            }
+        };
+        var before = new AttemptExpiryService.Cursor(deadline.minusNanos(1_000), fixture.attempt());
+        var selected = new AttemptExpiryService.Cursor(deadline, fixture.attempt());
+        assertThat(expiryWorker(rewind).runBatch(1, before)).isEqualTo(new AttemptExpiryService.Batch(1, 0, 0, selected));
+        assertThat(samples.get()).isGreaterThan(1);
+        assertThat(attemptRows("attempt_section_terminal_work", fixture)).isOne();
+        assertThat(attemptRows("attempt_submission", fixture)).isZero();
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isZero();
+
+        var worker = expiryWorker(at(deadline));
+        assertThat(worker.runBatch(1, before)).isEqualTo(new AttemptExpiryService.Batch(1, 1, 0, selected));
+        assertThat(attemptRows("attempt_section_terminal_work", fixture)).isZero();
+        assertThat(attemptRows("attempt_submission", fixture)).isOne();
+        assertThat(attemptRows("attempt_finalization_intent", fixture)).isOne();
+        assertThat(worker.expire(fixture.attempt()).outcome()).isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void savedTerminalExpiryWaitsForConsistentRetiredTimerEvidence(boolean reopened) {
@@ -2102,6 +2136,9 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 fixture.attempt().toString(), due.eventId().toString())).isOne();
 
         var worker = expiryWorker(clock);
+        assertThatThrownBy(() -> expiryWorker(at(due.deadline().minusMillis(1))).expire(fixture.attempt()))
+                .isInstanceOfSatisfying(AttemptExpiryService.Failure.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(AttemptExpiryService.Failure.Reason.CORRUPT));
         assertThatThrownBy(() -> worker.expire(fixture.attempt())).isInstanceOfSatisfying(AttemptExpiryService.Failure.class,
                 failure -> assertThat(failure.reason()).isEqualTo(AttemptExpiryService.Failure.Reason.CORRUPT));
         assertThat(attemptRows("attempt_section_terminal_work", fixture)).isOne();

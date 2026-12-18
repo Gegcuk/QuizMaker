@@ -36,8 +36,8 @@ public interface SectionProgressService {
     /** The replay still needs the committed terminal section transition under the same lock. */
     void verifyFinishReplay(AttemptAccessService.Access captured, AttemptSubmissionService.Command command, UUID commandId);
 
-    /** Called after the worker establishes or reloads the terminal section transition under its root lock. */
-    Acknowledgement finishExpired(AttemptAccessService.Access captured, UUID requestId, Instant observedAt);
+    /** Called under the attempt lock. Empty means valid terminal work is not yet due on this clock. */
+    Optional<Acknowledgement> finishExpired(AttemptAccessService.Access captured, UUID requestId, Instant observedAt);
 
     /** Authorized timing gate for a future delivery caller before projecting any items. */
     DeliveryEligibility checkDeliveryTiming(UUID attemptId);

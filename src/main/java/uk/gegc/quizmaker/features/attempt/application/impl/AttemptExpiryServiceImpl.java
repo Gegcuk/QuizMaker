@@ -93,8 +93,9 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
             var transition = result.get();
             if (transition.phase() != Phase.TERMINAL_REQUIRED) return new Result(Outcome.SECTION_CLOSED, null);
             var acknowledgement = sections.finishExpired(captured, transition.terminalRequestId(), observedAt);
+            if (acknowledgement.isEmpty()) return new Result(Outcome.NOT_DUE, null);
             repository.removeSectionWork(attempt);
-            return new Result(Outcome.EXPIRED, acknowledgement);
+            return new Result(Outcome.EXPIRED, acknowledgement.get());
         }
         var saved=facts.read(captured);
         check(saved!=null && saved.timing()!=null,UNSUPPORTED);
