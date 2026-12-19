@@ -2085,7 +2085,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics), metrics,
                 proxy(new JdbcNavigationRepository(named)), allowance, new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics),
                 new JdbcUngradedActivityRepository(named), manager, mock(PracticeLanguageCapture.class),
-                beans.getBeanProvider(AssignmentStartContextService.class), beans.getBeanProvider(SectionedAttemptStart.class));
+                beans.getBeanProvider(AssignmentStartContextService.class), beans.getBeanProvider(SectionedAttemptStart.class),
+                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.BranchingAttemptService.class));
         var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>();
         converters.add(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(
                 org.springframework.http.converter.json.Jackson2ObjectMapperBuilder.json()

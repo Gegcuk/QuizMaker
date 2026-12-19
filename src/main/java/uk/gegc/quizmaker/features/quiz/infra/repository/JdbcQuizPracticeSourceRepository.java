@@ -67,6 +67,18 @@ public class JdbcQuizPracticeSourceRepository implements QuizPracticeSourceRepos
                 new RevisionSource(UUID.fromString(rs.getString(1)), UUID.fromString(rs.getString(2))))).stream().findFirst();
     }
 
+    @Override public Optional<RevisionSource> lockPublishedScenario(UUID revisionId) {
+        return safe(() -> sql.query("""
+                SELECT BIN_TO_UUID(r.quiz_id), BIN_TO_UUID(r.owner_id)
+                FROM quiz_scenario_author_receipts a
+                JOIN quiz_revisions r ON r.id=a.revision_id AND r.quiz_id=a.quiz_id
+                JOIN quizzes q ON q.quiz_id=r.quiz_id AND q.creator_id=r.owner_id
+                WHERE a.revision_id=UUID_TO_BIN(:id) AND r.schema_version=4 AND q.is_deleted=FALSE
+                FOR SHARE
+                """, Map.of("id", PrivateSqlText.of(revisionId.toString())), (rs, row) ->
+                new RevisionSource(UUID.fromString(rs.getString(1)), UUID.fromString(rs.getString(2))))).stream().findFirst();
+    }
+
     @Override public boolean hasPublishedStructure(UUID revisionId, UUID flatRevisionId) {
         return Boolean.TRUE.equals(safe(() -> sql.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM quiz_case_content_publications WHERE quiz_revision_id=UUID_TO_BIN(:revision))

@@ -35,8 +35,16 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
             r.schema_version IN (2,3) AND EXISTS (SELECT 1 FROM attempt_form_structure fs
               WHERE fs.form_id=f.id AND fs.revision_id=r.id)
             """;
+    private static final String SCENARIO_BINDING = """
+            (b.scenario_participant_id IS NOT NULL OR BINARY v.preset_id='ASSIGNED_SCENARIO') assigned_scenario,
+            (b.scenario_participant_id=UUID_TO_BIN(:user) AND r.schema_version=4 AND l.activity_kind='GRADED'
+              AND v.schema_version=1 AND BINARY v.status='PUBLISHED' AND v.content_schema_version=4
+              AND v.quiz_revision_id=r.id AND v.policy_schema_version=1 AND BINARY v.preset_id='ASSIGNED_SCENARIO'
+              AND v.preset_version=1 AND v.audience_schema_version=1 AND BINARY v.audience_kind='ROSTER'
+              AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_scenario_binding
+            """;
     private enum FormKind { FLAT, BRANCH, SECTION, NAVIGATION }
-    private record AccessRow(Evidence evidence, boolean verifyPreset) { }
+    private record AccessRow(Evidence evidence, String expectedPreset, boolean verifyPreset) { }
     private final NamedParameterJdbcTemplate jdbc;
 
     public JdbcAttemptAccessRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -97,7 +105,8 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                         AND v.quiz_revision_id=r.id AND v.policy_schema_version=1
                         AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
                         AND v.audience_schema_version=1 AND BINARY v.audience_kind='ROSTER'
-                        AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_formal_binding
+                        AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_formal_binding,
+                      %s
                     FROM attempt_lifecycle_state l FORCE INDEX (PRIMARY)
                     JOIN attempt_trace_stream s ON s.attempt_id=l.attempt_id
                     JOIN attempt_form f ON f.id=s.form_id
@@ -113,7 +122,9 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                       AND CAST(p.hash_algorithm AS BINARY)='SHA-256' AND %s
                       AND l.lifecycle_version=1 AND l.row_version>=1 AND l.started_at IS NOT NULL
                     FOR SHARE
-                    """.formatted(switch (formKind) {
+                    """.formatted(formKind == FormKind.BRANCH ? SCENARIO_BINDING
+                    : "(BINARY v.preset_id='ASSIGNED_SCENARIO') assigned_scenario, FALSE valid_scenario_binding",
+                    switch (formKind) {
                 case FLAT -> "r.schema_version=1";
                 case BRANCH -> """
                         r.schema_version=4 AND EXISTS (SELECT 1 FROM attempt_branch_path bp
@@ -128,15 +139,17 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                             AttemptLifecycle.AnswerCollection.valueOf(row.getString("answer_collection_state")));
                     var lifecycle = new LifecycleState(attemptId, row.getLong("row_version"), state,
                             time(row, "created_at"), time(row, "updated_at"), time(row, "started_at"), time(row, "submitted_at"));
-                    var formal = formalBinding(row, trustedUserId);
+                    String assignmentPreset = assignmentPreset(row);
+                    var assignment = assignmentPreset == null ? null : binding(row, trustedUserId);
                     int revisionVersion = row.getInt("revision_version");
                     boolean practiceStart = row.getBoolean("practice_start");
-                    if (formal != null && practiceStart) throw new AttemptAccessException(DENIED);
-                    boolean verifyPreset = formal != null || (activityKind == Kind.GRADED && revisionVersion == 1 && !practiceStart);
+                    if (assignment != null && practiceStart) throw new AttemptAccessException(DENIED);
+                    boolean verifyPreset = revisionVersion == 4 || assignment != null
+                            || (activityKind == Kind.GRADED && revisionVersion == 1 && !practiceStart);
                     var evidence = new Evidence(id(row, "quiz_id"), id(row, "owner_id"), id(row, "revision_id"),
                             id(row, "form_id"), id(row, "policy_id"), lifecycle,
-                            revisionVersion == 2 || revisionVersion == 3, formal);
-                    return new AccessRow(evidence, verifyPreset);
+                            revisionVersion == 2 || revisionVersion == 3, assignment);
+                    return new AccessRow(evidence, assignmentPreset, verifyPreset);
                 } catch (RuntimeException invalidEvidence) { throw new AttemptAccessException(DENIED); }
             }).stream().findFirst().map(this::verifyPreset);
         } catch (DataAccessException failure) {
@@ -147,22 +160,35 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
     private Evidence verifyPreset(AccessRow row) {
         var evidence = row.evidence();
         if (!row.verifyPreset()) return evidence;
-        // Only formal and unclassified flat starts need this check. Ordinary committed starts
-        // retain the bounded metadata path with no read or parse of the canonical payload.
+        // An assigned snapshot without its exact binding must not fall back to practice.
         var matches = jdbc.queryForObject("""
-                SELECT CASE WHEN BINARY JSON_UNQUOTE(JSON_EXTRACT(canonical_json,'$.preset.id'))='FORMAL_EXAM'
-                    THEN :formal AND JSON_EXTRACT(canonical_json,'$.preset.version')=1
-                    ELSE NOT :formal END
+                SELECT CASE WHEN BINARY JSON_UNQUOTE(JSON_EXTRACT(canonical_json,'$.preset.id'))
+                    IN ('FORMAL_EXAM','ASSIGNED_SCENARIO')
+                    THEN BINARY JSON_UNQUOTE(JSON_EXTRACT(canonical_json,'$.preset.id'))=:preset
+                        AND JSON_EXTRACT(canonical_json,'$.preset.version')=1
+                    ELSE :preset='' END
                 FROM attempt_policy_snapshot WHERE id=UUID_TO_BIN(:policy)
-                """, Map.of("formal", evidence.formalAssignment() != null,
+                """, Map.of("preset", row.expectedPreset() == null ? "" : row.expectedPreset(),
                 "policy", PrivateSqlText.of(evidence.policySnapshotId().toString())), Boolean.class);
         if (!Boolean.TRUE.equals(matches)) throw new AttemptAccessException(DENIED);
         return evidence;
     }
 
-    private static Binding formalBinding(ResultSet row, UUID userId) throws SQLException {
-        if (!row.getBoolean("formal")) return null;
-        if (!row.getBoolean("valid_formal_binding")) throw new AttemptAccessException(DENIED);
+    private static String assignmentPreset(ResultSet row) throws SQLException {
+        if (row.getBoolean("formal")) {
+            if (row.getBoolean("assigned_scenario") || !row.getBoolean("valid_formal_binding")) {
+                throw new AttemptAccessException(DENIED);
+            }
+            return "FORMAL_EXAM";
+        }
+        if (row.getBoolean("assigned_scenario")) {
+            if (!row.getBoolean("valid_scenario_binding")) throw new AttemptAccessException(DENIED);
+            return "ASSIGNED_SCENARIO";
+        }
+        return null;
+    }
+
+    private static Binding binding(ResultSet row, UUID userId) throws SQLException {
         var organization = row.getString("organization_id");
         var scope = new Scope(ScopeKind.valueOf(row.getString("scope_kind")),
                 organization == null ? null : UUID.fromString(organization));

@@ -18,7 +18,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartExcepti
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 
-@RestControllerAdvice(assignableTypes = PublicPracticeStartController.class)
+@RestControllerAdvice(assignableTypes = {PublicPracticeStartController.class, AssignedScenarioStartController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class PublicPracticeStartErrorHandler {
     @ExceptionHandler(AttemptStartException.class)
@@ -56,7 +56,9 @@ public class PublicPracticeStartErrorHandler {
             case CONFLICT -> ErrorTypes.ILLEGAL_STATE;
             default -> ErrorTypes.PROCESSING_FAILED;
         };
-        var detail = ProblemDetailBuilder.create(status, type, status.getReasonPhrase(), "Practice attempt could not be started", request);
+        String message = request.getRequestURI().contains("/attempts/assignments/")
+                ? "Assigned scenario could not be started" : "Practice attempt could not be started";
+        var detail = ProblemDetailBuilder.create(status, type, status.getReasonPhrase(), message, request);
         var response = ResponseEntity.status(status).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_PROBLEM_JSON);
         if (paused) response.header(HttpHeaders.RETRY_AFTER, "900");
         return response.body(new PublicPracticeStartProblem(detail, code));

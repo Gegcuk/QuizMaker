@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContractException;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
+import uk.gegc.quizmaker.features.assignment.domain.model.ScenarioAssignmentPolicy;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfigurationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
@@ -93,21 +94,23 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
 
     private record PublishedParticipation(UUID ownerId, Participation view) { }
 
-    @Override public boolean bindAttempt(Reference reference, UUID attemptId) {
+    @Override public boolean bindAttempt(Reference reference, UUID attemptId, boolean scenario) {
         var params = ids(reference.snapshotId()).addValue("assignment", reference.assignmentId().toString())
                 .addValue("version", reference.assignmentVersion()).addValue("attempt", attemptId.toString());
+        String participantColumn = scenario ? "scenario_participant_id" : "formal_participant_id";
+        String participant = scenario ? "s.user_id" : "CASE WHEN v.preset_id='FORMAL_EXAM' THEN s.user_id ELSE NULL END";
+        String preset = scenario ? "AND BINARY v.preset_id='ASSIGNED_SCENARIO'" : "AND BINARY v.preset_id<>'ASSIGNED_SCENARIO'";
         return safe(() -> sql.update("""
                 INSERT INTO attempt_assignment_start_binding
-                    (attempt_id, assignment_id, assignment_version_id, formal_participant_id)
-                SELECT t.attempt_id, v.assignment_id, v.id,
-                    CASE WHEN v.preset_id='FORMAL_EXAM' THEN s.user_id ELSE NULL END
+                    (attempt_id, assignment_id, assignment_version_id, %s)
+                SELECT t.attempt_id, v.assignment_id, v.id, %s
                 FROM attempt_trace_stream t
                 JOIN attempt_participant_subject s ON s.attempt_id=t.attempt_id
                 JOIN attempt_form f ON f.id=t.form_id
                 JOIN assignment_versions v ON v.quiz_revision_id=f.quiz_revision_id
                 WHERE t.attempt_id=UUID_TO_BIN(:attempt) AND v.assignment_id=UUID_TO_BIN(:assignment)
-                  AND v.id=UUID_TO_BIN(:id) AND v.version=:version
-                """, params)) == 1;
+                  AND v.id=UUID_TO_BIN(:id) AND v.version=:version %s
+                """.formatted(participantColumn, participant, preset), params)) == 1;
     }
     @Override public Optional<Receipt> receipt(UUID id, UUID actor, UUID command) {
         return safe(() -> sql.query("""
@@ -129,10 +132,13 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
             var audience = new Audience(rs.getInt("audience_schema_version"), AudienceKind.valueOf(rs.getString("audience_kind")),
                     uuid(rs,"audience_source_version_id"), json(rs.getString("audience_members"),new TypeReference<List<UUID>>(){}));
             String formal = rs.getString("formal_exam");
+            String preset = rs.getString("preset_id");
+            String scenario = ScenarioAssignmentPolicy.REFERENCE.id().equals(preset) ? rs.getString("scenario_settings") : null;
             var definition = new Definition(uuid(rs,"quiz_revision_id"),rs.getInt("content_schema_version"),
                     new PolicyReference(rs.getInt("policy_schema_version"),
-                            new PresetReference(rs.getString("preset_id"),rs.getInt("preset_version")),
-                            formal == null ? null : json(formal, new TypeReference<FormalExamPolicy>() {})),
+                            new PresetReference(preset,rs.getInt("preset_version")),
+                            formal == null ? null : json(formal, new TypeReference<FormalExamPolicy>() {}),
+                            scenario == null ? null : json(scenario, new TypeReference<ScenarioAssignmentPolicy>() {})),
                     audience,new Availability(instant(rs,"opens_at"),instant(rs,"closes_at")),
                     new Capacity(rs.getObject("capacity_limit",Integer.class), rs.getString("capacity_enforcement") == null ? null
                             : CapacityEnforcement.valueOf(rs.getString("capacity_enforcement"))),
@@ -163,8 +169,12 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
     }
 
     @Override public boolean revisionExists(UUID id, int version) {
-        return safe(() -> !sql.query("SELECT id FROM quiz_revisions WHERE id=UUID_TO_BIN(:id) AND schema_version=:version FOR SHARE",
-                ids(id).addValue("version",version),(rs,row)->rs.getBytes(1)).isEmpty());
+        String source = version == 4 ? """
+                SELECT r.id FROM quiz_revisions r
+                JOIN quiz_scenario_author_receipts a ON a.revision_id=r.id AND a.quiz_id=r.quiz_id
+                WHERE r.id=UUID_TO_BIN(:id) AND r.schema_version=:version FOR SHARE
+                """ : "SELECT id FROM quiz_revisions WHERE id=UUID_TO_BIN(:id) AND schema_version=:version FOR SHARE";
+        return safe(() -> !sql.query(source, ids(id).addValue("version",version),(rs,row)->rs.getBytes(1)).isEmpty());
     }
     @Override public Optional<FormalSource> formalSource(UUID revisionId) {
         return safe(() -> sql.query("""
@@ -203,14 +213,17 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                     .addValue("guest",d.guests().enabled()).addValue("name",d.guests().displayName().name()).addValue("email",d.guests().email().name())
                     .addValue("time",timestamp(s.recordedAt()))
                     .addValue("formal", p.formalExam() == null ? null : PrivateSqlText.of(json(p.formalExam())));
+            String scenarioColumn = p.scenario() == null ? "" : ",scenario_settings";
+            String scenarioValue = p.scenario() == null ? "" : ",:scenario";
+            if (p.scenario() != null) values.addValue("scenario", PrivateSqlText.of(json(p.scenario())));
             sql.update("INSERT INTO " + table(s.status()) + """
                     (id,assignment_id,version,schema_version,status,owner_id,scope_kind,organization_id,quiz_revision_id,content_schema_version,
                     policy_schema_version,preset_id,preset_version,audience_schema_version,audience_kind,audience_source_version_id,audience_members,
-                    participant_designations,opens_at,closes_at,capacity_limit,capacity_enforcement,guest_access,guest_display_name,guest_email,recorded_at,formal_exam)
+                    participant_designations,opens_at,closes_at,capacity_limit,capacity_enforcement,guest_access,guest_display_name,guest_email,recorded_at,formal_exam%s)
                     VALUES(UUID_TO_BIN(:id),UUID_TO_BIN(:assignment),:number,:schema,:status,UUID_TO_BIN(:owner),:scope,UUID_TO_BIN(:org),
                     UUID_TO_BIN(:revision),:contentVersion,:policyVersion,:preset,:presetVersion,:audienceVersion,:audienceKind,UUID_TO_BIN(:source),
-                    :members,:labels,:opens,:closes,:capacity,:enforcement,:guest,:name,:email,:time,:formal)
-                    """,values);
+                    :members,:labels,:opens,:closes,:capacity,:enforcement,:guest,:name,:email,:time,:formal%s)
+                    """.formatted(scenarioColumn, scenarioValue),values);
             return null;
         });
     }

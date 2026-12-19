@@ -39,11 +39,12 @@ public class BranchProgressController {
 
     @PostMapping(value = "/{attemptId}/branch-progress/next", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "advanceBranchProgress", summary = "Advance along a bound scenario path",
-            description = "Online only. Requires ATTEMPT_CREATE, the bound participant and current quiz ownership/full question editing authority. "
+            description = "Online only. Requires ATTEMPT_CREATE, the bound participant and current scoped assignment access "
+                    + "or quiz ownership/full question editing authority for personal practice. "
                     + "Uses the saved graph and accepted response if required. Terminal readiness requires an explicit submit; no score or result is created here. "
                     + "Idempotency-Key is a UUID scoped to this attempt. An identical retry of a committed transition returns the original acknowledgement "
                     + "after current authorization. On unknown commit retry with the same UUID and body. An unanswered fork returns 409 without a committed decision. "
-                    + "Use the participant view to reconcile current progress. Disabled by default; no scenario admission or public start. Cache-Control: no-store.",
+                    + "Use the participant view to reconcile current progress. This progress operation is disabled by default. Cache-Control: no-store.",
             parameters = @Parameter(name = "Idempotency-Key", in = io.swagger.v3.oas.annotations.enums.ParameterIn.HEADER,
                     required = true, schema = @Schema(type = "string", format = "uuid")),
             security = @SecurityRequirement(name = "bearerAuth"))

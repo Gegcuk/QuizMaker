@@ -55,10 +55,19 @@ public class AttemptAllowanceServiceImpl implements AttemptAllowanceService {
     }
 
     @Override public void checkAssignment(Scope scope, AttemptLimitPolicy policy) {
-        requireAssignmentScope(scope);
         require(policy != null && policy.maximumAttempts() != null, INVALID_INPUT);
+        checkAssignment(scope, policy, false);
+    }
+
+    @Override public void checkScenarioAssignment(Scope scope, AttemptLimitPolicy policy) {
+        require(policy != null, INVALID_INPUT);
+        checkAssignment(scope, policy, true);
+    }
+
+    private void checkAssignment(Scope scope, AttemptLimitPolicy policy, boolean scenario) {
+        requireAssignmentScope(scope);
         try {
-            var facts = repository.readAssignment(scope, policy);
+            var facts = scenario ? repository.readScenarioAssignment(scope, policy) : repository.readAssignment(scope, policy);
             var decision = eligibility.evaluate(new Context(1, scope, Access.VERIFIED, Entry.OPEN,
                     new Policy(1, policy.maximumAttempts(), policy.cooldown()), facts));
             if (decision.outcome() == Outcome.DENY) throw denial(decision);

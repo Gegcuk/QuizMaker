@@ -1759,3 +1759,27 @@ directory for the second iteration.
 
 Use `contract` instead of `run` to capture discovery and grouped OpenAPI.
 Use `cleanup` with the original run directory after an interruption.
+
+## Assigned scenario start (#1075)
+
+Run **55 Assigned scenario start** against the verified JDK 17 JAR and the idle
+dedicated localhost stack.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1075-postman-XXXXXX)
+python3 -B postman/fixtures/assigned_scenario.py run "$run_dir"
+```
+
+The runner verifies the mounted JAR, reads live discovery and OpenAPI, and
+prepares a synthetic teacher, learner, outsider and published branching
+revision in an isolated catalog. The folder publishes the assignment, denies
+the outsider, checks the captured deadline and exact start replay, advances
+the learner along the DNS path, resumes the saved path and submits explicitly.
+A fresh database read checks the single attempt, path and submission. After an
+application restart, the runner verifies that the original start command
+recovers the same attempt and deadline. It restores the previous application
+and removes its test catalog, grant and private fixtures.
+
+Use a fresh private directory for each run. Use `contract` to capture live
+OpenAPI without running the scenario, or `cleanup` with the original directory
+to recover after an interruption.

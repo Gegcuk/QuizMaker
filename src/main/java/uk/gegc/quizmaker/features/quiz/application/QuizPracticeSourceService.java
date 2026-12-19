@@ -40,6 +40,7 @@ public interface QuizPracticeSourceService {
     record PublishedRevision(UUID quizId, UUID ownerId, UUID revisionId) { }
 
     PublishedRevision lockPublishedRevision(UUID revisionId);
+    PublishedRevision lockPublishedScenario(UUID revisionId);
 
     QuizRevision readRevision(PublishedRevision source);
 }

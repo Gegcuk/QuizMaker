@@ -11,6 +11,7 @@ import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
+import uk.gegc.quizmaker.features.assignment.domain.model.ScenarioAssignmentPolicy;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Result;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Save;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
@@ -72,7 +73,8 @@ public final class AssignmentDraftDto {
     public record Configuration(
             @NotNull @Valid DraftScope scope,
             @NotNull UUID quizRevisionId,
-            @NotNull @Positive @Schema(description = "Exact revision schema version.", minimum = "1", maximum = "1")
+            @NotNull @Positive @Schema(description = "Exact revision schema version. Use 1 for flat content or 4 for ASSIGNED_SCENARIO.",
+                    allowableValues = {"1", "4"})
             Integer contentSchemaVersion,
             @NotNull @Valid DraftPolicy policy,
             @NotNull @Valid DraftAudience audience,
@@ -83,7 +85,8 @@ public final class AssignmentDraftDto {
         private Save command(UUID assignmentId, long expectedVersion, UUID commandId) {
             var definition = new Definition(quizRevisionId, contentSchemaVersion,
                     new PolicyReference(policy.schemaVersion(), new PresetReference(policy.presetId(), policy.presetVersion()),
-                            policy.formalExam() == null ? null : policy.formalExam().toPolicy()),
+                            policy.formalExam() == null ? null : policy.formalExam().toPolicy(),
+                            policy.scenario() == null ? null : policy.scenario().toPolicy()),
                     new Audience(audience.schemaVersion(), audience.kind(), audience.sourceVersionId(), audience.memberIds()),
                     new Availability(availability.opensAt(), availability.closesAt()),
                     capacity.toCapacity(),
@@ -97,7 +100,7 @@ public final class AssignmentDraftDto {
             return new Configuration(new DraftScope(snapshot.scope().kind(), snapshot.scope().organizationId()),
                     def.quizRevisionId(), def.contentSchemaVersion(),
                     new DraftPolicy(def.policy().schemaVersion(), def.policy().preset().id(), def.policy().preset().version(),
-                            FormalExam.from(def.policy().formalExam())),
+                            FormalExam.from(def.policy().formalExam()), Scenario.from(def.policy().scenario())),
                     new DraftAudience(def.audience().schemaVersion(), def.audience().kind(),
                             def.audience().sourceVersionId(), def.audience().memberIds()),
                     new DraftAvailability(def.availability().opensAt(), def.availability().closesAt()),
@@ -117,13 +120,32 @@ public final class AssignmentDraftDto {
     ) { }
 
     @Schema(name = "AssignmentDraftPolicy", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
-            description = "Exact schema 1 reference to FREE_PRACTICE/v1 or FORMAL_EXAM/v1. Only FORMAL_EXAM requires formalExam.")
+            description = "Exact schema 1 preset. FORMAL_EXAM requires formalExam. ASSIGNED_SCENARIO requires scenario.")
     public record DraftPolicy(
             @NotNull @Positive @Schema(minimum = "1", maximum = "1") Integer schemaVersion,
-            @NotBlank @Size(max = 128) @Schema(allowableValues = {"FREE_PRACTICE", "FORMAL_EXAM"}) String presetId,
+            @NotBlank @Size(max = 128) @Schema(allowableValues = {"FREE_PRACTICE", "FORMAL_EXAM", "ASSIGNED_SCENARIO"}) String presetId,
             @NotNull @Positive @Schema(minimum = "1", maximum = "1") Integer presetVersion,
-            @Valid @JsonInclude(JsonInclude.Include.NON_NULL) FormalExam formalExam
+            @Valid @JsonInclude(JsonInclude.Include.NON_NULL) FormalExam formalExam,
+            @Valid @JsonInclude(JsonInclude.Include.NON_NULL) Scenario scenario
     ) { }
+
+    @Schema(name = "AssignedScenarioDraftSettings", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
+            description = "Authenticated roster and a closing instant are required. The saved close is the attempt deadline.")
+    public record Scenario(
+            @Positive @Schema(types = {"integer", "null"}, format = "int64",
+                    description = "Maximum starts per learner across publications. Omit for unlimited starts.")
+            Long attemptLimit,
+            @Schema(description = "Require answers to delivered questions before voluntary submission.", defaultValue = "false")
+            boolean requireAllAnswers
+    ) {
+        ScenarioAssignmentPolicy toPolicy() {
+            return new ScenarioAssignmentPolicy(attemptLimit, requireAllAnswers);
+        }
+
+        static Scenario from(ScenarioAssignmentPolicy policy) {
+            return policy == null ? null : new Scenario(policy.attemptLimit(), policy.requireAllAnswers());
+        }
+    }
 
     @Schema(name = "FormalExamDraftSettings", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
             description = "Authenticated rostered exam. A supported exact release configuration is required before publication.")

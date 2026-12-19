@@ -12,6 +12,7 @@ import java.util.*;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.*;
@@ -20,6 +21,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService.CapacityAdmission;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Context;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
+import uk.gegc.quizmaker.features.assignment.domain.model.ScenarioAssignmentPolicy;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
@@ -48,6 +54,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
     private final BranchingRepository store;
     private final AuthenticatedSubjectResolver subjects;
     private final QuizPracticeSourceService quizzes;
+    private final ObjectProvider<AssignmentStartContextService> assignmentStarts;
     private final AttemptLifecycleService lifecycle;
     private final AcceptedResponseRepository answers;
     private final AttemptAccessService access;
@@ -70,15 +77,27 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
             QuizPracticeSourceService quizzes, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
             AttemptAccessService access, PolicySnapshotService snapshots, FixedFormRepository forms, FormOptionOrderRepository orders,
             ScenarioExecutionSource source, QuestionRevisionContractService contracts, AttemptTimingService timing,
+            ObjectProvider<AssignmentStartContextService> assignmentStarts,
             ExecutionTraceService trace, PlatformTransactionManager transactions, MeterRegistry metrics, Clock clock) {
         this.store = store; this.subjects = subjects; this.quizzes = quizzes; this.lifecycle = lifecycle; this.answers = answers;
         this.access = access; this.snapshots = snapshots; this.forms = forms; this.orders = orders; this.source = source;
         this.contracts = contracts; this.timing = timing; this.trace = trace; this.transactions = transactions;
+        this.assignmentStarts = assignmentStarts;
         this.metrics = metrics; this.clock = clock; this.rc = AttemptTransactions.readCommitted(transactions);
     }
 
     @Override @Transactional(propagation = Propagation.MANDATORY)
     public Result bind(Admission a) {
+        return bind(a, null, null);
+    }
+
+    @Override @Transactional(propagation = Propagation.MANDATORY)
+    public Result bindAssigned(Admission a, Context assignment, CapacityAdmission capacity) {
+        require(assignment != null && capacity != null, INVALID);
+        return bind(a, assignment, capacity);
+    }
+
+    private Result bind(Admission a, Context assignment, CapacityAdmission capacity) {
         return checked("bind", true, () -> {
             require(a != null && a.attemptId() != null && a.participantId() != null && a.quizId() != null && a.ownerId() != null
                     && a.launchCommandId() != null && a.revisionId() != null && a.formId() != null && a.policySnapshotId() != null, INVALID);
@@ -86,8 +105,15 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
             require(user.equals(a.participantId()) && answers.lockOwnBinding(user, a.attemptId()), DENIED);
             var started = lifecycle.lock(a.attemptId());
             require(started.rowVersion() == 1 && started.state().execution() == AttemptLifecycle.Execution.IN_PROGRESS, INACTIVE);
-            require(quizzes.lockParticipantAccess(user, a.quizId(), PermissionName.ATTEMPT_CREATE).ownerId().equals(a.ownerId()), DENIED);
-            var policy = snapshots.readCurrent(a.ownerId(), a.policySnapshotId()).resolution().policy();
+            var resolution = snapshots.readCurrent(a.ownerId(), a.policySnapshotId()).resolution();
+            var policy = resolution.policy();
+            require(ScenarioAssignmentPolicy.REFERENCE.equals(resolution.preset()) == (assignment != null), DENIED);
+            if (assignment == null) {
+                require(quizzes.lockParticipantAccess(user, a.quizId(), PermissionName.ATTEMPT_CREATE).ownerId().equals(a.ownerId()), DENIED);
+            } else {
+                require(assignment.subject().attemptId().equals(a.attemptId()) && assignment.subject().userId().equals(user)
+                        && assignment.assignment().definition().quizRevisionId().equals(a.revisionId()), DENIED);
+            }
             require(policy.content().quizRevisionId().equals(a.revisionId()) && policy.content().formMode() == FormMode.PROGRESSIVE
                     && policy.content().revisionSchemaVersion() == QuizRevision.SCENARIO_FORMAT, CORRUPT);
             // Other navigation/delivery modes need their own integrated cursor and disclosure.
@@ -105,6 +131,13 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
             trace.append(scope, new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.ATTEMPT_STARTED,
                     ExecutionTrace.Actor.PARTICIPANT, new ExecutionTrace.Data(a.launchCommandId(), null, initial, started.state(),
                     ExecutionTrace.ReasonCode.ACCEPTED)));
+            if (assignment != null) {
+                var publication = assignment.assignment();
+                var authority = assignmentStarts.getIfUnique();
+                require(authority != null, UNAVAILABLE);
+                authority.bindAttempt(new Reference(publication.assignmentId(), publication.id(), publication.version()),
+                        assignment, a.attemptId(), capacity);
+            }
             // The existing graded completion contract needs a nonempty form, including on immediate expiry.
             var first = decide(new Command(a.attemptId(), a.launchCommandId(), started.rowVersion(), 0), clock.instant()).result();
             require(first.outcome() == Outcome.APPENDED, UNSUPPORTED);

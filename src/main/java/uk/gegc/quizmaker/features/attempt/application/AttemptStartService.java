@@ -110,6 +110,11 @@ public interface AttemptStartService {
     /** Internal authenticated start for one exact published assignment. Policy comes from the publication. */
     Result startAssignment(AssignmentCommand command);
 
+    /** Public assigned scenario start. Only the exact scenario assignment variant is eligible. */
+    AssignedScenarioStart startAssignedScenario(AssignmentCommand command);
+
+    record AssignedScenarioStart(Result result, java.time.Instant deadline) { }
+
     record AssignmentCommand(int version, Reference publication, Key key) {
         @Override public String toString() { return "AssignmentStartCommand[redacted]"; }
     }

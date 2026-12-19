@@ -18,6 +18,8 @@ import java.util.List;
 public interface AttemptPolicyResolver {
     PolicyResolution resolveFormalAssignment(ResolvedAttemptPolicy.ContentPolicy content,
             ResolvedAttemptPolicy.AttemptLimitPolicy attempts, java.time.Instant closesAt);
+    PolicyResolution resolveAssignedScenario(ResolvedAttemptPolicy.ContentPolicy content,
+            ResolvedAttemptPolicy.AttemptLimitPolicy attempts, java.time.Instant closesAt, boolean requireAllAnswers);
     PolicyResolution resolve(PolicyResolutionRequest request);
 
     /** Compose global values against an authorized sectioned revision for section resolution. */

@@ -13,4 +13,5 @@ public interface AttemptAllowanceRepository {
     void lockSectionStart(UUID participantId, UUID structuredRevisionId);
     void lockAssignment(Scope scope);
     Facts readAssignment(Scope scope, AttemptLimitPolicy policy);
+    Facts readScenarioAssignment(Scope scope, AttemptLimitPolicy policy);
 }
