@@ -129,7 +129,18 @@ public interface AttemptStartService {
      */
     Result startUngraded(Command command, UngradedConfiguration configuration);
 
-    record UngradedConfiguration(ResponseRetention retention, Set<UUID> requiredSourceItems, StartFacts startFacts) {
+    enum ActivityAdmission { ALLOWED, PAUSED, STALE_PUBLICATION, NOTICE_REQUIRED }
+
+    /** Exact publication and notice references from the trusted start owner. */
+    record PublishedActivity(UUID publicationId, UUID noticeId, int noticeVersion, ActivityAdmission admission) {
+        @Override public String toString() { return "PublishedActivity[redacted]"; }
+    }
+
+    record UngradedConfiguration(ResponseRetention retention, Set<UUID> requiredSourceItems, StartFacts startFacts,
+                                 PublishedActivity publication) {
+        public UngradedConfiguration(ResponseRetention retention, Set<UUID> requiredSourceItems, StartFacts startFacts) {
+            this(retention, requiredSourceItems, startFacts, null);
+        }
         public UngradedConfiguration {
             if (requiredSourceItems != null) requiredSourceItems = Set.copyOf(requiredSourceItems);
         }

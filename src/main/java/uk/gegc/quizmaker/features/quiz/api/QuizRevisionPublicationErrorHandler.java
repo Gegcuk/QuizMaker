@@ -19,7 +19,7 @@ import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 
 import java.net.URI;
 
-@RestControllerAdvice(assignableTypes = QuizRevisionPublicationController.class)
+@RestControllerAdvice(assignableTypes = {QuizRevisionPublicationController.class, CompletionActivityPublicationController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class QuizRevisionPublicationErrorHandler {
     @ExceptionHandler(PublicationException.class)
@@ -31,7 +31,8 @@ public class QuizRevisionPublicationErrorHandler {
             case UNAVAILABLE -> problem(HttpStatus.NOT_FOUND, ErrorTypes.RESOURCE_NOT_FOUND,
                     "Quiz publication is unavailable.", "UNAVAILABLE", request);
             case INVALID_CONTENT -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
-                    "The question order or draft content cannot be published.", "INVALID_CONTENT", request);
+                    request.getRequestURI().endsWith("/activities") ? "The activity requirements or source cannot be published."
+                            : "The question order or draft content cannot be published.", "INVALID_CONTENT", request);
             case COMMAND_CONFLICT -> problem(HttpStatus.CONFLICT, ErrorTypes.IDEMPOTENCY_CONFLICT,
                     "The command ID was already used with different inputs.", "COMMAND_CONFLICT", request);
             case STALE_PUBLICATION -> problem(HttpStatus.CONFLICT, ErrorTypes.OPTIMISTIC_LOCK_CONFLICT,
@@ -42,10 +43,17 @@ public class QuizRevisionPublicationErrorHandler {
                     "Publication could not be saved. Retry the same command.", "PERSISTENCE_UNAVAILABLE", request);
             case UNKNOWN_OUTCOME -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
                     "Publication outcome is unknown. Retry with the same command ID and identical inputs.", "UNKNOWN_OUTCOME", request);
-            case TRANSACTION_NOT_ALLOWED, UNSUPPORTED_VERSION, INVALID_RETAINED_REVISION ->
-                    problem(HttpStatus.INTERNAL_SERVER_ERROR, ErrorTypes.PROCESSING_FAILED,
-                            "Quiz publication could not be processed.", "INTERNAL_ERROR", request);
+            case UNSUPPORTED_VERSION -> request.getRequestURI().endsWith("/activities")
+                    ? problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
+                            "The activity policy version is unsupported.", "UNSUPPORTED_VERSION", request)
+                    : internalError(request);
+            case TRANSACTION_NOT_ALLOWED, INVALID_RETAINED_REVISION -> internalError(request);
         };
+    }
+
+    private ResponseEntity<ProblemDetail> internalError(HttpServletRequest request) {
+        return problem(HttpStatus.INTERNAL_SERVER_ERROR, ErrorTypes.PROCESSING_FAILED,
+                "Quiz publication could not be processed.", "INTERNAL_ERROR", request);
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentNotValidException.class,
