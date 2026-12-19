@@ -25,6 +25,29 @@ latter requires zero binding writes. Additional HTTP regressions hold real
 question-revision locks, corrupt or remove a committed binding in the disposable
 catalog, and check diagnostic paths against the authored JSON order.
 
+## Prepared sectioned attempt conformance (#711)
+
+With JDK 17, the offline environment and disposable MySQL, run:
+
+```sh
+./mvnw -o test -Dtest=StructuredFormMaterializerMySqlIntegrationTest,SectionedAttemptStartActivationTest,ResponseAcceptanceOpenApiTest,SectionProgressOpenApiTest,AttemptSubmissionOpenApiTest
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-711-verify-RUN
+```
+
+The Grammar and Vocabulary journey starts both attempts through the v2 HTTP
+operation on one published revision. The first run recovers the saved start
+while new starts are paused, delivers the Grammar case, accepts and replays an
+answer, and finishes with explicit confirmation. It reaches a failure after the
+release write, observes the durable grade and absent release, and reads the
+result after the restarted worker publishes it once. The second run reaches the
+saved Vocabulary deadline before delivery and uses real expiry to create one
+submission and one result. Existing section and flat-practice suites cover
+section-only and whole-attempt expiry, break boundaries, editable response
+finalization, concurrent completion, rollback, legacy behavior and access
+changes. The HTTP reads expose only the released total for an authorized
+section participant.
+
 ## Public practice start and result processing (#609)
 
 Run with JDK 17, cached Maven dependencies and disposable MySQL 8.4 using the

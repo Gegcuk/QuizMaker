@@ -7,6 +7,10 @@ import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
 import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.config.SectionedStartProperties;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DisclosureCategory;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.GradingMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.ReleaseMoment;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
@@ -37,7 +41,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
 @EnableConfigurationProperties(SectionedStartProperties.class)
 public class SectionedAttemptStart {
     private final SectionedStartProperties launch;
-    private final boolean participantRoutesEnabled;
+    private final boolean participantFlowEnabled;
     private final SectionExecutionPolicyRepository policies;
     private final StructuredFormMaterializer materializer;
     private final StructuredFormRepository forms;
@@ -51,8 +55,10 @@ public class SectionedAttemptStart {
             StructuredFormRepository forms, SectionProgressService progress, QuizCaseContentReader caseContent) {
         this.launch = launch;
         // Match @ConditionalOnProperty(havingValue = "true") on the participant controllers.
-        this.participantRoutesEnabled = List.of("quizmaker.attempts.section-commands-enabled",
-                        "quizmaker.attempts.navigation-commands-enabled", "quizmaker.attempts.participant-view-enabled")
+        this.participantFlowEnabled = List.of("quizmaker.attempts.section-commands-enabled",
+                        "quizmaker.attempts.navigation-commands-enabled", "quizmaker.attempts.participant-view-enabled",
+                        "quizmaker.attempts.response-acceptance-enabled", "quizmaker.attempts.submission-enabled",
+                        "quizmaker.attempts.practice-flow-enabled", "quizmaker.attempt-expiry.enabled")
                 .stream().allMatch(property -> "true".equalsIgnoreCase(environment.getProperty(property)));
         this.policies = policies;
         this.materializer = materializer;
@@ -66,7 +72,7 @@ public class SectionedAttemptStart {
     }
 
     void requireFreshPublication(QuizPracticeSourceService.Access access, long expectedVersion) {
-        require(launch.enabled() && participantRoutesEnabled, STARTS_PAUSED);
+        require(launch.enabled() && participantFlowEnabled, STARTS_PAUSED);
         require(access.publicationVersion() == expectedVersion && expectedVersion == launch.publicationVersion()
                 && access.currentRevisionId().equals(launch.flatRevisionId()), STALE_PUBLICATION);
     }
@@ -82,7 +88,11 @@ public class SectionedAttemptStart {
                     && published.orderedSectionIds().equals(revision.sections().stream().map(section -> section.id()).toList()),
                     UNSUPPORTED_CAPABILITY);
             var policy = resolution.global().base();
-            require(policy.questionSelection().mode() == SelectionMode.ALL, UNSUPPORTED_CAPABILITY);
+            require(policy.questionSelection().mode() == SelectionMode.ALL
+                    && policy.answerChange().mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE
+                    && policy.grading().mode() == GradingMode.BINARY
+                    && policy.disclosure().releaseOf(DisclosureCategory.TOTAL_SCORE) == ReleaseMoment.AFTER_COMPLETION,
+                    UNSUPPORTED_CAPABILITY);
             return snapshotFormat.encodePublishedSection(policy);
         } catch (SectionExecutionPolicyException failure) {
             throw new AttemptStartException(failure.reason() == SectionExecutionPolicyException.Reason.UNSUPPORTED_VERSION

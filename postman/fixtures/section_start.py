@@ -1,4 +1,4 @@
-"""Read and exercise the prepared section start contract on the dedicated localhost stack."""
+"""Read and exercise the prepared section start and result contract on the dedicated localhost stack."""
 import copy
 import fcntl
 import hashlib
@@ -16,12 +16,13 @@ from formal_assignment import CONFIG, database, example, execute, local, switch_
 PREFIX = 'quizmaker-1079-postman-'
 LABEL = 'quizmaker.section-start-fixture'
 CATALOG = re.compile(r'quizmaker_1079_[a-f0-9]{12}')
-FOLDER = '54 Sectioned attempt start'
+FOLDER = '54 Sectioned attempt start and result'
 PROMPTS = ('A noun names a thing.', 'A verb can describe an action.', 'Rapid and quick are synonyms.')
 GRAMMAR_CASE = 'Read the shared Grammar passage before answering its two questions.'
 PUBLICATIONS = '/api/v1/quizzes/{quizId}/publications'
 START = '/api/v2/attempts/quizzes/{quizId}'
 NEXT = '/api/v2/attempts/{attemptId}/navigation/next'
+ATTEMPT = '/api/v2/attempts/{attemptId}'
 
 
 def query(catalog, statement):
@@ -45,6 +46,9 @@ def configure(root, jar, catalog, properties=None, mounts=()):
         'QUIZMAKER_ATTEMPTS_PRACTICE_START_ENABLED': 'true',
         'QUIZMAKER_ATTEMPTS_PRACTICE_RESULT_BATCH_SIZE': '4',
         'QUIZMAKER_ATTEMPTS_PRACTICE_RESULT_POLL_DELAY': 'PT5S',
+        'QUIZMAKER_ATTEMPT_EXPIRY_ENABLED': 'true',
+        'QUIZMAKER_ATTEMPT_EXPIRY_BATCH_SIZE': '4',
+        'QUIZMAKER_ATTEMPT_EXPIRY_POLL_DELAY': 'PT5S',
     }
     for adapter in ('SECTION_COMMANDS', 'NAVIGATION_COMMANDS', 'FLAT_DELIVERY', 'PARTICIPANT_VIEW',
                     'RESPONSE_ACCEPTANCE', 'RESPONSE_BATCH', 'PRACTICE_FEEDBACK', 'SUBMISSION'):
@@ -184,6 +188,22 @@ def run(root, jar, catalog, specs):
     start = example(operation)
     start.update(quizRevisionId=revision, publicationVersion=base['publicationVersion'])
     next_item = example(spec['paths'][NEXT]['post'], 'firstSectionItem')
+    operations = (
+        ('Answer', '/responses', 'acceptAttemptResponse', None),
+        ('Close', '/sections/{sectionId}/submit', 'submitAttemptSection', None),
+        ('Continue', '/sections/continue', 'continueAttemptSection', None),
+        ('Finish', '/submit', 'submitAttempt', 'Last section'),
+    )
+    examples = {}
+    for name, suffix, operation_id, variant in operations:
+        command = spec['paths'][ATTEMPT + suffix]['post']
+        local.require(command['operationId'] == operation_id, f'Unexpected {name} operation in live OpenAPI.')
+        examples[f'q1079{name}Example'] = json.dumps(example(command, variant) if variant else example(command))
+    response = spec['paths'][ATTEMPT]['get']
+    schema = spec['components']['schemas']['ParticipantResultView']['properties']
+    local.require(response['operationId'] == 'readParticipantAttempt' and 'totalScore' in schema
+                  and 'Prepared sectioned practice exposes the authorized total' in response['description'],
+                  'Expected the prepared section result contract of the verified JAR.')
     run_collection(root, {
         'baseUrl': local.BASE_URL, 'q1079Quiz': quiz, 'q1079Revision': revision,
         'q1079Username': author['username'], 'q1079Password': author['password'],
@@ -191,8 +211,11 @@ def run(root, jar, catalog, specs):
         'q1079NextExample': json.dumps(next_item),
         'q1079StartKey': str(uuid.uuid4()), 'q1079DeliveryKey': str(uuid.uuid4()),
         'q1079FirstPrompt': PROMPTS[0], 'q1079FuturePrompt': PROMPTS[2], 'q1079Case': GRAMMAR_CASE,
+        **examples,
+        **{f'q1079{name}Key': str(uuid.uuid4())
+           for name in ('Answer', 'Close', 'Continue', 'Vocabulary', 'Cancel', 'Finish')},
     })
-    check_committed_start(catalog, revision)
+    check_committed_journey(catalog, revision)
 
 
 def run_collection(root, values):
@@ -202,27 +225,36 @@ def run_collection(root, values):
     })
     execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
              str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
-             '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
+             '--environment', str(root / 'runner.private.json'), '--ignore-redirects', '--delay-request', '500',
              '--reporter-cli-no-console'], root / 'postman.log')
 
 
-def check_committed_start(catalog, revision):
+def check_committed_journey(catalog, revision):
     key = local.identifier(revision)
     rows = query(catalog, f"""
-        SELECT COUNT(*), MIN(f.section_count), MIN(f.case_count),
-               MIN(TIMESTAMPDIFF(SECOND, st.starts_at, st.deadline)),
-               MIN((SELECT COUNT(*) FROM attempt_command_receipt r
-                    WHERE r.attempt_id=b.attempt_id AND r.operation='START' AND r.status='COMMITTED')),
-               MIN((SELECT COUNT(*) FROM attempt_trace_event e
-                    WHERE e.attempt_id=b.attempt_id AND e.event_type='QUESTION_DELIVERED'))
+        SELECT f.section_count, f.case_count,
+               TIMESTAMPDIFF(SECOND, st.starts_at, st.deadline),
+               (SELECT COUNT(*) FROM attempt_command_receipt r
+                WHERE r.attempt_id=b.attempt_id AND r.operation='START' AND r.status='COMMITTED'),
+               (SELECT COUNT(*) FROM attempt_trace_event e
+                WHERE e.attempt_id=b.attempt_id AND e.event_type='QUESTION_DELIVERED'),
+               (SELECT COUNT(*) FROM attempt_accepted_response a WHERE a.attempt_id=b.attempt_id),
+               g.earned_points, g.possible_points,
+               (SELECT COUNT(*) FROM attempt_result_notification_event e WHERE e.target_id=g.id)
         FROM attempt_section_start_binding b
         JOIN attempt_trace_stream t ON t.attempt_id=b.attempt_id
         JOIN attempt_form_structure f ON f.form_id=t.form_id AND f.revision_id=b.revision_id
-        JOIN attempt_section_timing st ON st.attempt_id=b.attempt_id AND st.is_open
+        JOIN attempt_form_section first_section ON first_section.form_id=f.form_id AND first_section.ordinal_slot=0
+        JOIN attempt_section_timing st ON st.attempt_id=b.attempt_id AND st.section_id=first_section.section_id
+        JOIN attempt_submission s ON s.attempt_id=b.attempt_id
+        JOIN attempt_finalization_intent i ON i.submission_id=s.id AND i.attempt_id=b.attempt_id
+        JOIN attempt_automatic_result g ON g.submission_id=s.id AND g.attempt_id=b.attempt_id
+        JOIN attempt_result_release p ON p.result_id=g.id
         WHERE b.revision_id={key};
     """)
-    local.require(rows == ['1\t2\t1\t600\t1\t1'], 'Unexpected committed section start, timing, receipt or delivery evidence.')
-    print('Observed one committed start and receipt, two sections, one atomic case and one explicit delivery.')
+    local.require(rows == ['2\t1\t600\t1\t2\t1\t1\t3\t1'],
+                  'Unexpected committed section start, delivery, answer, result or release evidence.')
+    print('Observed one start, one accepted answer, one submission and one released 1/3 result.')
 
 
 def cleanup(root):

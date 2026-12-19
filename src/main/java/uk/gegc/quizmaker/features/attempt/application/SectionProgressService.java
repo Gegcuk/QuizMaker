@@ -54,6 +54,9 @@ public interface SectionProgressService {
      */
     void requireWritableItem(UUID attemptId, UUID formItemId, Instant receivedAt);
 
+    /** Reads the section window at receipt time under the caller's attempt write lock. */
+    NavigationState answerNavigation(AttemptAccessService.Access captured, Instant receivedAt);
+
     enum Action { SUBMIT_SECTION, CONTINUE_SECTION, FINISH_QUIZ }
     record Submission(UUID attemptId, UUID sectionId, long expectedVersion, boolean completionConfirmed, Key key) {}
     record Continuation(UUID attemptId, long expectedVersion, Key key) {}

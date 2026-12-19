@@ -8,6 +8,8 @@ import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.result.application.*;
 import uk.gegc.quizmaker.features.result.domain.model.*;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure.*;
@@ -52,14 +54,48 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
                 && granted.quizRevisionId().equals(facts.revision().id())
                 && granted.policySnapshotId().equals(facts.access().policySnapshotId())
                 && granted.lifecycle().equals(facts.access().lifecycle()), CORRUPT);
+        var binding = binding(granted, facts.policyHash());
+        return released(granted, binding, facts.policy(), facts.form().items().size(), EnumSet.allOf(Category.class)).map(visible -> {
+            var decisions = visible.decisions();
+            boolean itemCategories = List.of(Category.QUESTION_SCORE, Category.CORRECTNESS, Category.CORRECT_ANSWER,
+                    Category.EXPLANATION, Category.SUBMITTED_ANSWERS).stream().anyMatch(decisions::allows);
+            var items = itemCategories ? PracticeReviewProjector.items(facts, visible.result(),
+                    responses.responses(attemptId), decisions) : null;
+            return response(visible, decisions.allows(Category.REVIEW) ? true : null, items);
+        });
+    }
+
+    @Override public Optional<ParticipantResultView> readSection(AttemptAccessService.Access view, PolicyResolution snapshot, int itemCount) {
+        return transaction.execute(status -> {
+            try {
+                if (view.lifecycle().state().execution() != AttemptLifecycle.Execution.SUBMITTED) return Optional.empty();
+                var granted = access.requireSectionAccess(view.attemptId(), AttemptAccessService.Operation.RESULT);
+                require(granted.operation() == AttemptAccessService.Operation.RESULT
+                        && granted.attemptId().equals(view.attemptId()) && granted.formId().equals(view.formId())
+                        && granted.quizId().equals(view.quizId()) && granted.contentOwnerId().equals(view.contentOwnerId())
+                        && granted.quizRevisionId().equals(view.quizRevisionId())
+                        && granted.policySnapshotId().equals(view.policySnapshotId())
+                        && granted.lifecycle().equals(view.lifecycle())
+                        && snapshot.policy().content().sections() == ResolvedAttemptPolicy.SectionMode.EXPLICIT
+                        && snapshot.policy().content().quizRevisionId().equals(granted.quizRevisionId()), CORRUPT);
+                return released(granted, binding(granted, snapshot.hash()), snapshot.policy(), itemCount, EnumSet.of(Category.TOTAL_SCORE))
+                        .filter(visible -> visible.decisions().allows(Category.TOTAL_SCORE))
+                        .map(visible -> response(visible, null, null));
+            } catch (RuntimeException failure) {
+                throw safeRead(failure);
+            }
+        });
+    }
+
+    private Optional<Released> released(AttemptAccessService.Access granted, Binding binding, ResolvedAttemptPolicy policy,
+                                        int itemCount, Set<Category> requested) {
         var subject = subjects.resolveCurrent(granted.attemptId());
         var submission = releases.submission(granted.attemptId());
         if (submission.isEmpty()) return Optional.empty();
         var found = results.find(submission.get());
         if (found.isEmpty()) return Optional.empty();
         var result = found.get();
-        var binding = new Binding(granted.attemptId(), granted.formId(), granted.policySnapshotId(), granted.quizRevisionId(), facts.policyHash());
-        require(binding.equals(Binding.of(result)) && result.items().size() == facts.form().items().size(), CORRUPT);
+        require(binding.equals(Binding.of(result)) && result.items().size() == itemCount, CORRUPT);
         var scheduled = releases.scheduledRule(result.id());
         var released = releases.find(result.id());
         if (released.isEmpty()) return Optional.empty();
@@ -76,17 +112,26 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
         var decisions = disclosure.evaluate(new Context(1,
                 new Audience(Access.VERIFIED, granted.attemptId(), subject.userId(), subject.userId()),
                 formal.map(rule -> new Policy(1,binding,rule.family(),rule.categories()))
-                        .orElseGet(() -> Policy.practice(binding, facts.policy())), new AttemptFacts(binding, granted.lifecycle().state()),
+                        .orElseGet(() -> Policy.practice(binding, policy)), new AttemptFacts(binding, granted.lifecycle().state()),
                 ResultFacts.finalized(result), new ReleaseFacts(release.version(), binding, result.id(), ReleaseState.RELEASED),
-                formal.isPresent() ? ReviewAccess.WITHHELD : ReviewAccess.AVAILABLE, EnumSet.allOf(Category.class)));
-        boolean itemCategories = List.of(Category.QUESTION_SCORE, Category.CORRECTNESS, Category.CORRECT_ANSWER,
-                Category.EXPLANATION, Category.SUBMITTED_ANSWERS).stream().anyMatch(decisions::allows);
-        var items = itemCategories ? PracticeReviewProjector.items(facts, result, responses.responses(granted.attemptId()), decisions) : null;
-        var score = result.score();
-        return Optional.of(new ParticipantResultView(release.version(), release.releasedAt(),
-                decisions.allows(Category.TOTAL_SCORE) ? new ParticipantResultView.Score(score.earned(), score.possible(), score.basisPoints()) : null,
-                decisions.allows(Category.REVIEW) ? true : null, itemCategories ? items : null));
+                formal.isPresent() ? ReviewAccess.WITHHELD : ReviewAccess.AVAILABLE, requested));
+        return Optional.of(new Released(result, release, decisions));
     }
+
+    private static Binding binding(AttemptAccessService.Access access, String policyHash) {
+        return new Binding(access.attemptId(), access.formId(), access.policySnapshotId(), access.quizRevisionId(), policyHash);
+    }
+
+    private static ParticipantResultView response(Released visible, Boolean review, List<ParticipantResultView.Item> items) {
+        var score = visible.result().score();
+        return new ParticipantResultView(visible.release().version(), visible.release().releasedAt(),
+                visible.decisions().allows(Category.TOTAL_SCORE)
+                        ? new ParticipantResultView.Score(score.earned(), score.possible(), score.basisPoints()) : null, review, items);
+    }
+
+    private record Released(AutomaticResult result, ResultRelease release,
+                            Decisions decisions) {}
+
     private static RuntimeException safeRead(RuntimeException failure) {
         if (failure instanceof uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException access)
             return new uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException(access.reason());

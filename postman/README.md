@@ -1700,7 +1700,7 @@ settings. Use a fresh run directory for the second iteration.
 Use `contract` instead of `run` to capture the live contract without seeding
 fixtures. After an interruption, use `cleanup` with the original run directory.
 
-## Sectioned attempt start (#1079)
+## Sectioned attempt start and result (#1079, #711)
 
 Use the verified JDK 17 JAR and the idle dedicated localhost stack.
 
@@ -1714,10 +1714,12 @@ synthetic flat quiz and a Grammar / Vocabulary revision with an atomic Grammar
 case, and prepares the exact section policy and immutable question contracts.
 It enables that one launch in the disposable catalog. The collection checks
 anonymous denial, the first clock, exact start replay, changed-input conflict
-and explicit first delivery. It verifies the Grammar passage against the
-delivered item and checks that future content stays hidden. The SQL check
-requires one committed start, one receipt, the saved case, a ten-minute clock
-and one delivery. The helper restores the original app and removes the
+and explicit delivery. It checks the Grammar passage and hidden future content,
+accepts one Grammar answer, then finishes Vocabulary and repeats the exact finish
+command. The result read waits for the real worker and asserts the published
+1/3 total, with item-level feedback and case text withheld. The SQL check covers
+the ten-minute clock, two deliveries, one acceptance, one submission, one result
+and one release event. The helper restores the original app and removes the
 disposable catalog, grants and private fixture settings. Use a fresh run
 directory for the second iteration.
 

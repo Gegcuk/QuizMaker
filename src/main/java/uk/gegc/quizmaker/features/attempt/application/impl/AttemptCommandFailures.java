@@ -36,6 +36,8 @@ final class AttemptCommandFailures {
             case UNAUTHENTICATED -> UNAUTHENTICATED; case DENIED -> NOT_FOUND; case IN_PROGRESS -> IN_PROGRESS;
             case RETRYABLE -> RETRYABLE; default -> UNAVAILABLE;
         });
+        if (failure instanceof uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException)
+            return translate(AttemptReadFailures.translate(failure));
         if (failure instanceof AttemptDeliveryException invalid) return new ResponseAcceptanceException(switch (invalid.reason()) {
             case UNAUTHENTICATED -> UNAUTHENTICATED; case NOT_FOUND -> NOT_FOUND; case INACTIVE -> INACTIVE;
             case BUSY -> IN_PROGRESS; case UNSUPPORTED -> UNSUPPORTED; case CORRUPT -> CORRUPT; case UNAVAILABLE -> UNAVAILABLE;

@@ -41,9 +41,9 @@ its start. The scan advances past busy or failed records within that bound and s
 again at the head after the bound is reached or exhausted. New tail work cannot
 delay a retry indefinitely. A restart can begin at the head because both writers
 reconcile immutable output. A committed grade with no release is still discoverable.
-The participant sees per-item feedback on confirmed acceptance and the final total
-only after committed release. The scheduler does not process internal, assignment,
-guest or other feature starts.
+Flat practice shows per-item feedback on confirmed acceptance and the final total
+after committed release. The scheduler processes the saved flat public binding and
+prepared section starts. Internal, assignment and guest starts stay outside its scope.
 
 Keep `quizmaker.attempts.practice-flow-enabled` off until first-launch evidence is
 approved. Enabling it requires the flat-delivery, participant-view, response-acceptance,
@@ -121,11 +121,43 @@ repeating the original key and body. Current authority is checked before replay.
 starts. The shared practice route and start gates still apply. Enable the
 participant view, navigation and section commands to allow a new sectioned attempt.
 Pause by setting `sectioned-start.enabled=false` while keeping the participant
-routes available. A configured paused start returns
+routes and both workers available. A configured paused start returns
 `503 TARGET_EXECUTION_TEMPORARILY_PAUSED`. A committed retry uses the captured
-form even after the configured publication changes. Sectioned starts stay outside
-the #609 flat-practice result worker. The end-to-end section completion, release
-and production activation evidence belongs to #711.
+form even after the configured publication changes.
+
+### Prepared sectioned attempt conformance (#711)
+
+The initial online fixture uses immutable answers, binary scoring and a saved
+total-score release after completion. Fresh starts require section progress,
+navigation, participant details, response and submission controllers, the shared
+practice result processor and `quizmaker.attempt-expiry.enabled=true`. Keep the
+expiry poll delay and batch size explicitly configured. Route and worker flags
+use the same literal-true checks as Spring. Exercise both confirmed completion
+and expiry on the prepared publication before enabling new sectioned starts.
+
+The existing response command accepts the current delivered item in an open
+section at server receipt time. It writes the canonical accepted response,
+lifecycle state, trace and command acknowledgement together. An identical
+command can recover its original acceptance after section closure if the
+participant still has permission. Fresh commands still require the current
+clock, section and delivery evidence. The first public fixture does not publish
+item-level feedback or completed review.
+
+The shared processor discovers committed terminal intents through the saved
+flat public marker or the prepared section start binding. The claimant verifies
+the participant and exact revision and form before using the canonical grading
+and immediate release transactions. The read path rechecks current RESULT
+authority and the saved release. Participant details expose only the permitted
+total on a section attempt. They do not disclose the question bank or case
+passages through terminal result reads. The start switch does not affect
+processing or reads for previously accepted attempts.
+
+Before enabling the prepared publication in an environment, verify the effective
+route and worker settings, the exact published revision, its policy and
+question bindings, both terminal outcomes, and read access through the real
+client. Check pending result age, expiry lag and scan cost at representative
+history sizes. Pause only fresh section starts if the rollout needs to stop
+while accepted attempts drain.
 
 ## Captured practice language (#95)
 

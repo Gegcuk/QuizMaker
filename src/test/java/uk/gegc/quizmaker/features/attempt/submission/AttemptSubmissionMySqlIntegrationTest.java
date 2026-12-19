@@ -737,7 +737,8 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private MockMvc assessedParticipantHttp() {
-        var unreleased = new InitialParticipantViewDisclosureReader(facts -> Optional.empty());
+        var unreleased = new InitialParticipantViewDisclosureReader(org.mockito.Mockito.mock(
+                uk.gegc.quizmaker.features.result.application.ParticipantResultService.class));
         var reader = new ParticipantAttemptViewServiceImpl(context.getBean(AuthenticatedSubjectResolver.class),
                 context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository.class),
                 facts, unreleased, context.getBean(ParticipantViewMediaReader.class), manager, metrics, expiryClock(),

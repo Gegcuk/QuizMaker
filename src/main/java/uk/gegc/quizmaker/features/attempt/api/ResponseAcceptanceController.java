@@ -47,6 +47,7 @@ public class ResponseAcceptanceController {
             description = "Requires authentication, ATTEMPT_CREATE and the bound participant. Formal exams require current access to the captured assignment publication. " +
                     "Practice requires current quiz ownership or full question editing authority. " +
                     "Online immediate-lock answers follow the saved delivery policy. In ONE_AT_A_TIME delivery, a fresh answer must target the current delivered item. " +
+                    "For prepared sectioned practice, fresh answers require the active section and saved delivery of the item. The acknowledgement carries no item feedback. " +
                     "A fresh answer for a timed attempt must reach the server before its saved effective deadline. When branching is enabled, only questions already delivered on the bound " +
                     "scenario path accept responses. Uses saved form-item and option UUIDs, never display positions. " +
                     "The expectedStateVersion is the optimistic counter returned by the attempt view. The exact case-sensitive Idempotency-Key " +

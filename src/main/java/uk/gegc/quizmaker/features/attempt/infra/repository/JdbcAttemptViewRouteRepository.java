@@ -24,6 +24,19 @@ public class JdbcAttemptViewRouteRepository implements AttemptViewRouteRepositor
         }
     }
 
+    @Override public boolean isPreparedSection(UUID attemptId, UUID trustedUserId) {
+        try {
+            return !jdbc.query("""
+                    SELECT 1 FROM attempt_section_start_binding b
+                    JOIN attempt_trace_stream t ON t.attempt_id=b.attempt_id
+                    JOIN attempt_form_structure f ON f.form_id=t.form_id AND f.revision_id=b.revision_id
+                    WHERE b.attempt_id=UUID_TO_BIN(:id) AND b.user_id=UUID_TO_BIN(:user) AND b.schema_version=1
+                    """, Map.of("id", attemptId.toString(), "user", trustedUserId.toString()), (row, index) -> true).isEmpty();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     private Route readRoute(UUID attemptId, UUID trustedUserId) {
         var parameters = Map.of("id", attemptId.toString(), "user", trustedUserId.toString());
         // This nonlocking probe cannot wait on a foreign attempt and disclose its existence via BUSY.

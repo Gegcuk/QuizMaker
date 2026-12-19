@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import uk.gegc.quizmaker.features.attempt.api.NavigationController;
 import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController;
@@ -39,6 +40,8 @@ class SectionedAttemptStartActivationTest {
             .withBean(SectionProgressService.class, () -> mock(SectionProgressService.class))
             .withBean(NavigationService.class, () -> mock(NavigationService.class))
             .withBean(ParticipantAttemptViewService.class, () -> mock(ParticipantAttemptViewService.class))
+            .withPropertyValues(ATTEMPTS + "response-acceptance-enabled=true", ATTEMPTS + "submission-enabled=true",
+                    ATTEMPTS + "practice-flow-enabled=true", "quizmaker.attempt-expiry.enabled=true")
             .withPropertyValues(LAUNCH + "enabled=true", LAUNCH + "quiz-id=" + quiz, LAUNCH + "flat-revision-id=" + flat,
                     LAUNCH + "publication-version=1", LAUNCH + "structured-revision-id=" + UUID.randomUUID(),
                     LAUNCH + "section-policy-id=" + UUID.randomUUID());
@@ -74,6 +77,18 @@ class SectionedAttemptStartActivationTest {
                         .isInstanceOfSatisfying(AttemptStartException.class,
                                 failure -> assertThat(failure.reason()).isEqualTo(AttemptStartException.Reason.STARTS_PAUSED));
             }
+        });
+    }
+    @ParameterizedTest
+    @ValueSource(strings = {"quizmaker.attempt-expiry.enabled", "quizmaker.attempts.practice-flow-enabled",
+            "quizmaker.attempts.submission-enabled", "quizmaker.attempts.response-acceptance-enabled"})
+    void freshStartRequiresAnswerCompletionAndBothWorkers(String setting) {
+        runner.withPropertyValues(ATTEMPTS + "section-commands-enabled=true", ATTEMPTS + "navigation-commands-enabled=true",
+                ATTEMPTS + "participant-view-enabled=true", setting + "=false").run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThatThrownBy(() -> context.getBean(SectionedAttemptStart.class).requireFreshPublication(access, 1))
+                    .isInstanceOfSatisfying(AttemptStartException.class,
+                            failure -> assertThat(failure.reason()).isEqualTo(AttemptStartException.Reason.STARTS_PAUSED));
         });
     }
 }
