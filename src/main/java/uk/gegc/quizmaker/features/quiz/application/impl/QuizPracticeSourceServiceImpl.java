@@ -75,6 +75,14 @@ public class QuizPracticeSourceServiceImpl implements QuizPracticeSourceService 
         return readRevision(access.ownerId(), access.quizId(), revisionId);
     }
 
+    @Override public QuizRevision readPublishedStructure(Access access, UUID revisionId) {
+        var revision = readRevision(access, revisionId);
+        if (!revision.structured() || !source.hasPublishedStructure(revisionId, access.currentRevisionId())) {
+            throw new PublicationException(UNAVAILABLE);
+        }
+        return revision;
+    }
+
     @Override public PublishedRevision lockPublishedRevision(UUID revisionId) {
         var locked = source.lockPublishedRevision(revisionId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
         return new PublishedRevision(locked.quizId(), locked.ownerId(), revisionId);

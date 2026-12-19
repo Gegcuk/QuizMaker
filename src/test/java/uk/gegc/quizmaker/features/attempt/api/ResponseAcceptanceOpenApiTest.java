@@ -120,6 +120,13 @@ class ResponseAcceptanceOpenApiTest {
                     .endsWith("/PublicPracticeStartAcknowledgement");
             assertThat(operation.at("/responses/503/content/application~1problem+json/schema/$ref").asText())
                     .endsWith("/PublicPracticeStartProblem");
+            var acknowledgement = tree.at("/components/schemas/PublicPracticeStartAcknowledgement");
+            assertThat(acknowledgement.at("/properties/sectionProgressUrl/type").asText()).isEqualTo("string");
+            assertThat(acknowledgement.path("required").toString()).doesNotContain("sectionProgressUrl");
+            var sectionReplay = operation.path("responses").path("200").path("content").path("application/json")
+                    .path("examples").path("Sectioned start replay").path("value");
+            assertThat(sectionReplay.path("sectionProgressUrl").asText())
+                    .isEqualTo("/api/v2/attempts/" + sectionReplay.path("attemptId").asText() + "/sections/progress");
             assertThat(operation.path("security").toString()).contains("bearerAuth");
         }
         mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())

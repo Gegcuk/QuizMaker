@@ -1,0 +1,130 @@
+package uk.gegc.quizmaker.features.attempt.application.impl;
+
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.core.env.Environment;
+import org.springframework.stereotype.Component;
+import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
+import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer;
+import uk.gegc.quizmaker.features.attempt.config.SectionedStartProperties;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
+import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.StructuredFormRepository;
+import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
+import uk.gegc.quizmaker.features.attempt.infra.policy.SectionExecutionPolicyFormat;
+import uk.gegc.quizmaker.features.quiz.application.QuizCaseContentReader;
+import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.ReadScope;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContentException;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionCaseBlock;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.require;
+
+/** Prepares section-specific evidence within the canonical start transaction. */
+@Component
+@EnableConfigurationProperties(SectionedStartProperties.class)
+public class SectionedAttemptStart {
+    private final SectionedStartProperties launch;
+    private final boolean participantRoutesEnabled;
+    private final SectionExecutionPolicyRepository policies;
+    private final StructuredFormMaterializer materializer;
+    private final StructuredFormRepository forms;
+    private final SectionProgressService progress;
+    private final QuizCaseContentReader caseContent;
+    private final SectionExecutionPolicyFormat policyFormat = new SectionExecutionPolicyFormat();
+    private final CanonicalPolicyFormat snapshotFormat = new CanonicalPolicyFormat();
+
+    public SectionedAttemptStart(SectionedStartProperties launch, Environment environment,
+            SectionExecutionPolicyRepository policies, StructuredFormMaterializer materializer,
+            StructuredFormRepository forms, SectionProgressService progress, QuizCaseContentReader caseContent) {
+        this.launch = launch;
+        // Match @ConditionalOnProperty(havingValue = "true") on the participant controllers.
+        this.participantRoutesEnabled = List.of("quizmaker.attempts.section-commands-enabled",
+                        "quizmaker.attempts.navigation-commands-enabled", "quizmaker.attempts.participant-view-enabled")
+                .stream().allMatch(property -> "true".equalsIgnoreCase(environment.getProperty(property)));
+        this.policies = policies;
+        this.materializer = materializer;
+        this.forms = forms;
+        this.progress = progress;
+        this.caseContent = caseContent;
+    }
+
+    boolean matches(UUID quizId, UUID requestedRevision) {
+        return quizId.equals(launch.quizId()) && requestedRevision.equals(launch.structuredRevisionId());
+    }
+
+    void requireFreshPublication(QuizPracticeSourceService.Access access, long expectedVersion) {
+        require(launch.enabled() && participantRoutesEnabled, STARTS_PAUSED);
+        require(access.publicationVersion() == expectedVersion && expectedVersion == launch.publicationVersion()
+                && access.currentRevisionId().equals(launch.flatRevisionId()), STALE_PUBLICATION);
+    }
+
+    PolicyResolution resolve(QuizRevision revision) {
+        require(revision.structured() && !revision.items().isEmpty(), UNSUPPORTED_CAPABILITY);
+        var stored = policies.find(revision.id(), launch.sectionPolicyId())
+                .orElseThrow(() -> new AttemptStartException(UNSUPPORTED_CAPABILITY));
+        try {
+            var published = policyFormat.decode(stored.version(), stored.canonical(), stored.hash());
+            var resolution = published.resolution();
+            require(revision.id().equals(resolution.revisionId()) && revision.schemaVersion() == resolution.revisionVersion()
+                    && published.orderedSectionIds().equals(revision.sections().stream().map(section -> section.id()).toList()),
+                    UNSUPPORTED_CAPABILITY);
+            var policy = resolution.global().base();
+            require(policy.questionSelection().mode() == SelectionMode.ALL, UNSUPPORTED_CAPABILITY);
+            return snapshotFormat.encodePublishedSection(policy);
+        } catch (SectionExecutionPolicyException failure) {
+            throw new AttemptStartException(failure.reason() == SectionExecutionPolicyException.Reason.UNSUPPORTED_VERSION
+                    ? UNSUPPORTED_VERSION : UNSUPPORTED_CAPABILITY);
+        }
+    }
+
+    void requireCaseContent(QuizRevision revision) {
+        if (revision.caseBlocks().isEmpty()) return;
+        var caseIds = revision.caseBlocks().stream().map(RevisionCaseBlock::id).collect(Collectors.toUnmodifiableSet());
+        try {
+            caseContent.requireAvailable(new ReadScope(revision.quizId(), revision.id(), revision.ownerId()), caseIds);
+        } catch (CaseContentException failure) {
+            throw new AttemptStartException(switch (failure.reason()) {
+                case PERSISTENCE_UNAVAILABLE, UNKNOWN_OUTCOME -> PERSISTENCE_UNAVAILABLE;
+                default -> MATERIAL_UNAVAILABLE;
+            });
+        }
+    }
+
+    FixedForm materialize(UUID ownerId, QuizRevision revision) {
+        var items = new ArrayList<FixedForm.Item>();
+        for (var section : revision.sections()) {
+            for (var sourceItemId : section.itemIds()) {
+                items.add(new FixedForm.Item(UUID.randomUUID(), sourceItemId, items.size()));
+            }
+        }
+        var form = new FixedForm(UUID.randomUUID(), 1, revision.id(), items);
+        var binding = RevisionBinding.from(revision);
+        var candidates = new CandidatePool(binding, revision.items().stream()
+                .map(item -> new QuestionSelection.Item(item.id(), item.authoredPosition())).toList());
+        var selected = new SelectedItems(binding, items.stream().map(FixedForm.Item::sourceItemId).toList());
+        materializer.materialize(ownerId, new StructuredFormMaterializer.Command(form, launch.sectionPolicyId(),
+                candidates, selected, new Constraints(binding, List.of(), List.of())));
+        return form;
+    }
+
+    void initializeTiming(UUID attemptId) {
+        progress.initializeTiming(attemptId);
+    }
+
+    boolean wasSectioned(UUID ownerId, UUID formId) {
+        return forms.hasStructure(ownerId, formId);
+    }
+}

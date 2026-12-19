@@ -11,4 +11,6 @@ public interface StructuredFormRepository {
     boolean createOrReplay(UUID ownerId, StructuredFormLayout layout);
 
     Optional<StructuredFormLayout> find(UUID ownerId, UUID formId);
+
+    boolean hasStructure(UUID ownerId, UUID formId);
 }

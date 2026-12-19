@@ -8,6 +8,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.
 public interface AttemptAllowanceService {
     /** Locks the exact scope until commit; reads current facts and freezes authorized configuration. */
     void check(Scope scope, AttemptLimitPolicy policy);
+    /** Serialize launches of this structured revision for one participant before reserving a receipt. */
+    void lockSectionStart(UUID participantId, UUID structuredRevisionId);
     /** The authorized formal path takes this guard before reserving the receipt. */
     void lockAssignment(Scope scope);
     /** Evaluates a fresh start after the caller holds the guard and rechecks current entry. */

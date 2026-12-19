@@ -67,6 +67,22 @@ public class JdbcQuizPracticeSourceRepository implements QuizPracticeSourceRepos
                 new RevisionSource(UUID.fromString(rs.getString(1)), UUID.fromString(rs.getString(2))))).stream().findFirst();
     }
 
+    @Override public boolean hasPublishedStructure(UUID revisionId, UUID flatRevisionId) {
+        return Boolean.TRUE.equals(safe(() -> sql.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM quiz_case_content_publications WHERE quiz_revision_id=UUID_TO_BIN(:revision))
+                  AND NOT EXISTS (
+                    SELECT items.question_revision_id
+                    FROM (
+                      SELECT question_revision_id, 1 AS delta FROM quiz_revision_items WHERE quiz_revision_id=UUID_TO_BIN(:revision)
+                      UNION ALL
+                      SELECT question_revision_id, -1 AS delta FROM quiz_revision_items WHERE quiz_revision_id=UUID_TO_BIN(:flat)
+                    ) items
+                    GROUP BY items.question_revision_id HAVING SUM(items.delta) <> 0
+                  )
+                """, Map.of("revision", PrivateSqlText.of(revisionId.toString()),
+                        "flat", PrivateSqlText.of(flatRevisionId.toString())), Boolean.class)));
+    }
+
     @Override public boolean hasPublishedFlatContent(UUID quizId, UUID revisionId) {
         return Boolean.TRUE.equals(safe(() -> sql.queryForObject("""
                 SELECT EXISTS (

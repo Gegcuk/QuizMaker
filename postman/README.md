@@ -96,6 +96,7 @@ computer's localhost.
 | `50 Formal exam publication` | Issue #1066 binds an exact formal policy and release rule, verifies the closing boundary, and exercises replay and scoped access |
 | `51 Sectioned attempt completion` | Issue #1080 verifies a confirmed final section, exact replay, and terminal resume |
 | `53 Scenario publication and preview` | Issue #1074 publishes one immutable scenario and checks both preview branches, replay and author authority |
+| `54 Sectioned attempt start` | Issue #1079 starts a prepared sectioned revision through v2, recovers the same clock and explicitly delivers the first Grammar item |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1698,3 +1699,27 @@ settings. Use a fresh run directory for the second iteration.
 
 Use `contract` instead of `run` to capture the live contract without seeding
 fixtures. After an interruption, use `cleanup` with the original run directory.
+
+## Sectioned attempt start (#1079)
+
+Use the verified JDK 17 JAR and the idle dedicated localhost stack.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1079-postman-XXXXXX)
+python3 -B postman/fixtures/section_start.py run "$run_dir"
+```
+
+The helper reads the live `quizzes` and `attempts-v2` contracts, publishes a
+synthetic flat quiz and a Grammar / Vocabulary revision with an atomic Grammar
+case, and prepares the exact section policy and immutable question contracts.
+It enables that one launch in the disposable catalog. The collection checks
+anonymous denial, the first clock, exact start replay, changed-input conflict
+and explicit first delivery. It verifies the Grammar passage against the
+delivered item and checks that future content stays hidden. The SQL check
+requires one committed start, one receipt, the saved case, a ten-minute clock
+and one delivery. The helper restores the original app and removes the
+disposable catalog, grants and private fixture settings. Use a fresh run
+directory for the second iteration.
+
+Use `contract` instead of `run` to capture discovery and grouped OpenAPI.
+Use `cleanup` with the original run directory after an interruption.

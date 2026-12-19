@@ -26,7 +26,8 @@ public class AttemptAllowanceServiceImpl implements AttemptAllowanceService {
     }
 
     @Override public void check(Scope scope, AttemptLimitPolicy policy) {
-        require(scope != null && scope.kind() == ContextKind.PUBLICATION && scope.subjectId() != null
+        require(scope != null && (scope.kind() == ContextKind.PUBLICATION || scope.kind() == ContextKind.SECTION_PUBLICATION)
+                && scope.subjectId() != null
                 && scope.contextId() != null && scope.contextVersion() > 0 && policy != null, INVALID_INPUT);
         try {
             repository.lock(scope, policy);
@@ -39,6 +40,12 @@ public class AttemptAllowanceServiceImpl implements AttemptAllowanceService {
                 throw denial(decision);
             }
         } catch (DataAccessException failure) { throw storage(failure); }
+    }
+
+    @Override public void lockSectionStart(UUID participantId, UUID structuredRevisionId) {
+        require(participantId != null && structuredRevisionId != null, INVALID_INPUT);
+        try { repository.lockSectionStart(participantId, structuredRevisionId); }
+        catch (DataAccessException failure) { throw storage(failure); }
     }
 
     @Override public void lockAssignment(Scope scope) {
