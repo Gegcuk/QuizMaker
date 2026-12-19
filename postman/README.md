@@ -708,29 +708,54 @@ MySQL catalog, a reader, a private filesystem store and a personal scope.
 The inspection worker stays idle. Existing volumes and fixture accounts
 remain in place.
 
-From the repository root, use Python 3.11 or later and a local Postman CLI.
+1. From the repository root, use Python 3.11 or later and make the local `postman` CLI available on `PATH`. Run the entire scenario with one command.
 
-```bash
-run_dir=$(mktemp -d /private/tmp/quizmaker-317-XXXXXX)
-python3 -B postman/fixtures/recording_upload.py prepare "$run_dir"
-postman collection run postman/QuizMaker.postman_collection.json \
-  -e "$run_dir/runner.private.json" -i "46 Recording upload" \
-  --working-dir "$run_dir" --no-insecure-file-read --ignore-redirects \
-  --no-report-events --no-upload-request-bodies --no-upload-response-bodies --no-upload-headers
-python3 -B postman/fixtures/recording_upload.py check "$run_dir"
-python3 -B postman/fixtures/recording_upload.py cleanup "$run_dir"
-```
+   ```bash
+   run_dir=$(mktemp -d /private/tmp/quizmaker-317-XXXXXX)
+   python3 -B postman/fixtures/recording_upload.py run "$run_dir"
+   ```
+
+2. Check the separate Postman, database, and cleanup outcomes. The helper
+   restores the verified original application, checks that its temporary
+   catalog and grant are absent, and removes its private working files. The
+   caller's directory remains available for inspection. A fresh directory
+   should have the same zero disk usage before and after each successful run.
+
+   ```bash
+   du -sk "$run_dir"
+   ```
+
+3. If cleanup reports failure, keep the directory until recovery completes.
+   After restoring access to the original Docker stack or its image, or after
+   the other fixture releases the stack, retry the cleanup for that directory.
+   Use a fresh directory for each new run.
+
+   ```bash
+   python3 -B postman/fixtures/recording_upload.py cleanup "$run_dir"
+   ```
+
+4. Inspect older directories individually before removing any files. Check
+   the directory owner, the recording fixture label on the local app, and
+   whether the specific disposable catalog and grant still exist. Leave
+   directories with active or uncertain ownership for recovery. Avoid bulk
+   cleanup by filename or prefix.
 
 The 13 requests discover the contract, check anonymous access, sign in,
 reject a malformed UUID, a missing boundary parameter, an unterminated file
 part and a text file, accept a synthetic WAV, replay the same file and UUID,
 reject changed bytes and verify session revocation. The two malformed forms
 use raw bodies so the Runner cannot repair their framing.
-The database check expects one private source, one pending inspection,
-zero reservations and zero generation jobs. Always run cleanup, even after
-a failed assertion. It restores the previous local app and removes the
-temporary catalog and private runner values. Start each repeat with a fresh
-directory and command. Keep all generated files local.
+The database check expects one private source, one pending inspection, zero
+reservations and zero generation jobs. Recoverable interruption triggers
+cleanup, and a failed assertion keeps its original exit status. If the scenario
+passes and cleanup fails, the command exits unsuccessfully. Keep generated
+files local.
+
+Run the cleanup regression tests without starting Docker or Postman.
+
+```bash
+python3 -B -m unittest discover -s postman/fixtures -p test_recording_upload.py -v
+```
 
 ## Repeatable Auth scenario
 
