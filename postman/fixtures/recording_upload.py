@@ -167,7 +167,8 @@ class RecordingRun:
         return state
 
     def save_state(self):
-        save_private_state(self.state_path, self.state)
+        with defer_interrupts():
+            save_private_state(self.state_path, self.state)
 
     def initialize(self):
         require(not os.path.lexists(self.root / 'runtime.json'),
@@ -515,6 +516,9 @@ def report(step, action):
     except FixtureError as error:
         status = 1
         reason = str(error).rstrip('.')
+    except zipfile.BadZipFile:
+        status = 1
+        reason = 'the local application JAR is invalid or damaged'
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
         status = 1
         reason = 'local operation failed'

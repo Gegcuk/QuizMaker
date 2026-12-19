@@ -97,6 +97,37 @@ class RecordingUploadCleanupTest(unittest.TestCase):
             call.assert_not_called()
         self.assert_workspace_removed()
 
+    def test_damaged_jar_reports_preparation_failure_without_local_paths(self):
+        library = b'fixture library payload for the CRC check'
+        for damage in ('truncated archive', 'corrupt library'):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as root:
+                self.run = recording.RecordingRun(Path(root))
+                target = Path(root) / 'target'
+                target.mkdir()
+                jar = target / 'QuizMaker-fixture.jar'
+                with zipfile.ZipFile(jar, 'w') as archive:
+                    archive.writestr('BOOT-INF/lib/first.jar', library)
+                contents = jar.read_bytes()
+                if damage == 'truncated archive':
+                    jar.write_bytes(contents[:-22])
+                else:
+                    jar.write_bytes(contents.replace(library, b'x' + library[1:], 1))
+
+                with (patch.object(recording.local, 'ROOT', Path(root)),
+                      patch.object(recording.local, 'check_target'),
+                      patch.object(recording, 'app_identity', return_value=BASELINE),
+                      patch.object(recording, 'verify_compose_baseline'),
+                      patch.object(recording, 'database') as database,
+                      patch.object(recording, 'switch_app') as switch):
+                    status, _, error = self.dispatch()
+                self.assertEqual(status, 1)
+                self.assertIn('Preparation: the local application JAR is invalid or damaged.', error)
+                self.assertNotIn(root, error)
+                self.assertNotIn('Traceback', error)
+                self.assert_workspace_removed()
+                database.assert_not_called()
+                switch.assert_not_called()
+
     def test_compile_failure_preserves_exit_code_and_removes_extracted_files(self):
         def fail_preparing():
             self.run.initialize()
@@ -424,6 +455,47 @@ class RecordingUploadCleanupTest(unittest.TestCase):
         self.assertEqual(reached, [True])
         postman.assert_not_called()
         self.assertEqual(self.dispatch('cleanup')[0], 0)
+        self.assert_workspace_removed()
+
+    def test_sigint_after_allocating_intermediate_receipt_cleans_owned_files(self):
+        self.use_interrupt_handler()
+        mkstemp = tempfile.mkstemp
+        reached = []
+
+        def compile_fixture(_jar):
+            with self.run.new_file(self.run.scratch / 'compiled.jar') as output:
+                output.write(b'fixture payload')
+
+        def interrupt_after_allocation(*args, **kwargs):
+            descriptor, path = mkstemp(*args, **kwargs)
+            if self.run.state['phase'] == 'creating' and not reached:
+                self.assertEqual(self.run.read_state()['phase'], 'files')
+                self.assertTrue((self.run.scratch / 'compiled.jar').is_file())
+                self.assertTrue(Path(path).is_file())
+                reached.append(True)
+                try:
+                    os.kill(os.getpid(), signal.SIGINT)
+                except recording.RunInterrupted:
+                    os.close(descriptor)
+                    raise
+            return descriptor, path
+
+        with (self.fixture_jar_root(), patch.object(recording.local, 'check_target'),
+              patch.object(recording, 'app_identity', return_value=BASELINE),
+              patch.object(recording, 'verify_compose_baseline'),
+              patch.object(self.run, 'compile_fixture', side_effect=compile_fixture),
+              patch.object(recording, 'mysql_identity', return_value=MYSQL),
+              patch.object(recording, 'catalog_evidence', return_value=(False, False)),
+              patch.object(recording, 'database') as database, patch.object(recording, 'switch_app') as switch,
+              patch.object(tempfile, 'mkstemp', side_effect=interrupt_after_allocation)):
+            status, _, error = self.dispatch()
+            self.assertEqual(self.dispatch('cleanup')[0], 0)
+            self.assertEqual(self.dispatch('cleanup')[0], 0)
+        self.assertEqual(reached, [True])
+        self.assertEqual(status, 130)
+        self.assertIn('Preparation: interrupted.', error)
+        database.assert_not_called()
+        switch.assert_not_called()
         self.assert_workspace_removed()
 
     def test_sigint_between_receipt_unlink_and_rmdir_leaves_no_stranded_workspace(self):
