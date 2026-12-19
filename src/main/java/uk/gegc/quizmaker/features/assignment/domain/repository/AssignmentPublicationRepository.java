@@ -24,5 +24,5 @@ public interface AssignmentPublicationRepository {
     void insert(Captured captured);
     void point(Head before, Head after);
     void record(UUID assignmentId, UUID actorId, UUID commandId, Receipt receipt, Instant now);
-    boolean bindAttempt(Reference reference, UUID attemptId);
+    boolean bindAttempt(Reference reference, UUID attemptId, boolean scenario);
 }

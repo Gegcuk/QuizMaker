@@ -7260,6 +7260,54 @@ attempts, allowances or results. Assignment consumes the immutable reference in 
 Extended conditions, teacher path inspection and learner activation belong to #1076,
 #1077 and #670 respectively.
 
+### Assigned scenario start (#1075)
+
+An assignment draft selects `ASSIGNED_SCENARIO/v1` and the exact format-4 revision
+returned by scenario publication. It requires a nonempty authenticated roster, a
+closing instant, and scenario settings. The optional positive attempt limit is
+counted per learner across assignment publications. The optional require-all setting
+applies to delivered questions at voluntary submit. The source verifier independently
+checks the author's current source rights and exact roster provenance. Publication and
+management retain the existing assignment-scoped permissions.
+
+With `quizmaker.attempts.assigned-scenario-start-enabled=true`, the authenticated
+learner sends `POST /api/v2/attempts/assignments/{assignmentId}`, the immutable
+publication ID and number, and a UUID `Idempotency-Key`. The publication's closing
+instant is the exact UTC attempt deadline. New starts use the current eligible
+publication. After an uncertain response the learner repeats the original key and
+body. An authorized replay recovers its original attempt and closing instant after
+republication or closure.
+
+Fresh starts require the `branch-participant-enabled`, `participant-view-enabled`,
+`response-acceptance-enabled` and `submission-enabled` flags under
+`quizmaker.attempts`. An otherwise eligible start with incomplete participant
+activation returns `503 TARGET_EXECUTION_TEMPORARILY_PAUSED` with `Retry-After: 900`.
+Current access still permits an exact replay of a committed start receipt.
+
+The canonical start joins or owns a writable READ_COMMITTED transaction. The shared
+assignment publication lock orders start against replacement and revocation. The
+entrant guard precedes receipt reservation and protects the per-learner allowance.
+Subject, policy, clock, lifecycle, form, first path decision, trace, and classified
+assignment binding commit with the receipt. The binding is the durable consumed start.
+The V199 index addresses one learner's history without locking peers. A committed
+binding freezes the attempt-limit terms across publications. The original scenario
+revision remains the runtime authority after later author edits. A lock timeout
+during initial branch binding returns `409 START_IN_PROGRESS`. A deadlock returns
+`503 START_RETRYABLE`. The caller can retry the original command after rollback.
+
+Participant reads, answers, progress, submit and result access verify the committed
+assignment and current scoped participant rights. No quiz editing grant is required.
+Retained v1 scenario rules, terminal readiness, explicit confirmation and authoritative
+expiry govern the delivered path. Automatic grading can use the existing submission
+facts. Result release and review visibility require their own configured execution
+path before #670; reaching the terminal or submitting does not release a result.
+
+Local fixtures supply the scoped management, source and participant authority ports.
+A deployed installation needs corresponding production authorities before enabling
+assignment authoring or learner start. Enable the start switch and the relevant
+participant command switches only when that authority is available. Apply V199 before enabling the new profile.
+Keep committed evidence for forward recovery after starts exist.
+
 ### Executable graph publication validation (#573)
 
 New format-4 publications validate the complete graph under the existing per-revision key before

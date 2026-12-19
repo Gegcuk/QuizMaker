@@ -235,6 +235,34 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
         return new Facts(1, scope, Knowledge.COMPLETE, starts, List.of());
     }
 
+    @Override public Facts readScenarioAssignment(Scope scope, AttemptLimitPolicy policy) {
+        transaction();
+        var args = assignmentParameters(scope);
+        var unclassified = sql.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM attempt_assignment_start_binding
+                WHERE assignment_id=:assignment AND scenario_participant_id IS NULL)
+                """, args, Boolean.class);
+        if (!Boolean.FALSE.equals(unclassified)) {
+            return new Facts(1, scope, Knowledge.LEGACY_UNCLASSIFIED, List.of(), List.of());
+        }
+        var starts = sql.query("""
+                SELECT STRAIGHT_JOIN b.attempt_id, l.lifecycle_version, l.activity_kind, l.execution_state,
+                       l.answer_collection_state, l.started_at, l.submitted_at, l.updated_at,
+                       v.preset_id, v.preset_version, NULLIF(v.scenario_settings->>'$.attemptLimit','null') maximum_attempts
+                FROM attempt_assignment_start_binding b FORCE INDEX (ix_scenario_assignment_participant)
+                JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
+                LEFT JOIN attempt_lifecycle_state l ON l.attempt_id=b.attempt_id
+                WHERE b.assignment_id=:assignment AND b.scenario_participant_id=:user
+                """, args, (r, i) -> {
+            require(r.getInt("lifecycle_version") == 1 && "GRADED".equals(r.getString("activity_kind"))
+                    && "ASSIGNED_SCENARIO".equals(r.getString("preset_id")) && r.getInt("preset_version") == 1,
+                    ELIGIBILITY_UNAVAILABLE);
+            require(Objects.equals(policy.maximumAttempts(), r.getObject("maximum_attempts", Long.class)), ALLOWANCE_CONFLICT);
+            return startFact(r, scope);
+        });
+        return new Facts(1, scope, Knowledge.COMPLETE, starts, List.of());
+    }
+
     private static StartFact startFact(ResultSet r, Scope scope) throws SQLException {
         var state = new AttemptLifecycle.State(1,
                 AttemptLifecycle.parseValue(1, AttemptLifecycle.Execution.class, r.getString("execution_state")),

@@ -10,10 +10,11 @@ public interface AttemptAllowanceService {
     void check(Scope scope, AttemptLimitPolicy policy);
     /** Serialize launches of this structured revision for one participant before reserving a receipt. */
     void lockSectionStart(UUID participantId, UUID structuredRevisionId);
-    /** The authorized formal path takes this guard before reserving the receipt. */
+    /** Take the entrant's assignment guard before reserving the receipt. */
     void lockAssignment(Scope scope);
     /** Evaluates a fresh start after the caller holds the guard and rechecks current entry. */
     void checkAssignment(Scope scope, AttemptLimitPolicy policy);
+    void checkScenarioAssignment(Scope scope, AttemptLimitPolicy policy);
     /** Called after real lifecycle/form/trace writes, before receipt completion in the same transaction. */
     void bind(Scope scope, UUID attemptId, UUID startEventId, boolean publicPractice);
 }

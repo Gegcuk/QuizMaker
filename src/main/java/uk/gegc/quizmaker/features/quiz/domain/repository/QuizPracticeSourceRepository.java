@@ -14,6 +14,7 @@ public interface QuizPracticeSourceRepository {
     Optional<Source> lockQuiz(UUID quizId);
     Optional<Source> lockSource(UUID quizId);
     Optional<RevisionSource> lockPublishedRevision(UUID revisionId);
+    Optional<RevisionSource> lockPublishedScenario(UUID revisionId);
 
     boolean hasPublishedStructure(UUID revisionId, UUID flatRevisionId);
     boolean hasPublishedFlatContent(UUID quizId, UUID revisionId);

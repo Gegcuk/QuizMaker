@@ -12,6 +12,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationEx
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.FormalAssignmentPreset;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.AssignedScenarioPreset;
+import uk.gegc.quizmaker.features.assignment.domain.model.ScenarioAssignmentPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
@@ -107,6 +109,8 @@ public final class CanonicalPolicyFormat {
             PolicyResolution reconstructed;
             if (FormalExamPolicy.REFERENCE.equals(envelope.preset())) {
                 reconstructed = encodeFormalAssignment(envelope.policy());
+            } else if (ScenarioAssignmentPolicy.REFERENCE.equals(envelope.preset())) {
+                reconstructed = encodeAssignedScenario(envelope.policy());
             } else {
                 if (!BuiltInPracticePreset.REFERENCE.equals(envelope.preset())) {
                     throw new PolicySnapshotException(UNSUPPORTED_VERSION);
@@ -196,6 +200,18 @@ public final class CanonicalPolicyFormat {
                 || key.startsWith("attempts.cooldown") || key.startsWith("timing.overallDeadline"))
                 .forEach(key -> origins.put(key, assignment));
         return encode(FormalExamPolicy.REFERENCE, policy, origins);
+    }
+
+    public PolicyResolution encodeAssignedScenario(ResolvedAttemptPolicy policy) {
+        var canonical = AssignedScenarioPreset.bind(policy.content(), policy.attempts(),
+                policy.timing().overallDeadline(), policy.submission().requireAllAnswers());
+        if (!canonical.equals(policy)) throw new PolicyResolutionException(CANONICALIZATION_FAILED);
+        var origins = new TreeMap<String, ValueSource>();
+        var assignment = new ValueSource(AUTHOR, 1);
+        defaultProvenance(policy).keySet().stream().filter(key -> key.startsWith("attempts.")
+                || key.startsWith("timing.") || key.equals("submission.requireAllAnswers"))
+                .forEach(key -> origins.put(key, assignment));
+        return encode(ScenarioAssignmentPolicy.REFERENCE, policy, origins);
     }
 
     private static void version(JsonNode value) {

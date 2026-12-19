@@ -118,6 +118,15 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                 var previous = head.publicationId() == null ? null : snapshot(head, head.publicationId(), Status.PUBLISHED).snapshot();
                 var definition = draft.snapshot().definition();
                 require(previous == null || previous.definition().capacity().equals(definition.capacity()), CAPACITY_FIXED);
+                if (previous != null && (previous.definition().policy().scenario() != null || definition.policy().scenario() != null)) {
+                    var oldPolicy = previous.definition().policy();
+                    var newPolicy = definition.policy();
+                    boolean sameTerms = oldPolicy.scenario() != null && newPolicy.scenario() != null
+                            && java.util.Objects.equals(oldPolicy.scenario().attemptLimit(), newPolicy.scenario().attemptLimit());
+                    if (!sameTerms && repository.attemptPolicyFixed(head.assignmentId())) {
+                        throw new AssignmentPublicationException(FormalFinding.ATTEMPT_POLICY_FIXED);
+                    }
+                }
                 formal.verifyAttemptTerms(head.assignmentId(),
                         previous == null ? null : previous.definition().policy().formalExam(), definition.policy().formalExam());
                 int number = previous == null ? 1 : Math.addExact(previous.version(), 1);

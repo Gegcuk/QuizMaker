@@ -73,27 +73,33 @@ public final class AssignmentContract {
         }
     }
 
-    /** Exact preset identity and, for a formal exam, its assignment-specific terms. */
+    /** Exact preset identity and the settings captured for that preset. */
     public record PolicyReference(int schemaVersion, PresetReference preset,
-                                  @JsonInclude(JsonInclude.Include.NON_NULL) FormalExamPolicy formalExam) {
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) FormalExamPolicy formalExam,
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) ScenarioAssignmentPolicy scenario) {
         public PolicyReference(int schemaVersion, PresetReference preset) {
-            this(schemaVersion, preset, null);
+            this(schemaVersion, preset, null, null);
+        }
+
+        public PolicyReference(int schemaVersion, PresetReference preset, FormalExamPolicy formalExam) {
+            this(schemaVersion, preset, formalExam, null);
         }
 
         public PolicyReference {
             version(schemaVersion);
-            require(formalExam == null ? BuiltInPracticePreset.REFERENCE.equals(preset)
-                    : FormalExamPolicy.REFERENCE.equals(preset), UNKNOWN_POLICY);
+            require(formalExam != null ? scenario == null && FormalExamPolicy.REFERENCE.equals(preset)
+                    : scenario != null ? ScenarioAssignmentPolicy.REFERENCE.equals(preset)
+                    : BuiltInPracticePreset.REFERENCE.equals(preset), UNKNOWN_POLICY);
         }
     }
 
     public record Definition(UUID quizRevisionId, int contentSchemaVersion, PolicyReference policy,
                              Audience audience, Availability availability, Capacity capacity, GuestAccess guests) {
         public Definition {
-            version(contentSchemaVersion);
             require(quizRevisionId != null && policy != null && audience != null && availability != null
                     && capacity != null && guests != null, INVALID_SNAPSHOT);
-            if (policy.formalExam() != null) {
+            require(contentSchemaVersion == (policy.scenario() == null ? VERSION : 4), UNKNOWN_VERSION);
+            if (policy.formalExam() != null || policy.scenario() != null) {
                 require(audience.kind() == AudienceKind.ROSTER && !audience.memberIds().isEmpty()
                         && !guests.enabled() && availability.closesAt() != null, INVALID_SNAPSHOT);
             }

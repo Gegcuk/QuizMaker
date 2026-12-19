@@ -49975,6 +49975,944 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "55 Assigned scenario start",
+      "description": "QuizMaker #1075. Requires an isolated authored scenario and roster fixture. Uses the assignments create and publishAssignmentDraft operations and attempts-v2 startAssignedScenario, readParticipantAttempt, acceptAttemptResponse, advanceBranchProgress and submitAttempt contracts. The runner restores the application and removes the disposable catalog.",
+      "item": [
+        {
+          "name": "01 Discover the assigned scenario API",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Assignment and v2 specifications are discoverable', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.text()).to.include('/v3/api-docs/assignments');",
+                  "    pm.expect(pm.response.text()).to.include('/v3/api-docs/attempts-v2');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "02 Read the assigned start contract",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/attempts-v2"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The grouped operation has a named start contract', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const operation = pm.response.json().paths['/api/v2/attempts/assignments/{assignmentId}'].post;",
+                  "    pm.expect(operation.operationId).to.eql('startAssignedScenario');",
+                  "    pm.expect(operation.requestBody.content['application/json'].schema.$ref).to.include('AssignedScenarioStartRequest');",
+                  "    pm.expect(operation.responses['200'].content['application/json'].schema.$ref).to.include('AssignedScenarioStartAcknowledgement');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "03 Sign in as the teacher",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q1075TeacherUsername}}\",\n  \"password\": \"{{q1075TeacherPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic account signs in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const auth = pm.response.json();",
+                  "    pm.expect(auth.accessToken).to.be.a('string').and.not.empty;",
+                  "    pm.variables.set('q1075TeacherToken', auth.accessToken);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "04 Sign in as the learner",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q1075LearnerUsername}}\",\n  \"password\": \"{{q1075LearnerPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic account signs in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const auth = pm.response.json();",
+                  "    pm.expect(auth.accessToken).to.be.a('string').and.not.empty;",
+                  "    pm.variables.set('q1075LearnerToken', auth.accessToken);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "05 Sign in as the outsider",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q1075OutsiderUsername}}\",\n  \"password\": \"{{q1075OutsiderPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic account signs in', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const auth = pm.response.json();",
+                  "    pm.expect(auth.accessToken).to.be.a('string').and.not.empty;",
+                  "    pm.variables.set('q1075OutsiderToken', auth.accessToken);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "06 Create the assigned scenario draft",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/drafts",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"assignmentId\": \"{{q1075Assignment}}\",\n  \"commandId\": \"{{$guid}}\",\n  \"configuration\": {\n    \"scope\": {\n      \"kind\": \"PERSONAL\"\n    },\n    \"quizRevisionId\": \"{{q1075Revision}}\",\n    \"contentSchemaVersion\": 4,\n    \"policy\": {\n      \"schemaVersion\": 1,\n      \"presetId\": \"ASSIGNED_SCENARIO\",\n      \"presetVersion\": 1,\n      \"scenario\": {\n        \"attemptLimit\": 1,\n        \"requireAllAnswers\": true\n      }\n    },\n    \"audience\": {\n      \"schemaVersion\": 1,\n      \"kind\": \"ROSTER\",\n      \"sourceVersionId\": \"{{q1075Roster}}\",\n      \"memberIds\": [\n        \"{{q1075Member}}\"\n      ]\n    },\n    \"availability\": {\n      \"closesAt\": \"{{q1075Deadline}}\"\n    },\n    \"capacity\": {},\n    \"guests\": {\n      \"enabled\": false,\n      \"displayName\": \"NONE\",\n      \"email\": \"NONE\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The teacher saves the pinned scenario and closing instant', () => {",
+                  "    pm.response.to.have.status(201);",
+                  "    const draft = pm.response.json();",
+                  "    pm.expect(draft.configuration.quizRevisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.expect(draft.configuration.availability.closesAt).to.eql(pm.environment.get('q1075Deadline'));",
+                  "    pm.variables.set('q1075DraftVersion', draft.version);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "07 Publish the rostered assignment",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{q1075Assignment}}/publish",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedVersion\": {{q1075DraftVersion}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The publication captures the exact authored revision', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const saved = pm.response.json();",
+                  "    pm.expect(saved.quizRevisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.variables.set('q1075Publication', saved.publicationId);",
+                  "    pm.variables.set('q1075PublicationNumber', saved.publicationNumber);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "08 Deny a learner outside the roster",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075OutsiderToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1075Assignment}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"publicationId\": \"{{q1075Publication}}\",\n  \"publicationNumber\": {{q1075PublicationNumber}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An unassigned learner cannot start this publication', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "09 Start as the rostered learner",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1075StartKey}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1075Assignment}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"publicationId\": \"{{q1075Publication}}\",\n  \"publicationNumber\": {{q1075PublicationNumber}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Start preserves the server deadline and exact revision', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const start = pm.response.json();",
+                  "    pm.expect(start.replayed).to.eql(false);",
+                  "    pm.expect(start.deadline).to.eql(pm.environment.get('q1075Deadline'));",
+                  "    pm.expect(start.quizRevisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.variables.set('q1075Attempt', start.attemptId);",
+                  "    pm.variables.set('q1075Form', start.formId);",
+                  "    pm.variables.set('q1075StateVersion', start.stateVersion);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "10 Repeat the exact start",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1075StartKey}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1075Assignment}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"publicationId\": \"{{q1075Publication}}\",\n  \"publicationNumber\": {{q1075PublicationNumber}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Exact replay returns the original attempt and form', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const start = pm.response.json();",
+                  "    pm.expect(start.replayed).to.eql(true);",
+                  "    pm.expect(start.attemptId).to.eql(pm.variables.get('q1075Attempt'));",
+                  "    pm.expect(start.formId).to.eql(pm.variables.get('q1075Form'));",
+                  "    pm.expect(start.deadline).to.eql(pm.environment.get('q1075Deadline'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "11 Read the first delivered question",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Only the first delivered item is visible', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const view = pm.response.json();",
+                  "    pm.expect(view.items).to.have.lengthOf(1);",
+                  "    pm.expect(view.branchProgress.canAdvance).to.eql(false);",
+                  "    pm.expect(view.items[0].questionText).to.eql('DNS resolves names');",
+                  "    pm.variables.set('q1075Item', view.branchProgress.currentFormItemId);",
+                  "    pm.variables.set('q1075FormVersion', view.branchProgress.formVersion);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "12 Reject advancement before an answer",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-progress/next",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedStateVersion\": {{q1075StateVersion}},\n  \"expectedFormVersion\": {{q1075FormVersion}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An unanswered fork cannot take the default path', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "13 Answer the opening question",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"formItemId\": \"{{q1075Item}}\",\n  \"expectedStateVersion\": {{q1075StateVersion}},\n  \"response\": {\n    \"type\": \"TRUE_FALSE\",\n    \"answer\": true\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The learner answer is accepted', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.variables.set('q1075StateVersion', pm.response.json().stateVersion);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "14 Advance to the DNS branch",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-progress/next",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedStateVersion\": {{q1075StateVersion}},\n  \"expectedFormVersion\": {{q1075FormVersion}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The accepted answer delivers one next item', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const next = pm.response.json();",
+                  "    pm.expect(next.outcome).to.eql('APPENDED');",
+                  "    pm.expect(next.formVersion).to.eql(2);",
+                  "    pm.variables.set('q1075Item', next.formItemId);",
+                  "    pm.variables.set('q1075FormVersion', next.formVersion);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "15 Resume the persisted DNS branch",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Resume retains the committed path without exposing the router question', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const view = pm.response.json();",
+                  "    pm.expect(view.branchProgress.currentFormItemId).to.eql(pm.variables.get('q1075Item'));",
+                  "    pm.expect(view.items.map(item => item.questionText)).to.eql(['DNS resolves names', 'Check the DNS cache']);",
+                  "    pm.expect(pm.response.text()).not.to.include('Check the router settings');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "16 Answer the delivered DNS question",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"formItemId\": \"{{q1075Item}}\",\n  \"expectedStateVersion\": {{q1075StateVersion}},\n  \"response\": {\n    \"type\": \"TRUE_FALSE\",\n    \"answer\": true\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The delivered question is accepted', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.variables.set('q1075StateVersion', pm.response.json().stateVersion);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "17 Reach terminal readiness",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-progress/next",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedStateVersion\": {{q1075StateVersion}},\n  \"expectedFormVersion\": {{q1075FormVersion}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The terminal transition adds no further question', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const terminal = pm.response.json();",
+                  "    pm.expect(terminal.outcome).to.eql('TERMINAL_READY');",
+                  "    pm.expect(terminal).not.to.have.property('formItemId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "18 Confirm submission",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/submit",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedStateVersion\": {{q1075StateVersion}},\n  \"completionConfirmed\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Explicit confirmation commits submission', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().execution).to.eql('SUBMITTED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "19 Sign out the teacher",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic session signs out', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});",
+                  "pm.variables.unset('q1075TeacherToken');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "20 Sign out the learner",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic session signs out', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});",
+                  "pm.variables.unset('q1075LearnerToken');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "21 Sign out the outsider",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075OutsiderToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic session signs out', () => {",
+                  "    pm.response.to.have.status(204);",
+                  "});",
+                  "pm.variables.unset('q1075OutsiderToken');",
+                  "for (const field of ['DraftVersion', 'Publication', 'PublicationNumber', 'Attempt', 'Form', 'StateVersion', 'FormVersion', 'Item']) {",
+                  "    pm.variables.unset('q1075' + field);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": []
+        }
+      ]
     }
   ]
 }

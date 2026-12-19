@@ -2,6 +2,8 @@ package uk.gegc.quizmaker.features.attempt.application;
 
 import java.util.List;
 import java.util.UUID;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService.CapacityAdmission;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Context;
 
 /** Durable scenario execution. A participant command cannot grant admission or choose a node, edge, score or form item. */
 public interface BranchingAttemptService {
@@ -10,6 +12,7 @@ public interface BranchingAttemptService {
      * the first question. The launcher's command receipt and this result must commit together.
      * The launcher owns exact launch replay; an existing attempt cannot be rebound. */
     Result bind(Admission admission);
+    Result bindAssigned(Admission admission, Context assignment, CapacityAdmission capacity);
     Result advance(Command command);
     Path resume(UUID attemptId);
 

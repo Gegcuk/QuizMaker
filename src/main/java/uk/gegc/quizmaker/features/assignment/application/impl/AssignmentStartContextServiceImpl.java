@@ -106,7 +106,7 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
 
     @Override
     public void bindAttempt(Reference reference, Context context, UUID attemptId, CapacityAdmission admission) {
-        require(publications.bindAttempt(reference, attemptId), CORRUPT);
+        require(publications.bindAttempt(reference, attemptId, context.assignment().definition().policy().scenario() != null), CORRUPT);
         if (admission == CapacityAdmission.ADMITTED || admission == CapacityAdmission.OVER_CAPACITY) {
             capacity.admit(reference.assignmentId(), context.subject().userId(),
                     admission == CapacityAdmission.OVER_CAPACITY ? attemptId : null);

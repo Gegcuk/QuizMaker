@@ -1,5 +1,29 @@
 # QuizMaker Testing Guide
 
+## Assigned scenario start (#1075)
+
+Run the assigned scenario HTTP and compatibility tests with JDK 17, disposable
+MySQL and the offline environment.
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#assignedScenario*,AssignmentContractTest,AttemptStartValidationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1075-verify-RUN
+```
+
+The HTTP scenario publishes an authored branching revision and creates and
+publishes its assignment through the real commands. A scoped roster fixture
+supplies installation authority, while the authenticated learner has attempt
+permissions only. The start, exact replay, captured close, first and subsequent
+delivery, explicit submit, and delivered-item grading are checked through the
+production services. The authorization negatives include a different learner
+with attempt permissions and withdrawal of the current assignment grant. The
+rollback test reaches the binding write before injecting a failure. The race holds
+one learner's write while a peer commits on the same assignment, then loses the
+first learner's commit acknowledgement and retries the exact start. The worker
+runs just before, at, and after the closed interval boundary and retains one
+submission. Release and review disclosure remain gated before activation.
+
 ## Author scenario publication and preview (#1074)
 
 With JDK 17 and disposable MySQL in the offline environment, run the author HTTP and

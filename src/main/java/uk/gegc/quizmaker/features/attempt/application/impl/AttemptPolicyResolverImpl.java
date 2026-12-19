@@ -8,6 +8,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.FormalAssignmentPreset;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.AssignedScenarioPreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
@@ -44,6 +45,12 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
     @Override
     public PolicyResolution resolveFormalAssignment(ContentPolicy content, AttemptLimitPolicy attempts, Instant closesAt) {
         return format.encodeFormalAssignment(FormalAssignmentPreset.bind(content, attempts, closesAt));
+    }
+
+    @Override
+    public PolicyResolution resolveAssignedScenario(ContentPolicy content, AttemptLimitPolicy attempts,
+            Instant closesAt, boolean requireAllAnswers) {
+        return format.encodeAssignedScenario(AssignedScenarioPreset.bind(content, attempts, closesAt, requireAllAnswers));
     }
 
     @Override

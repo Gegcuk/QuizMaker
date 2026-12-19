@@ -16,7 +16,7 @@ public interface AttemptAccessRepository {
     Optional<Evidence> lockNavigationEvidence(UUID attemptId, UUID trustedUserId);
 
     record Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
-                    UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned, Binding formalAssignment) {
+                    UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned, Binding assignment) {
         public Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
                         UUID policySnapshotId, LifecycleState lifecycle) {
             this(quizId, contentOwnerId, revisionId, formId, policySnapshotId, lifecycle, false, null);

@@ -110,8 +110,8 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
             case ANSWER -> PermissionName.ATTEMPT_CREATE;
         };
         boolean canCreateAttempt;
-        if (evidence.formalAssignment() != null) {
-            canCreateAttempt = authorizeFormal(evidence, required, navigationCommand || operation == Operation.ANSWER);
+        if (evidence.assignment() != null) {
+            canCreateAttempt = authorizeAssignment(evidence, required, navigationCommand || operation == Operation.ANSWER);
         } else {
             var resource = quizzes.lockParticipantAccess(subject.userId(), evidence.quizId(), required);
             if (!resource.ownerId().equals(evidence.contentOwnerId())) throw new AttemptAccessException(DENIED);
@@ -123,11 +123,11 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
         return new NavigationAccess(granted, evidence.sectioned());
     }
 
-    private boolean authorizeFormal(AttemptAccessRepository.Evidence evidence, PermissionName required, boolean command) {
+    private boolean authorizeAssignment(AttemptAccessRepository.Evidence evidence, PermissionName required, boolean command) {
         if (assignmentAuthorities.size() != 1 || (command && evidence.lifecycle().state().execution() == Execution.CANCELLED)) {
             throw new AttemptAccessException(DENIED);
         }
-        var binding = evidence.formalAssignment();
+        var binding = evidence.assignment();
         var grant = assignmentAuthorities.get(0).lockAttemptAccess(binding, evidence.revisionId(), required);
         var access = grant == null ? null : grant.access();
         var membership = binding.scope().kind() == ScopeKind.ORGANIZATION
