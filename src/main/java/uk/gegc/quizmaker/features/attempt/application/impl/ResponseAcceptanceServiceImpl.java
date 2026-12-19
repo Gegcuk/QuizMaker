@@ -83,7 +83,7 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
                 try { return sectionResponses.matches(c.attemptId(), subject.userId()); }
                 catch (RuntimeException failure) { throw AttemptCommandFailures.translate(failure); }
             });
-            var stable = sectioned ? StableResponseNormalizer.canonical(c.type(), c.response()) : canonical(c, receivedAt, branch);
+            var stable = canonical(c, receivedAt, branch, sectioned);
             var input = stable.deepCopy().put("type", c.type().name());
             var request = new CommandReceipt.Request(1, subject.userId(), c.attemptId(), AttemptCommands.Type.SUBMIT_ANSWER,
                     c.formItemId(), c.expectedStateVersion(), c.key(), CanonicalCommandInput.fingerprint(1, input));
@@ -142,7 +142,7 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
         }
     }
 
-    private ObjectNode canonical(Command command, Instant receivedAt, boolean branch) {
+    private ObjectNode canonical(Command command, Instant receivedAt, boolean branch, boolean sectioned) {
         try {
             return StableResponseNormalizer.canonical(command.type(), command.response());
         } catch (ResponseAcceptanceException invalid) {
@@ -152,9 +152,12 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
             ResponseAcceptanceException associated;
             try {
                 associated = read.execute(status -> {
-                    var rejection = AcceptedResponseWork.associateIfAnswerable(
-                            readAnswerFacts(command, receivedAt, branch), command.formItemId(), command.type(),
-                            command.expectedStateVersion(), () -> answers.exists(command.attemptId(), command.formItemId()), invalid);
+                    var rejection = sectioned
+                            ? sectionResponses.associateIfAnswerable(command,
+                                    access.requireSectionAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER), receivedAt, invalid)
+                            : AcceptedResponseWork.associateIfAnswerable(
+                                    readAnswerFacts(command, receivedAt, branch), command.formItemId(), command.type(),
+                                    command.expectedStateVersion(), () -> answers.exists(command.attemptId(), command.formItemId()), invalid);
                     // Returning the diagnostic must still roll back a participating command.
                     status.setRollbackOnly();
                     return rejection;

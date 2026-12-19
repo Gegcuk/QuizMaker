@@ -16,6 +16,8 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepo
 import uk.gegc.quizmaker.features.attempt.domain.repository.NavigationRepository;
 import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
+import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 
 import java.time.Instant;
@@ -51,6 +53,21 @@ public class SectionResponseAcceptance {
     }
 
     AcceptedResponseWork.Prepared prepare(Command command, ObjectNode stable, Access access, Instant receivedAt) {
+        var bound = requireAnswerable(command, access, receivedAt);
+        try {
+            return AcceptedResponseWork.normalize(command.formItemId(), bound.question(), bound.contracts(), stable);
+        } catch (ResponseAcceptanceException | QuestionContractException failure) {
+            throw AttemptCommandFailures.translate(failure).forAnswerableField(command.formItemId(), bound.question().type());
+        }
+    }
+
+    ResponseAcceptanceException associateIfAnswerable(Command command, Access access, Instant receivedAt,
+                                                        ResponseAcceptanceException invalid) {
+        var bound = requireAnswerable(command, access, receivedAt);
+        return invalid.forAnswerableField(command.formItemId(), bound.question().type());
+    }
+
+    private AnswerableQuestion requireAnswerable(Command command, Access access, Instant receivedAt) {
         require(command.expectedStateVersion() == access.stateVersion(), STALE);
         var owner = access.contentOwnerId();
         var revisionId = access.quizRevisionId();
@@ -78,10 +95,8 @@ public class SectionResponseAcceptance {
         require(question.type() == command.type(), INVALID_INPUT);
         var bound = contracts.resolve(owner, revisionId).get(question.id());
         require(bound != null, CORRUPT);
-        try {
-            return AcceptedResponseWork.normalize(item.formItemId(), question, bound, stable);
-        } catch (ResponseAcceptanceException | QuestionContractException failure) {
-            throw AttemptCommandFailures.translate(failure).forAnswerableField(item.formItemId(), question.type());
-        }
+        return new AnswerableQuestion(question, bound);
     }
+
+    private record AnswerableQuestion(QuestionRevision question, ResolvedQuestionContracts contracts) {}
 }

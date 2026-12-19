@@ -49318,7 +49318,73 @@
           "response": []
         },
         {
-          "name": "13 Accept the delivered Grammar answer",
+          "name": "13 Reject a repeated gap identifier",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079AnswerKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079InvalidGap}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.environment.get('q1079AnswerExample'));",
+                  "body.expectedStateVersion = pm.variables.get('q1079StateVersion');",
+                  "body.formItemId = pm.variables.get('q1079DeliveredItem');",
+                  "body.response.answers.push({gapId: body.response.answers[0].gapId, answer: 'duplicate-gap-fixture-value'});",
+                  "pm.variables.set('q1079InvalidGap', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A repeated gap reports the current answer field without echoing the submitted value', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.eql('RESPONSE_INVALID_INPUT');",
+                  "    pm.expect(problem.invalidField).to.eql({formItemId: pm.variables.get('q1079DeliveredItem'), field: 'ANSWERS'});",
+                  "    pm.expect(pm.response.text()).not.to.include('duplicate-gap-fixture-value');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "14 Accept the delivered Grammar answer",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49370,7 +49436,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('One answer is accepted with the saved item and version', () => {",
+                  "pm.test('The original key accepts the corrected answer with the saved item and version', () => {",
                   "    pm.response.to.have.status(200);",
                   "    const ack = pm.response.json();",
                   "    pm.expect(ack.attemptId).to.eql(pm.variables.get('q1079Attempt'));",
@@ -49385,7 +49451,7 @@
           ]
         },
         {
-          "name": "14 Close Grammar",
+          "name": "15 Close Grammar",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49449,7 +49515,7 @@
           ]
         },
         {
-          "name": "15 Open Vocabulary",
+          "name": "16 Open Vocabulary",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49514,7 +49580,7 @@
           ]
         },
         {
-          "name": "16 Read Vocabulary before delivery",
+          "name": "17 Read Vocabulary before delivery",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49550,7 +49616,7 @@
           ]
         },
         {
-          "name": "17 Explicitly deliver the Vocabulary question",
+          "name": "18 Explicitly deliver the Vocabulary question",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49617,7 +49683,7 @@
           ]
         },
         {
-          "name": "18 Read the final section actions",
+          "name": "19 Read the final section actions",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49651,7 +49717,7 @@
           ]
         },
         {
-          "name": "19 Require confirmation before Finish quiz",
+          "name": "20 Require confirmation before Finish quiz",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49715,7 +49781,7 @@
           ]
         },
         {
-          "name": "20 Confirm Finish quiz",
+          "name": "21 Confirm Finish quiz",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49781,7 +49847,7 @@
           ]
         },
         {
-          "name": "21 Replay the same confirmed finish",
+          "name": "22 Replay the same confirmed finish",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49833,7 +49899,7 @@
           ]
         },
         {
-          "name": "22 Read the released section total",
+          "name": "23 Read the released section total",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49877,7 +49943,7 @@
           ]
         },
         {
-          "name": "23 End the fixture session",
+          "name": "24 End the fixture session",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49901,7 +49967,7 @@
                   "pm.test('The fixture author signs out', () => pm.response.to.have.status(204));",
                   "for (const name of ['Token', 'Attempt', 'Form', 'StateVersion', 'Progress', 'SectionVersion', 'Deadline',",
                   "    'NavigationVersion', 'Next', 'DeliveredItem', 'ActiveSection', 'Answer', 'Close', 'Continue', 'Finish',",
-                  "    'Submission', 'Polls']) pm.variables.unset('q1079' + name);"
+                  "    'Submission', 'Polls', 'InvalidGap']) pm.variables.unset('q1079' + name);"
                 ]
               }
             }

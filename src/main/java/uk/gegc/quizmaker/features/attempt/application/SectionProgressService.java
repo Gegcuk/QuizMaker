@@ -54,7 +54,7 @@ public interface SectionProgressService {
      */
     void requireWritableItem(UUID attemptId, UUID formItemId, Instant receivedAt);
 
-    /** Reads the section window at receipt time under the caller's attempt write lock. */
+    /** Reads the section window at receipt time within an authorized answer or diagnostic transaction. */
     NavigationState answerNavigation(AttemptAccessService.Access captured, Instant receivedAt);
 
     enum Action { SUBMIT_SECTION, CONTINUE_SECTION, FINISH_QUIZ }

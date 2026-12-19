@@ -417,7 +417,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     @Override public NavigationState answerNavigation(Access captured, Instant receivedAt) {
         require(captured != null && captured.operation() == Operation.ANSWER && receivedAt != null
                 && TransactionSynchronizationManager.isActualTransactionActive(), INVALID_INPUT);
-        return inTransaction(write, () -> deliveryState(captured, receivedAt).navigation());
+        return inTransaction(read, () -> deliveryState(captured, receivedAt).navigation());
     }
 
     private DeliveryState deliveryState(Access captured, Instant receivedAt) {

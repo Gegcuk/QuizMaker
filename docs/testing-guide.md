@@ -48,6 +48,13 @@ finalization, concurrent completion, rollback, legacy behavior and access
 changes. The HTTP reads expose only the released total for an authorized
 section participant.
 
+The section answer regressions publish a real FILL_GAP question and verify that
+semantic rejection marks the caller's READ COMMITTED transaction rollback-only.
+The field diagnostic requires authorized delivery. The database fault cases
+reach revision and binding reads, section progress and the authoritative timer.
+They preserve unavailable, retryable and in-progress classifications, compare
+durable state, and retry the exact command after restoring the database path.
+
 ## Public practice start and result processing (#609)
 
 Run with JDK 17, cached Maven dependencies and disposable MySQL 8.4 using the

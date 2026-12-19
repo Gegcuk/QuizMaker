@@ -17,8 +17,9 @@ PREFIX = 'quizmaker-1079-postman-'
 LABEL = 'quizmaker.section-start-fixture'
 CATALOG = re.compile(r'quizmaker_1079_[a-f0-9]{12}')
 FOLDER = '54 Sectioned attempt start and result'
-PROMPTS = ('A noun names a thing.', 'A verb can describe an action.', 'Rapid and quick are synonyms.')
+PROMPTS = ('Complete the Grammar sentence.', 'A verb can describe an action.', 'Rapid and quick are synonyms.')
 GRAMMAR_CASE = 'Read the shared Grammar passage before answering its two questions.'
+GAP_ANSWER = 'thing'
 PUBLICATIONS = '/api/v1/quizzes/{quizId}/publications'
 START = '/api/v2/attempts/quizzes/{quizId}'
 NEXT = '/api/v2/attempts/{attemptId}/navigation/next'
@@ -121,13 +122,19 @@ def seed_draft(root, catalog):
     author = state['users']['author_a']
     group = copy.deepcopy(next(group for group in groups if group['ownerPersona'] == 'author_a'))
     group['quiz']['title'] = 'Local section start ' + catalog.rsplit('_', 1)[1]
-    template = next(question for question in group['questions'] if question['request']['type'] == 'TRUE_FALSE')
+    templates = {question['request']['type']: question for question in group['questions']
+                 if question['request']['type'] in ('TRUE_FALSE', 'FILL_GAP')}
+    local.require(templates.keys() == {'TRUE_FALSE', 'FILL_GAP'}, 'Expected the section question fixtures.')
     group['questions'] = []
     for index, prompt in enumerate(PROMPTS):
-        question = copy.deepcopy(template)
+        family = 'FILL_GAP' if index == 0 else 'TRUE_FALSE'
+        question = copy.deepcopy(templates[family])
         question['key'] = f'section-start-{index}'
         question['request']['questionText'] = prompt
-        question['request']['content'] = {'answer': True}
+        question['request']['content'] = (
+            {'text': 'A noun names a {1}.', 'gaps': [{'id': 1, 'answer': GAP_ANSWER}]}
+            if index == 0 else {'answer': True}
+        )
         group['questions'].append(question)
     return author, group, state
 
@@ -198,7 +205,17 @@ def run(root, jar, catalog, specs):
     for name, suffix, operation_id, variant in operations:
         command = spec['paths'][ATTEMPT + suffix]['post']
         local.require(command['operationId'] == operation_id, f'Unexpected {name} operation in live OpenAPI.')
-        examples[f'q1079{name}Example'] = json.dumps(example(command, variant) if variant else example(command))
+        body = example(command, variant) if variant else example(command)
+        if name == 'Answer':
+            schemas = spec['components']['schemas']
+            gap_schema = schemas['ConfirmedResponse']['discriminator']['mapping'].get('FILL_GAP')
+            problem = command['responses']['422']['content']['application/problem+json']['schema']
+            local.require(gap_schema == '#/components/schemas/ConfirmedGapAnswers'
+                          and problem['$ref'] == '#/components/schemas/ResponseAcceptanceProblem'
+                          and 'ANSWERS' in schemas['InvalidParticipantResponseField']['properties']['field']['enum'],
+                          'Expected the live gap answer and field diagnostic schemas.')
+            body['response'] = {'type': 'FILL_GAP', 'answers': [{'gapId': 1, 'answer': GAP_ANSWER}]}
+        examples[f'q1079{name}Example'] = json.dumps(body)
     response = spec['paths'][ATTEMPT]['get']
     schema = spec['components']['schemas']['ParticipantResultView']['properties']
     local.require(response['operationId'] == 'readParticipantAttempt' and 'totalScore' in schema

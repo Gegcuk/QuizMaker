@@ -1715,8 +1715,9 @@ case, and prepares the exact section policy and immutable question contracts.
 It enables that one launch in the disposable catalog. The collection checks
 anonymous denial, the first clock, exact start replay, changed-input conflict
 and explicit delivery. It checks the Grammar passage and hidden future content,
-accepts one Grammar answer, then finishes Vocabulary and repeats the exact finish
-command. The result read waits for the real worker and asserts the published
+rejects a repeated Grammar gap with its field diagnostic, and accepts the
+corrected answer using the same command key. It then finishes Vocabulary and
+repeats the exact finish command. The result read waits for the real worker and asserts the published
 1/3 total, with item-level feedback and case text withheld. The SQL check covers
 the ten-minute clock, two deliveries, one acceptance, one submission, one result
 and one release event. The helper restores the original app and removes the
