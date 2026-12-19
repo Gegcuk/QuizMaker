@@ -15,6 +15,7 @@ import time
 import uuid
 import wave
 import zipfile
+import zlib
 
 FIXTURES = Path(__file__).resolve().parent
 sys.path.insert(0, str(FIXTURES.parents[1] / 'tools'))
@@ -516,7 +517,7 @@ def report(step, action):
     except FixtureError as error:
         status = 1
         reason = str(error).rstrip('.')
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, zlib.error):
         status = 1
         reason = 'the local application JAR is invalid or damaged'
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):

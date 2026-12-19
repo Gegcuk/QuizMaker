@@ -98,20 +98,29 @@ class RecordingUploadCleanupTest(unittest.TestCase):
         self.assert_workspace_removed()
 
     def test_damaged_jar_reports_preparation_failure_without_local_paths(self):
-        library = b'fixture library payload for the CRC check'
-        for damage in ('truncated archive', 'corrupt library'):
+        payload = b'fixture payload for the damaged archive checks'
+        for damage in ('truncated archive', 'corrupt library', 'invalid deflate stream'):
             with self.subTest(damage=damage), tempfile.TemporaryDirectory() as root:
                 self.run = recording.RecordingRun(Path(root))
                 target = Path(root) / 'target'
                 target.mkdir()
                 jar = target / 'QuizMaker-fixture.jar'
+                compressed = damage == 'invalid deflate stream'
+                member = 'BOOT-INF/classes/Fixture.class' if compressed else 'BOOT-INF/lib/first.jar'
+                compression = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
                 with zipfile.ZipFile(jar, 'w') as archive:
-                    archive.writestr('BOOT-INF/lib/first.jar', library)
+                    archive.writestr(member, payload, compress_type=compression)
                 contents = jar.read_bytes()
                 if damage == 'truncated archive':
-                    jar.write_bytes(contents[:-22])
+                    contents = contents[:-22]
+                elif compressed:
+                    # With no extra field, the local filename is followed by the raw Deflate block.
+                    offset = contents.index(member.encode('ascii')) + len(member)
+                    contents = bytearray(contents)
+                    contents[offset] |= 0b110  # Reserved Deflate block type.
                 else:
-                    jar.write_bytes(contents.replace(library, b'x' + library[1:], 1))
+                    contents = contents.replace(payload, b'x' + payload[1:], 1)
+                jar.write_bytes(contents)
 
                 with (patch.object(recording.local, 'ROOT', Path(root)),
                       patch.object(recording.local, 'check_target'),
