@@ -93,6 +93,10 @@ final class AcceptedResponseWork {
                         itemId, saved.navigation()), null);
     }
 
+    static Prepared normalize(UUID itemId, QuestionRevision question, ResolvedQuestionContracts contracts, ObjectNode stable) {
+        return normalize(itemId, new BoundQuestion(question, contracts), stable);
+    }
+
     private static Prepared normalize(UUID itemId, BoundQuestion bound, ObjectNode stable) {
         var normalized = StableResponseNormalizer.bind(bound.question(), bound.contracts(), stable);
         return new Prepared(itemId, bound.question().id(), bound.contracts().response().version(), normalized.toString());
@@ -101,15 +105,21 @@ final class AcceptedResponseWork {
     static Written persist(Prepared prepared, AttemptReadFactsService.Facts saved,
             LifecycleState current, UUID commandId, AcceptedResponseRepository answers,
             AttemptLifecycleService lifecycle, ExecutionTraceService trace, Clock clock) {
+        return persist(prepared, saved.access(), current, commandId, answers, lifecycle, trace, clock);
+    }
+
+    static Written persist(Prepared prepared, AttemptAccessService.Access granted,
+            LifecycleState current, UUID commandId, AcceptedResponseRepository answers,
+            AttemptLifecycleService lifecycle, ExecutionTraceService trace, Clock clock) {
         UUID id = UUID.randomUUID();
-        answers.insert(new AcceptedResponseRepository.Value(id, saved.access().attemptId(), saved.form().id(), prepared.itemId(),
+        answers.insert(new AcceptedResponseRepository.Value(id, granted.attemptId(), granted.formId(), prepared.itemId(),
                 prepared.questionId(), prepared.contract(), prepared.normalized(), commandId, CommandReceipt.time(clock.instant())));
         var transition = AttemptLifecycle.evaluate(current.state(), AttemptLifecycle.Event.RESPONSE_RECORDED, AttemptLifecycle.Context.fresh());
         require(transition instanceof AttemptLifecycle.Advance, CONFLICT);
-        var next = lifecycle.save(saved.access().attemptId(), current.rowVersion(), ((AttemptLifecycle.Advance) transition).state());
-        trace.append(new ExecutionTrace.Scope(saved.access().attemptId(), saved.access().policySnapshotId(), saved.form().id()),
+        var next = lifecycle.save(granted.attemptId(), current.rowVersion(), ((AttemptLifecycle.Advance) transition).state());
+        trace.append(new ExecutionTrace.Scope(granted.attemptId(), granted.policySnapshotId(), granted.formId()),
                 new ExecutionTrace.Event(1, UUID.randomUUID(), ExecutionTrace.Type.ANSWER_SUBMITTED, ExecutionTrace.Actor.PARTICIPANT,
                         new ExecutionTrace.Data(commandId, prepared.itemId(), current.state(), next.state(), ExecutionTrace.ReasonCode.ACCEPTED)));
-        return new Written(new CommandReceipt.Acknowledgement(1, saved.access().attemptId(), id, next.rowVersion()), next);
+        return new Written(new CommandReceipt.Acknowledgement(1, granted.attemptId(), id, next.rowVersion()), next);
     }
 }

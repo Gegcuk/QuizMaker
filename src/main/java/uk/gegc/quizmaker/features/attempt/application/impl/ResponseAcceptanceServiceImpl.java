@@ -36,6 +36,7 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
     private final MeterRegistry metrics;
 
     private final PracticeFeedback practice;
+    private final SectionResponseAcceptance sectionResponses;
 
     public ResponseAcceptanceServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
             AttemptReadFactsService facts, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
@@ -43,12 +44,21 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
         this(identity, access, facts, lifecycle, answers, receipts, trace, clock, metrics, manager, null);
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
     public ResponseAcceptanceServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
             AttemptReadFactsService facts, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
             CommandReceiptService receipts, ExecutionTraceService trace, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
             @org.springframework.lang.Nullable PracticeFeedback practice) {
+        this(identity, access, facts, lifecycle, answers, receipts, trace, clock, metrics, manager, practice, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ResponseAcceptanceServiceImpl(AuthenticatedSubjectResolver identity, AttemptAccessService access,
+            AttemptReadFactsService facts, AttemptLifecycleService lifecycle, AcceptedResponseRepository answers,
+            CommandReceiptService receipts, ExecutionTraceService trace, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
+            @org.springframework.lang.Nullable PracticeFeedback practice,
+            @org.springframework.lang.Nullable SectionResponseAcceptance sectionResponses) {
         this.practice = practice;
+        this.sectionResponses = sectionResponses;
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.identity = identity; this.access = access; this.facts = facts; this.lifecycle = lifecycle;
         this.answers = answers; this.receipts = receipts; this.trace = trace; this.clock = clock; this.metrics = metrics;
@@ -69,7 +79,11 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
                 try { return identity.resolve(c.attemptId()); }
                 catch (RuntimeException failure) { throw AttemptCommandFailures.translate(failure); }
             });
-            var stable = canonical(c, receivedAt, branch);
+            boolean sectioned = !branch && sectionResponses != null && read.execute(status -> {
+                try { return sectionResponses.matches(c.attemptId(), subject.userId()); }
+                catch (RuntimeException failure) { throw AttemptCommandFailures.translate(failure); }
+            });
+            var stable = canonical(c, receivedAt, branch, sectioned);
             var input = stable.deepCopy().put("type", c.type().name());
             var request = new CommandReceipt.Request(1, subject.userId(), c.attemptId(), AttemptCommands.Type.SUBMIT_ANSWER,
                     c.formItemId(), c.expectedStateVersion(), c.key(), CanonicalCommandInput.fingerprint(1, input));
@@ -89,11 +103,20 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
                     require(answers.lockOwnBinding(subject.userId(), c.attemptId()), NOT_FOUND);
                     // Serialize before shared access/content reads; no shared-to-exclusive upgrade race.
                     lifecycle.lock(c.attemptId());
-                    return call.authorization = branch ? access.requireBranchAccess(c.attemptId(), AttemptAccessService.Operation.ANSWER)
-                            : access.requireAccess(c.attemptId(), AttemptAccessService.Operation.ANSWER);
-                }), id -> call.checked(() -> acceptFresh(c, stable, id, receivedAt, branch, value -> call.feedback = value)),
+                    var operation = AttemptAccessService.Operation.ANSWER;
+                    if (sectioned) return call.authorization = access.requireSectionAccess(c.attemptId(), operation);
+                    return call.authorization = branch ? access.requireBranchAccess(c.attemptId(), operation)
+                            : access.requireAccess(c.attemptId(), operation);
+                }), id -> call.checked(() -> {
+                    if (sectioned) {
+                        var prepared = sectionResponses.prepare(c, stable, call.authorization, receivedAt);
+                        return AcceptedResponseWork.persist(prepared, call.authorization, call.authorization.lifecycle(),
+                                id, answers, lifecycle, trace, clock).acknowledgement();
+                    }
+                    return acceptFresh(c, stable, id, receivedAt, branch, value -> call.feedback = value);
+                }),
                         stored -> call.checked(() -> {
-                            if (!branch && practice != null && !call.authorization.lifecycle().state().terminal()) {
+                            if (!branch && !sectioned && practice != null && !call.authorization.lifecycle().state().terminal()) {
                                 var ack = stored.acknowledgement();
                                 require(c.attemptId().equals(ack.attemptId()), CORRUPT);
                                 var item = new AcceptedItem(c.formItemId(), ack.resultId());
@@ -119,7 +142,7 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
         }
     }
 
-    private ObjectNode canonical(Command command, Instant receivedAt, boolean branch) {
+    private ObjectNode canonical(Command command, Instant receivedAt, boolean branch, boolean sectioned) {
         try {
             return StableResponseNormalizer.canonical(command.type(), command.response());
         } catch (ResponseAcceptanceException invalid) {
@@ -129,9 +152,12 @@ public class ResponseAcceptanceServiceImpl implements ResponseAcceptanceService,
             ResponseAcceptanceException associated;
             try {
                 associated = read.execute(status -> {
-                    var rejection = AcceptedResponseWork.associateIfAnswerable(
-                            readAnswerFacts(command, receivedAt, branch), command.formItemId(), command.type(),
-                            command.expectedStateVersion(), () -> answers.exists(command.attemptId(), command.formItemId()), invalid);
+                    var rejection = sectioned
+                            ? sectionResponses.associateIfAnswerable(command,
+                                    access.requireSectionAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER), receivedAt, invalid)
+                            : AcceptedResponseWork.associateIfAnswerable(
+                                    readAnswerFacts(command, receivedAt, branch), command.formItemId(), command.type(),
+                                    command.expectedStateVersion(), () -> answers.exists(command.attemptId(), command.formItemId()), invalid);
                     // Returning the diagnostic must still roll back a participating command.
                     status.setRollbackOnly();
                     return rejection;

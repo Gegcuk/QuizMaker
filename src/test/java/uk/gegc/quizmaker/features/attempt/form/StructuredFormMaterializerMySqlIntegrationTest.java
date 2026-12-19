@@ -155,6 +155,7 @@ import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
 import uk.gegc.quizmaker.features.media.application.impl.RetainedImageServiceImpl;
 import uk.gegc.quizmaker.features.media.config.MediaStorageProperties;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
+import uk.gegc.quizmaker.features.question.infra.handler.FillGapHandler;
 import uk.gegc.quizmaker.features.question.infra.handler.McqSingleHandler;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPracticeSourceRepository;
@@ -180,6 +181,22 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+
+import jakarta.validation.Validation;
+import uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionController;
+import uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionErrorHandler;
+import uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceController;
+import uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceErrorHandler;
+import uk.gegc.quizmaker.features.attempt.application.impl.ResponseAcceptanceServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.SectionResponseAcceptance;
+import uk.gegc.quizmaker.features.result.application.impl.ImmediateResultReleaseServiceImpl;
+import uk.gegc.quizmaker.features.result.application.impl.ParticipantResultServiceImpl;
+import uk.gegc.quizmaker.features.result.application.impl.PublicPracticeResultWorkImpl;
+import uk.gegc.quizmaker.features.result.application.impl.ResultDisclosureServiceImpl;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcPublicPracticeResultWorkRepository;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNotificationEventRepository;
+import uk.gegc.quizmaker.features.result.infra.repository.JdbcResultReleaseRepository;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.mock;
@@ -208,6 +225,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     private static QuizRevisionRepository revisions;
     private static FixedForm existingFlat;
     private static boolean created;
+    private static final jakarta.validation.ValidatorFactory VALIDATION = Validation.buildDefaultValidatorFactory();
     private final SimpleMeterRegistry metrics = new SimpleMeterRegistry();
     private final AttemptPolicyResolverImpl resolver = new AttemptPolicyResolverImpl(new AttemptPresetServiceImpl(), metrics);
     private QuestionRevisionContractService contracts;
@@ -259,7 +277,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     @AfterAll
     static void dropCatalog() {
-        if (created) admin.execute("DROP DATABASE " + DB);
+        try {
+            if (created) admin.execute("DROP DATABASE " + DB);
+        } finally {
+            VALIDATION.close();
+        }
     }
 
     @BeforeEach
@@ -267,6 +289,286 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         source.reset();
         contracts = questionContracts();
         materializer = service(contracts);
+    }
+
+    @Test
+    void preparedSectionJourneyPublishesOneResultAfterFinishOrExpiry() throws Exception {
+        var launch = publishLaunch(2, true);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var json = new ObjectMapper();
+        var initial = startMvc(launch.settings(true), at(NOW), true);
+        var fixture = startJourney(initial, launch, "finish-journey", body);
+        String path = "/api/v2/attempts/" + fixture.attempt();
+        var paused = startMvc(launch.settings(false), at(NOW), false);
+        paused.perform(startRequest(launch, "finish-journey", body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.replayed").value(true))
+                .andExpect(jsonPath("$.attemptId").value(fixture.attempt().toString()));
+        paused.perform(get(path + "/sections/progress")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sectionTiming.effectiveDeadline").value(NOW.plusSeconds(600).toString()));
+
+        var question = launch.revision().items().get(0).question();
+        var answer = json.createObjectNode().put("formItemId", fixture.item(0).toString()).put("expectedStateVersion", 1);
+        answer.putObject("response").put("type", "MCQ_SINGLE").put("selectedOptionId", question.options().get(0).id().toString());
+        paused.perform(journeyCommand(path + "/responses", "answer-before-delivery", answer.toString()))
+                .andExpect(status().isNotFound());
+        paused.perform(firstSectionRequest(path, "grammar")).andExpect(status().isOk());
+        var shown = paused.perform(get(path)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.allowedActions").value(org.hamcrest.Matchers.hasItem("SUBMIT_ANSWER")))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(shown).contains("Grammar shared case").doesNotContain("Vocabulary hidden case", "correctAnswer");
+        var accepted = json.readTree(paused.perform(journeyCommand(path + "/responses", "answer", answer.toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.feedback").doesNotExist())
+                .andReturn().getResponse().getContentAsString());
+        assertThat(acceptedRows(fixture)).isOne();
+
+        openVocabulary(paused, fixture);
+        paused.perform(journeyCommand(path + "/responses", "answer", answer.toString())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.replayed").value(true))
+                .andExpect(jsonPath("$.acceptedResponseId").value(accepted.path("acceptedResponseId").asText()));
+        answer.put("expectedStateVersion", stateVersion(fixture));
+        paused.perform(journeyCommand(path + "/responses", "closed-grammar", answer.toString())).andExpect(status().isNotFound());
+        assertThat(acceptedRows(fixture)).isOne();
+
+        var later = startMvc(launch.settings(false), at(NOW.plusSeconds(180)), false);
+        later.perform(get(path)).andExpect(status().isOk()).andExpect(jsonPath("$.items").doesNotExist());
+        later.perform(get(path + "/sections/progress")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sectionTiming.effectiveDeadline").value(NOW.plusSeconds(600).toString()))
+                .andExpect(jsonPath("$.sectionTiming.serverTime").value(NOW.plusSeconds(180).toString()));
+        later.perform(journeyCommand(path + "/navigation/next", "vocabulary",
+                nextBody(fixture, 1, 2))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.formItemId").value(fixture.item(1).toString()));
+        var finish = json.createObjectNode().put("expectedStateVersion", stateVersion(fixture))
+                .put("sectionId", fixture.section(1).toString()).put("expectedSectionVersion", 2)
+                .put("completionConfirmed", false);
+        later.perform(journeyCommand(path + "/submit", "cancel", finish.toString())).andExpect(status().isUnprocessableEntity());
+        assertThat(attemptRows("attempt_submission", fixture)).isZero();
+        finish.put("completionConfirmed", true);
+        var submitted = json.readTree(later.perform(journeyCommand(path + "/submit", "finish", finish.toString()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        later.perform(journeyCommand(path + "/submit", "finish", finish.toString())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.replayed").value(true))
+                .andExpect(jsonPath("$.submissionId").value(submitted.path("submissionId").asText()));
+        later.perform(get(path)).andExpect(status().isOk()).andExpect(jsonPath("$.result").doesNotExist());
+
+        var reached = new AtomicInteger();
+        source.beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_result_notification_event")) {
+                reached.incrementAndGet();
+                throw new SQLException("Synthetic release event failure", "08006");
+            }
+        };
+        try {
+            resultWorker(at(NOW.plusSeconds(181))).processBatch(20, null);
+        } finally {
+            source.beforeSql = null;
+        }
+        assertThat(reached.get()).isOne();
+        assertThat(attemptRows("attempt_automatic_result", fixture)).isOne();
+        assertThat(releaseRows(fixture, "attempt_result_release")).isZero();
+        later.perform(get(path)).andExpect(status().isOk()).andExpect(jsonPath("$.result").doesNotExist());
+        resultWorker(at(NOW.plusSeconds(182))).processBatch(20, null);
+        resultWorker(at(NOW.plusSeconds(183))).processBatch(20, null);
+        assertReleased(later, fixture, 1);
+
+        authenticate(launchUser(true));
+        later.perform(get(path)).andExpect(status().isNotFound());
+        authenticateOwner();
+
+        var secondStart = NOW.plusSeconds(300);
+        var secondMvc = startMvc(launch.settings(true), at(secondStart), true);
+        var expired = startJourney(secondMvc, launch, "expiry-journey", body);
+        openVocabulary(secondMvc, expired);
+        var deadline = secondStart.plusSeconds(600);
+        var atDeadline = startMvc(launch.settings(false), at(deadline), false);
+        var expiryPath = "/api/v2/attempts/" + expired.attempt();
+        atDeadline.perform(journeyCommand(expiryPath + "/navigation/next", "late-vocabulary",
+                nextBody(expired, 0, 2))).andExpect(status().isConflict());
+        assertThat(delivered(expired, expired.item(1))).isFalse();
+        var expiration = expiryWorker(at(deadline)).expire(expired.attempt());
+        assertThat(expiration.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        var repeatedExpiry = expiryWorker(at(deadline)).expire(expired.attempt());
+        assertThat(repeatedExpiry.outcome()).isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
+        assertThat(repeatedExpiry.acknowledgement()).isEqualTo(expiration.acknowledgement());
+        resultWorker(at(deadline)).processBatch(20, null);
+        assertReleased(atDeadline, expired, 0);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true"})
+    void invalidSectionGapAnswerRollsBackCallerAndAssociatesOnlyDeliveredItem(boolean duplicate, boolean deliver) throws Exception {
+        var launch = publishLaunch(2, true, null, QuestionType.FILL_GAP);
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var fixture = startJourney(mvc, launch, "gap-journey", startBody(launch.revision().id(), launch.flat().version()));
+        var path = "/api/v2/attempts/" + fixture.attempt();
+        if (deliver) mvc.perform(firstSectionRequest(path, "gap")).andExpect(status().isOk());
+
+        var body = new ObjectMapper().createObjectNode().put("formItemId", fixture.item(0).toString()).put("expectedStateVersion", 1);
+        var gaps = body.putObject("response").put("type", "FILL_GAP").putArray("answers");
+        gaps.addObject().put("gapId", duplicate ? 1 : 999).put("answer", "invalid-gap-fixture-value");
+        if (duplicate) gaps.addObject().put("gapId", 1).put("answer", "invalid-gap-fixture-value");
+        if (duplicate && deliver) {
+            mvc.perform(journeyCommand(path + "/responses", "gap-answer", body.toString()))
+                    .andExpect(status().isUnprocessableEntity())
+                    .andExpect(jsonPath("$.invalidField.formItemId").value(fixture.item(0).toString()))
+                    .andExpect(jsonPath("$.invalidField.field").value("ANSWERS"));
+        }
+
+        sql.execute("CREATE TABLE IF NOT EXISTS section_response_rollback_probe (id BINARY(16) PRIMARY KEY) ENGINE=InnoDB");
+        var marker = UUID.randomUUID().toString();
+        var before = responseEvidence(fixture);
+        var caught = new AtomicReference<org.springframework.mock.web.MockHttpServletResponse>();
+        var rollbackOnly = new java.util.concurrent.atomic.AtomicBoolean();
+        var failure = catchThrowable(() -> rc().executeWithoutResult(transaction -> {
+            sql.update("INSERT INTO section_response_rollback_probe VALUES (UUID_TO_BIN(?))", marker);
+            try {
+                // The HTTP advice handles the rejection while the outer transaction is still open.
+                caught.set(mvc.perform(journeyCommand(path + "/responses", "gap-answer", body.toString()))
+                        .andReturn().getResponse());
+            } catch (Exception unexpected) {
+                throw new IllegalStateException(unexpected);
+            }
+            rollbackOnly.set(transaction.isRollbackOnly());
+        }));
+
+        var reply = caught.get();
+        assertThat(reply.getStatus()).isEqualTo(422);
+        var envelope = new ObjectMapper().readTree(reply.getContentAsString());
+        assertThat(envelope.path("code").asText()).isEqualTo("RESPONSE_INVALID_INPUT");
+        assertThat(reply.getContentAsString()).doesNotContain("invalid-gap-fixture-value");
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM section_response_rollback_probe WHERE id=UUID_TO_BIN(?)",
+                Integer.class, marker)).isZero();
+        assertThat(rollbackOnly).isTrue();
+        assertThat(failure).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
+        assertThat(responseEvidence(fixture)).isEqualTo(before);
+        if (deliver) {
+            assertThat(envelope.path("invalidField").path("formItemId").asText()).isEqualTo(fixture.item(0).toString());
+            assertThat(envelope.path("invalidField").path("field").asText()).isEqualTo("ANSWERS");
+        } else {
+            assertThat(envelope.has("invalidField")).isFalse();
+            mvc.perform(firstSectionRequest(path, "deliver-after-rejection")).andExpect(status().isOk());
+        }
+
+        gaps.removeAll();
+        gaps.addObject().put("gapId", 1).put("answer", "Paris");
+        mvc.perform(journeyCommand(path + "/responses", "gap-answer", body.toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false));
+        assertThat(acceptedRows(fixture)).isOne();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "FROM quiz_revisions r LEFT JOIN quiz_revision_items,2006,503,UNAVAILABLE",
+            "FROM question_revision_contract_bindings b,2006,503,UNAVAILABLE",
+            "FROM attempt_section_step,1213,503,RETRYABLE",
+            "FROM attempt_section_step,1205,409,IN_PROGRESS",
+            "FROM attempt_section_step,2006,503,UNAVAILABLE",
+            "FROM attempt_timing WHERE,1213,503,RETRYABLE",
+            "FROM attempt_timing WHERE,1205,409,IN_PROGRESS",
+            "FROM attempt_timing WHERE,2006,503,UNAVAILABLE"
+    })
+    void sectionResponsePreservesReachedDatabaseFailureAndExactRetry(String checkpoint, int vendorCode,
+                                                                    int httpStatus, String reason) throws Exception {
+        var launch = publishLaunch(2, true, Duration.ofMinutes(25));
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var fixture = startJourney(mvc, launch, "response-fault", startBody(launch.revision().id(), launch.flat().version()));
+        var path = "/api/v2/attempts/" + fixture.attempt();
+        mvc.perform(firstSectionRequest(path, "grammar")).andExpect(status().isOk());
+        var json = new ObjectMapper();
+        var body = json.createObjectNode().put("formItemId", fixture.item(0).toString()).put("expectedStateVersion", 1);
+        body.putObject("response").put("type", "MCQ_SINGLE")
+                .put("selectedOptionId", launch.revision().items().get(0).question().options().get(0).id().toString());
+        var request = body.toString();
+
+        var before = responseEvidence(fixture);
+        var reached = new AtomicInteger();
+        var sqlState = switch (vendorCode) {
+            case 1213 -> "40001";
+            case 1205 -> "HY000";
+            default -> "08006";
+        };
+        source.beforeSql = (statement, connection) -> {
+            if (statement.contains(checkpoint)) {
+                reached.incrementAndGet();
+                throw new SQLException("synthetic-section-response-sql-fault", sqlState, vendorCode);
+            }
+        };
+        org.springframework.mock.web.MockHttpServletResponse rejected;
+        try {
+            rejected = mvc.perform(journeyCommand(path + "/responses", "answer-fault", request))
+                    .andReturn().getResponse();
+        } finally {
+            source.beforeSql = null;
+        }
+        assertThat(reached).hasValue(1);
+        assertThat(responseEvidence(fixture)).isEqualTo(before);
+        assertThat(rejected.getStatus()).isEqualTo(httpStatus);
+        assertThat(rejected.getContentAsString()).doesNotContain("synthetic-section-response-sql-fault", checkpoint);
+        var error = json.readTree(rejected.getContentAsString());
+        assertThat(error.path("code").asText()).isEqualTo("RESPONSE_" + reason);
+        assertThat(error.has("invalidField")).isFalse();
+
+        var restarted = startMvc(launch.settings(true), at(NOW), true);
+        var accepted = json.readTree(restarted.perform(journeyCommand(path + "/responses", "answer-fault", request))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(false))
+                .andReturn().getResponse().getContentAsString());
+        restarted.perform(journeyCommand(path + "/responses", "answer-fault", request))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.replayed").value(true))
+                .andExpect(jsonPath("$.acceptedResponseId").value(accepted.path("acceptedResponseId").asText()));
+        assertThat(acceptedRows(fixture)).isOne();
+    }
+
+    private static List<Long> responseEvidence(SectionFixture fixture) {
+        return List.of(stateVersion(fixture), (long) acceptedRows(fixture),
+                (long) attemptRows("attempt_trace_event", fixture),
+                sql.queryForObject("SELECT COUNT(*) FROM attempt_command_receipt", Long.class));
+    }
+
+    private SectionFixture startJourney(org.springframework.test.web.servlet.MockMvc mvc, LaunchFixture launch,
+                                        String key, String body) throws Exception {
+        var ack = new ObjectMapper().readTree(mvc.perform(startRequest(launch, key, body)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        var layout = materializer.find(OWNER, UUID.fromString(ack.path("formId").asText())).orElseThrow();
+        return new SectionFixture(UUID.fromString(ack.path("attemptId").asText()), layout, launch.revision());
+    }
+
+    private static void openVocabulary(org.springframework.test.web.servlet.MockMvc mvc, SectionFixture fixture) throws Exception {
+        String path = "/api/v2/attempts/" + fixture.attempt();
+        mvc.perform(journeyCommand(path + "/sections/" + fixture.section(0) + "/submit", "close-grammar",
+                "{\"expectedSectionVersion\":0,\"completionConfirmed\":true}")).andExpect(status().isOk());
+        mvc.perform(journeyCommand(path + "/sections/continue", "open-vocabulary",
+                "{\"expectedSectionVersion\":1}")).andExpect(status().isOk());
+    }
+
+    private static String nextBody(SectionFixture fixture, long navigation, long section) {
+        return new ObjectMapper().createObjectNode().put("expectedStateVersion", stateVersion(fixture))
+                .put("expectedNavigationVersion", navigation).put("expectedSectionVersion", section).toString();
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder journeyCommand(
+            String path, String key, String body) {
+        return post(path).header("Idempotency-Key", key + "-" + path.split("/")[4])
+                .contentType("application/json").content(body);
+    }
+
+    private static void assertReleased(org.springframework.test.web.servlet.MockMvc mvc,
+                                       SectionFixture fixture, int earned) throws Exception {
+        mvc.perform(get("/api/v2/attempts/" + fixture.attempt())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.execution").value("SUBMITTED"))
+                .andExpect(jsonPath("$.result.totalScore.earned").value(earned))
+                .andExpect(jsonPath("$.result.totalScore.possible").value(4))
+                .andExpect(jsonPath("$.result.items").doesNotExist()).andExpect(jsonPath("$.result.reviewAvailable").doesNotExist())
+                .andExpect(jsonPath("$.items").doesNotExist());
+        for (var table : List.of("attempt_submission", "attempt_finalization_intent", "attempt_automatic_result"))
+            assertThat(attemptRows(table, fixture)).isOne();
+        assertThat(releaseRows(fixture, "attempt_result_release")).isOne();
+        assertThat(releaseRows(fixture, "attempt_result_notification_event")).isOne();
+    }
+
+    private static int releaseRows(SectionFixture fixture, String table) {
+        String reference = table.equals("attempt_result_notification_event") ? "target_id" : "result_id";
+        return sql.queryForObject("SELECT COUNT(*) FROM " + table
+                + " evidence JOIN attempt_automatic_result grade ON grade.id=evidence." + reference + " WHERE grade.attempt_id=UUID_TO_BIN(?)",
+                Integer.class, fixture.attempt().toString());
     }
 
     @ParameterizedTest
@@ -1763,7 +2065,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         StructuredFormRepository forms = proxy(new JdbcStructuredFormRepository(named));
         var environment = new MockEnvironment().withProperty("quizmaker.attempts.section-commands-enabled", "true")
                 .withProperty("quizmaker.attempts.navigation-commands-enabled", "true")
-                .withProperty("quizmaker.attempts.participant-view-enabled", "true");
+                .withProperty("quizmaker.attempts.participant-view-enabled", "true")
+                .withProperty("quizmaker.attempts.response-acceptance-enabled", "true")
+                .withProperty("quizmaker.attempts.submission-enabled", "true")
+                .withProperty("quizmaker.attempts.practice-flow-enabled", "true")
+                .withProperty("quizmaker.attempt-expiry.enabled", "true");
         beans.addBean("sectionedStart", new SectionedAttemptStart(settings, environment,
                 proxy(new JdbcSectionExecutionPolicyRepository(named)), materializer, forms, sections, caseContent()));
         QuizPracticeSourceService sources = proxy(new QuizPracticeSourceServiceImpl(new JdbcQuizPracticeSourceRepository(named), revisions));
@@ -1785,12 +2091,23 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 org.springframework.http.converter.json.Jackson2ObjectMapperBuilder.json()
                         .featuresToDisable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).build()));
         new ResponseAcceptanceJsonConfig().extendMessageConverters(converters);
+        var subject = identity(metrics);
+        var access = participantAccess(subject, proxy(new JdbcAttemptAccessRepository(named)));
+        var responses = new ResponseAcceptanceServiceImpl(subject, access, mock(AttemptReadFactsService.class),
+                lifecycle(clock), new JdbcAcceptedResponseRepository(named),
+                new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(named), manager, clock, metrics),
+                new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics), clock, metrics,
+                manager, null, new SectionResponseAcceptance(proxy(new JdbcAttemptViewRouteRepository(named)), sections,
+                        proxy(new JdbcNavigationRepository(named)), snapshots(), revisions, contracts));
         return MockMvcBuilders.standaloneSetup(new PublicPracticeStartController(starts, newStartsEnabled),
                         new SectionProgressController(sections, true), new NavigationController(navigator(clock)),
-                        new ParticipantAttemptViewController(sectionReader(clock), Optional.empty()))
+                        new ParticipantAttemptViewController(sectionReader(clock), Optional.empty()),
+                        new ResponseAcceptanceController(responses, new ObjectMapper(), Optional.empty(), VALIDATION.getValidator(), Optional.empty()),
+                        new AttemptSubmissionController(submission(clock, sections), Optional.empty(), VALIDATION.getValidator(), Optional.empty(), true))
                 .setMessageConverters(converters.toArray(org.springframework.http.converter.HttpMessageConverter[]::new))
                 .setControllerAdvice(new PublicPracticeStartErrorHandler(), new SectionProgressErrorHandler(),
-                        new NavigationErrorHandler(), new ParticipantAttemptViewErrorHandler()).build();
+                        new NavigationErrorHandler(), new ParticipantAttemptViewErrorHandler(),
+                        new AttemptSubmissionErrorHandler(), new ResponseAcceptanceErrorHandler()).build();
     }
 
     private record LaunchFixture(UUID quiz, QuizPublication.Current flat, QuizRevision revision,
@@ -1805,6 +2122,10 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private LaunchFixture publishLaunch(int sectionCount, boolean timed, Duration outerDuration) {
+        return publishLaunch(sectionCount, timed, outerDuration, QuestionType.MCQ_SINGLE);
+    }
+
+    private LaunchFixture publishLaunch(int sectionCount, boolean timed, Duration outerDuration, QuestionType firstType) {
         var quiz = UUID.randomUUID();
         sql.update("""
                 INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,estimated_time_min,
@@ -1812,7 +2133,12 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 SELECT UUID_TO_BIN(?),creator_id,category_id,?,'PRIVATE','MEDIUM','DRAFT',10,false,false
                 FROM quizzes WHERE quiz_id=UUID_TO_BIN(?)
                 """, quiz.toString(), "Sectioned languages " + quiz, QUIZ.toString());
-        var items = revision(sectionCount, false).items();
+        var items = new ArrayList<>(revision(sectionCount, false).items());
+        if (firstType != QuestionType.MCQ_SINGLE) {
+            var original = items.get(0);
+            items.set(0, new QuizRevision.Item(original.id(), original.authoredPosition(),
+                    MaterializationFixtures.question("prepared-first-" + quiz, firstType)));
+        }
         seedQuestionSources(quiz, items);
         var questionIds = items.stream().map(item -> item.question().questionId()).toList();
         authenticateOwner();
@@ -1852,7 +2178,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     private QuizRevisionPublicationServiceImpl flatPublisher() {
         var media = new MediaStorageProperties();
         var retained = new RetainedImageServiceImpl(null, null, null, null, null, at(NOW), manager, media, metrics, null);
-        var content = new PublicationContent(new QuestionHandlerFactory(List.of(new McqSingleHandler())), media);
+        var content = new PublicationContent(new QuestionHandlerFactory(List.of(new McqSingleHandler(), new FillGapHandler())), media);
         return new QuizRevisionPublicationServiceImpl(proxy(new JdbcQuizPublicationRepository(named)), revisions, retained,
                 content, at(NOW), metrics, manager, proxy(new JdbcQuestionSourceScopeRepository(named)));
     }
@@ -1912,8 +2238,13 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var answers = new JdbcAcceptedResponseRepository(named);
         FixedFormRepository forms = proxy(new JdbcFixedFormRepository(named));
         FormOptionOrderRepository orders = proxy(new JdbcFormOptionOrderRepository(named));
+        uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository routes =
+                proxy(new JdbcAttemptViewRouteRepository(named));
+        var results = new ParticipantResultServiceImpl(access, subject, submittedSource(clock),
+                proxy(new JdbcAutomaticResultRepository(named)), proxy(new JdbcResultReleaseRepository(named)),
+                new ResultDisclosureServiceImpl(metrics), manager);
         var view = new SectionParticipantView(access, progression(clock), navigation, answers, forms, orders,
-                revisions, contracts, caseContent());
+                revisions, contracts, caseContent(), snapshots(), results, routes, subject);
         var facts = new AttemptReadFactsServiceImpl(access, snapshots(), forms, orders, revisions, contracts, navigation,
                 answers, proxy(new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics)),
                 null, manager, subject, false);
@@ -2557,12 +2888,25 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private uk.gegc.quizmaker.features.result.application.AutomaticResultService grading(Clock clock) {
-        SubmittedAttemptSource submitted = proxy(new SubmittedAttemptSourceImpl(proxy(new JdbcSubmittedAttemptRepository(named)), lifecycle(clock),
-                snapshots(), proxy(new JdbcFixedFormRepository(named)), proxy(new JdbcFormOptionOrderRepository(named)),
-                revisions, contracts, proxy(new JdbcBranchingRepository(named)), manager));
-        return new uk.gegc.quizmaker.features.result.application.impl.AutomaticResultServiceImpl(submitted,
+        return new uk.gegc.quizmaker.features.result.application.impl.AutomaticResultServiceImpl(submittedSource(clock),
                 proxy(new uk.gegc.quizmaker.features.result.infra.repository.JdbcAutomaticResultRepository(named)),
                 new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics), clock, metrics, manager);
+    }
+
+    private SubmittedAttemptSource submittedSource(Clock clock) {
+        return proxy(new SubmittedAttemptSourceImpl(proxy(new JdbcSubmittedAttemptRepository(named)), lifecycle(clock),
+                snapshots(), proxy(new JdbcFixedFormRepository(named)), proxy(new JdbcFormOptionOrderRepository(named)),
+                revisions, contracts, proxy(new JdbcBranchingRepository(named)), manager));
+    }
+
+    private PublicPracticeResultWorkImpl resultWorker(Clock clock) {
+        QuizPracticeSourceService sources = proxy(new QuizPracticeSourceServiceImpl(new JdbcQuizPracticeSourceRepository(named), revisions));
+        var release = new ImmediateResultReleaseServiceImpl(submittedSource(clock), sources,
+                proxy(new JdbcAutomaticResultRepository(named)), proxy(new JdbcResultReleaseRepository(named)),
+                new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics),
+                proxy(new JdbcResultNotificationEventRepository(named)), clock, metrics, manager);
+        return new PublicPracticeResultWorkImpl(new JdbcPublicPracticeResultWorkRepository(named), grading(clock),
+                release, clock, metrics, manager);
     }
 
     @Test
@@ -3930,8 +4274,10 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private QuestionContractRegistryImpl questionRegistry() {
-        return new QuestionContractRegistryImpl(List.of(new FamilyResponseContractV1(QuestionType.MCQ_SINGLE), new MatchingResponseContractV1()),
-                List.of(new FamilyScoringContractV1(QuestionType.MCQ_SINGLE), new MatchingScoringContractV1()), metrics);
+        return new QuestionContractRegistryImpl(List.of(new FamilyResponseContractV1(QuestionType.MCQ_SINGLE),
+                        new FamilyResponseContractV1(QuestionType.FILL_GAP), new MatchingResponseContractV1()),
+                List.of(new FamilyScoringContractV1(QuestionType.MCQ_SINGLE),
+                        new FamilyScoringContractV1(QuestionType.FILL_GAP), new MatchingScoringContractV1()), metrics);
     }
 
     private FormOptionOrderServiceImpl orderService(QuestionRevisionContractService contractService) {

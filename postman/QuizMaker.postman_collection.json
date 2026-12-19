@@ -48777,8 +48777,8 @@
       ]
     },
     {
-      "name": "54 Sectioned attempt start",
-      "description": "Issue #1079. Use the disposable section start fixture to verify the prepared attempts-v2 launch, exact replay, saved clock and explicit first delivery.",
+      "name": "54 Sectioned attempt start and result",
+      "description": "Issues #1079 and #711. Start and resume one prepared revision, answer a delivered question, finish the last section and observe the published total on localhost.",
       "item": [
         {
           "name": "01 Discover v2 attempts",
@@ -49021,6 +49021,7 @@
                   "    pm.expect(progress).not.to.have.property('cases');",
                   "    pm.variables.set('q1079SectionVersion', progress.sectionVersion);",
                   "    pm.variables.set('q1079Deadline', clock.effectiveDeadline);",
+                  "    pm.variables.set('q1079ActiveSection', progress.activeSectionId);",
                   "});"
                 ]
               }
@@ -49267,6 +49268,7 @@
                   "    pm.expect(ack.attemptId).to.eql(pm.variables.get('q1079Attempt'));",
                   "    pm.expect(ack.formItemId).to.match(/^[0-9a-f-]{36}$/i);",
                   "    pm.variables.set('q1079DeliveredItem', ack.formItemId);",
+                  "    pm.variables.set('q1079NavigationVersion', ack.navigation.version);",
                   "});"
                 ]
               }
@@ -49316,7 +49318,632 @@
           "response": []
         },
         {
-          "name": "13 End the fixture session",
+          "name": "13 Reject a repeated gap identifier",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079AnswerKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079InvalidGap}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.environment.get('q1079AnswerExample'));",
+                  "body.expectedStateVersion = pm.variables.get('q1079StateVersion');",
+                  "body.formItemId = pm.variables.get('q1079DeliveredItem');",
+                  "body.response.answers.push({gapId: body.response.answers[0].gapId, answer: 'duplicate-gap-fixture-value'});",
+                  "pm.variables.set('q1079InvalidGap', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A repeated gap reports the current answer field without echoing the submitted value', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.eql('RESPONSE_INVALID_INPUT');",
+                  "    pm.expect(problem.invalidField).to.eql({formItemId: pm.variables.get('q1079DeliveredItem'), field: 'ANSWERS'});",
+                  "    pm.expect(pm.response.text()).not.to.include('duplicate-gap-fixture-value');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "14 Accept the delivered Grammar answer",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079AnswerKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079Answer}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.environment.get('q1079AnswerExample'));",
+                  "body.expectedStateVersion = pm.variables.get('q1079StateVersion');",
+                  "body.formItemId = pm.variables.get('q1079DeliveredItem');",
+                  "pm.variables.set('q1079Answer', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The original key accepts the corrected answer with the saved item and version', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(ack.attemptId).to.eql(pm.variables.get('q1079Attempt'));",
+                  "    pm.expect(ack.replayed).to.eql(false);",
+                  "    pm.expect(ack.acceptedResponseId).to.match(/^[0-9a-f-]{36}$/i);",
+                  "    pm.expect(ack).not.to.have.property('feedback');",
+                  "    pm.variables.set('q1079StateVersion', ack.stateVersion);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "15 Close Grammar",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079CloseKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/sections/{{q1079ActiveSection}}/submit",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079Close}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.environment.get('q1079CloseExample'));",
+                  "body.expectedSectionVersion = pm.variables.get('q1079SectionVersion');",
+                  "pm.variables.set('q1079Close', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Closing Grammar leaves the attempt between sections', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(ack.sectionId).to.eql(pm.variables.get('q1079ActiveSection'));",
+                  "    pm.expect(ack.phase).to.eql('WAITING');",
+                  "    pm.variables.set('q1079SectionVersion', ack.sectionVersion);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "16 Open Vocabulary",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079ContinueKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/sections/continue",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079Continue}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.environment.get('q1079ContinueExample'));",
+                  "body.expectedSectionVersion = pm.variables.get('q1079SectionVersion');",
+                  "pm.variables.set('q1079Continue', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vocabulary opens at the persisted section version', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(ack.phase).to.eql('ACTIVE');",
+                  "    pm.expect(ack.sectionId).not.to.eql(pm.variables.get('q1079ActiveSection'));",
+                  "    pm.variables.set('q1079ActiveSection', ack.sectionId);",
+                  "    pm.variables.set('q1079SectionVersion', ack.sectionVersion);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "17 Read Vocabulary before delivery",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The next section can run with its question still withheld', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const current = pm.response.json();",
+                  "    pm.expect(current.section.sectionId).to.eql(pm.variables.get('q1079ActiveSection'));",
+                  "    pm.expect(current).not.to.have.property('items');",
+                  "    pm.expect(current).not.to.have.property('result');",
+                  "    pm.expect(current.section.sectionTiming.status).to.eql('RUNNING');",
+                  "    pm.variables.set('q1079StateVersion', current.stateVersion);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "18 Explicitly deliver the Vocabulary question",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079VocabularyKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/navigation/next",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079Next}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.environment.get('q1079NextExample'));",
+                  "body.expectedStateVersion = pm.variables.get('q1079StateVersion');",
+                  "body.expectedNavigationVersion = pm.variables.get('q1079NavigationVersion');",
+                  "body.expectedSectionVersion = pm.variables.get('q1079SectionVersion');",
+                  "pm.variables.set('q1079Next', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('An explicit request delivers the next section item', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(ack.formItemId).not.to.eql(pm.variables.get('q1079DeliveredItem'));",
+                  "    pm.expect(ack.formItemId).to.match(/^[0-9a-f-]{36}$/i);",
+                  "    pm.variables.set('q1079DeliveredItem', ack.formItemId);",
+                  "    pm.variables.set('q1079StateVersion', ack.stateVersion);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "19 Read the final section actions",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/sections/progress"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The last section exposes Finish quiz as its completion action', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const progress = pm.response.json();",
+                  "    pm.expect(progress.allowedActions).to.eql(['FINISH_QUIZ']);",
+                  "    pm.expect(progress.activeSectionId).to.eql(pm.variables.get('q1079ActiveSection'));",
+                  "    pm.expect(progress.sectionVersion).to.eql(pm.variables.get('q1079SectionVersion'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "20 Require confirmation before Finish quiz",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079CancelKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/submit",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079Finish}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.environment.get('q1079FinishExample'));",
+                  "body.expectedStateVersion = pm.variables.get('q1079StateVersion');",
+                  "body.expectedSectionVersion = pm.variables.get('q1079SectionVersion');",
+                  "body.sectionId = pm.variables.get('q1079ActiveSection');",
+                  "body.completionConfirmed = false;",
+                  "pm.variables.set('q1079Finish', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The server rejects an unconfirmed last-section finish', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.json().code).to.eql('SUBMISSION_CONFIRMATION_REQUIRED');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "21 Confirm Finish quiz",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079FinishKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/submit",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079Finish}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.variables.get('q1079Finish'));",
+                  "body.completionConfirmed = true;",
+                  "pm.variables.set('q1079Finish', JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('One command submits the sectioned attempt', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(ack.attemptId).to.eql(pm.variables.get('q1079Attempt'));",
+                  "    pm.expect(ack.execution).to.eql('SUBMITTED');",
+                  "    pm.expect(ack.replayed).to.eql(false);",
+                  "    pm.expect(ack).not.to.have.property('result');",
+                  "    pm.variables.set('q1079Submission', ack.submissionId);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "22 Replay the same confirmed finish",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1079FinishKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}/submit",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1079Finish}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The same finish key and body recover the durable submission', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const ack = pm.response.json();",
+                  "    pm.expect(ack.replayed).to.eql(true);",
+                  "    pm.expect(ack.submissionId).to.eql(pm.variables.get('q1079Submission'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "23 Read the released section total",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1079Token}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1079Attempt}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const view = pm.response.code === 200 ? pm.response.json() : {};",
+                  "const polls = Number(pm.variables.get('q1079Polls') || 0);",
+                  "if (pm.response.code === 200 && !view.result && polls < 30) {",
+                  "    pm.variables.set('q1079Polls', polls + 1);",
+                  "    pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "    pm.test('The committed section result exposes only the exact authorized total', () => {",
+                  "        pm.response.to.have.status(200);",
+                  "        pm.expect(view.execution).to.eql('SUBMITTED');",
+                  "        pm.expect(view.result.totalScore).to.eql({earned: 1, possible: 3, basisPoints: 3333});",
+                  "        pm.expect(view.result.releaseVersion).to.eql(1);",
+                  "        pm.expect(view.result).not.to.have.property('items');",
+                  "        pm.expect(view.result).not.to.have.property('reviewAvailable');",
+                  "        pm.expect(view).not.to.have.property('items');",
+                  "        pm.expect(pm.response.text()).not.to.include(pm.environment.get('q1079Case'));",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "24 End the fixture session",
           "request": {
             "auth": {
               "type": "noauth"
@@ -49339,7 +49966,8 @@
                 "exec": [
                   "pm.test('The fixture author signs out', () => pm.response.to.have.status(204));",
                   "for (const name of ['Token', 'Attempt', 'Form', 'StateVersion', 'Progress', 'SectionVersion', 'Deadline',",
-                  "    'NavigationVersion', 'Next', 'DeliveredItem']) pm.variables.unset('q1079' + name);"
+                  "    'NavigationVersion', 'Next', 'DeliveredItem', 'ActiveSection', 'Answer', 'Close', 'Continue', 'Finish',",
+                  "    'Submission', 'Polls', 'InvalidGap']) pm.variables.unset('q1079' + name);"
                 ]
               }
             }

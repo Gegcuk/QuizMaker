@@ -6,4 +6,5 @@ import java.util.UUID;
 public interface AttemptViewRouteRepository {
     enum Route { LEGACY, MIXED_AUTHORITY, SECTIONED, POLICY_DRIVEN }
     Route classify(UUID attemptId, UUID trustedUserId);
+    boolean isPreparedSection(UUID attemptId, UUID trustedUserId);
 }

@@ -27,19 +27,26 @@ public class JdbcSubmittedAttemptRepository implements SubmittedAttemptRepositor
     @Override public Optional<PublicPracticeParticipant> tryLockPublicPractice(UUID submissionId) {
         try {
             return jdbc.query("""
-                    SELECT BIN_TO_UUID(u.user_id), BIN_TO_UUID(q.quiz_id), BIN_TO_UUID(q.owner_id)
+                    SELECT BIN_TO_UUID(u.user_id), BIN_TO_UUID(q.quiz_id), BIN_TO_UUID(q.owner_id),
+                           b.attempt_id IS NOT NULL AS flat_start, section.attempt_id IS NOT NULL AS section_start,
+                           structure.form_id IS NOT NULL AS structured_form
                     FROM attempt_finalization_intent i
                     JOIN attempt_submission s ON s.id=i.submission_id AND s.attempt_id=i.attempt_id
-                    JOIN attempt_start_binding b ON b.attempt_id=i.attempt_id AND b.public_practice=TRUE AND b.schema_version=1
-                    LEFT JOIN attempt_participant_subject u ON u.attempt_id=i.attempt_id AND u.user_id=b.user_id
+                    LEFT JOIN attempt_start_binding b ON b.attempt_id=i.attempt_id AND b.public_practice=TRUE AND b.schema_version=1
+                    LEFT JOIN attempt_section_start_binding section ON section.attempt_id=i.attempt_id AND section.schema_version=1
+                    LEFT JOIN attempt_form_structure structure ON structure.form_id=s.form_id AND structure.revision_id=s.quiz_revision_id
+                    LEFT JOIN attempt_participant_subject u ON u.attempt_id=i.attempt_id AND u.user_id=COALESCE(b.user_id,section.user_id)
                         AND u.subject_type='AUTHENTICATED_USER' AND u.schema_version=1
-                    LEFT JOIN quiz_revisions q ON q.id=s.quiz_revision_id AND q.id=b.revision_id
-                    WHERE i.submission_id=UUID_TO_BIN(:id) FOR UPDATE OF i SKIP LOCKED
+                    LEFT JOIN quiz_revisions q ON q.id=s.quiz_revision_id AND q.id=COALESCE(b.revision_id,section.revision_id)
+                    WHERE i.submission_id=UUID_TO_BIN(:id) AND (b.attempt_id IS NOT NULL OR section.attempt_id IS NOT NULL)
+                    FOR UPDATE OF i SKIP LOCKED
                     """, Map.of("id", submissionId.toString()), (row, index) -> {
                 String user = row.getString(1);
                 String quiz = row.getString(2);
                 String owner = row.getString(3);
-                if (user == null || quiz == null || owner == null) throw new Failure(Failure.Reason.CORRUPT);
+                boolean section = row.getBoolean("section_start");
+                if (user == null || quiz == null || owner == null || row.getBoolean("flat_start") == section
+                        || row.getBoolean("structured_form") != section) throw new Failure(Failure.Reason.CORRUPT);
                 return new PublicPracticeParticipant(UUID.fromString(user), UUID.fromString(quiz), UUID.fromString(owner));
             }).stream().findFirst();
         } catch (DataAccessException failure) {

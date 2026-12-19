@@ -9,6 +9,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryExcep
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.ReceiptDatabaseFailure;
 import uk.gegc.quizmaker.features.question.application.QuestionContractException;
@@ -36,6 +37,21 @@ final class AttemptCommandFailures {
             case UNAUTHENTICATED -> UNAUTHENTICATED; case DENIED -> NOT_FOUND; case IN_PROGRESS -> IN_PROGRESS;
             case RETRYABLE -> RETRYABLE; default -> UNAVAILABLE;
         });
+        if (failure instanceof SectionCommandException section) return new ResponseAcceptanceException(switch (section.reason()) {
+            case INVALID_INPUT -> INVALID_INPUT;
+            case UNAUTHENTICATED -> UNAUTHENTICATED;
+            case NOT_FOUND -> NOT_FOUND;
+            case UNSUPPORTED -> UNSUPPORTED;
+            case CONFLICT -> CONFLICT;
+            case STALE -> STALE;
+            case INACTIVE -> INACTIVE;
+            case IN_PROGRESS -> IN_PROGRESS;
+            case RETRYABLE -> RETRYABLE;
+            case EXPIRED -> EXPIRED;
+            case UNKNOWN_OUTCOME -> UNKNOWN_OUTCOME;
+            case UNAVAILABLE -> UNAVAILABLE;
+            case CORRUPT, INCOMPLETE, CONFIRMATION_REQUIRED -> CORRUPT;
+        });
         if (failure instanceof AttemptDeliveryException invalid) return new ResponseAcceptanceException(switch (invalid.reason()) {
             case UNAUTHENTICATED -> UNAUTHENTICATED; case NOT_FOUND -> NOT_FOUND; case INACTIVE -> INACTIVE;
             case BUSY -> IN_PROGRESS; case UNSUPPORTED -> UNSUPPORTED; case CORRUPT -> CORRUPT; case UNAVAILABLE -> UNAVAILABLE;
@@ -51,7 +67,8 @@ final class AttemptCommandFailures {
             case PERSISTENCE_UNAVAILABLE -> UNAVAILABLE;
             default -> CORRUPT;
         });
-        if (failure instanceof ContractResolutionException) return new ResponseAcceptanceException(UNSUPPORTED);
+        if (failure instanceof ContractResolutionException contract) return new ResponseAcceptanceException(
+                contract.reason() == ContractResolutionException.Reason.PERSISTENCE_UNAVAILABLE ? UNAVAILABLE : UNSUPPORTED);
         if (failure instanceof DataAccessException || failure instanceof TransactionException || failure instanceof DatabaseConflictException)
             return new ResponseAcceptanceException(switch (ReceiptDatabaseFailure.reason(failure)) {
                 case RETRYABLE -> RETRYABLE; case IN_PROGRESS -> IN_PROGRESS; default -> UNAVAILABLE;

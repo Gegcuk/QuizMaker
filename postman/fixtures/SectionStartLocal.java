@@ -36,6 +36,7 @@ public final class SectionStartLocal {
         try (var app = new SpringApplicationBuilder(QuizMakerApplication.class).run(
                 "--spring.config.additional-location=file:/app/config/application-local.properties",
                 "--spring.flyway.enabled=false", "--quizmaker.attempts.practice-flow-enabled=false",
+                "--quizmaker.attempt-expiry.enabled=false",
                 "--server.port=0", "--management.server.port=0")) {
             var sql = app.getBean(JdbcTemplate.class);
             if (!Boolean.TRUE.equals(sql.queryForObject("""

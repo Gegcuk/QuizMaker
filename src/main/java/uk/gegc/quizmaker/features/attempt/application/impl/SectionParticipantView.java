@@ -13,6 +13,11 @@ import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.Access;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantFormProjector;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
+import uk.gegc.quizmaker.features.attempt.application.PolicySnapshotService;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptViewRouteRepository;
+import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
+import uk.gegc.quizmaker.features.result.application.ParticipantResultService;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService.DeliveryState;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService.NavigationState;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.Type;
@@ -23,6 +28,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.FormOptionOrder;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationMode;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository;
@@ -61,10 +67,16 @@ public class SectionParticipantView {
     private final QuizRevisionRepository revisions;
     private final QuestionRevisionContractService contracts;
     private final QuizCaseContentReader caseText;
+    private final PolicySnapshotService snapshots;
+    private final ParticipantResultService results;
+    private final AttemptViewRouteRepository routes;
+    private final AuthenticatedSubjectResolver subjects;
 
     public SectionParticipantView(AttemptAccessService access, SectionProgressService sections, NavigationRepository navigation,
             AcceptedResponseRepository responses, FixedFormRepository forms, FormOptionOrderRepository orders,
-            QuizRevisionRepository revisions, QuestionRevisionContractService contracts, QuizCaseContentReader caseText) {
+            QuizRevisionRepository revisions, QuestionRevisionContractService contracts, QuizCaseContentReader caseText,
+            PolicySnapshotService snapshots, ParticipantResultService results, AttemptViewRouteRepository routes,
+            AuthenticatedSubjectResolver subjects) {
         this.access = access;
         this.sections = sections;
         this.navigation = navigation;
@@ -74,6 +86,10 @@ public class SectionParticipantView {
         this.revisions = revisions;
         this.contracts = contracts;
         this.caseText = caseText;
+        this.snapshots = snapshots;
+        this.results = results;
+        this.routes = routes;
+        this.subjects = subjects;
     }
 
     ParticipantAttemptView read(UUID attemptId, UUID readbackItemId) {
@@ -91,12 +107,26 @@ public class SectionParticipantView {
                 content == null ? List.of() : content.passages(), content == null ? null : new SectionSemantics(
                         readback ? SectionSemantics.Instruction.CLOSED_SECTION_READBACK : SectionSemantics.Instruction.SECTION_CONTENT,
                         LabelAvailability.UNAVAILABLE));
-        var actions = selection.navigationAllowed() ? List.of(Type.VIEW_ATTEMPT, Type.NAVIGATE_TO_ITEM) : List.of(Type.VIEW_ATTEMPT);
+        var actions = new ArrayList<Type>();
+        actions.add(Type.VIEW_ATTEMPT);
+        if (selection.navigationAllowed()) actions.add(Type.NAVIGATE_TO_ITEM);
+        boolean prepared = routes.isPreparedSection(attemptId, subjects.resolveCurrent(attemptId).userId());
+        if (prepared && !readback && granted.canCreateAttempt() && content != null) {
+            var accepted = navigation.acceptedInSection(attemptId, granted.formId(), granted.quizRevisionId(), selection.sectionId());
+            var policy = snapshots.readCurrentSection(granted.contentOwnerId(), granted.policySnapshotId()).resolution().policy();
+            if (policy.answerChange().mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE
+                    && selection.members().stream().anyMatch(item -> !accepted.contains(item.formItemId())
+                            && (selection.cursor() == null || selection.cursor().currentFormItemId().equals(item.formItemId()))))
+                actions.add(Type.SUBMIT_ANSWER);
+        }
+        var result = prepared && lifecycle.state().execution() == Execution.SUBMITTED
+                ? results.readSection(granted, snapshots.readCurrentSection(granted.contentOwnerId(),
+                        granted.policySnapshotId()).resolution(), state.layout().members().size()).orElse(null) : null;
         return new ParticipantAttemptView(ParticipantAttemptView.Representation.POLICY_DRIVEN, 1, attemptId,
                 granted.quizId(), granted.quizRevisionId(), granted.formId(), granted.stateVersion(), 1,
                 lifecycle.state().execution(), lifecycle.state().answers(), lifecycle.startedAt(), lifecycle.submittedAt(),
                 overallTiming == null ? ParticipantAttemptView.Timing.UNTIMED : ParticipantAttemptView.Timing.TIMED,
-                content == null ? WITHHELD : VISIBLE, content == null ? null : content.items(), actions, null,
+                content == null ? WITHHELD : VISIBLE, content == null ? null : content.items(), actions, result,
                 NavigationPosition.from(selection.cursor()), overallTiming, null, null, section);
     }
 

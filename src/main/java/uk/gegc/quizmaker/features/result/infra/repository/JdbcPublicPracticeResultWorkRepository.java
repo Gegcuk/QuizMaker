@@ -20,10 +20,11 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 public class JdbcPublicPracticeResultWorkRepository implements PublicPracticeResultWorkRepository {
     private static final String PENDING_SCOPE = """
             FROM attempt_finalization_intent i
-            JOIN attempt_start_binding b ON b.attempt_id=i.attempt_id AND b.public_practice=TRUE
+            LEFT JOIN attempt_start_binding b ON b.attempt_id=i.attempt_id AND b.public_practice=TRUE
+            LEFT JOIN attempt_section_start_binding section ON section.attempt_id=i.attempt_id
             LEFT JOIN attempt_automatic_result r ON r.submission_id=i.submission_id
             LEFT JOIN attempt_result_release p ON p.result_id=r.id
-            WHERE p.id IS NULL
+            WHERE p.id IS NULL AND (b.attempt_id IS NOT NULL OR section.attempt_id IS NOT NULL)
             """;
     private final NamedParameterJdbcTemplate jdbc;
 
