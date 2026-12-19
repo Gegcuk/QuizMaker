@@ -709,13 +709,17 @@ The inspection worker stays idle. Existing volumes and fixture accounts
 remain in place.
 
 1. From the repository root, use Python 3.11 or later and make the local `postman` CLI available on `PATH`. Run the entire scenario with one command.
+   Use the same Compose settings that started the localhost app, including any
+   Live scoring, SSE, or Hotspot overrides. The helper checks that the current
+   settings and local image can reproduce the running app before preparing the run.
 
    ```bash
    run_dir=$(mktemp -d /private/tmp/quizmaker-317-XXXXXX)
    python3 -B postman/fixtures/recording_upload.py run "$run_dir"
    ```
 
-2. Check the separate Postman, database, and cleanup outcomes. The helper
+2. Check the separate Postman, database, and cleanup outcomes. Expect 13 requests
+   and at least 13 passing assertions. The helper
    restores the verified original application, checks that its temporary
    catalog and grant are absent, and removes its private working files. The
    caller's directory remains available for inspection. A fresh directory
@@ -728,6 +732,10 @@ remain in place.
 3. If cleanup reports failure, keep the directory until recovery completes.
    After restoring access to the original Docker stack or its image, or after
    the other fixture releases the stack, retry the cleanup for that directory.
+   Restore matching Compose settings before retrying an app switch. Cleanup
+   preserves files it cannot identify as this run's own. If catalog creation
+   was unconfirmed, verify the catalog and grant separately before taking any
+   manual action. A retry can finish after both are confirmed absent.
    Use a fresh directory for each new run.
 
    ```bash

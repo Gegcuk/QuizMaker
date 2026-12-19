@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -24,10 +25,10 @@ class RecordingUploadCleanupTest(unittest.TestCase):
     def external_run(self, phase='app'):
         state = self.run.initialize()
         state.update(phase=phase, baseline=BASELINE, mysql=MYSQL)
-        recording.local.save_private(self.run.state_path, state)
-        self.run.classes.mkdir(mode=0o700)
-        self.run.overlay.write_text('{}')
-        (self.run.scratch / 'runner.private.json').touch()
+        self.run.save_state()
+        self.run.make_directory(self.run.classes)
+        self.run.write_json(self.run.overlay, {})
+        self.run.write_json(self.run.scratch / 'runner.private.json', {})
         return state['catalog']
 
     def owned_app(self, catalog):
@@ -41,6 +42,13 @@ class RecordingUploadCleanupTest(unittest.TestCase):
     def assert_workspace_removed(self):
         self.assertFalse(self.run.workspace.exists())
 
+    def fixture_jar_root(self):
+        repository = self.root / 'repo'
+        target = repository / 'target'
+        target.mkdir(parents=True)
+        (target / 'QuizMaker-fixture.jar').touch()
+        return patch.object(recording.local, 'ROOT', repository)
+
     def test_success_removes_only_the_owned_workspace(self):
         sibling = self.root / 'separate-run'
         sibling.mkdir()
@@ -51,8 +59,9 @@ class RecordingUploadCleanupTest(unittest.TestCase):
 
         def prepare():
             self.run.initialize()
-            (self.run.scratch / 'lecture.wav').touch()
-            (self.run.scratch / 'postman.log').touch()
+            for name in ('lecture.wav', 'postman.log'):
+                with self.run.new_file(self.run.scratch / name):
+                    pass
 
         with (patch.object(self.run, 'prepare', side_effect=prepare),
               patch.object(self.run, 'run_collection') as runner,
@@ -71,14 +80,12 @@ class RecordingUploadCleanupTest(unittest.TestCase):
             self.run.initialize()
             with zipfile.ZipFile(self.root / 'fixture.jar', 'w') as jar:
                 jar.writestr('BOOT-INF/lib/first.jar', 'partial')
-            extract = zipfile.ZipFile.extract
-
-            def extract_then_fail(archive, member, path):
-                installed = Path(extract(archive, member, path))
-                self.assertTrue(installed.is_file())
+            def extract_then_fail(source, target):
+                target.write(source.read(2))
+                self.assertTrue((self.run.scratch / 'lib/first.jar').is_file())
                 raise OSError('simulated extraction failure')
 
-            with patch.object(zipfile.ZipFile, 'extract', new=extract_then_fail):
+            with patch.object(recording.shutil, 'copyfileobj', side_effect=extract_then_fail):
                 self.run.compile_fixture(self.root / 'fixture.jar')
 
         with (patch.object(self.run, 'prepare', side_effect=fail_preparing),
@@ -97,8 +104,8 @@ class RecordingUploadCleanupTest(unittest.TestCase):
                 jar.writestr('BOOT-INF/lib/first.jar', 'library')
 
             def fail_compile(*_args, **_kwargs):
-                self.assertTrue((self.run.scratch / 'BOOT-INF/lib/first.jar').is_file())
-                (self.run.scratch / 'compile.log').touch()
+                self.assertTrue((self.run.scratch / 'lib/first.jar').is_file())
+                self.assertTrue((self.run.scratch / 'compile.log').is_file())
                 raise subprocess.CalledProcessError(7, ['private compile arguments'])
 
             with (patch.object(subprocess, 'check_output', return_value='/jdk17'),
@@ -149,20 +156,21 @@ class RecordingUploadCleanupTest(unittest.TestCase):
         self.run.initialize()
 
         def write_log(_command, log, **_kwargs):
-            log.write_text('private script output\n| requests | 12 | 0 |\n| assertions | 12 | 0 |\n')
+            log.write(b'private script output\n| requests | 13 | 0 |\n| assertions | 1 | 0 |\n')
 
         with (patch.object(recording, 'execute', side_effect=write_log),
               contextlib.redirect_stdout(io.StringIO()) as stdout):
             with self.assertRaisesRegex(recording.FixtureError, 'complete passing recording scenario'):
                 self.run.run_collection()
-        self.assertIn('Postman requests: 12 executed, 0 failed.', stdout.getvalue())
+        self.assertIn('Postman requests: 13 executed, 0 failed.', stdout.getvalue())
+        self.assertIn('Postman assertions: 1 executed, 0 failed.', stdout.getvalue())
         self.assertNotIn('private script output', stdout.getvalue())
 
     def test_restore_failure_keeps_recovery_inputs_and_retry_completes(self):
         catalog = self.external_run()
         with (patch.object(recording, 'mysql_identity', return_value=MYSQL),
               patch.object(recording, 'app_identity', return_value=self.owned_app(catalog)),
-              patch.object(recording.local, 'docker', return_value=BASELINE[2]),
+              patch.object(recording, 'verify_compose_baseline'),
               patch.object(recording, 'switch_app', side_effect=OSError('restore stopped')) as switch,
               patch.object(recording, 'database') as database):
             self.assertEqual(self.dispatch('cleanup')[0], 1)
@@ -174,9 +182,9 @@ class RecordingUploadCleanupTest(unittest.TestCase):
         self.assertFalse(self.run.scratch.exists())
 
         with (patch.object(recording, 'mysql_identity', return_value=MYSQL),
-              patch.object(recording, 'app_identity', side_effect=[self.owned_app(catalog), BASELINE]),
+              patch.object(recording, 'app_identity', side_effect=[self.owned_app(catalog), self.owned_app(catalog), BASELINE]),
               patch.object(recording.local, 'check_target'),
-              patch.object(recording.local, 'docker', return_value=BASELINE[2]),
+              patch.object(recording, 'verify_compose_baseline'),
               patch.object(recording, 'switch_app') as switch,
               patch.object(recording, 'catalog_evidence', side_effect=[(True, True), (False, False)]),
               patch.object(recording, 'database') as database):
@@ -200,6 +208,88 @@ class RecordingUploadCleanupTest(unittest.TestCase):
             switch.assert_not_called()
             database.assert_called_once_with(f'DROP DATABASE `{catalog}`;')
         self.assert_workspace_removed()
+
+    def test_failed_create_never_claims_a_catalog_that_appeared_after_the_probe(self):
+        def fail_create(_sql):
+            self.assertEqual(self.run.read_state()['phase'], 'creating')
+            raise RuntimeError('The catalog already exists')
+
+        with (self.fixture_jar_root(), patch.object(recording.local, 'check_target'),
+              patch.object(recording, 'app_identity', return_value=BASELINE),
+              patch.object(recording, 'verify_compose_baseline'),
+              patch.object(self.run, 'compile_fixture'),
+              patch.object(recording, 'mysql_identity', return_value=MYSQL),
+              patch.object(recording, 'catalog_evidence', side_effect=[(False, False), (True, True)]),
+              patch.object(recording, 'database', side_effect=fail_create) as database,
+              patch.object(recording, 'switch_app') as switch):
+            status, _, error = self.dispatch()
+        self.assertEqual(status, 1)
+        self.assertIn('Catalog creation was not confirmed', error)
+        state = self.run.read_state()
+        database.assert_called_once_with(
+            f"CREATE DATABASE `{state['catalog']}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;")
+        switch.assert_not_called()
+        self.assertEqual(state['phase'], 'creating')
+        with (patch.object(recording, 'mysql_identity', return_value=MYSQL),
+              patch.object(recording, 'catalog_evidence', return_value=(False, False)),
+              patch.object(recording, 'database') as database):
+            self.assertEqual(self.dispatch('cleanup')[0], 0)
+            database.assert_not_called()
+        self.assert_workspace_removed()
+
+    def test_create_acknowledgement_precedes_grant_and_app_switch(self):
+        seen_phases = []
+
+        def observe_sql(_sql):
+            seen_phases.append(self.run.read_state()['phase'])
+
+        foreign = [f'{recording.CONFIG},other', 'other', *BASELINE[2:]]
+        with (self.fixture_jar_root(), patch.object(recording.local, 'check_target'),
+              patch.object(recording, 'app_identity', side_effect=[BASELINE, foreign, foreign, foreign]),
+              patch.object(recording, 'verify_compose_baseline') as preflight,
+              patch.object(self.run, 'compile_fixture'),
+              patch.object(recording, 'mysql_identity', return_value=MYSQL),
+              patch.object(recording, 'catalog_evidence', return_value=(False, False)) as evidence,
+              patch.object(recording, 'database', side_effect=observe_sql) as database,
+              patch.object(recording, 'switch_app') as switch):
+            status, _, error = self.dispatch()
+        self.assertEqual(seen_phases, ['creating', 'catalog'])
+        self.assertEqual(database.call_count, 2)
+        self.assertEqual(evidence.call_count, 1)
+        self.assertEqual(preflight.call_count, 2)
+        self.assertEqual(status, 1)
+        self.assertIn('changed before the switch', error)
+        switch.assert_not_called()
+        self.assertEqual(self.run.read_state()['phase'], 'catalog')
+
+    def test_compose_mismatch_fails_before_any_workspace_or_database_mutation(self):
+        with (patch.object(recording.local, 'check_target'),
+              patch.object(recording, 'app_identity', return_value=BASELINE),
+              patch.object(recording.subprocess, 'check_output', return_value='app different-config\n'),
+              patch.object(recording.local, 'docker') as docker,
+              patch.object(recording, 'database') as database,
+              patch.object(recording, 'switch_app') as switch):
+            status, _, error = self.dispatch()
+        self.assertEqual(status, 1)
+        self.assertIn('Current Compose settings differ', error)
+        for call in (docker, database, switch):
+            call.assert_not_called()
+        self.assert_workspace_removed()
+
+    def test_cleanup_refuses_changed_compose_before_restoring_or_dropping(self):
+        catalog = self.external_run()
+        with (patch.object(recording, 'mysql_identity', return_value=MYSQL),
+              patch.object(recording, 'app_identity', return_value=self.owned_app(catalog)),
+              patch.object(recording.subprocess, 'check_output', return_value='app different-config\n'),
+              patch.object(recording, 'catalog_evidence') as evidence,
+              patch.object(recording, 'switch_app') as switch):
+            status, _, error = self.dispatch('cleanup')
+        self.assertEqual(status, 1)
+        self.assertIn('Current Compose settings differ', error)
+        self.assertEqual(self.run.read_state()['phase'], 'app')
+        self.assertTrue(self.run.overlay.is_file())
+        evidence.assert_not_called()
+        switch.assert_not_called()
 
     def test_filesystem_ambiguity_does_not_prevent_owned_external_cleanup(self):
         self.external_run(phase='catalog')
@@ -258,6 +348,102 @@ class RecordingUploadCleanupTest(unittest.TestCase):
         self.assertEqual(self.dispatch('cleanup')[0], 1)
         self.assertTrue(link.is_symlink())
         self.assertEqual(target.read_text(), 'keep me')
+
+    def test_unregistered_files_are_preserved_even_inside_an_owned_directory(self):
+        self.run.initialize()
+        owned = self.run.scratch / 'original.wav'
+        with self.run.new_file(owned) as output:
+            output.write(b'known')
+        unregistered = self.run.scratch / 'other.wav'
+        unregistered.write_bytes(b'foreign')
+        self.assertEqual(self.dispatch('cleanup')[0], 1)
+        self.assertEqual(unregistered.read_bytes(), b'foreign')
+        self.assertEqual(owned.read_bytes(), b'known')
+        self.assertTrue(self.run.state_path.is_file())
+        unregistered.unlink()
+        self.assertEqual(self.dispatch('cleanup')[0], 0)
+        self.assert_workspace_removed()
+
+    def test_replacement_private_scratch_is_preserved(self):
+        self.run.initialize()
+        moved = self.root / 'original-scratch'
+        self.run.scratch.rename(moved)
+        self.run.scratch.mkdir(mode=0o700)
+        unregistered = self.run.scratch / 'unrelated.txt'
+        unregistered.write_bytes(b'foreign')
+        self.assertEqual(self.dispatch('cleanup')[0], 1)
+        self.assertEqual(unregistered.read_bytes(), b'foreign')
+        self.assertTrue(moved.is_dir())
+        self.assertTrue(self.run.state_path.is_file())
+
+    def test_unowned_classes_and_overlay_each_block_cleanup(self):
+        self.run.initialize()
+        self.run.classes.mkdir(mode=0o700)
+        unregistered = self.run.classes / 'unrelated.txt'
+        unregistered.write_bytes(b'foreign')
+        self.assertEqual(self.dispatch('cleanup')[0], 1)
+        self.assertEqual(unregistered.read_bytes(), b'foreign')
+        unregistered.unlink()
+        self.run.classes.rmdir()
+
+        self.run.overlay.write_bytes(b'foreign overlay')
+        self.assertEqual(self.dispatch('cleanup')[0], 1)
+        self.assertEqual(self.run.overlay.read_bytes(), b'foreign overlay')
+        self.assertTrue(self.run.state_path.is_file())
+
+    def test_replacement_file_with_the_same_name_is_preserved(self):
+        self.run.initialize()
+        original = self.run.scratch / 'runner.private.json'
+        self.run.write_json(original, {})
+        original.rename(self.root / 'original')
+        original.write_bytes(b'foreign replacement')
+        self.assertEqual(self.dispatch('cleanup')[0], 1)
+        self.assertEqual(original.read_bytes(), b'foreign replacement')
+        self.assertTrue(self.run.state_path.is_file())
+
+    def use_interrupt_handler(self):
+        previous = signal.signal(signal.SIGINT, recording.interrupted)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+
+    def test_sigint_inside_initial_receipt_write_leaves_a_recoverable_workspace(self):
+        self.use_interrupt_handler()
+        write = recording.save_private_state
+        reached = []
+
+        def interrupt_during_write(path, state):
+            self.assertTrue(self.run.workspace.is_dir())
+            self.assertFalse(path.exists())
+            reached.append(True)
+            os.kill(os.getpid(), signal.SIGINT)
+            write(path, state)
+
+        with (patch.object(self.run, 'prepare', side_effect=self.run.initialize),
+              patch.object(recording, 'save_private_state', side_effect=interrupt_during_write),
+              patch.object(self.run, 'run_collection') as postman):
+            self.assertEqual(self.dispatch()[0], 130)
+        self.assertEqual(reached, [True])
+        postman.assert_not_called()
+        self.assertEqual(self.dispatch('cleanup')[0], 0)
+        self.assert_workspace_removed()
+
+    def test_sigint_between_receipt_unlink_and_rmdir_leaves_no_stranded_workspace(self):
+        self.use_interrupt_handler()
+        self.run.initialize()
+        unlink = Path.unlink
+        reached = []
+
+        def interrupt_after_unlink(path):
+            unlink(path)
+            if path == self.run.state_path:
+                self.assertTrue(self.run.workspace.is_dir())
+                reached.append(True)
+                os.kill(os.getpid(), signal.SIGINT)
+
+        with patch.object(Path, 'unlink', new=interrupt_after_unlink):
+            self.assertEqual(self.dispatch('cleanup')[0], 130)
+        self.assertEqual(reached, [True])
+        self.assertEqual(self.dispatch('cleanup')[0], 0)
+        self.assert_workspace_removed()
 
     def test_fixture_lock_prevents_a_second_run_before_preparation(self):
         lock_path = self.root / 'fixtures.lock'
