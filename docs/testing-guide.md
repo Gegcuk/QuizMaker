@@ -5,7 +5,7 @@
 Use JDK 17, the offline fixture environment and disposable MySQL.
 
 ```bash
-./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#completionActivity*,ActivityContractTest,AttemptStartValidationTest,AttemptSubmissionOpenApiTest'
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#completionActivity*,ActivityContractTest,CompletionActivityStartServiceTest,AttemptStartValidationTest,AttemptSubmissionOpenApiTest'
 python3 tools/testing/context_benchmark.py verify --workers 4 \
   --output /private/tmp/quizmaker-1063-verify-RUN
 ```
@@ -16,8 +16,13 @@ optional question unfilled. It checks the stored notice binding and participatio
 the absence of assessed answers or submission, notice isolation between authorized
 editors, current access on replay and stale publications. Fault injection reaches the
 activity binding before rollback or loss of the successful commit acknowledgement.
-Fresh observers inspect the attempt and retry with the same key and body. The OpenAPI
-check covers the full specification and both operation groups.
+Fresh observers inspect the attempt and retry with the same key and body. The race
+observes the duplicate waiting on the participant's notice before an independent editor
+commits on the same publication. Retained-evidence tests reject mismatched, duplicate or
+malformed requirements and an incorrect total before any start. Metadata reads stay
+bounded when the quiz grows. The flag tests cover controller-compatible values and the
+HTTP test verifies the same policy-version error for equivalent path spellings. The
+OpenAPI check covers the full specification and both operation groups.
 
 ## Assigned scenario start (#1075)
 

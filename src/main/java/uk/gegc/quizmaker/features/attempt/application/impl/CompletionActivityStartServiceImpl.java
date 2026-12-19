@@ -2,7 +2,7 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -11,7 +11,6 @@ import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolv
 import uk.gegc.quizmaker.features.attempt.application.CompletionActivityStartService;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.StartFacts;
-import uk.gegc.quizmaker.features.quiz.domain.model.revision.CompletionActivityNotice;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.BuiltInPracticePreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.preset.LegacyPracticeRequest.LaunchContext;
@@ -22,12 +21,14 @@ import uk.gegc.quizmaker.features.quiz.application.CompletionActivityPublication
 import uk.gegc.quizmaker.features.quiz.application.CompletionActivityPublicationService.Publication;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService.Access;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.CompletionActivityNotice;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.time.Clock;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -52,11 +53,7 @@ public class CompletionActivityStartServiceImpl implements CompletionActivitySta
     public CompletionActivityStartServiceImpl(AuthenticatedSubjectResolver subjects, QuizPracticeSourceService sources,
             CompletionActivityPublicationService publications, CompletionActivityNoticeRepository notices,
             AttemptStartService starts, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
-            @Value("${quizmaker.attempts.completion-activity-start-enabled:false}") boolean startsEnabled,
-            @Value("${quizmaker.attempts.ungraded-participant-enabled:false}") boolean ungradedEnabled,
-            @Value("${quizmaker.attempts.participant-view-enabled:false}") boolean viewEnabled,
-            @Value("${quizmaker.attempts.response-acceptance-enabled:false}") boolean responsesEnabled,
-            @Value("${quizmaker.attempts.submission-enabled:false}") boolean submitEnabled) {
+            Environment environment) {
         this.subjects = subjects;
         this.sources = sources;
         this.publications = publications;
@@ -65,7 +62,14 @@ public class CompletionActivityStartServiceImpl implements CompletionActivitySta
         this.clock = clock;
         this.metrics = metrics;
         this.transaction = AttemptTransactions.readCommitted(manager);
-        this.enabled = startsEnabled && ungradedEnabled && viewEnabled && responsesEnabled && submitEnabled;
+        this.enabled = participantFlowEnabled(environment);
+    }
+
+    static boolean participantFlowEnabled(Environment environment) {
+        // Match the participant controllers' ConditionalOnProperty checks at startup.
+        return List.of("completion-activity-start-enabled", "ungraded-participant-enabled",
+                        "participant-view-enabled", "response-acceptance-enabled", "submission-enabled")
+                .stream().allMatch(flag -> "true".equalsIgnoreCase(environment.getProperty("quizmaker.attempts." + flag)));
     }
 
     @Override public Preview preview(UUID quizId, UUID publicationId) {
@@ -93,8 +97,11 @@ public class CompletionActivityStartServiceImpl implements CompletionActivitySta
         var actor = actor();
         var access = sources.lockPublicPracticeAccess(actor, command.quizId());
         var publication = read(command.quizId(), command.publicationId());
+        // Queue this participant's retries before the canonical receipt upsert. A duplicate
+        // waiting on the receipt's secondary index can otherwise delay another participant.
+        var issuedNotice = notices.lockIssuedNotice(publication.id(), actor);
         boolean presented = publication.noticeVersion() == command.noticeVersion()
-                && notices.presented(publication.id(), actor, command.noticeId());
+                && issuedNotice.filter(command.noticeId()::equals).isPresent();
         var admission = admission(access, publication, presented);
         var evidence = new AttemptStartService.PublishedActivity(publication.id(), command.noticeId(),
                 command.noticeVersion(), admission);

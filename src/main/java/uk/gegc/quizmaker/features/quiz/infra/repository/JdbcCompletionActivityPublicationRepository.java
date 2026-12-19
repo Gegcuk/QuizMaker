@@ -17,21 +17,36 @@ import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException.Reason.INVALID_RETAINED_REVISION;
+import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException.require;
 
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcCompletionActivityPublicationRepository implements CompletionActivityPublicationRepository {
     private static final JsonMapper JSON = JsonMapper.builder().build();
+    // Check only item identities from the exact revision. Each requested pair uses the
+    // revision/item primary key. The indexed count avoids loading question content.
     private static final String SELECT = """
             SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(quiz_revision_id) revision, quiz_publication_version,
-                   activity_version, policy_version, notice_version, question_count, required_items
-            FROM quiz_activity_publications WHERE quiz_id=UUID_TO_BIN(:quiz)
+                   activity_version, policy_version, notice_version, question_count, required_items,
+                   (SELECT COUNT(*) FROM quiz_revision_items i
+                    WHERE i.quiz_revision_id=p.quiz_revision_id) revision_count,
+                   (SELECT COUNT(*)
+                    FROM JSON_TABLE(p.required_items, '$[*]' COLUMNS (
+                        item_id VARCHAR(64) PATH '$.sourceItemId',
+                        question_id VARCHAR(64) PATH '$.questionRevisionId'
+                    )) requested
+                    JOIN quiz_revision_items i ON i.quiz_revision_id=p.quiz_revision_id
+                      AND i.id=CASE WHEN IS_UUID(requested.item_id) THEN UUID_TO_BIN(requested.item_id) END
+                      AND i.question_revision_id=CASE WHEN IS_UUID(requested.question_id)
+                                                     THEN UUID_TO_BIN(requested.question_id) END) matched_count
+            FROM quiz_activity_publications p WHERE quiz_id=UUID_TO_BIN(:quiz)
             """;
     private final NamedParameterJdbcTemplate sql;
 
@@ -54,7 +69,8 @@ public class JdbcCompletionActivityPublicationRepository implements CompletionAc
                     UUID.fromString(row.getString("id")), quizId, UUID.fromString(row.getString("revision")),
                     row.getLong("quiz_publication_version"), row.getLong("activity_version"),
                     row.getInt("policy_version"), row.getInt("notice_version"), row.getInt("question_count"),
-                    requirements(row.getString("required_items")))).stream().findFirst();
+                    requirements(row.getString("required_items"), row.getInt("question_count"),
+                            row.getLong("revision_count"), row.getLong("matched_count")))).stream().findFirst();
         } catch (DataAccessException failure) {
             throw PublicationException.persistenceUnavailable(failure);
         }
@@ -93,9 +109,18 @@ public class JdbcCompletionActivityPublicationRepository implements CompletionAc
         }
     }
 
-    private static List<Requirement> requirements(String json) {
+    private static List<Requirement> requirements(String json, int questionCount, long revisionCount, long matchedCount) {
         try {
-            return JSON.readValue(json, new TypeReference<List<Requirement>>() { });
+            var required = JSON.readValue(json, new TypeReference<List<Requirement>>() { });
+            require(questionCount > 0 && questionCount == revisionCount && required != null
+                    && required.size() == matchedCount && required.size() <= questionCount, INVALID_RETAINED_REVISION);
+            var questions = new HashSet<UUID>();
+            var items = new HashSet<UUID>();
+            for (var pair : required) {
+                require(pair != null && pair.questionRevisionId() != null && pair.sourceItemId() != null
+                        && questions.add(pair.questionRevisionId()) && items.add(pair.sourceItemId()), INVALID_RETAINED_REVISION);
+            }
+            return required;
         } catch (JsonProcessingException failure) {
             throw new PublicationException(INVALID_RETAINED_REVISION);
         }

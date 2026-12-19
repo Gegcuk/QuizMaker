@@ -12,7 +12,9 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.HandlerMapping;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
@@ -24,6 +26,8 @@ import java.net.URI;
 public class QuizRevisionPublicationErrorHandler {
     @ExceptionHandler(PublicationException.class)
     public ResponseEntity<ProblemDetail> publicationFailure(PublicationException failure, HttpServletRequest request) {
+        boolean activity = request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE) instanceof HandlerMethod handler
+                && CompletionActivityPublicationController.class.isAssignableFrom(handler.getBeanType());
         return switch (failure.reason()) {
             case INVALID_INPUT -> invalidInput(request);
             case UNAUTHENTICATED -> problem(HttpStatus.UNAUTHORIZED, ErrorTypes.UNAUTHORIZED,
@@ -31,7 +35,7 @@ public class QuizRevisionPublicationErrorHandler {
             case UNAVAILABLE -> problem(HttpStatus.NOT_FOUND, ErrorTypes.RESOURCE_NOT_FOUND,
                     "Quiz publication is unavailable.", "UNAVAILABLE", request);
             case INVALID_CONTENT -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
-                    request.getRequestURI().endsWith("/activities") ? "The activity requirements or source cannot be published."
+                    activity ? "The activity requirements or source cannot be published."
                             : "The question order or draft content cannot be published.", "INVALID_CONTENT", request);
             case COMMAND_CONFLICT -> problem(HttpStatus.CONFLICT, ErrorTypes.IDEMPOTENCY_CONFLICT,
                     "The command ID was already used with different inputs.", "COMMAND_CONFLICT", request);
@@ -43,7 +47,7 @@ public class QuizRevisionPublicationErrorHandler {
                     "Publication could not be saved. Retry the same command.", "PERSISTENCE_UNAVAILABLE", request);
             case UNKNOWN_OUTCOME -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
                     "Publication outcome is unknown. Retry with the same command ID and identical inputs.", "UNKNOWN_OUTCOME", request);
-            case UNSUPPORTED_VERSION -> request.getRequestURI().endsWith("/activities")
+            case UNSUPPORTED_VERSION -> activity
                     ? problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
                             "The activity policy version is unsupported.", "UNSUPPORTED_VERSION", request)
                     : internalError(request);

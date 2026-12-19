@@ -6973,14 +6973,20 @@ new publication. An authorized replay with the original `Idempotency-Key`, path 
 recovers the original attempt even after replacement or a new-start pause. Changed
 inputs under the same key conflict. The versioned activity and notice references,
 canonical fixed form, attempt, ungraded policy binding and start receipt commit together
-in writable READ COMMITTED. The participant can open the existing #642 view and complete
+in writable READ COMMITTED. Start locks the participant's notice row before reserving a
+receipt. A duplicate waits on that row while another participant can start the same
+activity. The publication read checks distinct required question and occurrence IDs,
+their exact revision membership and the total count before returning settings. This
+checks indexed item metadata in one statement and discards inconsistent settings.
+The participant can open the existing #642 view and complete
 after participating in the required item. No assessment allowance is consumed. Participation
 and completion use the existing no-response-retention lifecycle, including #1054 ownership
 of erasure and restore reconciliation. Use forward repair for committed facts.
 
 New launches require `quizmaker.attempts.completion-activity-start-enabled=true` and the
-existing ungraded participant, view, response acceptance and submission switches. The
-new launch switch defaults to false. Pause it to stop new launches while preserving
+existing ungraded participant, view, response acceptance and submission switches. Each
+switch uses the same case-insensitive `true` check as the participant controller registration.
+The new launch switch defaults to false. Pause it to stop new launches while preserving
 authorized replay and existing attempts. #695 owns integrated activation. #1073 owns
 retained responses and author explanations.
 

@@ -38,8 +38,13 @@ public class JdbcCompletionActivityNoticeRepository implements CompletionActivit
         });
     }
 
-    @Override public boolean presented(UUID publication, UUID participant, UUID notice) {
-        return safe(() -> find(publication, participant).filter(notice::equals).isPresent());
+    @Override public Optional<UUID> lockIssuedNotice(UUID publication, UUID participant) {
+        return safe(() -> sql.query("""
+                SELECT BIN_TO_UUID(id) FROM attempt_activity_notice FORCE INDEX (uq_activity_notice_participant)
+                WHERE publication_id=UUID_TO_BIN(:publication) AND participant_id=UUID_TO_BIN(:participant)
+                FOR UPDATE
+                """, Map.of("publication", parameter(publication), "participant", parameter(participant)),
+                (row, index) -> UUID.fromString(row.getString(1))).stream().findFirst());
     }
 
     @Override public void bind(UUID attempt, UUID notice) {

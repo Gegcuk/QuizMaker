@@ -428,12 +428,14 @@ class QuizPublicationHttpMySqlIntegrationTest {
         UUID key = UUID.randomUUID();
         var reached = new CountDownLatch(1);
         var release = new CountDownLatch(1);
+        var originalConnection = new java.util.concurrent.atomic.AtomicLong();
         var workers = Executors.newFixedThreadPool(3);
         try {
             var original = workers.submit(() -> {
                 faults.activityBindingCheckpoint.set(() -> {
+                    originalConnection.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
                     reached.countDown();
-                    assertThat(release.await(25, TimeUnit.SECONDS)).isTrue();
+                    assertThat(release.await(35, TimeUnit.SECONDS)).isTrue();
                 });
                 try { return command(anna, launch, key, input); }
                 finally { faults.activityBindingCheckpoint.remove(); }
@@ -442,10 +444,21 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(fresh(() -> countActivityAttempts(draft.id()))).isZero();
 
             var duplicate = workers.submit(() -> command(anna, launch, key, input));
+            var waitedOn = org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(
+                    () -> sql.queryForList("""
+                            SELECT l.OBJECT_NAME FROM performance_schema.data_lock_waits w
+                            JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                            JOIN performance_schema.threads blocker ON blocker.THREAD_ID=w.BLOCKING_THREAD_ID
+                            WHERE l.OBJECT_SCHEMA=DATABASE() AND blocker.PROCESSLIST_ID=?
+                            """, String.class, originalConnection.get()), waits -> !waits.isEmpty());
+            assertThat(waitedOn).containsOnly("attempt_activity_notice");
             var independent = workers.submit(() -> command(peer, launch, UUID.randomUUID(), peerInput));
             var peerAttempt = body(independent.get(12, TimeUnit.SECONDS), 200);
             assertThat(peerAttempt.path("replayed").asBoolean(true)).isFalse();
             assertThat(fresh(() -> countActivityAttempts(draft.id()))).isOne();
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT BIN_TO_UUID(user_id) FROM attempt_participant_subject WHERE attempt_id=UUID_TO_BIN(?)
+                    """, String.class, peerAttempt.path("attemptId").asText()))).isEqualTo(peer.id().toString());
             release.countDown();
 
             var originalResult = body(original.get(20, TimeUnit.SECONDS), 200);
@@ -477,7 +490,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     void completionActivityPublicationReadsRemainBoundedForSeveralQuestions() throws Exception {
         var anna = author("QUIZ_UPDATE", "ATTEMPT_CREATE", "ATTEMPT_READ");
         List<Wire> measurements = new ArrayList<>();
-        for (int size : List.of(2, 18)) {
+        for (int size : List.of(2, 18, 45)) {
             var draft = draft(anna, size);
             var flat = publishBody(anna, draft.id(), UUID.randomUUID(), 0, draft.questions());
             var saved = body(request(anna, post(ACTIVITIES, draft.id()), activityPublication(flat, 0)), 200);
@@ -488,13 +501,68 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(preview.path("questionCount").asInt()).isEqualTo(size);
             assertThat(preview.path("requiredQuestionRevisionIds")).hasSize(1);
         }
-        assertThat(measurements).hasSize(2);
+        assertThat(measurements).hasSize(3);
         assertThat(measurements).allSatisfy(measurement -> {
-            assertThat(measurement.statements()).isPositive();
+            assertThat(measurement.statements()).isEqualTo(1);
             assertThat(measurement.rows()).isEqualTo(1);
+            assertThat(measurement.bytes()).isLessThan(measurements.get(0).bytes() + 128);
         });
-        assertThat(measurements.get(1).statements()).isEqualTo(measurements.get(0).statements());
-        assertThat(measurements.get(1).bytes()).isLessThan(measurements.get(0).bytes() + 128);
+    }
+
+    @Test
+    void completionActivityRejectsInconsistentRetainedRequirementsBeforePreviewAndStart() throws Exception {
+        var anna = author("QUIZ_UPDATE", "ATTEMPT_CREATE", "ATTEMPT_READ");
+        var draft = draft(anna, 2);
+        var flat = publishBody(anna, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var saved = body(request(anna, post(ACTIVITIES, draft.id()), activityPublication(flat, 0)), 200);
+        String launch = activityPath(draft.id(), saved);
+        var input = activityStart(body(request(anna, post(launch + "/preview"), null), 200));
+        String publication = saved.path("publicationId").asText();
+        var original = (com.fasterxml.jackson.databind.node.ArrayNode) json.readTree(sql.queryForObject("""
+                SELECT required_items FROM quiz_activity_publications WHERE id=UUID_TO_BIN(?)
+                """, String.class, publication));
+        String otherItem = sql.queryForObject("""
+                SELECT BIN_TO_UUID(id) FROM quiz_revision_items
+                WHERE quiz_revision_id=UUID_TO_BIN(?) AND authored_position=1
+                """, String.class, saved.path("quizRevisionId").asText());
+        var crossed = original.deepCopy();
+        ((ObjectNode) crossed.get(0)).put("sourceItemId", otherItem);
+        var duplicate = original.deepCopy().add(original.get(0));
+        var malformed = original.deepCopy().addNull();
+        var key = UUID.randomUUID();
+        for (var inconsistency : List.of(crossed, duplicate, malformed, original)) {
+            int count = inconsistency == original ? 3 : 2;
+            assertThat(sql.update("""
+                    UPDATE quiz_activity_publications SET required_items=?, question_count=? WHERE id=UUID_TO_BIN(?)
+                    """, inconsistency.toString(), count, publication)).isOne();
+            assertThat(body(request(anna, post(launch + "/preview"), null), 503).path("code").asText())
+                    .isEqualTo("START_PERSISTENCE_UNAVAILABLE");
+            assertThat(body(command(anna, launch, key, input), 503).path("code").asText())
+                    .isEqualTo("START_PERSISTENCE_UNAVAILABLE");
+            assertThat(fresh(() -> countActivityAttempts(draft.id()))).isZero();
+        }
+        assertThat(sql.update("""
+                UPDATE quiz_activity_publications SET required_items=?, question_count=2 WHERE id=UUID_TO_BIN(?)
+                """, original.toString(), publication)).isOne();
+        var recovered = body(command(anna, launch, key, input), 200);
+        assertThat(recovered.path("replayed").asBoolean(true)).isFalse();
+        var view = body(request(anna, get("/api/v2/attempts/" + recovered.path("attemptId").asText()), null), 200);
+        assertThat(view.at("/items/0/required").asBoolean()).isTrue();
+        assertThat(view.at("/items/1/required").asBoolean(true)).isFalse();
+    }
+
+    @Test
+    void completionActivityUnsupportedPolicyUsesTheMatchedHandlerForBothPathSpellings() throws Exception {
+        var anna = author("QUIZ_UPDATE");
+        var draft = draft(anna, 2);
+        var flat = publishBody(anna, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = activityPublication(flat, 0).put("policyVersion", 2);
+        for (String segment : List.of("activities", "%61ctivities")) {
+            var path = java.net.URI.create(ACTIVITIES.replace("{quizId}", draft.id().toString())
+                    .replace("activities", segment));
+            problem(request(anna, post(path), command), 422, "UNSUPPORTED_VERSION");
+        }
+        assertThat(fresh(() -> count("quiz_activity_publications", draft.id()))).isZero();
     }
 
     @Test
