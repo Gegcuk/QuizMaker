@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.api;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
+import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.ExampleObject;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -49,8 +50,9 @@ public class AssignedScenarioStartController {
                     ATTEMPT_CREATE for the exact assignment and organization membership where applicable.
                     The saved closing instant is the UTC attempt deadline. The server delivers the first item
                     and persists progress. Read the attempt to retrieve the delivered item and allowed actions.
-                    New commands require the current publication and an open entry window. After a lost
-                    response, repeat the same key and body to retrieve the original attempt with current access.
+                    New starts require the current publication, an open entry window and enabled participant
+                    view, response, progress and submission. Repeat the same key and body after a lost response
+                    to retrieve the original attempt with current access, including during a start pause.
                     """,
             parameters = @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true,
                     schema = @Schema(type = "string", format = "uuid"), description = "Single UUID. Reuse for exact retries."))
@@ -68,11 +70,13 @@ public class AssignedScenarioStartController {
             mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = PublicPracticeStartProblem.class)))
     @ApiResponse(responseCode = "404", description = "Assignment unavailable to the current learner.", content = @Content(
             mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = PublicPracticeStartProblem.class)))
-    @ApiResponse(responseCode = "409", description = "Entry closed, version stale, limit reached or command conflict.", content = @Content(
+    @ApiResponse(responseCode = "409", description = "Entry closed, version stale, limit reached, command conflict or start in progress.", content = @Content(
             mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = PublicPracticeStartProblem.class)))
     @ApiResponse(responseCode = "422", description = "Unsupported saved scenario.", content = @Content(
             mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = PublicPracticeStartProblem.class)))
-    @ApiResponse(responseCode = "503", description = "Start unavailable or unconfirmed. Retry the original command.", content = @Content(
+    @ApiResponse(responseCode = "503", description = "Start paused, retryable, unavailable or unconfirmed. Retry the original command.",
+            headers = @Header(name = "Retry-After", description = "900 seconds for TARGET_EXECUTION_TEMPORARILY_PAUSED",
+                    schema = @Schema(type = "integer")), content = @Content(
             mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = PublicPracticeStartProblem.class)))
     public ResponseEntity<Acknowledgement> start(@PathVariable UUID assignmentId,
             @Parameter(hidden = true) @RequestHeader(name = "Idempotency-Key", required = false) String[] keys,

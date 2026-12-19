@@ -19,6 +19,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationE
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import org.springframework.transaction.TransactionException;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContractException;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands;
@@ -74,6 +75,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final ObjectProvider<AssignmentStartContextService> assignmentStarts;
     private final ObjectProvider<SectionedAttemptStart> sectionedStarts;
     private final ObjectProvider<BranchingAttemptService> branchStarts;
+    private final ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow;
     private final AttemptTimingService timing;
     private final AuthenticatedSubjectResolver identity;
     private final QuizPracticeSourceService sources;
@@ -101,13 +103,15 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                    PracticeLanguageCapture practiceLanguages,
                                    ObjectProvider<AssignmentStartContextService> assignmentStarts,
                                    ObjectProvider<SectionedAttemptStart> sectionedStarts,
-                                   ObjectProvider<BranchingAttemptService> branchStarts) {
+                                   ObjectProvider<BranchingAttemptService> branchStarts,
+                                   ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.allowance = allowance; this.timing = timing; this.activities = activities;
         this.practiceLanguages = practiceLanguages;
         this.assignmentStarts = assignmentStarts;
         this.sectionedStarts = sectionedStarts;
         this.branchStarts = branchStarts;
+        this.scenarioFlow = scenarioFlow;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
         this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
@@ -314,6 +318,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
 
     private CommandReceipt.Acknowledgement createScenarioAssignment(AttemptSubject subject,
             AssignmentStartContextService service, AssignmentInput input, UUID commandId) {
+        var flow = scenarioFlow.getIfUnique();
+        require(flow != null && flow.enabled(), STARTS_PAUSED);
         var branch = branchStarts.getIfUnique();
         require(branch != null, ELIGIBILITY_UNAVAILABLE);
         var definition = input.context.assignment().definition();
@@ -336,6 +342,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             branch.bindAssigned(new BranchingAttemptService.Admission(subject.attemptId(), subject.userId(),
                     source.quizId(), source.ownerId(), source.revisionId(), snapshot.id(), form, commandId),
                     input.context, admission);
+        } catch (AttemptAccessException conflict) {
+            throw new AttemptStartException(switch (conflict.reason()) {
+                case IN_PROGRESS -> IN_PROGRESS;
+                case RETRYABLE -> RETRYABLE;
+                default -> PERSISTENCE_UNAVAILABLE;
+            });
         } catch (BranchingException failure) {
             throw new AttemptStartException(switch (failure.reason()) {
                 case DENIED -> ACCESS_DENIED;

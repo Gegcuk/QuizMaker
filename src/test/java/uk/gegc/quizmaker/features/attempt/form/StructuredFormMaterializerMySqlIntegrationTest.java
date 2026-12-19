@@ -44,6 +44,7 @@ import uk.gegc.quizmaker.features.attempt.api.ResponseAcceptanceJsonConfig;
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAllowanceService;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptAllowanceServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.AssignedScenarioParticipantFlow;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptStartServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.FixedFormMaterializerImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.PracticeLanguageCapture;
@@ -2086,7 +2087,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 proxy(new JdbcNavigationRepository(named)), allowance, new AttemptTimingServiceImpl(new JdbcAttemptTimingRepository(named), metrics),
                 new JdbcUngradedActivityRepository(named), manager, mock(PracticeLanguageCapture.class),
                 beans.getBeanProvider(AssignmentStartContextService.class), beans.getBeanProvider(SectionedAttemptStart.class),
-                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.BranchingAttemptService.class));
+                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.BranchingAttemptService.class),
+                beans.getBeanProvider(AssignedScenarioParticipantFlow.class));
         var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>();
         converters.add(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(
                 org.springframework.http.converter.json.Jackson2ObjectMapperBuilder.json()

@@ -7278,6 +7278,12 @@ publication. After an uncertain response the learner repeats the original key an
 body. An authorized replay recovers its original attempt and closing instant after
 republication or closure.
 
+Fresh starts require the `branch-participant-enabled`, `participant-view-enabled`,
+`response-acceptance-enabled` and `submission-enabled` flags under
+`quizmaker.attempts`. An otherwise eligible start with incomplete participant
+activation returns `503 TARGET_EXECUTION_TEMPORARILY_PAUSED` with `Retry-After: 900`.
+Current access still permits an exact replay of a committed start receipt.
+
 The canonical start joins or owns a writable READ_COMMITTED transaction. The shared
 assignment publication lock orders start against replacement and revocation. The
 entrant guard precedes receipt reservation and protects the per-learner allowance.
@@ -7285,7 +7291,9 @@ Subject, policy, clock, lifecycle, form, first path decision, trace, and classif
 assignment binding commit with the receipt. The binding is the durable consumed start.
 The V199 index addresses one learner's history without locking peers. A committed
 binding freezes the attempt-limit terms across publications. The original scenario
-revision remains the runtime authority after later author edits.
+revision remains the runtime authority after later author edits. A lock timeout
+during initial branch binding returns `409 START_IN_PROGRESS`. A deadlock returns
+`503 START_RETRYABLE`. The caller can retry the original command after rollback.
 
 Participant reads, answers, progress, submit and result access verify the committed
 assignment and current scoped participant rights. No quiz editing grant is required.

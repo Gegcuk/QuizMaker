@@ -11,6 +11,7 @@ import subprocess
 import sys
 import uuid
 import zipfile
+from urllib.error import HTTPError
 from urllib.request import Request
 
 from formal_assignment import CONFIG, FIXTURES, example, execute, local, switch_app
@@ -166,15 +167,17 @@ def seed(root, catalog, spec):
 
 
 def check(catalog, assignment):
+    assignment_id = local.identifier(assignment)
     rows = database(f"""
-        SELECT COUNT(*), COUNT(scenario_participant_id), COUNT(path.form_id), COUNT(sub.id)
+        SELECT COUNT(*), COUNT(scenario_participant_id), COUNT(path.form_id), COUNT(sub.id),
+               (SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id={assignment_id} AND operation='START')
         FROM attempt_assignment_start_binding b
         JOIN attempt_branch_path path ON path.attempt_id=b.attempt_id
         LEFT JOIN attempt_submission sub ON sub.attempt_id=b.attempt_id
-        WHERE b.assignment_id={local.identifier(assignment)};
+        WHERE b.assignment_id={assignment_id};
         """, catalog)
-    local.require(rows == ['1\t1\t1\t1'], 'Expected one assigned attempt, branch path and explicit submission.')
-    print('Observed one durable assigned attempt, branch path and submission.')
+    local.require(rows == ['1\t1\t1\t1\t1'], 'Expected one assigned attempt, branch path, submission and start receipt.')
+    print('Observed one durable assigned attempt, branch path, submission and start receipt.')
 
 
 def verify_restart(root, catalog, assignment, learner, key, deadline):
@@ -187,8 +190,11 @@ def verify_restart(root, catalog, assignment, learner, key, deadline):
     local.require(len(rows) == 1, 'Expected the original attempt and publication before restart.')
     attempt, publication, number = rows[0].split('\t')
     local.require(label(LABEL) == catalog, 'The disposable fixture must own the localhost app.')
-    execute(['docker', 'restart', local.APP], root / 'restart.log')
-    switch_app(root, root / 'overlay.json')
+    overlay = root / 'overlay.json'
+    configuration = json.loads(overlay.read_text())
+    configuration['services']['app']['environment']['QUIZMAKER_ATTEMPTS_BRANCH_PARTICIPANT_ENABLED'] = 'false'
+    local.save_private(overlay, configuration)
+    switch_app(root, overlay)
     token = local.login(learner)
     try:
         request = Request(local.BASE_URL + f'/api/v2/attempts/assignments/{assignment}', method='POST',
@@ -200,10 +206,22 @@ def verify_restart(root, catalog, assignment, learner, key, deadline):
             result = json.load(response)
         local.require(result['replayed'] and result['attemptId'] == attempt and result['deadline'] == deadline,
                       'Restart did not recover the original attempt and deadline.')
+        request.add_header('Idempotency-Key', str(uuid.uuid4()))
+        try:
+            with local.HTTP.open(request, timeout=30) as response:
+                raise RuntimeError(f'Expected a start pause, got HTTP {response.status}.')
+        except HTTPError as rejected:
+            with rejected:
+                local.require(rejected.code == 503 and rejected.headers.get('Retry-After') == '900'
+                              and rejected.headers.get_content_type() == 'application/problem+json',
+                              'Expected the documented start pause with Retry-After.')
+                local.require(json.load(rejected)['code'] == 'TARGET_EXECUTION_TEMPORARILY_PAUSED',
+                              'Expected the documented pause code for the fresh start.')
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     check(catalog, assignment)
-    print('An exact start retry after application restart recovered the original attempt and deadline.')
+    print('After restart with branch progress disabled, exact replay recovered the attempt and deadline, '
+          'and the new key received the documented pause.')
 
 
 def cleanup(root):

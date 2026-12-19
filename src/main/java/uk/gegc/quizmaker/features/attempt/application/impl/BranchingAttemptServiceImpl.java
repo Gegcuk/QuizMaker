@@ -98,7 +98,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
     }
 
     private Result bind(Admission a, Context assignment, CapacityAdmission capacity) {
-        return checked("bind", true, () -> {
+        return checked("bind", true, assignment != null, () -> {
             require(a != null && a.attemptId() != null && a.participantId() != null && a.quizId() != null && a.ownerId() != null
                     && a.launchCommandId() != null && a.revisionId() != null && a.formId() != null && a.policySnapshotId() != null, INVALID);
             var user = subjects.resolveCurrent(a.attemptId()).userId();
@@ -329,6 +329,10 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
     }
 
     private <T> T checked(String operation, boolean writing, Supplier<T> action) {
+        return checked(operation, writing, false, action);
+    }
+
+    private <T> T checked(String operation, boolean writing, boolean preserveStartConflicts, Supplier<T> action) {
         AttemptTransactions.requireCompatible(transactions, writing);
         try {
             T result = action.get();
@@ -342,6 +346,22 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
             return result;
         } catch (RuntimeException failure) {
             AttemptTransactionException.preserve(failure);
+            if (preserveStartConflicts) {
+                var database = DatabaseConflictException.from(failure);
+                if (database.isPresent()) {
+                    count(operation, database.get().outcome());
+                    throw database.get();
+                }
+                if (failure instanceof AttemptAccessException access) {
+                    switch (access.reason()) {
+                        case IN_PROGRESS, RETRYABLE -> {
+                            count(operation, access.reason().name().toLowerCase(Locale.ROOT));
+                            throw access;
+                        }
+                        default -> { /* Translate ordinary access failures below. */ }
+                    }
+                }
+            }
             var reason = reason(failure);
             count(operation, reason.name().toLowerCase(Locale.ROOT));
             throw new BranchingException(reason);
