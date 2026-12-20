@@ -98,6 +98,7 @@ computer's localhost.
 | `53 Scenario publication and preview` | Issue #1074 publishes one immutable scenario and checks both preview branches, replay and author authority |
 | `54 Sectioned attempt start` | Issue #1079 starts a prepared sectioned revision through v2, recovers the same clock and explicitly delivers the first Grammar item |
 | `56 Completion-only activity` | Issue #1063 publishes and previews a reflection, rejects an unissued notice, and completes one required question without retaining the response |
+| `57 Assigned completion activity` | Issue #1072 publishes the rostered assignment, verifies scoped preview and start, and reopens one completed reflection |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1809,3 +1810,24 @@ empty response payload, zero assessment allowances and zero scored submissions. 
 helper restores the prior application and removes the owned catalog, temporary grant and
 private fixture settings. Repeat with a fresh run directory. Use `contract` to capture
 only the live specifications or `cleanup` with the original directory after interruption.
+
+## Assigned completion activity (#1072)
+
+Run **57 Assigned completion activity** with the verified JDK 17 JAR and the idle
+dedicated localhost stack. The runner uses the existing local assignment authority fixture.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1072-postman-XXXXXX)
+python3 -B postman/fixtures/assigned_completion_activity.py run "$run_dir"
+```
+
+The runner checks the mounted JAR, reads live API discovery and OpenAPI, and seeds a
+published reflection and synthetic accounts in an isolated catalog. The folder captures
+the roster and deadline, denies an outsider, presents the assigned notice and requires its
+reference at launch. The learner answers the required question, skips the optional one and
+confirms completion. Exact replay and reopening with a new key both recover the original
+attempt. The runner checks durable participation without a retained answer or assessed
+submission, then restarts with new assigned starts paused and verifies the original replay
+and saved completion. It restores the previous application and removes the owned catalog,
+grant and private fixture files. Repeat with a fresh directory. Use `contract` for OpenAPI
+capture or `cleanup` with the original directory after an interruption.

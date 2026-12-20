@@ -66,8 +66,12 @@ public class CompletionActivityStartServiceImpl implements CompletionActivitySta
     }
 
     static boolean participantFlowEnabled(Environment environment) {
+        return participantFlowEnabled(environment, "completion-activity-start-enabled");
+    }
+
+    static boolean participantFlowEnabled(Environment environment, String launchFlag) {
         // Match the participant controllers' ConditionalOnProperty checks at startup.
-        return List.of("completion-activity-start-enabled", "ungraded-participant-enabled",
+        return List.of(launchFlag, "ungraded-participant-enabled",
                         "participant-view-enabled", "response-acceptance-enabled", "submission-enabled")
                 .stream().allMatch(flag -> "true".equalsIgnoreCase(environment.getProperty("quizmaker.attempts." + flag)));
     }

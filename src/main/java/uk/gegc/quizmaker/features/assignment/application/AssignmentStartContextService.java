@@ -10,6 +10,7 @@ import java.util.UUID;
 /** Assignment-owned inputs and evidence for canonical authenticated start, in its transaction. */
 public interface AssignmentStartContextService {
     Context lockAuthorizedPublication(Reference reference, AttemptSubject subject);
+    Context lockPreviewPublication(Reference reference, AttemptSubject subject);
 
     Decision evaluateFreshStart(Context context);
 

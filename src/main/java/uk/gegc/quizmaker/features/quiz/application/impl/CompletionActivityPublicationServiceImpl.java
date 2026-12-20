@@ -148,5 +148,17 @@ public class CompletionActivityPublicationServiceImpl implements CompletionActiv
     }
 
     @Override @Transactional(propagation = Propagation.MANDATORY)
+    public boolean validAssignmentSource(UUID publicationId, UUID revisionId) {
+        try {
+            return activities.lockForAssignment(publicationId, revisionId)
+                    .filter(p -> p.policyVersion() == VERSION && CompletionActivityNotice.supports(p.noticeVersion()))
+                    .isPresent();
+        } catch (PublicationException failure) {
+            if (failure.reason() == INVALID_RETAINED_REVISION) return false;
+            throw failure;
+        }
+    }
+
+    @Override @Transactional(propagation = Propagation.MANDATORY)
     public long currentVersion(UUID quizId) { return activities.currentVersion(quizId); }
 }

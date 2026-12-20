@@ -33,7 +33,7 @@ public class JdbcCompletionActivityPublicationRepository implements CompletionAc
     // Check only item identities from the exact revision. Each requested pair uses the
     // revision/item primary key. The indexed count avoids loading question content.
     private static final String SELECT = """
-            SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(quiz_revision_id) revision, quiz_publication_version,
+            SELECT BIN_TO_UUID(id) id, BIN_TO_UUID(quiz_id) quiz, BIN_TO_UUID(quiz_revision_id) revision, quiz_publication_version,
                    activity_version, policy_version, notice_version, question_count, required_items,
                    (SELECT COUNT(*) FROM quiz_revision_items i
                     WHERE i.quiz_revision_id=p.quiz_revision_id) revision_count,
@@ -46,7 +46,7 @@ public class JdbcCompletionActivityPublicationRepository implements CompletionAc
                       AND i.id=CASE WHEN IS_UUID(requested.item_id) THEN UUID_TO_BIN(requested.item_id) END
                       AND i.question_revision_id=CASE WHEN IS_UUID(requested.question_id)
                                                      THEN UUID_TO_BIN(requested.question_id) END) matched_count
-            FROM quiz_activity_publications p WHERE quiz_id=UUID_TO_BIN(:quiz)
+            FROM quiz_activity_publications p
             """;
     private final NamedParameterJdbcTemplate sql;
 
@@ -55,18 +55,24 @@ public class JdbcCompletionActivityPublicationRepository implements CompletionAc
     }
 
     @Override public Optional<Publication> read(UUID quizId, UUID publicationId) {
-        return find(quizId, "AND id=UUID_TO_BIN(:id)", Map.of("quiz", parameter(quizId), "id", parameter(publicationId)));
+        return find("WHERE quiz_id=UUID_TO_BIN(:quiz) AND id=UUID_TO_BIN(:id)",
+                Map.of("quiz", parameter(quizId), "id", parameter(publicationId)));
+    }
+
+    @Override public Optional<Publication> lockForAssignment(UUID publicationId, UUID revisionId) {
+        return find("WHERE id=UUID_TO_BIN(:id) AND quiz_revision_id=UUID_TO_BIN(:revision) FOR SHARE",
+                Map.of("id", parameter(publicationId), "revision", parameter(revisionId)));
     }
 
     @Override public Optional<Publication> receipt(UUID quizId, UUID actorId, UUID commandId) {
-        return find(quizId, "AND actor_id=UUID_TO_BIN(:actor) AND command_id=UUID_TO_BIN(:command)",
+        return find("WHERE quiz_id=UUID_TO_BIN(:quiz) AND actor_id=UUID_TO_BIN(:actor) AND command_id=UUID_TO_BIN(:command)",
                 Map.of("quiz", parameter(quizId), "actor", parameter(actorId), "command", parameter(commandId)));
     }
 
-    private Optional<Publication> find(UUID quizId, String predicate, Map<String, ?> args) {
+    private Optional<Publication> find(String predicate, Map<String, ?> args) {
         try {
             return sql.query(SELECT + predicate, args, (row, index) -> new Publication(
-                    UUID.fromString(row.getString("id")), quizId, UUID.fromString(row.getString("revision")),
+                    UUID.fromString(row.getString("id")), UUID.fromString(row.getString("quiz")), UUID.fromString(row.getString("revision")),
                     row.getLong("quiz_publication_version"), row.getLong("activity_version"),
                     row.getInt("policy_version"), row.getInt("notice_version"), row.getInt("question_count"),
                     requirements(row.getString("required_items"), row.getInt("question_count"),

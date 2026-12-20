@@ -68,6 +68,8 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
                             || type.hasRawClass(PublicPracticeStartController.PublicPracticeStartRequest.class)
                             || type.hasRawClass(AssignedScenarioStartController.Request.class)
                             || type.hasRawClass(CompletionActivityStartController.StartRequest.class)
+                            || type.hasRawClass(AssignedCompletionActivityController.PreviewRequest.class)
+                            || type.hasRawClass(AssignedCompletionActivityController.StartRequest.class)
                             ? reader.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS) : reader;
                 }
                 @Override public boolean canRead(Class<?> type, MediaType media) {
@@ -96,6 +98,7 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
                 || type == SubmitSectionRequest.class || type == ContinueSectionRequest.class
                 || type == PublicPracticeStartController.PublicPracticeStartRequest.class
                 || type == AssignedScenarioStartController.Request.class
-                || type == CompletionActivityStartController.StartRequest.class;
+                || type == CompletionActivityStartController.StartRequest.class
+                || type == AssignedCompletionActivityController.PreviewRequest.class || type == AssignedCompletionActivityController.StartRequest.class;
     }
 }

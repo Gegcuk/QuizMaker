@@ -1,5 +1,30 @@
 # QuizMaker Testing Guide
 
+## Assigned completion-only activities (#1072)
+
+Use JDK 17, the offline fixture environment and disposable MySQL.
+
+```bash
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#assignedCompletionActivity*,AssignmentContractTest,AttemptStartValidationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1072-verify-RUN
+```
+
+The real MVC and MySQL journey publishes a reflection, captures the roster and deadline,
+issues the learner notice, starts and explicitly completes the ungraded attempt. Check that
+seven required answers can complete a ten-question form after new entry closes and that
+the remaining roster members have no manufactured attempts. Compare preview statements
+for distinct roster sizes. Negative controls exercise the exact organization, current
+access and foreign notice. After a failure at the binding write checkpoint, retry the
+original command. For concurrent starts, observe two same-entrant requests waiting on the
+notice row and a peer from the same roster committing before the first learner releases it.
+Also hold the learner's lifecycle write lock and observe an exact replay or reopening wait for it,
+then verify that both commands succeed without a MySQL deadlock. Prove that V202 rejects rewriting
+or deleting a bound notice and classifies historical attempts even when the notice is missing. A
+restore fixture with lost notice evidence must refuse a fresh start and preserve the original binding
+and receipt. For publication, corrupt the question count or one required occurrence after a valid
+publication and exercise both draft validation and revalidation at publish time.
+
 ## Completion-only publication and start (#1063)
 
 Use JDK 17, the offline fixture environment and disposable MySQL.

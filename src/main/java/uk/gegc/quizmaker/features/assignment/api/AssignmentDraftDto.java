@@ -86,7 +86,8 @@ public final class AssignmentDraftDto {
             var definition = new Definition(quizRevisionId, contentSchemaVersion,
                     new PolicyReference(policy.schemaVersion(), new PresetReference(policy.presetId(), policy.presetVersion()),
                             policy.formalExam() == null ? null : policy.formalExam().toPolicy(),
-                            policy.scenario() == null ? null : policy.scenario().toPolicy()),
+                            policy.scenario() == null ? null : policy.scenario().toPolicy(),
+                            policy.completionActivityPublicationId()),
                     new Audience(audience.schemaVersion(), audience.kind(), audience.sourceVersionId(), audience.memberIds()),
                     new Availability(availability.opensAt(), availability.closesAt()),
                     capacity.toCapacity(),
@@ -100,7 +101,8 @@ public final class AssignmentDraftDto {
             return new Configuration(new DraftScope(snapshot.scope().kind(), snapshot.scope().organizationId()),
                     def.quizRevisionId(), def.contentSchemaVersion(),
                     new DraftPolicy(def.policy().schemaVersion(), def.policy().preset().id(), def.policy().preset().version(),
-                            FormalExam.from(def.policy().formalExam()), Scenario.from(def.policy().scenario())),
+                            FormalExam.from(def.policy().formalExam()), Scenario.from(def.policy().scenario()),
+                            def.policy().completionActivityPublicationId()),
                     new DraftAudience(def.audience().schemaVersion(), def.audience().kind(),
                             def.audience().sourceVersionId(), def.audience().memberIds()),
                     new DraftAvailability(def.availability().opensAt(), def.availability().closesAt()),
@@ -120,13 +122,17 @@ public final class AssignmentDraftDto {
     ) { }
 
     @Schema(name = "AssignmentDraftPolicy", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
-            description = "Exact schema 1 preset. FORMAL_EXAM requires formalExam. ASSIGNED_SCENARIO requires scenario.")
+            description = "Exact schema 1 preset. FORMAL_EXAM requires formalExam. ASSIGNED_SCENARIO requires scenario. "
+                    + "ASSIGNED_COMPLETION_ACTIVITY requires completionActivityPublicationId and a closing instant for new starts.")
     public record DraftPolicy(
             @NotNull @Positive @Schema(minimum = "1", maximum = "1") Integer schemaVersion,
-            @NotBlank @Size(max = 128) @Schema(allowableValues = {"FREE_PRACTICE", "FORMAL_EXAM", "ASSIGNED_SCENARIO"}) String presetId,
+            @NotBlank @Size(max = 128) @Schema(allowableValues = {"FREE_PRACTICE", "FORMAL_EXAM", "ASSIGNED_SCENARIO",
+                    "ASSIGNED_COMPLETION_ACTIVITY"}) String presetId,
             @NotNull @Positive @Schema(minimum = "1", maximum = "1") Integer presetVersion,
             @Valid @JsonInclude(JsonInclude.Include.NON_NULL) FormalExam formalExam,
-            @Valid @JsonInclude(JsonInclude.Include.NON_NULL) Scenario scenario
+            @Valid @JsonInclude(JsonInclude.Include.NON_NULL) Scenario scenario,
+            @JsonInclude(JsonInclude.Include.NON_NULL) @Schema(description = "Exact published completion-only activity for quizRevisionId.")
+            UUID completionActivityPublicationId
     ) { }
 
     @Schema(name = "AssignedScenarioDraftSettings", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,

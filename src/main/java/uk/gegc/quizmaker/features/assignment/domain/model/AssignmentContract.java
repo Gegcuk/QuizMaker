@@ -20,6 +20,7 @@ import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContr
  */
 public final class AssignmentContract {
     public static final int VERSION = 1;
+    public static final PresetReference COMPLETION_ACTIVITY = new PresetReference("ASSIGNED_COMPLETION_ACTIVITY", VERSION);
     private AssignmentContract() { }
 
     public enum ScopeKind { PERSONAL, ORGANIZATION }
@@ -76,7 +77,13 @@ public final class AssignmentContract {
     /** Exact preset identity and the settings captured for that preset. */
     public record PolicyReference(int schemaVersion, PresetReference preset,
                                   @JsonInclude(JsonInclude.Include.NON_NULL) FormalExamPolicy formalExam,
-                                  @JsonInclude(JsonInclude.Include.NON_NULL) ScenarioAssignmentPolicy scenario) {
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) ScenarioAssignmentPolicy scenario,
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) UUID completionActivityPublicationId) {
+        public PolicyReference(int schemaVersion, PresetReference preset, FormalExamPolicy formalExam,
+                               ScenarioAssignmentPolicy scenario) {
+            this(schemaVersion, preset, formalExam, scenario, null);
+        }
+
         public PolicyReference(int schemaVersion, PresetReference preset) {
             this(schemaVersion, preset, null, null);
         }
@@ -87,7 +94,9 @@ public final class AssignmentContract {
 
         public PolicyReference {
             version(schemaVersion);
-            require(formalExam != null ? scenario == null && FormalExamPolicy.REFERENCE.equals(preset)
+            require(completionActivityPublicationId != null
+                    ? formalExam == null && scenario == null && COMPLETION_ACTIVITY.equals(preset)
+                    : formalExam != null ? scenario == null && FormalExamPolicy.REFERENCE.equals(preset)
                     : scenario != null ? ScenarioAssignmentPolicy.REFERENCE.equals(preset)
                     : BuiltInPracticePreset.REFERENCE.equals(preset), UNKNOWN_POLICY);
         }
@@ -99,7 +108,7 @@ public final class AssignmentContract {
             require(quizRevisionId != null && policy != null && audience != null && availability != null
                     && capacity != null && guests != null, INVALID_SNAPSHOT);
             require(contentSchemaVersion == (policy.scenario() == null ? VERSION : 4), UNKNOWN_VERSION);
-            if (policy.formalExam() != null || policy.scenario() != null) {
+            if (policy.formalExam() != null || policy.scenario() != null || policy.completionActivityPublicationId() != null) {
                 require(audience.kind() == AudienceKind.ROSTER && !audience.memberIds().isEmpty()
                         && !guests.enabled() && availability.closesAt() != null, INVALID_SNAPSHOT);
             }

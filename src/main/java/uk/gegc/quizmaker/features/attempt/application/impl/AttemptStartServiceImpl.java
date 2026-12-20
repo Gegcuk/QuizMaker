@@ -40,6 +40,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartExcepti
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.UngradedActivityRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AssignedActivityNoticeRepository;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.ReceiptDatabaseFailure;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
@@ -57,6 +58,7 @@ import java.util.function.BiFunction;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import java.util.stream.Collectors;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.require;
@@ -76,6 +78,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final ObjectProvider<SectionedAttemptStart> sectionedStarts;
     private final ObjectProvider<BranchingAttemptService> branchStarts;
     private final ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow;
+    private final ObjectProvider<AssignedCompletionActivityService> assignedActivities;
+    private final ObjectProvider<AssignedActivityNoticeRepository> assignedNotices;
     private final AttemptTimingService timing;
     private final AuthenticatedSubjectResolver identity;
     private final QuizPracticeSourceService sources;
@@ -104,7 +108,9 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                    ObjectProvider<AssignmentStartContextService> assignmentStarts,
                                    ObjectProvider<SectionedAttemptStart> sectionedStarts,
                                    ObjectProvider<BranchingAttemptService> branchStarts,
-                                   ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow) {
+                                   ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow,
+                                   ObjectProvider<AssignedCompletionActivityService> assignedActivities,
+                                   ObjectProvider<AssignedActivityNoticeRepository> assignedNotices) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.allowance = allowance; this.timing = timing; this.activities = activities;
         this.practiceLanguages = practiceLanguages;
@@ -112,6 +118,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         this.sectionedStarts = sectionedStarts;
         this.branchStarts = branchStarts;
         this.scenarioFlow = scenarioFlow;
+        this.assignedActivities = assignedActivities;
+        this.assignedNotices = assignedNotices;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
         this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
@@ -173,6 +181,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 require(subject.equals(identity.resolveCurrent(subject.attemptId())), ACCESS_DENIED);
                 var context = service.lockAuthorizedPublication(publication, subject);
                 var definition = context.assignment().definition();
+                require(definition.policy().completionActivityPublicationId() == null, ACCESS_DENIED);
                 boolean scenario = definition.policy().scenario() != null;
                 require(!scenarioOnly || scenario, ACCESS_DENIED);
                 var source = scenario ? sources.lockPublishedScenario(definition.quizRevisionId())
@@ -211,6 +220,104 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             if (bounded.reason() == CAPACITY_UNAVAILABLE) recordCapacity("unavailable");
             throw bounded;
         }
+    }
+
+    @Override public Result startAssignedCompletionActivity(AssignedActivityCommand command) {
+        long started = System.nanoTime();
+        try {
+            AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
+            require(command != null && command.assignment() != null && command.activityId() != null
+                    && command.noticeId() != null && command.noticeVersion() > 0 && command.key() != null, INVALID_INPUT);
+            var service = assignmentStarts.getIfUnique();
+            var activityAccess = assignedActivities.getIfUnique();
+            var notices = assignedNotices.getIfUnique();
+            require(service != null && activityAccess != null && notices != null, ELIGIBILITY_UNAVAILABLE);
+            var subject = resolveSubject();
+            var reference = command.assignment();
+            var input = JsonNodeFactory.instance.objectNode().put("context", "ASSIGNED_COMPLETION_ACTIVITY")
+                    .put("assignmentVersionId", reference.snapshotId().toString()).put("assignmentVersion", reference.assignmentVersion())
+                    .put("activityId", command.activityId().toString()).put("noticeId", command.noticeId().toString())
+                    .put("noticeVersion", command.noticeVersion());
+            var request = new CommandReceipt.Request(1, subject.userId(), reference.assignmentId(), AttemptCommands.Type.START,
+                    reference.snapshotId(), reference.assignmentVersion(), command.key(), CanonicalCommandInput.fingerprint(1, input));
+            var result = execute(request, () -> {
+                require(subject.equals(identity.resolveCurrent(subject.attemptId())), ACCESS_DENIED);
+                var launch = activityAccess.lockForStart(reference, command.activityId(), subject);
+                var notice = notices.lock(reference.snapshotId(), subject.userId()).orElse(null);
+                boolean presented = notice != null && notice.id().equals(command.noticeId())
+                        && launch.publication().noticeVersion() == command.noticeVersion();
+                if (presented && notice.start() == null) service.lockCapacityForStart(launch.assignment());
+                return new AssignedActivityInput(launch, notice, presented);
+            }, (authorized, commandId) -> {
+                var acknowledgement = createAssignedActivity(command, subject, service, authorized, commandId, activityAccess.enabled(), notices);
+                authorized.verifyCapacityWarning(service, acknowledgement);
+                return acknowledgement;
+            }, (authorized, stored) -> {
+                require(authorized.presented && stored.acknowledgement().equals(authorized.notice.start()), PERSISTENCE_UNAVAILABLE);
+                authorized.verifyCapacityWarning(service, stored.acknowledgement());
+            });
+            var stored = result.receipt();
+            var ack = stored.receipt().acknowledgement();
+            var notice = result.access().notice;
+            String outcome = stored.replayed() ? "replayed" : notice.start() == null ? "success" : "reopened";
+            recordAssignmentStartAfterCompletion(outcome, started, null);
+            return new Result(ack.attemptId(), ack.resultId(), result.access().launch.source().revisionId(),
+                    ack.stateVersion(), stored.replayed(), result.access().warning);
+        } catch (AttemptTransactionException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            var bounded = translate(failure);
+            recordAssignmentStart(bounded.reason().name().toLowerCase(Locale.ROOT), started);
+            throw bounded;
+        }
+    }
+
+    private static final class AssignedActivityInput {
+        private final AssignedCompletionActivityService.Launch launch;
+        private final AssignedActivityNoticeRepository.Notice notice;
+        private final boolean presented;
+        private Warning warning;
+
+        private AssignedActivityInput(AssignedCompletionActivityService.Launch launch,
+                AssignedActivityNoticeRepository.Notice notice, boolean presented) {
+            this.launch = launch;
+            this.notice = notice;
+            this.presented = presented;
+        }
+
+        private void verifyCapacityWarning(AssignmentStartContextService service, CommandReceipt.Acknowledgement ack) {
+            if (service.replayCapacityWarning(launch.assignment(), ack.attemptId())) warning = Warning.ASSIGNMENT_CAPACITY_EXCEEDED;
+        }
+    }
+
+    private CommandReceipt.Acknowledgement createAssignedActivity(AssignedActivityCommand command, AttemptSubject subject,
+            AssignmentStartContextService service, AssignedActivityInput input, UUID commandId, boolean enabled,
+            AssignedActivityNoticeRepository notices) {
+        var context = input.launch.assignment();
+        if (input.presented && input.notice.start() != null) return input.notice.start();
+        require(enabled, STARTS_PAUSED);
+        requireFreshAssignment(command.assignment(), service, context);
+        require(input.presented, NOTICE_REQUIRED);
+        var capacity = service.checkCapacity(context);
+        require(capacity != CapacityAdmission.EXHAUSTED, CAPACITY_EXHAUSTED);
+        var source = input.launch.source();
+        var publication = input.launch.publication();
+        contracts.declareScope(source.ownerId(), Set.of(source.revisionId()));
+        var revision = sources.readRevision(source);
+        require(revision.schemaVersion() == 1 && revision.flat() && revision.items().size() == publication.questionCount(),
+                UNSUPPORTED_CAPABILITY);
+        contracts.resolve(source.ownerId(), revision.id());
+        var content = new ContentPolicy(revision.id(), 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
+        var resolution = policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
+                BuiltInPracticePreset.REFERENCE, content, List.of()));
+        var requirements = publication.requirements().stream().map(item -> item.sourceItemId()).collect(Collectors.toUnmodifiableSet());
+        var activity = new UngradedConfiguration(ActivityContract.ResponseRetention.COMPLETION_ONLY_NO_RESPONSE_RETENTION,
+                requirements, new ActivityContract.StartFacts(true));
+        var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution, commandId,
+                null, activity, null, null, false, false);
+        service.bindAttempt(command.assignment(), context, acknowledgement.attemptId(), capacity);
+        require(notices.bind(input.notice.id(), acknowledgement), PERSISTENCE_UNAVAILABLE);
+        return acknowledgement;
     }
 
     private void recordAssignmentStartAfterCompletion(String committed, long started, String capacityOutcome) {
@@ -363,7 +470,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
 
     private static void requireFreshAssignment(AssignmentCommand command, AssignmentStartContextService service,
             AssignmentInput input) {
-        var decision = service.evaluateFreshStart(input.context);
+        requireFreshAssignment(command.publication(), service, input.context);
+    }
+
+    private static void requireFreshAssignment(AssignmentEligibility.Reference reference, AssignmentStartContextService service,
+            AssignmentEligibility.Context context) {
+        var decision = service.evaluateFreshStart(context);
         if (decision.outcome() != AssignmentEligibility.Outcome.ALLOW) {
             throw new AttemptStartException(switch (decision.reason()) {
                 case SUPERSEDED -> STALE_PUBLICATION;
@@ -372,7 +484,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 default -> ACCESS_DENIED;
             });
         }
-        require(command.publication().equals(decision.eligibleVersion()), ELIGIBILITY_UNAVAILABLE);
+        require(reference.equals(decision.eligibleVersion()), ELIGIBILITY_UNAVAILABLE);
     }
 
     private AttemptSubject resolveSubject() {

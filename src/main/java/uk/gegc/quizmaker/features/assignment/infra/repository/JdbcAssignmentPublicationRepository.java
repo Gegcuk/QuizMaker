@@ -28,6 +28,7 @@ import java.util.*;
 import java.util.function.Supplier;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.*;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.*;
+import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.COMPLETION_ACTIVITY;
 
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
@@ -134,11 +135,13 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
             String formal = rs.getString("formal_exam");
             String preset = rs.getString("preset_id");
             String scenario = ScenarioAssignmentPolicy.REFERENCE.id().equals(preset) ? rs.getString("scenario_settings") : null;
+            UUID completionActivity = COMPLETION_ACTIVITY.id().equals(preset) ? uuid(rs, "completion_activity_id") : null;
             var definition = new Definition(uuid(rs,"quiz_revision_id"),rs.getInt("content_schema_version"),
                     new PolicyReference(rs.getInt("policy_schema_version"),
                             new PresetReference(preset,rs.getInt("preset_version")),
                             formal == null ? null : json(formal, new TypeReference<FormalExamPolicy>() {}),
-                            scenario == null ? null : json(scenario, new TypeReference<ScenarioAssignmentPolicy>() {})),
+                            scenario == null ? null : json(scenario, new TypeReference<ScenarioAssignmentPolicy>() {}),
+                            completionActivity),
                     audience,new Availability(instant(rs,"opens_at"),instant(rs,"closes_at")),
                     new Capacity(rs.getObject("capacity_limit",Integer.class), rs.getString("capacity_enforcement") == null ? null
                             : CapacityEnforcement.valueOf(rs.getString("capacity_enforcement"))),
@@ -176,6 +179,7 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                 """ : "SELECT id FROM quiz_revisions WHERE id=UUID_TO_BIN(:id) AND schema_version=:version FOR SHARE";
         return safe(() -> !sql.query(source, ids(id).addValue("version",version),(rs,row)->rs.getBytes(1)).isEmpty());
     }
+
     @Override public Optional<FormalSource> formalSource(UUID revisionId) {
         return safe(() -> sql.query("""
                 SELECT r.owner_id, r.quiz_id, COUNT(i.id) AS question_count,
@@ -213,9 +217,17 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                     .addValue("guest",d.guests().enabled()).addValue("name",d.guests().displayName().name()).addValue("email",d.guests().email().name())
                     .addValue("time",timestamp(s.recordedAt()))
                     .addValue("formal", p.formalExam() == null ? null : PrivateSqlText.of(json(p.formalExam())));
-            String scenarioColumn = p.scenario() == null ? "" : ",scenario_settings";
-            String scenarioValue = p.scenario() == null ? "" : ",:scenario";
-            if (p.scenario() != null) values.addValue("scenario", PrivateSqlText.of(json(p.scenario())));
+            String policyColumn = "";
+            String policyValue = "";
+            if (p.scenario() != null) {
+                policyColumn = ",scenario_settings";
+                policyValue = ",:scenario";
+                values.addValue("scenario", PrivateSqlText.of(json(p.scenario())));
+            } else if (p.completionActivityPublicationId() != null) {
+                policyColumn = ",completion_activity_id";
+                policyValue = ",UUID_TO_BIN(:activity)";
+                values.addValue("activity", PrivateSqlText.of(p.completionActivityPublicationId().toString()));
+            }
             sql.update("INSERT INTO " + table(s.status()) + """
                     (id,assignment_id,version,schema_version,status,owner_id,scope_kind,organization_id,quiz_revision_id,content_schema_version,
                     policy_schema_version,preset_id,preset_version,audience_schema_version,audience_kind,audience_source_version_id,audience_members,
@@ -223,7 +235,7 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                     VALUES(UUID_TO_BIN(:id),UUID_TO_BIN(:assignment),:number,:schema,:status,UUID_TO_BIN(:owner),:scope,UUID_TO_BIN(:org),
                     UUID_TO_BIN(:revision),:contentVersion,:policyVersion,:preset,:presetVersion,:audienceVersion,:audienceKind,UUID_TO_BIN(:source),
                     :members,:labels,:opens,:closes,:capacity,:enforcement,:guest,:name,:email,:time,:formal%s)
-                    """.formatted(scenarioColumn, scenarioValue),values);
+                    """.formatted(policyColumn, policyValue),values);
             return null;
         });
     }

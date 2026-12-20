@@ -37,7 +37,9 @@ public interface QuizPracticeSourceService {
     QuizRevision readPublishedStructure(Access access, UUID revisionId);
 
     /** Current source identity for an already authorized assignment's exact published revision. */
-    record PublishedRevision(UUID quizId, UUID ownerId, UUID revisionId) { }
+    record PublishedRevision(UUID quizId, UUID ownerId, UUID revisionId, String title) {
+        @Override public String toString() { return "PublishedRevision[redacted]"; }
+    }
 
     PublishedRevision lockPublishedRevision(UUID revisionId);
     PublishedRevision lockPublishedScenario(UUID revisionId);

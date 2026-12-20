@@ -113,6 +113,12 @@ public interface AttemptStartService {
     /** Public assigned scenario start. Only the exact scenario assignment variant is eligible. */
     AssignedScenarioStart startAssignedScenario(AssignmentCommand command);
 
+    Result startAssignedCompletionActivity(AssignedActivityCommand command);
+
+    record AssignedActivityCommand(Reference assignment, UUID activityId, UUID noticeId, int noticeVersion, Key key) {
+        @Override public String toString() { return "AssignedActivityCommand[redacted]"; }
+    }
+
     record AssignedScenarioStart(Result result, java.time.Instant deadline) { }
 
     record AssignmentCommand(int version, Reference publication, Key key) {

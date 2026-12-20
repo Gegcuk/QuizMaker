@@ -35,7 +35,9 @@ class AttemptStartValidationTest {
                 mock(uk.gegc.quizmaker.features.attempt.application.impl.PracticeLanguageCapture.class),
                 beans.getBeanProvider(uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService.class),
                 beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.impl.SectionedAttemptStart.class),
-                beans.getBeanProvider(BranchingAttemptService.class), beans.getBeanProvider(AssignedScenarioParticipantFlow.class));
+                beans.getBeanProvider(BranchingAttemptService.class), beans.getBeanProvider(AssignedScenarioParticipantFlow.class),
+                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.AssignedCompletionActivityService.class),
+                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.domain.repository.AssignedActivityNoticeRepository.class));
         var content = new ContentPolicy(UUID.randomUUID(), 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
         UUID quiz = UUID.randomUUID(); var key = CommandReceipt.Key.from("validation");
         var preset = BuiltInPracticePreset.REFERENCE; var context = LegacyPracticeRequest.LaunchContext.ORDINARY;

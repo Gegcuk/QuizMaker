@@ -13,13 +13,16 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.HandlerMapping;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
 import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 
+import java.util.Objects;
+
 @RestControllerAdvice(assignableTypes = {PublicPracticeStartController.class, AssignedScenarioStartController.class,
-        CompletionActivityStartController.class})
+        CompletionActivityStartController.class, AssignedCompletionActivityController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class PublicPracticeStartErrorHandler {
     @ExceptionHandler(AttemptStartException.class)
@@ -57,7 +60,7 @@ public class PublicPracticeStartErrorHandler {
             case CONFLICT -> ErrorTypes.ILLEGAL_STATE;
             default -> ErrorTypes.PROCESSING_FAILED;
         };
-        String path = request.getRequestURI();
+        String path = Objects.toString(request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE), request.getRequestURI());
         String message = "Practice attempt could not be started";
         if (path.contains("/attempts/assignments/")) message = "Assigned scenario could not be started";
         if (path.contains("/activities/")) message = "Completion activity request could not be processed";
