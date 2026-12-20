@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 
@@ -39,7 +40,10 @@ public final class ScenarioGraphValidator {
     private static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
                     .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(24).build()).build())
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
+            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
             .build();
 
     private enum Visit { ACTIVE, COMPLETE }
@@ -52,11 +56,19 @@ public final class ScenarioGraphValidator {
     private ScenarioGraphValidator() { }
 
     public static void validateForPublication(ScenarioGraph graph) {
-        compile(graph);
+        compileForPublication(graph);
+    }
+
+    public static Routes compileForPublication(ScenarioGraph graph) {
+        return compile(graph, true);
     }
 
     /** Revalidate retained graphs, including revisions sealed before executable validation existed. */
     public static Routes compile(ScenarioGraph graph) {
+        return compile(graph, false);
+    }
+
+    private static Routes compile(ScenarioGraph graph, boolean publishing) {
         int size = graph.nodes().size();
         if (size > MAX_NODES) throw new ScenarioGraphValidationException(NODE_LIMIT, "nodes");
         if (graph.edges().size() > MAX_EDGES) throw new ScenarioGraphValidationException(EDGE_LIMIT, "edges");
@@ -80,6 +92,21 @@ public final class ScenarioGraphValidator {
         validateDeclaredDepth(entry, outgoing, topological);
         validateSelectablePaths(graph, entry, selectable, topological);
         validateReferences(graph, indexes, entry, selectable, topological, extended);
+        if (publishing && !extended.isEmpty()) {
+            for (int node = 0; node < size; node++) {
+                var fork = extended.get(graph.nodes().get(node).id());
+                if (fork == null) continue;
+                var coverage = new ScenarioRuleCoverage(fork.rules().stream().map(ExtendedTransition::predicate).toList());
+                var reachable = new ArrayList<Transition>();
+                for (var rule : fork.rules()) if (coverage.canWin(rule.predicate())) reachable.add(rule.transition());
+                if (coverage.defaultCanWin()) {
+                    selectable.get(node).stream().filter(transition -> transition.edge().type() == DEFAULT)
+                            .findFirst().ifPresent(reachable::add);
+                }
+                selectable.set(node, reachable);
+            }
+            validateSelectablePaths(graph, entry, selectable, topological);
+        }
         return new Routes(routes, extended);
     }
 

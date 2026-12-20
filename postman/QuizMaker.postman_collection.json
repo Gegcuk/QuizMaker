@@ -52835,7 +52835,74 @@
           }
         },
         {
-          "name": "04 Publish the track choice and threshold",
+          "name": "04 Reject a default that cannot be reached",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const command = JSON.parse(pm.environment.get(\"q1076Command\"));",
+                  "command.commandId = pm.variables.replaceIn(\"{{$guid}}\");",
+                  "command.edges.find(edge => edge.condition).condition.predicate = {type: \"POINTS\", operator: \"GTE\", points: 0};",
+                  "pm.variables.set(\"q1076UnreachableCommand\", JSON.stringify(command));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Publication rejects a default hidden by a universal point condition\", () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.equal(\"QUIZ_SCENARIO_UNREACHABLE_NODE\");",
+                  "    pm.expect(problem.path).to.equal(\"nodes[3]\");",
+                  "});",
+                  "pm.variables.unset(\"q1076UnreachableCommand\");"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios",
+            "description": "Use a new command and a condition that covers every nonnegative point total.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076UnreachableCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "05 Publish the track choice and threshold",
           "event": [
             {
               "listen": "test",
@@ -52891,7 +52958,7 @@
           }
         },
         {
-          "name": "05 Read the routing-only choice",
+          "name": "06 Read the routing-only choice",
           "event": [
             {
               "listen": "test",
@@ -52947,7 +53014,7 @@
           }
         },
         {
-          "name": "06 Follow Programming with enough points",
+          "name": "07 Follow Programming with enough points",
           "event": [
             {
               "listen": "test",
@@ -53002,7 +53069,7 @@
           }
         },
         {
-          "name": "07 Follow Programming below the threshold",
+          "name": "08 Follow Programming below the threshold",
           "event": [
             {
               "listen": "test",
@@ -53057,7 +53124,7 @@
           }
         },
         {
-          "name": "08 Choose Design with the same points",
+          "name": "09 Choose Design with the same points",
           "event": [
             {
               "listen": "test",
@@ -53112,7 +53179,7 @@
           }
         },
         {
-          "name": "09 Replay the original publication",
+          "name": "10 Replay the original publication",
           "event": [
             {
               "listen": "test",
@@ -53165,7 +53232,7 @@
           }
         },
         {
-          "name": "10 Sign out the scenario author",
+          "name": "11 Sign out the scenario author",
           "event": [
             {
               "listen": "test",

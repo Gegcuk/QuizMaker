@@ -79,9 +79,10 @@ public class JdbcBranchingRepository implements BranchingRepository {
 
     private Head readHead(UUID attempt, UUID form, UUID revision, UUID policy) {
         var head = jdbc.query("""
-                SELECT p.current_node_id,p.form_version,p.terminal_ready,f.item_count,n.node_type,
+                SELECT p.current_node_id,p.form_version,p.terminal_ready,g.schema_version,f.item_count,n.node_type,
                        d.target_node_id,d.appended_item_id,d.expected_form_version
                 FROM attempt_branch_path p JOIN attempt_form f ON f.id=p.form_id
+                JOIN quiz_scenario_graphs g ON g.quiz_revision_id=p.quiz_revision_id
                 LEFT JOIN quiz_scenario_nodes n ON n.quiz_revision_id=p.quiz_revision_id AND n.id=p.current_node_id
                 LEFT JOIN attempt_branch_decision d ON d.form_id=p.form_id
                   AND d.expected_form_version=p.form_version-IF(p.terminal_ready,0,1)
@@ -95,10 +96,12 @@ public class JdbcBranchingRepository implements BranchingRepository {
             if (node == null) require(version == 0 && !terminal && uuid(r, "target_node_id") == null, CORRUPT);
             else require(node.equals(uuid(r, "target_node_id")) && (terminal ? "TERMINAL" : "ITEM").equals(r.getString("node_type"))
                     && terminal == (uuid(r, "appended_item_id") == null), CORRUPT);
-            return new Head(node, version, terminal);
+            return new Head(node, version, terminal, r.getInt("schema_version"));
         }).stream().findFirst().orElseThrow(() -> new BranchingException(DENIED));
+        // Match the writer's input format using IDs in saved form order. The statement-local limit
+        // covers all 767 UUIDs plus separators without changing pooled session settings.
         var valid = jdbc.queryForObject("""
-                SELECT COUNT(*) FROM attempt_branch_decision d
+                SELECT /*+ SET_VAR(group_concat_max_len=32768) */ COUNT(*) FROM attempt_branch_decision d
                 JOIN attempt_branch_path p ON p.form_id=d.form_id
                 JOIN quiz_scenario_graphs g ON g.quiz_revision_id=d.quiz_revision_id
                 JOIN quiz_scenario_nodes n ON n.quiz_revision_id=d.quiz_revision_id AND n.id=d.target_node_id
@@ -114,6 +117,12 @@ public class JdbcBranchingRepository implements BranchingRepository {
                   AND (SELECT COUNT(*)=d.earlier_answer_count AND COUNT(*)=COUNT(CASE
                          WHEN accepted.attempt_id=p.attempt_id AND accepted.form_id=d.form_id
                            AND item.position<d.expected_form_version-1 THEN 1 END)
+                       AND d.input_fingerprint=UNHEX(SHA2(CONCAT_WS('|',
+                         'scenario-input/v1',LOWER(BIN_TO_UUID(d.quiz_revision_id)),LOWER(BIN_TO_UUID(p.attempt_id)),
+                         d.expected_state_version,d.expected_form_version,
+                         COALESCE(LOWER(BIN_TO_UUID(d.source_node_id)), 'entry'),
+                         COALESCE(LOWER(BIN_TO_UUID(d.accepted_response_id)), 'unconditional'),
+                         GROUP_CONCAT(LOWER(BIN_TO_UUID(x.accepted_response_id)) ORDER BY item.position SEPARATOR '|')),256))
                        FROM attempt_branch_decision_answer x
                        JOIN attempt_accepted_response accepted ON accepted.id=x.accepted_response_id
                        LEFT JOIN attempt_form_item item ON item.form_id=accepted.form_id AND item.id=accepted.form_item_id

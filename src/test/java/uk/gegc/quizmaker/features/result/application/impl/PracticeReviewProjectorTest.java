@@ -73,6 +73,15 @@ class PracticeReviewProjectorTest {
         assertThat(item.score()).isNull(); assertThat(item.correctness()).isNull(); assertThat(item.correctAnswer()).isNull();
         assertThat(item.submittedAnswer()).isNull(); assertThat(item.responseState()).isNull(); assertThat(item.explanation()).isNull();
     }
+    @Test void anAnswerOutsideTheCommittedFormStillFailsClosed() {
+        var responses = new ArrayList<>(answers());
+        responses.add(new Value(UUID.randomUUID(), attempt, form, UUID.randomUUID(), question, binding.response(),
+                "{\"answer\":true}", UUID.randomUUID(), at));
+        assertThatThrownBy(() -> PracticeReviewProjector.items(facts(), result, responses,
+                decisions(EnumSet.allOf(Category.class), ReleaseState.RELEASED)))
+                .isInstanceOfSatisfying(ResultReleaseException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(ResultReleaseException.Reason.CORRUPT));
+    }
     @Test void releaseMetadataRejectsUnknownVersionsAndTruncatesToDatabasePrecision() {
         assertThatThrownBy(() -> new ResultRelease(UUID.randomUUID(), 2, result.id(), at)).isInstanceOf(ResultReleaseException.class);
         var release = new ResultRelease(UUID.randomUUID(), 1, result.id(), at.plusNanos(123456789));

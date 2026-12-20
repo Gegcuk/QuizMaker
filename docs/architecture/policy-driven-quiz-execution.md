@@ -7379,6 +7379,10 @@ digits. Each accepted scored occurrence contributes once through its captured co
 64 predicates and eight levels. V2 conditional edges at a fork use distinct priorities
 when there is more than one. The lowest matching priority wins. The explicit default
 handles a valid evaluation without a match. A fork must use a single condition version.
+New publication excludes transitions that cannot win because an earlier rule has the same
+normalized predicate, or the earlier rules cover the possible point intervals. Point bounds use
+exact comparisons. The analysis keeps edges whose reachability depends on selection
+combinations it cannot prove. Historical reads retain their committed paths.
 
 For example, after a scored question, the author can add an inline `routingChoice`
 with Programming and Design options. The learner submits its ordinary `MCQ_SINGLE`
@@ -7393,10 +7397,17 @@ An option source must occur on every selectable route to its fork. An item requi
 by a later rule needs an accepted response before advancing. Missing required evidence
 leaves the fork open. The advance transaction stores the selected transition and
 references to the accepted current and earlier responses used in evaluation. Resume
-and exact replay use the committed path without reevaluating the rule. Participant
+and exact replay verify those references against the saved command fingerprint and use
+the committed path without reevaluating the rule. Released review validates the response
+binding on each delivered route-only item and projects the scored items. Participant
 responses retain the existing delivered-path visibility. Graphs authored with v1
 retain their original behavior. After v2 publications exist, use forward recovery
 with a reader that understands v2.
+
+Authoring and branch transaction metrics tag the captured graph version. The
+`quizmaker.attempt.branch.rule` timer measures evaluation by condition version and
+outcome. The timer records evaluation before persistence. The branch transaction
+counter reports the committed or rolled-back outcome separately.
 
 ### Assigned scenario start (#1075)
 

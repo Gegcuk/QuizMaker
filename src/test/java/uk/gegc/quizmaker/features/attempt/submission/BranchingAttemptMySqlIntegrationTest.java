@@ -79,6 +79,7 @@ import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
 import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
+import uk.gegc.quizmaker.features.question.application.contract.v1.ScenarioChoiceContract;
 import uk.gegc.quizmaker.features.question.config.ComplianceQuestionContractConfig;
 import uk.gegc.quizmaker.features.question.config.MatchingQuestionContractConfig;
 import uk.gegc.quizmaker.features.question.domain.model.*;
@@ -111,7 +112,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         BranchingAttemptServiceImpl.class, BranchParticipantServiceImpl.class, BranchingAttemptMySqlIntegrationTest.ReviewConfig.class,
         ImmediateResultReleaseServiceImpl.class, ParticipantResultServiceImpl.class, ResultDisclosureServiceImpl.class,
         JdbcResultReleaseRepository.class, JdbcResultNotificationEventRepository.class,
-        MatchingQuestionContractConfig.class, ComplianceQuestionContractConfig.class})
+        MatchingQuestionContractConfig.class, ComplianceQuestionContractConfig.class, ScenarioChoiceContract.class})
 class BranchingAttemptMySqlIntegrationTest {
     @TestConfiguration(proxyBeanMethods = false)
     static class ReviewConfig {
@@ -255,6 +256,226 @@ class BranchingAttemptMySqlIntegrationTest {
     }
     private static ScenarioGraph.Edge edge(UUID from, UUID to) {
         return new ScenarioGraph.Edge(UUID.randomUUID(), from, to, 0, ScenarioGraph.EdgeType.DEFAULT, null, null);
+    }
+
+    private record RoutingFixture(QuizRevision revision, UUID programming, UUID design, UUID advanced, UUID fallback) { }
+
+    private RoutingFixture routingGraph(int prefix, int minimum, boolean referencedAfterChoice) {
+        var graded = trueFalseQuestion("Graded track question", null);
+        var programming = UUID.randomUUID();
+        var design = UUID.randomUUID();
+        var choiceId = UUID.randomUUID();
+        var labels = JsonNodeFactory.instance.objectNode();
+        labels.putObject("labels").put(programming.toString(), "Programming").put(design.toString(), "Design");
+        var choice = new QuestionRevision(choiceId, choiceId, QuestionRevision.ROUTING_CHOICE_FORMAT, QuestionType.MCQ_SINGLE,
+                Difficulty.EASY, "Choose a study track", labels.toString(), null, null, null, null, clock.instant(),
+                List.of(new QuestionRevision.Option(programming, programming.toString(), 0),
+                        new QuestionRevision.Option(design, design.toString(), 1)));
+        var items = new ArrayList<QuizRevision.Item>();
+        var nodes = new ArrayList<ScenarioGraph.Node>();
+        var edges = new ArrayList<ScenarioGraph.Edge>();
+        for (int i = 0; i < prefix + (referencedAfterChoice ? 2 : 1); i++) {
+            var item = new QuizRevision.Item(UUID.randomUUID(), i, i == prefix ? choice : graded);
+            items.add(item);
+            nodes.add(new ScenarioGraph.Node(UUID.randomUUID(), i, ScenarioGraph.NodeType.ITEM, item.id()));
+            if (i > 0) edges.add(edge(nodes.get(i - 1).id(), nodes.get(i).id()));
+        }
+        var advanced = UUID.randomUUID();
+        var fallback = UUID.randomUUID();
+        var fork = nodes.get(nodes.size() - 1).id();
+        nodes.add(new ScenarioGraph.Node(advanced, nodes.size(), ScenarioGraph.NodeType.TERMINAL, null));
+        nodes.add(new ScenarioGraph.Node(fallback, nodes.size(), ScenarioGraph.NodeType.TERMINAL, null));
+        var selected = """
+                {"type":"SELECTION","nodeId":"%s","operator":"IS","optionIds":["%s"]}
+                """.formatted(nodes.get(prefix).id(), programming);
+        String rule = referencedAfterChoice ? selected : """
+                {"type":"GROUP","operator":"ALL","predicates":[%s,{"type":"POINTS","operator":"GTE","points":%d}]}
+                """.formatted(selected, minimum);
+        edges.add(new ScenarioGraph.Edge(UUID.randomUUID(), fork, advanced, 1, ScenarioGraph.EdgeType.CONDITIONAL, 2,
+                "{\"predicate\":" + rule + "}"));
+        edges.add(edge(fork, fallback));
+        var graph = new ScenarioGraph(2, nodes.get(0).id(), nodes, edges);
+        var revision = publisher.publish(ownerId, new QuizRevision(UUID.randomUUID(), quizId, ownerId, 4,
+                "Track selection", null, clock.instant(), items, List.of(), List.of(), graph));
+        contracts.bind(ownerId, revision.id(), List.of(SupportedQuestionContracts.binding(graded), SupportedQuestionContracts.binding(choice)));
+        return new RoutingFixture(revision, programming, design, advanced, fallback);
+    }
+
+    private record RoutingAdvance(Start start, BranchingAttemptService.Command command, UUID firstAnswer, UUID choiceAnswer) { }
+
+    private RoutingAdvance answerTrack(RoutingFixture fixture, int scored, int correct, UUID selected, boolean answerAfterChoice) {
+        var start = launch(fixture.revision(), false);
+        long version = 1;
+        var item = start.first();
+        UUID firstAnswer = null;
+        for (int i = 0; i < scored; i++) {
+            var accepted = branchResponses.acceptBranch(answer(start, item, version, i < correct));
+            if (i == 0) firstAnswer = accepted.acceptedResponseId();
+            version = accepted.stateVersion();
+            item = branches.advance(start.step(version, i + 1)).formItemId();
+        }
+        var selectedResponse = branchResponses.acceptBranch(new ResponseAcceptanceService.Command(start.attempt(), item, version,
+                CommandReceipt.Key.from(UUID.randomUUID().toString()), QuestionType.MCQ_SINGLE,
+                JsonNodeFactory.instance.objectNode().put("selectedOptionId", selected.toString())));
+        version = selectedResponse.stateVersion();
+        if (answerAfterChoice) {
+            var following = branches.advance(start.step(version, scored + 1));
+            version = branchResponses.acceptBranch(answer(start, following.formItemId(), version, true)).stateVersion();
+        }
+        return new RoutingAdvance(start, start.step(version, scored + (answerAfterChoice ? 2 : 1)),
+                firstAnswer, selectedResponse.acceptedResponseId());
+    }
+
+    @Test void routingChoiceDoesNotBreakTheReleasedResultOrReview() throws Exception {
+        var fixture = routingGraph(1, 1, false);
+        var prepared = answerTrack(fixture, 1, 1, fixture.programming(), false);
+        var start = prepared.start();
+        assertThat(branches.advance(prepared.command()).outcome()).isEqualTo(TERMINAL_READY);
+        var submitted = branchSubmissions.submitBranch(submit(start, prepared.command().expectedStateVersion()));
+        var result = context.getBean(AutomaticResultService.class).finalizeSubmission(submitted.submissionId());
+        assertThat(result.score().earned()).isOne();
+        assertThat(result.score().possible()).isOne();
+        var mvc = participantHttp();
+        var path = "/api/v2/attempts/" + start.attempt();
+        assertThat(http(mvc, get(path), 200).has("result")).isFalse();
+        release.release(submitted.submissionId());
+        for (var endpoint : List.of(path, path + "/review")) {
+            var released = http(mvc, get(endpoint), 200).path("result");
+            assertThat(released.at("/totalScore/earned").asLong()).isOne();
+            assertThat(released.at("/totalScore/possible").asLong()).isOne();
+            assertThat(released.path("items")).hasSize(1);
+            assertThat(released.toString()).doesNotContain(fixture.programming().toString(), fixture.design().toString());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2, true", "3, false"})
+    void actualTrackFallsBackForTwoPointsOrADifferentChoice(int points, boolean programming) {
+        var fixture = routingGraph(3, 3, false);
+        var prepared = answerTrack(fixture, 3, points, programming ? fixture.programming() : fixture.design(), false);
+        assertThat(branches.advance(prepared.command()).outcome()).isEqualTo(TERMINAL_READY);
+        assertThat(decisionTarget(prepared.command())).isEqualTo(fixture.fallback());
+    }
+
+    @Test void validButSubstitutedEarlierAnswerFailsClosedOnReadAndReplay() throws Exception {
+        var fixture = routingGraph(1, 1, true);
+        var prepared = answerTrack(fixture, 1, 1, fixture.programming(), true);
+        var command = prepared.command();
+        var result = branches.advance(command);
+        assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
+        var form = prepared.start().admission().formId().toString();
+        var decision = command.decisionId().toString();
+        assertThat(restarted().advance(command)).isEqualTo(result);
+        tx.executeWithoutResult(status -> {
+            assertThat(sql.update("""
+                    DELETE FROM attempt_branch_decision_answer
+                    WHERE form_id=UUID_TO_BIN(?) AND decision_id=UUID_TO_BIN(?) AND accepted_response_id=UUID_TO_BIN(?)
+                    """, form, decision, prepared.choiceAnswer().toString())).isOne();
+            sql.update("""
+                    INSERT INTO attempt_branch_decision_answer(form_id,decision_id,accepted_response_id)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?))
+                    """, form, decision, prepared.firstAnswer().toString());
+        });
+        assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isOne();
+        var mvc = participantHttp();
+        var path = "/api/v2/attempts/" + prepared.start().attempt();
+        http(mvc, get(path), 500);
+        assertThat(http(mvc, command(path + "/branch-progress/next", command.decisionId(),
+                advanceBody(command.expectedStateVersion(), command.expectedFormVersion())), 500).path("code").asText())
+                .isEqualTo("BRANCH_CORRUPT");
+        assertThat(count("attempt_trace_event", "command_id", command.decisionId())).isOne();
+    }
+
+    @Test void concurrentV2AdvanceReplaysTheCommittedEvidence() throws Exception {
+        var fixture = routingGraph(1, 1, true);
+        var prepared = answerTrack(fixture, 1, 1, fixture.programming(), true);
+        var command = prepared.command();
+        var reachedLock = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var competing = tx.execute(status -> {
+                assertThat(branches.advance(command).outcome()).isEqualTo(TERMINAL_READY);
+                assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isOne();
+                observer().beforeSql = (query, connection) -> {
+                    if (query.contains("FROM attempt_lifecycle_state") && query.contains("FOR UPDATE")) reachedLock.countDown();
+                };
+                var future = worker.submit(() -> {
+                    authenticate(username);
+                    try { return branches.advance(command); }
+                    finally { SecurityContextHolder.clearContext(); }
+                });
+                try { assertThat(reachedLock.await(10, TimeUnit.SECONDS)).isTrue(); }
+                catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                assertThat(future.isDone()).isFalse();
+                return future;
+            });
+            assertThat(competing.get(15, TimeUnit.SECONDS)).isEqualTo(restarted().advance(command));
+            assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
+            assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isOne();
+            assertThat(count("attempt_trace_event", "command_id", command.decisionId())).isOne();
+        } finally { observer().reset(); worker.shutdownNow(); }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void v2LostAcknowledgementRecoversOnlyTheOriginalDecisionAndEvidence(boolean committed) {
+        var fixture = routingGraph(1, 1, true);
+        var prepared = answerTrack(fixture, 1, 1, fixture.programming(), true);
+        var command = prepared.command();
+        var reached = new AtomicBoolean();
+        observer().afterSql = (query, connection) -> {
+            if (query.contains("UPDATE attempt_branch_path SET") && reached.compareAndSet(false, true)) {
+                (committed ? observer().failAfterCommit : observer().failBeforeCommit).set(true);
+            }
+        };
+        try {
+            if (committed) assertThat(branches.advance(command).outcome()).isEqualTo(TERMINAL_READY);
+            else assertThatThrownBy(() -> branches.advance(command)).isInstanceOf(BranchingException.class)
+                    .hasMessageContaining("UNKNOWN_OUTCOME");
+        } finally { observer().reset(); }
+        assertThat(reached).isTrue();
+        assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isEqualTo(committed ? 1 : 0);
+        assertThat(count("attempt_trace_event", "command_id", command.decisionId())).isEqualTo(committed ? 1 : 0);
+        var receipt = restarted().advance(command);
+        assertThat(branches.advance(command)).isEqualTo(receipt);
+        assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
+        assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isOne();
+        assertThat(count("attempt_trace_event", "command_id", command.decisionId())).isOne();
+    }
+
+    @Test void extendedDecisionAndReplayStayBatchedBeyondThirtyEarlierAnswers(TestReporter reporter) {
+        var advanceReads = new ArrayList<Integer>();
+        var replayReads = new ArrayList<Integer>();
+        var meters = context.getBean(io.micrometer.core.instrument.MeterRegistry.class);
+        for (int prefixSize : List.of(2, 36)) {
+            var fixture = routingGraph(prefixSize, 1, false);
+            var prepared = answerTrack(fixture, prefixSize, prefixSize, fixture.programming(), false);
+            var command = prepared.command();
+            var timer = meters.find("quizmaker.attempt.branch.rule").tags("version", "2", "outcome", "resolved").timer();
+            long previous = timer == null ? 0 : timer.count();
+            observer().reset();
+            var receipt = branches.advance(command);
+            advanceReads.add(observer().selects.size());
+            assertThat(receipt.outcome()).isEqualTo(TERMINAL_READY);
+            assertThat(meters.get("quizmaker.attempt.branch.rule").tags("version", "2", "outcome", "resolved").timer().count())
+                    .isEqualTo(previous + 1);
+            assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
+            assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isEqualTo(prefixSize);
+            observer().reset();
+            assertThat(restarted().advance(command)).isEqualTo(receipt);
+            assertThat(observer().selects).noneMatch(query -> query.contains("normalized_response") || query.contains("condition_payload"));
+            replayReads.add(observer().selects.size());
+        }
+        assertThat(advanceReads).hasSize(2).containsOnly(advanceReads.get(0));
+        assertThat(replayReads).hasSize(2).containsOnly(replayReads.get(0));
+        reporter.publishEntry("branch v2 SQL reads (2 and 36 earlier answers)", "advance " + advanceReads + ", replay " + replayReads);
+    }
+
+    private UUID decisionTarget(BranchingAttemptService.Command command) {
+        return UUID.fromString(sql.queryForObject("""
+                SELECT BIN_TO_UUID(d.target_node_id) FROM attempt_branch_decision d
+                JOIN attempt_branch_path p ON p.form_id=d.form_id
+                WHERE p.attempt_id=UUID_TO_BIN(?) AND d.decision_id=UUID_TO_BIN(?)
+                """, String.class, command.attemptId().toString(), command.decisionId().toString()));
     }
     record Start(BranchingAttemptService.Admission admission, UUID first) {
         UUID attempt() { return admission.attemptId(); }

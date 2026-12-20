@@ -99,6 +99,39 @@ class ScenarioGraphValidatorTest {
         rejects(ambiguous, AMBIGUOUS_CONDITIONS, "edges[3].condition.priority");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"priority\":0.4,\"predicate\":{\"type\":\"POINTS\",\"operator\":\"GTE\",\"points\":1}}",
+            "{\"predicate\":{\"type\":\"POINTS\",\"operator\":0,\"points\":1}}",
+            "{\"predicate\":{\"type\":\"POINTS\",\"operator\":\"GTE\",\"points\":\"1\"}}"
+    })
+    void extendedDecoderRejectsScalarCoercions(String payload) {
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, END),
+                List.of(fallback(QUESTION, END, 0), extended(END, 1, payload)));
+        rejects(graph, INVALID_CONDITION, "edges[1].condition");
+    }
+
+    @Test void coveredPointRangesCannotMakeAnOtherwiseUnreachableNodeSelectable() {
+        var routes = List.of(fallback(QUESTION, EXPLANATION, 0), fallback(EXPLANATION, END, 0),
+                extended(END, 1, points("LT", "3", 1)), extended(END, 2, points("GTE", "3.0", 2)));
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, EXPLANATION, END), routes);
+        assertThatThrownBy(() -> validateForPublication(graph)).isInstanceOfSatisfying(ScenarioGraphValidationException.class,
+                problem -> assertThat(problem.reason()).isEqualTo(UNREACHABLE_NODE));
+        var retained = compile(graph);
+        assertThat(retained.selectExtended(QUESTION.id(), new ScenarioPredicate.Evidence(Map.of(), BigDecimal.valueOf(3))))
+                .isEqualTo(routes.get(3));
+    }
+
+    private static Edge extended(Node to, int position, String payload) {
+        return new Edge(edgeId(QUESTION, position), QUESTION.id(), to.id(), position, CONDITIONAL, 2, payload);
+    }
+
+    private static String points(String operator, String threshold, int priority) {
+        return """
+                {"priority":%d,"predicate":{"type":"POINTS","operator":"%s","points":%s}}
+                """.formatted(priority, operator, threshold);
+    }
+
     @Test void overlappingConditionsRequireDistinctExplicitPrioritiesRegardlessOfAuthoredOrder() {
         var nodes = new ArrayList<>(List.of(QUESTION, EXPLANATION, END));
         var valid = new ArrayList<>(List.of(fallback(QUESTION, END, 0), fallback(EXPLANATION, END, 0),

@@ -56,7 +56,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Supplier;
+import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -109,7 +110,10 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
                 && command.edges() != null && command.edges().size() <= 4096
                 && command.nodes().stream().allMatch(Objects::nonNull)
                 && command.edges().stream().allMatch(Objects::nonNull), INVALID_INPUT);
-        return execute("publish", () -> publishInTransaction(quizId, command));
+        return execute("publish", observeVersion -> {
+            observeVersion.accept(command.version());
+            return publishInTransaction(quizId, command);
+        });
     }
 
     private Published publishInTransaction(UUID quizId, Publication command) {
@@ -218,6 +222,8 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
                         : condition.version() == 2 && command.version() == 2
                           && (condition.score() != null || condition.predicate() == null)))
                     throw new ScenarioAuthoringException(INVALID_GRAPH, "edges[" + edges.size() + "].condition");
+                if (condition != null && condition.version() == 2 && command.version() == 2)
+                    ScenarioPredicate.validate(condition.predicate(), "edges[" + edges.size() + "].condition.predicate");
                 String encoded = condition == null ? null : encodeCondition(condition);
                 edges.add(new ScenarioGraph.Edge(edge.id(), edge.from(), edge.to(), position,
                         condition == null ? ScenarioGraph.EdgeType.DEFAULT : ScenarioGraph.EdgeType.CONDITIONAL,
@@ -252,10 +258,14 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
 
     private static String encodeCondition(Condition condition) {
         if (condition.version() == 2) {
-            var json = JSON.createObjectNode();
-            json.set("predicate", JSON.valueToTree(condition.predicate()));
+            var json = new LinkedHashMap<String, Object>();
+            json.put("predicate", condition.predicate());
             if (condition.priority() != null) json.put("priority", condition.priority());
-            return json.toString();
+            try {
+                return JSON.writeValueAsString(json);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+                throw new ScenarioAuthoringException(INVALID_GRAPH, "condition.predicate");
+            }
         }
         var json = JSON.createObjectNode().put("operator", "SCORE_IS")
                 .put("value", condition.score() == null ? null : condition.score().name());
@@ -267,11 +277,12 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
     public Preview preview(UUID quizId, UUID revisionId, List<Step> steps) {
         require(revisionId != null && steps != null && steps.size() <= 768
                 && steps.stream().allMatch(Objects::nonNull), INVALID_INPUT);
-        return execute("preview", () -> {
+        return execute("preview", observeVersion -> {
             var actor = actor();
             var quiz = authorized(quizzes, actor, quizId, false);
             require(receipts.published(quizId, revisionId), UNAVAILABLE);
             var scenario = readScenario(quizId, quiz.ownerId(), revisionId);
+            observeVersion.accept(scenario.scenarioGraph().schemaVersion());
             verifySources(actor, scenario.items());
             contracts.declareScope(quiz.ownerId(), Set.of(revisionId));
             return walk(scenario, contracts.resolve(quiz.ownerId(), revisionId), steps);
@@ -389,16 +400,20 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
         }
     }
 
-    private <T> T execute(String operation, Supplier<T> action) {
+    private <T> T execute(String operation, Function<IntConsumer, T> action) {
         require(!TransactionSynchronizationManager.isActualTransactionActive(), TRANSACTION_NOT_ALLOWED);
         Timer.Sample timer = Timer.start();
         String outcome = "failed";
-        class Failure { RuntimeException known; }
+        class Failure { RuntimeException known; String version = "unknown"; }
         var failure = new Failure();
         try {
             T result = transaction.execute(status -> {
                 try {
-                    return action.get();
+                    return action.apply(version -> failure.version = switch (version) {
+                        case 1 -> "1";
+                        case 2 -> "2";
+                        default -> "unknown";
+                    });
                 } catch (RuntimeException rejected) {
                     failure.known = safeFailure(operation, rejected);
                     throw failure.known;
@@ -414,7 +429,7 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
             throw reported;
         } finally {
             try {
-                timer.stop(Timer.builder("quiz.scenario.authoring").tags("version", "1", "operation", operation,
+                timer.stop(Timer.builder("quiz.scenario.authoring").tags("version", failure.version, "operation", operation,
                         "outcome", outcome).register(metrics));
             } catch (RuntimeException ignored) { /* Metrics must not alter the outcome. */ }
         }

@@ -103,7 +103,7 @@ catalog, and check diagnostic paths against the authored JSON order.
 With JDK 17, a disposable MySQL and the offline environment:
 
 ```sh
-./mvnw -o test '-Dtest=ScenarioGraphValidatorTest,QuizPublicationHttpMySqlIntegrationTest#scenarioVersionTwo*+scenarioRejectsInvalidGraphs*,BranchingAttemptMySqlIntegrationTest'
+./mvnw -o test '-Dtest=ScenarioGraphValidatorTest,PracticeReviewProjectorTest,QuizPublicationHttpMySqlIntegrationTest#scenarioVersionTwo*+scenarioRejectsInvalidGraphs*,BranchingAttemptMySqlIntegrationTest'
 python3 tools/testing/context_benchmark.py verify --workers 4 \
   --output /private/tmp/quizmaker-1076-verify-RUN
 ```
@@ -115,6 +115,12 @@ separate form items. A fresh database read confirms the selected terminal and th
 earlier response references. The automatic result contains the three scored items,
 and replay preserves the exact grade. A choice before any scored item, foreign
 options, an unanswered fork and an unrelated participant exercise denial paths.
+Additional fixtures release a graded result and read the attempt and review over
+HTTP, reject conclusively unreachable edges, and publish exact decimal thresholds
+including 10.0. They verify strict stored types, substitution of an earlier response
+from the same attempt, rollback and unknown acknowledgements, and a real overlap
+between two advance calls. The long-path case compares statement counts for
+two and 36 earlier answers and verifies replay without loading response payloads.
 
 ## Prepared sectioned attempt conformance (#711)
 

@@ -117,7 +117,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         try {
             var publication = scenarioGraphs.lockPublication(revision.id());
             // Only first publication creates graph authority. Exact replay preserves old snapshots.
-            if (!publication.published()) ScenarioGraphValidator.compile(revision.scenarioGraph())
+            if (!publication.published()) ScenarioGraphValidator.compileForPublication(revision.scenarioGraph())
                     .validateQuestions(revision.scenarioGraph(), revision.items());
             byte[] fingerprint = ScenarioReplayFingerprint.of(revision);
             if (publication.published()) {

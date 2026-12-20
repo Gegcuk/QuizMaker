@@ -11,7 +11,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.ordering.FormOptionOrder;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
 
 public interface BranchingRepository {
-    record Head(UUID currentNode, long formVersion, boolean terminalReady) { }
+    record Head(UUID currentNode, long formVersion, boolean terminalReady, int graphVersion) { }
     record Saved(Command command, Result result, UUID node, UUID evidenceId) { }
     record Answer(UUID id, UUID question, ContractVersion contract, String normalized) {
         @Override public String toString() { return "BranchAnswer"; }

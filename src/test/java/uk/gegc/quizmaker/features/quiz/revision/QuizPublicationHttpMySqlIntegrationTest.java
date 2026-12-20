@@ -1892,6 +1892,48 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(finalizer.finalizeSubmission(submission)).isEqualTo(grade);
     }
 
+    @Test void scenarioVersionTwoPublishesExactDecimalThresholdsAndRejectsUnreachableBranches() throws Exception {
+        var teacher = author("QUIZ_UPDATE");
+        var draft = draft(teacher, 3);
+        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var graph = scenarioCommand(flat).put("version", 2);
+        var condition = ((ObjectNode) graph.at("/edges/0")).putObject("condition").put("version", 2);
+        condition.putObject("predicate").put("type", "POINTS").put("operator", "GTE").put("points", 1);
+
+        var universal = graph.deepCopy();
+        ((ObjectNode) universal.at("/edges/0/condition/predicate")).put("points", 0);
+        scenarioProblem(request(teacher, post(SCENARIOS, draft.id()), universal), 422, "UNREACHABLE_NODE");
+        var shadowed = graph.deepCopy();
+        var hidden = shadowed.withArray("nodes").addObject().put("id", UUID.randomUUID().toString())
+                .put("type", "TERMINAL").path("id").asText();
+        ((ObjectNode) shadowed.at("/edges/0/condition")).put("priority", 1);
+        var duplicate = ((ObjectNode) shadowed.at("/edges/0")).deepCopy()
+                .put("id", UUID.randomUUID().toString()).put("to", hidden);
+        ((ObjectNode) duplicate.path("condition")).put("priority", 2);
+        ((ObjectNode) duplicate.at("/condition/predicate")).put("points", new java.math.BigDecimal("1.00"));
+        shadowed.withArray("edges").add(duplicate);
+        scenarioProblem(request(teacher, post(SCENARIOS, draft.id()), shadowed), 422, "UNREACHABLE_NODE");
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
+
+        for (String threshold : List.of("9", "10", "10.0", "11", "20", "100", "1.000000000001", "123456.000000000001")) {
+            var input = graph.deepCopy().put("commandId", UUID.randomUUID().toString());
+            var exact = new java.math.BigDecimal(threshold);
+            ((ObjectNode) input.at("/edges/0/condition/predicate")).put("points", exact);
+            var saved = body(request(teacher, post(SCENARIOS, draft.id()), input), 200);
+            var payload = fresh(() -> sql.queryForObject("""
+                    SELECT condition_payload FROM quiz_scenario_edges
+                    WHERE quiz_revision_id=UUID_TO_BIN(?) AND condition_version=2
+                    """, String.class, saved.path("revisionId").asText()));
+            assertThat(payload).contains("\"points\":" + exact);
+        }
+        for (String threshold : List.of("1.0000000000001", "1234567.000000000001")) {
+            var invalid = graph.deepCopy().put("commandId", UUID.randomUUID().toString());
+            ((ObjectNode) invalid.at("/edges/0/condition/predicate")).put("points", new java.math.BigDecimal(threshold));
+            scenarioProblem(request(teacher, post(SCENARIOS, draft.id()), invalid), 422, "INVALID_CONDITION");
+        }
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isEqualTo(8);
+    }
+
     private int scenarioDecisionCount(UUID key) {
         return sql.queryForObject("SELECT COUNT(*) FROM attempt_branch_decision WHERE decision_id=UUID_TO_BIN(?)",
                 Integer.class, key.toString());

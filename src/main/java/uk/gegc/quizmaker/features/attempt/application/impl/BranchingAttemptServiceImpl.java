@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -12,6 +13,8 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.*;
 import java.util.function.Supplier;
+import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.ObjectProvider;
@@ -100,7 +103,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
     }
 
     private Result bind(Admission a, Context assignment, CapacityAdmission capacity) {
-        return checked("bind", true, assignment != null, () -> {
+        return checked("bind", true, assignment != null, observeVersion -> {
             require(a != null && a.attemptId() != null && a.participantId() != null && a.quizId() != null && a.ownerId() != null
                     && a.launchCommandId() != null && a.revisionId() != null && a.formId() != null && a.policySnapshotId() != null, INVALID);
             var user = subjects.resolveCurrent(a.attemptId()).userId();
@@ -141,7 +144,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
                         assignment, a.attemptId(), capacity);
             }
             // The existing graded completion contract needs a nonempty form, including on immediate expiry.
-            var first = decide(new Command(a.attemptId(), a.launchCommandId(), started.rowVersion(), 0), clock.instant()).result();
+            var first = decide(new Command(a.attemptId(), a.launchCommandId(), started.rowVersion(), 0), clock.instant(), observeVersion).result();
             require(first.outcome() == Outcome.APPENDED, UNSUPPORTED);
             return first;
         });
@@ -152,21 +155,21 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         boolean joined = TransactionSynchronizationManager.isActualTransactionActive();
         Instant receivedAt = clock.instant();
         try {
-            return rc.execute(status -> checked("advance", true, () -> decide(command, receivedAt))).result();
+            return rc.execute(status -> checked("advance", true, observeVersion -> decide(command, receivedAt, observeVersion))).result();
         } catch (TransactionException | DataAccessException ambiguous) {
             if (joined || command == null || command.attemptId() == null || command.decisionId() == null)
                 throw new BranchingException(UNAVAILABLE);
             // Only a durable original receipt resolves a lost commit acknowledgement.
             try {
-                return rc.execute(status -> checked("reconcile", false, () -> reconcile(command)));
+                return rc.execute(status -> checked("reconcile", false, observeVersion -> reconcile(command, observeVersion)));
             } catch (TransactionException | DataAccessException unavailable) { throw new BranchingException(UNKNOWN_OUTCOME); }
         }
     }
 
-    private Result reconcile(Command command) {
+    private Result reconcile(Command command, IntConsumer observeVersion) {
         try {
             var granted = access.requireBranchAccess(command.attemptId(), AttemptAccessService.Operation.ANSWER);
-            head(granted);
+            observeVersion.accept(head(granted).graphVersion());
             var prior = store.decision(command.attemptId(), granted.formId(), command.decisionId())
                     .orElseThrow(() -> new BranchingException(UNKNOWN_OUTCOME));
             require(prior.command().equals(command), CONFLICT);
@@ -179,7 +182,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         }
     }
 
-    private Step decide(Command command, Instant receivedAt) {
+    private Step decide(Command command, Instant receivedAt, IntConsumer observeVersion) {
         require(command != null && command.attemptId() != null && command.decisionId() != null
                 && command.expectedStateVersion() >= 0 && command.expectedFormVersion() >= 0, INVALID);
         UUID attempt = command.attemptId();
@@ -188,6 +191,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         lifecycle.lock(attempt);
         var granted = access.requireBranchAccess(attempt, AttemptAccessService.Operation.ANSWER);
         var head = head(granted);
+        observeVersion.accept(head.graphVersion());
         var prior = store.decision(attempt, granted.formId(), command.decisionId());
         if (prior.isPresent()) {
             require(prior.get().command().equals(command), CONFLICT);
@@ -222,13 +226,19 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
                 accepted = store.answer(attempt, form.id(), last.id()).orElse(null);
                 if (accepted == null) return new Step(new Result(Outcome.WAITING_FOR_ANSWER, null, head.formVersion()), false);
                 if (routes.extended(node.id())) {
-                    var extended = evaluateExtended(granted, form, routes, node.id(), nodes, accepted, bindings);
+                    var fork = node.id();
+                    var answer = accepted;
+                    var extended = evaluateRule("2", () -> evaluateExtended(granted, form, routes, fork, nodes, answer, bindings));
                     if (extended == null) return new Step(new Result(Outcome.WAITING_FOR_ANSWER, null, head.formVersion()), false);
                     edge = Optional.of(extended.edge());
                     earlierAnswers = extended.earlierAnswers();
                 } else if (routes.usesCurrentScore(node.id())) {
-                    var question = source.readQuestion(granted.contentOwnerId(), form.quizRevisionId(), last.sourceItemId());
-                    edge = routes.select(node.id(), score(accepted, question, bindings.get(question.id())));
+                    var fork = node.id();
+                    var answer = accepted;
+                    edge = evaluateRule("1", () -> {
+                        var question = source.readQuestion(granted.contentOwnerId(), form.quizRevisionId(), last.sourceItemId());
+                        return routes.select(fork, score(answer, question, bindings.get(question.id())));
+                    });
                 } else edge = routes.select(node.id(), ScenarioGraphValidator.Evidence.NOT_FULL_CREDIT);
             }
             var chosen = edge.orElseThrow(() -> new BranchingException(CORRUPT));
@@ -293,10 +303,11 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
     @Override public Path resume(UUID attempt) {
         AttemptTransactions.requireCompatible(transactions, false);
         try {
-            return rc.execute(status -> checked("resume", false, () -> {
+            return rc.execute(status -> checked("resume", false, observeVersion -> {
                 require(attempt != null, INVALID);
                 var granted = access.requireBranchAccess(attempt, AttemptAccessService.Operation.VIEW);
                 var head = head(granted);
+                observeVersion.accept(head.graphVersion());
                 var form = prefix(granted, head);
                 return new Path(form.items().stream().map(FixedForm.Item::id).toList(), head.formVersion(), head.terminalReady());
             }));
@@ -384,19 +395,25 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         } catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
 
-    private <T> T checked(String operation, boolean writing, Supplier<T> action) {
+    private <T> T checked(String operation, boolean writing, Function<IntConsumer, T> action) {
         return checked(operation, writing, false, action);
     }
 
-    private <T> T checked(String operation, boolean writing, boolean preserveStartConflicts, Supplier<T> action) {
+    private <T> T checked(String operation, boolean writing, boolean preserveStartConflicts, Function<IntConsumer, T> action) {
         AttemptTransactions.requireCompatible(transactions, writing);
+        class Observation { String version = "unknown"; }
+        var observation = new Observation();
         try {
-            T result = action.get();
+            T result = action.apply(version -> observation.version = switch (version) {
+                case 1 -> "1";
+                case 2 -> "2";
+                default -> "unknown";
+            });
             String outcome = result instanceof Step step
                     ? (step.replayed() ? "replayed" : step.result().outcome().name().toLowerCase(Locale.ROOT)) : "ok";
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCompletion(int status) {
-                    count(operation, status == STATUS_COMMITTED ? outcome : "uncommitted");
+                    count(operation, observation.version, status == STATUS_COMMITTED ? outcome : "uncommitted");
                 }
             });
             return result;
@@ -405,13 +422,13 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
             if (preserveStartConflicts) {
                 var database = DatabaseConflictException.from(failure);
                 if (database.isPresent()) {
-                    count(operation, database.get().outcome());
+                    count(operation, observation.version, database.get().outcome());
                     throw database.get();
                 }
                 if (failure instanceof AttemptAccessException access) {
                     switch (access.reason()) {
                         case IN_PROGRESS, RETRYABLE -> {
-                            count(operation, access.reason().name().toLowerCase(Locale.ROOT));
+                            count(operation, observation.version, access.reason().name().toLowerCase(Locale.ROOT));
                             throw access;
                         }
                         default -> { /* Translate ordinary access failures below. */ }
@@ -419,7 +436,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
                 }
             }
             var reason = reason(failure);
-            count(operation, reason.name().toLowerCase(Locale.ROOT));
+            count(operation, observation.version, reason.name().toLowerCase(Locale.ROOT));
             throw new BranchingException(reason);
         }
     }
@@ -449,8 +466,23 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         return UNAVAILABLE;
     }
 
-    private void count(String operation, String outcome) {
-        try { metrics.counter("quizmaker.attempt.branch", "version", "1", "operation", operation, "outcome", outcome).increment(); }
+    private <T> T evaluateRule(String version, Supplier<T> evaluation) {
+        long started = System.nanoTime();
+        String outcome = "failed";
+        try {
+            var value = evaluation.get();
+            outcome = value == null ? "waiting_for_answer" : "resolved";
+            return value;
+        } finally {
+            try {
+                Timer.builder("quizmaker.attempt.branch.rule").tags("version", version, "outcome", outcome)
+                        .register(metrics).record(System.nanoTime() - started, java.util.concurrent.TimeUnit.NANOSECONDS);
+            } catch (RuntimeException ignored) { /* Metrics do not determine a transition. */ }
+        }
+    }
+
+    private void count(String operation, String version, String outcome) {
+        try { metrics.counter("quizmaker.attempt.branch", "version", version, "operation", operation, "outcome", outcome).increment(); }
         catch (RuntimeException ignored) { /* optional telemetry */ }
     }
 }
