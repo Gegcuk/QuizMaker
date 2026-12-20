@@ -106,7 +106,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                         AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
                         AND v.audience_schema_version=1 AND BINARY v.audience_kind='ROSTER'
                         AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_formal_binding,
-                      %s
+                      %s, %s
                     FROM attempt_lifecycle_state l FORCE INDEX (PRIMARY)
                     JOIN attempt_trace_stream s ON s.attempt_id=l.attempt_id
                     JOIN attempt_form f ON f.id=s.form_id
@@ -115,6 +115,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                     LEFT JOIN attempt_assignment_start_binding b ON b.attempt_id=l.attempt_id
                     LEFT JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
                     LEFT JOIN attempt_start_binding practice ON practice.attempt_id=l.attempt_id
+                    %s
                     WHERE l.attempt_id=UUID_TO_BIN(:attempt)
                       AND l.activity_kind=:kind
                       AND s.schema_version=1 AND s.last_sequence>=2 AND f.schema_version=1
@@ -124,6 +125,19 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                     FOR SHARE
                     """.formatted(formKind == FormKind.BRANCH ? SCENARIO_BINDING
                     : "(BINARY v.preset_id='ASSIGNED_SCENARIO') assigned_scenario, FALSE valid_scenario_binding",
+                    activityKind == Kind.UNGRADED ? """
+                        (n.id IS NOT NULL OR BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY') assigned_activity,
+                        (n.participant_id=UUID_TO_BIN(:user) AND n.assignment_version_id=v.id
+                          AND q.quiz_revision_id=r.id AND q.quiz_id=r.quiz_id AND q.policy_version=1 AND q.notice_version=1
+                          AND BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY' AND BINARY v.status='PUBLISHED'
+                          AND v.quiz_revision_id=r.id AND v.content_schema_version=1 AND v.schema_version=1
+                          AND v.policy_schema_version=1 AND v.preset_version=1 AND v.audience_schema_version=1
+                          AND BINARY v.audience_kind='ROSTER' AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_activity
+                        """ : "(BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY') assigned_activity, FALSE valid_activity",
+                    activityKind == Kind.UNGRADED ? """
+                        LEFT JOIN attempt_assigned_activity_notice n ON n.attempt_id=l.attempt_id
+                        LEFT JOIN quiz_activity_publications q ON q.id=v.completion_activity_id
+                        """ : "",
                     switch (formKind) {
                 case FLAT -> "r.schema_version=1";
                 case BRANCH -> """
@@ -162,7 +176,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
         if (!row.verifyPreset()) return evidence;
         // An assigned snapshot without its exact binding must not fall back to practice.
         var matches = jdbc.queryForObject("""
-                SELECT CASE WHEN BINARY JSON_UNQUOTE(JSON_EXTRACT(canonical_json,'$.preset.id'))
+                SELECT CASE WHEN :preset<>'' OR BINARY JSON_UNQUOTE(JSON_EXTRACT(canonical_json,'$.preset.id'))
                     IN ('FORMAL_EXAM','ASSIGNED_SCENARIO')
                     THEN BINARY JSON_UNQUOTE(JSON_EXTRACT(canonical_json,'$.preset.id'))=:preset
                         AND JSON_EXTRACT(canonical_json,'$.preset.version')=1
@@ -175,6 +189,13 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
     }
 
     private static String assignmentPreset(ResultSet row) throws SQLException {
+        if (row.getBoolean("assigned_activity")) {
+            if (!row.getBoolean("valid_activity") || row.getBoolean("formal") || row.getBoolean("assigned_scenario")) {
+                throw new AttemptAccessException(DENIED);
+            }
+            // The assignment selects participation authority; the fixed form uses the existing untimed policy.
+            return "FREE_PRACTICE";
+        }
         if (row.getBoolean("formal")) {
             if (row.getBoolean("assigned_scenario") || !row.getBoolean("valid_formal_binding")) {
                 throw new AttemptAccessException(DENIED);

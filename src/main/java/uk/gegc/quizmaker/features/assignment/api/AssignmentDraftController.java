@@ -88,6 +88,20 @@ public class AssignmentDraftController {
                "capacity":{},"guests":{"enabled":false,"displayName":"NONE","email":"NONE"}
              }}
             """;
+    private static final String ACTIVITY_CREATE_EXAMPLE = """
+            {"assignmentId":"44444444-4444-4444-8444-444444444444",
+             "commandId":"55555555-5555-4555-8555-555555555555",
+             "configuration":{
+               "scope":{"kind":"PERSONAL"},
+               "quizRevisionId":"22222222-2222-4222-8222-222222222222","contentSchemaVersion":1,
+               "policy":{"schemaVersion":1,"presetId":"ASSIGNED_COMPLETION_ACTIVITY","presetVersion":1,
+                 "completionActivityPublicationId":"11111111-1111-4111-8111-111111111111"},
+               "audience":{"schemaVersion":1,"kind":"ROSTER","sourceVersionId":"33333333-3333-4333-8333-333333333333",
+                 "memberIds":["66666666-6666-4666-8666-666666666666"]},
+               "availability":{"closesAt":"2026-12-22T18:00:00Z"},
+               "capacity":{},"guests":{"enabled":false,"displayName":"NONE","email":"NONE"}
+             }}
+            """;
     private static final String VIEW_EXAMPLE = """
             {"assignmentId": "44444444-4444-4444-8444-444444444444",
              "draftId": "77777777-7777-4777-8777-777777777777", "version": 1, "draftNumber": 1,
@@ -124,7 +138,8 @@ public class AssignmentDraftController {
                     schema = @Schema(implementation = CreateRequest.class),
                     examples = {@ExampleObject(name = "Create a draft", value = CREATE_EXAMPLE),
                             @ExampleObject(name = "Formal exam", value = FORMAL_CREATE_EXAMPLE),
-                            @ExampleObject(name = "Assigned scenario", value = SCENARIO_CREATE_EXAMPLE)}))
+                            @ExampleObject(name = "Assigned scenario", value = SCENARIO_CREATE_EXAMPLE),
+                            @ExampleObject(name = "Assigned completion activity", value = ACTIVITY_CREATE_EXAMPLE)}))
             CreateRequest request) {
         var view = View.from(assignments.create(request.command()));
         return ResponseEntity.created(URI.create(PATH + "/" + view.assignmentId() + "/draft"))

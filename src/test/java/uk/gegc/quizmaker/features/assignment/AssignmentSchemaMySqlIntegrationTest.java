@@ -149,6 +149,14 @@ class AssignmentSchemaMySqlIntegrationTest {
             assertThat(jdbc.queryForList("SELECT BIN_TO_UUID(participant_id) FROM assignment_capacity_seat", String.class))
                     .containsExactlyInAnyOrder(MEMBER.toString(), OTHER_MEMBER.toString());
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM attempt_assignment_start_binding", Integer.class)).isEqualTo(3);
+            var activityMigration = Flyway.configure().dataSource(legacy).locations("classpath:db/migration").target("201").load();
+            activityMigration.migrate();
+            assertThat(activityMigration.migrate().migrationsExecuted).isZero();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM assignment_versions WHERE completion_activity_id IS NULL", Integer.class)).isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM assignment_drafts WHERE completion_activity_id IS NULL", Integer.class)).isOne();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM attempt_assigned_activity_notice", Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM attempt_assignment_start_binding", Integer.class)).isEqualTo(3);
+            assertThat(jdbc.queryForObject("SELECT occupied FROM assignment_capacity_state", Long.class)).isEqualTo(2);
         } finally {
             admin.execute("DROP DATABASE " + catalog);
         }

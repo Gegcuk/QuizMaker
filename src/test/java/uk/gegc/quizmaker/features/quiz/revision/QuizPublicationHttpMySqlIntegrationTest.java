@@ -123,6 +123,7 @@ import static uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenA
         "quizmaker.attempts.participant-view-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true",
         "quizmaker.attempts.submission-enabled=true",
         "quizmaker.attempts.completion-activity-start-enabled=true", "quizmaker.attempts.ungraded-participant-enabled=true",
+        "quizmaker.attempts.assigned-completion-activity-start-enabled=true",
         "logging.level.uk.gegc.quizmaker.features.auth.infra.security.JwtAuthenticationFilter=ERROR",
         "logging.level.uk.gegc.quizmaker.features.result.application.impl.QuizAnalyticsServiceImpl=WARN"})
 class QuizPublicationHttpMySqlIntegrationTest {
@@ -194,6 +195,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
         faults.activityStartMode = null;
         faults.activityAttemptWritten = null;
         faults.activityMetadataReads = null;
+        faults.assignedActivityWrites = null;
+        faults.assignedActivityPreviewReads = null;
         faults.scenarioMode = null;
         faults.assignedStart = null;
         faults.failedScenarioStart = null;
@@ -621,6 +624,340 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     @Test
+    void assignedCompletionActivityUsesRosterAndExplicitConfirmationAfterEntryCloses() throws Exception {
+        var author = author("QUIZ_UPDATE");
+        var teacher = persona("ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var outsider = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var roster = new ArrayList<>(List.of(anna));
+        for (int index = 1; index < 25; index++) roster.add(persona("ATTEMPT_CREATE", "ATTEMPT_READ"));
+        var activity = publishCompletionActivity(author, 10, 7);
+        var opens = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(3);
+        var closes = opens.plusSeconds(10);
+        var assignment = assignActivity(activity, teacher, roster, null, opens, closes);
+        var other = assignActivity(activity, teacher, List.of(anna, outsider), null, opens, closes);
+
+        expect(request(outsider, post(assignment.path() + "/preview"), assignment.reference()), 404);
+        expect(request(anna, patch(API + "/{quizId}", activity.quizId()), json.createObjectNode().put("title", "Forbidden")), 403);
+        faults.assignedActivityPreviewReads = new ArrayList<>();
+        var preview = assignedPreview(assignment, anna);
+        var otherPreview = assignedPreview(other, anna);
+        assertThat(faults.assignedActivityPreviewReads).hasSize(2);
+        assertThat(faults.assignedActivityPreviewReads.get(0).statements())
+                .isPositive().isEqualTo(faults.assignedActivityPreviewReads.get(1).statements());
+        assertThat(preview.path("title").asText()).isNotBlank();
+        assertThat(preview.path("notice").asText()).contains("checked and discarded", "authorized teacher", "out of the total");
+        assertThat(preview.path("closesAt").asText()).isEqualTo(closes.toString());
+        assertThat(preview.path("questionCount").asInt()).isEqualTo(10);
+        assertThat(preview.path("optionalQuestionCount").asInt()).isEqualTo(3);
+        assertThat(preview.path("requiredQuestionRevisionIds")).hasSize(7);
+        assertThat(preview.path("noticeId")).isNotEqualTo(otherPreview.path("noticeId"));
+        assertThat(assignedCount(assignment.id())).isZero();
+
+        var input = assignedStart(assignment, preview);
+        var key = UUID.randomUUID();
+        CLOCK.at(opens.minusNanos(1_000));
+        assertStartProblem(command(anna, assignment.path(), key, input), 409, "START_ENTRY_CLOSED");
+        CLOCK.at(opens);
+        expect(command(outsider, assignment.path(), key, input), 404);
+        assertStartProblem(command(anna, assignment.path(), key, assignedStart(assignment, otherPreview)), 409, "START_NOTICE_REQUIRED");
+        var started = body(command(anna, assignment.path(), key, input), 200);
+        assertThat(started.path("quizRevisionId").asText()).isEqualTo(activity.revision().toString());
+        var attempt = started.path("attemptId").asText();
+        var path = "/api/v2/attempts/" + attempt;
+        var view = body(request(anna, get(path), null), 200);
+        assertThat(view.path("activityKind").asText()).isEqualTo("UNGRADED");
+        assertThat(view.path("items")).hasSize(10);
+        var required = new ArrayList<JsonNode>();
+        view.path("items").forEach(item -> { if (item.path("required").asBoolean()) required.add(item); });
+        assertThat(required).hasSize(7);
+        expect(command(anna, path + "/submit", UUID.randomUUID(), json.createObjectNode()
+                .put("expectedStateVersion", view.path("stateVersion").asLong()).put("completionConfirmed", true)), 422);
+
+        var otherStart = assignedStart(other, assignedPreview(other, outsider));
+        CLOCK.at(closes);
+        assertStartProblem(command(outsider, other.path(), UUID.randomUUID(), otherStart), 409, "START_ENTRY_CLOSED");
+        CLOCK.at(closes.plusNanos(1_000));
+        assertStartProblem(command(outsider, other.path(), UUID.randomUUID(), otherStart), 409, "START_ENTRY_CLOSED");
+        expect(request(outsider, get(path), null), 404);
+        long version = view.path("stateVersion").asLong();
+        for (var item : required) {
+            var accepted = body(command(anna, path + "/responses", UUID.randomUUID(),
+                    scenarioResponse(item.at("/question/id").asText(), version)), 200);
+            version = accepted.path("stateVersion").asLong();
+        }
+        assertThat(body(request(anna, get(path), null), 200).path("state").asText()).isEqualTo("IN_PROGRESS");
+        var submit = json.createObjectNode().put("expectedStateVersion", version).put("completionConfirmed", true);
+        var submitKey = UUID.randomUUID();
+        var done = body(command(anna, path + "/submit", submitKey, submit), 200);
+        assertThat(done.path("completedAt").asText()).isNotBlank();
+        assertThat(body(command(anna, path + "/submit", submitKey, submit), 200).path("completedAt")).isEqualTo(done.path("completedAt"));
+        assertThat(body(command(anna, assignment.path(), key, input), 200)).isEqualTo(((ObjectNode) started).deepCopy().put("replayed", true));
+        assertThat(body(command(anna, assignment.path(), UUID.randomUUID(), input), 200)).isEqualTo(started);
+        assertStartProblem(command(anna, assignment.path(), key, assignedStart(assignment, otherPreview)), 409, "START_CONFLICT");
+
+        var counts = fresh(() -> sql.queryForMap("""
+                SELECT JSON_LENGTH(v.audience_members) roster_size, p.question_count,
+                       (SELECT COUNT(*) FROM attempt_assignment_start_binding b WHERE b.assignment_version_id=v.id) starts,
+                       (SELECT COUNT(*) FROM attempt_ungraded_participation WHERE attempt_id=UUID_TO_BIN(?) AND normalized_response IS NULL) discarded,
+                       (SELECT COUNT(*) FROM attempt_accepted_response WHERE attempt_id=UUID_TO_BIN(?)) assessed_answers,
+                       (SELECT COUNT(*) FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?)) assessed_submissions,
+                       (SELECT COUNT(*) FROM attempt_start_binding WHERE attempt_id=UUID_TO_BIN(?)) practice_allowances
+                FROM assignment_versions v JOIN quiz_activity_publications p ON p.id=v.completion_activity_id
+                WHERE v.id=UUID_TO_BIN(?)
+                """, attempt, attempt, attempt, attempt, assignment.reference().path("assignmentPublicationId").asText()));
+        assertThat(counts.values().stream().map(value -> ((Number) value).intValue()).toList())
+                .containsExactly(25, 10, 1, 7, 0, 0, 0);
+        assertThat(assignedCount(other.id())).isZero();
+
+        fresh(() -> sql.update("UPDATE fixture_scenario_assignment SET current_access=FALSE WHERE assignment_id=UUID_TO_BIN(?) AND member_id=UUID_TO_BIN(?)",
+                assignment.id().toString(), anna.id().toString()));
+        expect(command(anna, assignment.path(), key, input), 404);
+        expect(request(anna, get(path), null), 404);
+        expect(command(anna, path + "/submit", submitKey, submit), 404);
+    }
+
+    private record ActivityFixture(UUID quizId, UUID revision, UUID publication, Persona author) { }
+
+    @ParameterizedTest
+    @EnumSource(FaultMode.class)
+    void assignedCompletionActivityReconcilesReachedWriteAndExactReplay(FaultMode mode) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var activity = publishCompletionActivity(teacher, 2, 1);
+        var assignment = assignActivity(activity, teacher, List.of(anna), null, null, Instant.now().plusSeconds(600));
+        var input = assignedStart(assignment, assignedPreview(assignment, anna));
+        var key = UUID.randomUUID();
+        var reached = new java.util.concurrent.atomic.AtomicReference<UUID>();
+        faults.assignedActivityWrites = (notice, attempt) -> {
+            assertThat(notice.toString()).isEqualTo(input.path("noticeId").asText());
+            assertThat(assignedCount(assignment.id())).isOne();
+            assertThat(sql.queryForObject("SELECT BIN_TO_UUID(attempt_id) FROM attempt_assigned_activity_notice WHERE id=UUID_TO_BIN(?)",
+                    String.class, notice.toString())).isEqualTo(attempt.toString());
+            reached.set(attempt);
+            if (mode == FaultMode.ROLLBACK) throw new org.springframework.dao.DataAccessResourceFailureException("Reached assigned activity binding");
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() { throw new IllegalStateException("Lost assigned activity start acknowledgement"); }
+            });
+        };
+        assertStartProblem(command(anna, assignment.path(), key, input), 503,
+                mode == FaultMode.ROLLBACK ? "START_PERSISTENCE_UNAVAILABLE" : "START_UNKNOWN_OUTCOME");
+        assertThat(reached.get()).isNotNull();
+        int committed = mode == FaultMode.ROLLBACK ? 0 : 1;
+        assertThat(assignedCount(assignment.id())).isEqualTo(committed);
+        assertThat(assignedReceiptCount(assignment.id())).isEqualTo(committed);
+        assertThat(fresh(() -> countActivityAttempts(activity.quizId()))).isEqualTo(committed);
+        faults.assignedActivityWrites = null;
+        var retry = body(command(anna, assignment.path(), key, input), 200);
+        assertThat(retry.path("replayed").asBoolean()).isEqualTo(committed == 1);
+        assertThat(uuid(retry, "attemptId").equals(reached.get())).isEqualTo(committed == 1);
+        assertThat(assignedCount(assignment.id())).isOne();
+        assertThat(assignedReceiptCount(assignment.id())).isOne();
+    }
+
+    @Test
+    void assignedCompletionActivitySerializesAnEntrantWithoutBlockingARosterPeer() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var boris = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var activity = publishCompletionActivity(teacher, 2, 1);
+        var assignment = assignActivity(activity, teacher, List.of(anna, boris), null, null, Instant.now().plusSeconds(600));
+        var annaInput = assignedStart(assignment, assignedPreview(assignment, anna));
+        var borisInput = assignedStart(assignment, assignedPreview(assignment, boris));
+        var key = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var blockingConnection = new java.util.concurrent.atomic.AtomicLong();
+        faults.assignedActivityWrites = (notice, attempt) -> {
+            if (notice.toString().equals(annaInput.path("noticeId").asText())) {
+                blockingConnection.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reached.countDown();
+                assertThat(release.await(45, TimeUnit.SECONDS)).isTrue();
+            }
+        };
+        var threads = Executors.newFixedThreadPool(4);
+        try {
+            var leader = threads.submit(() -> command(anna, assignment.path(), key, annaInput));
+            assertThat(reached.await(18, TimeUnit.SECONDS)).isTrue();
+            var replay = threads.submit(() -> command(anna, assignment.path(), key, annaInput));
+            var competing = threads.submit(() -> command(anna, assignment.path(), UUID.randomUUID(), annaInput));
+            var peer = threads.submit(() -> command(boris, assignment.path(), UUID.randomUUID(), borisInput));
+            org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID
+                    WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='attempt_assigned_activity_notice' AND b.PROCESSLIST_ID=?
+                    """, Integer.class, blockingConnection.get()) >= 2);
+            var peerAck = body(peer.get(12, TimeUnit.SECONDS), 200);
+            assertThat(assignedCount(assignment.id())).isOne();
+            assertThat(fresh(() -> sql.queryForObject("SELECT BIN_TO_UUID(participant_id) FROM attempt_assigned_activity_notice WHERE attempt_id=UUID_TO_BIN(?)",
+                    String.class, peerAck.path("attemptId").asText()))).isEqualTo(boris.id().toString());
+            release.countDown();
+            var ack = body(leader.get(15, TimeUnit.SECONDS), 200);
+            assertThat(body(replay.get(15, TimeUnit.SECONDS), 200)).isEqualTo(((ObjectNode) ack).deepCopy().put("replayed", true));
+            assertThat(body(competing.get(15, TimeUnit.SECONDS), 200)).isEqualTo(ack);
+            assertThat(assignedCount(assignment.id())).isEqualTo(2);
+        } finally {
+            release.countDown();
+            threads.shutdownNow();
+            assertThat(threads.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void assignedCompletionActivityRequiresExactOrganizationAndOpenApiContracts() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var elsewhere = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var organization = UUID.randomUUID();
+        enrollScenarioOrganization(anna.id(), organization);
+        enrollScenarioOrganization(elsewhere.id(), UUID.randomUUID());
+        when(memberships.isMemberOfOrganization(teacher.id(), organization)).thenReturn(true);
+        var activity = publishCompletionActivity(teacher, 2, 1);
+        var assignment = assignActivity(activity, teacher, List.of(anna, elsewhere), organization, null, Instant.now().plusSeconds(600));
+        var preview = assignedPreview(assignment, anna);
+        var input = assignedStart(assignment, preview);
+        expect(request(elsewhere, post(assignment.path() + "/preview"), assignment.reference()), 404);
+        expect(command(elsewhere, assignment.path(), UUID.randomUUID(), input), 404);
+        assertStartProblem(command(anna, assignment.path(), UUID.randomUUID(),
+                input.deepCopy().put("assignmentPublicationNumber", 2)), 404, "START_ACCESS_DENIED");
+        var key = UUID.randomUUID();
+        var started = body(command(anna, assignment.path(), key, input), 200);
+        fresh(() -> sql.update("DELETE FROM fixture_scenario_organization WHERE user_id=UUID_TO_BIN(?)", anna.id().toString()));
+        expect(command(anna, assignment.path(), key, input), 404);
+        expect(request(anna, get("/api/v2/attempts/" + started.path("attemptId").asText()), null), 404);
+        assertThat(assignedCount(assignment.id())).isOne();
+
+        var contract = body(request(teacher, get("/v3/api-docs/attempts-v2"), null), 200);
+        String template = "/api/v2/attempts/assignments/{assignmentId}/activities/{activityId}";
+        for (var route : List.of(template, template + "/preview")) {
+            var operation = contract.path("paths").path(route).path("post");
+            assertThat(operation.path("operationId").asText()).isIn("startAssignedCompletionActivity", "previewAssignedCompletionActivity");
+            assertThat(operation.at("/requestBody/content/application~1json/schema/$ref").asText()).contains("AssignedCompletionActivity");
+            assertThat(operation.at("/responses/404/content/application~1problem+json/schema/$ref").asText()).endsWith("/PublicPracticeStartProblem");
+            assertThat(body(request(teacher, get("/v3/api-docs"), null), 200).path("paths").path(route).path("post").path("operationId"))
+                    .isEqualTo(operation.path("operationId"));
+            assertThat(body(request(teacher, get("/v3/api-docs/assignments"), null), 200).path("paths").has(route)).isFalse();
+        }
+        assertThat(body(request(teacher, get("/api/v1/api-summary"), null), 200).toString()).contains("attempts-v2", "assignments");
+    }
+
+    @Test
+    void assignedCompletionActivityPinsPublicationAndSerializesCurrentAccessChanges() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var boris = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var activity = publishCompletionActivity(teacher, 2, 1);
+        var assignment = assignActivity(activity, teacher, List.of(anna, boris), null, null, Instant.now().plusSeconds(600));
+        var annaInput = assignedStart(assignment, assignedPreview(assignment, anna));
+        var borisInput = assignedStart(assignment, assignedPreview(assignment, boris));
+        var key = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var blockingConnection = new java.util.concurrent.atomic.AtomicLong();
+        faults.assignedActivityWrites = (notice, attempt) -> {
+            if (notice.toString().equals(annaInput.path("noticeId").asText())) {
+                blockingConnection.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reached.countDown();
+                assertThat(release.await(40, TimeUnit.SECONDS)).isTrue();
+            }
+        };
+        var threads = Executors.newFixedThreadPool(2);
+        JsonNode started;
+        try {
+            var start = threads.submit(() -> command(anna, assignment.path(), key, annaInput));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var revoke = threads.submit(() -> fresh(() -> sql.update("""
+                    UPDATE fixture_scenario_assignment SET current_access=FALSE
+                    WHERE assignment_id=UUID_TO_BIN(?) AND member_id=UUID_TO_BIN(?)
+                    """, assignment.id().toString(), anna.id().toString())));
+            org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID
+                    WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='fixture_scenario_assignment' AND b.PROCESSLIST_ID=?
+                    """, Integer.class, blockingConnection.get()) > 0);
+            assertThat(assignedCount(assignment.id())).isZero();
+            release.countDown();
+            started = body(start.get(15, TimeUnit.SECONDS), 200);
+            assertThat(revoke.get(15, TimeUnit.SECONDS)).isOne();
+        } finally {
+            release.countDown();
+            threads.shutdownNow();
+            assertThat(threads.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+        expect(command(anna, assignment.path(), key, annaInput), 404);
+
+        var draft = body(request(teacher, get("/api/v1/assignments/{id}/draft", assignment.id()), null), 200);
+        var config = (ObjectNode) draft.path("configuration").deepCopy();
+        ((ObjectNode) config.path("availability")).put("closesAt", Instant.now().plusSeconds(1200).toString());
+        var update = json.createObjectNode().put("commandId", UUID.randomUUID().toString())
+                .put("expectedVersion", draft.path("version").asLong());
+        update.set("configuration", config);
+        var saved = body(request(teacher, put("/api/v1/assignments/{id}/draft", assignment.id()), update), 200);
+        var current = body(command(teacher, "/api/v1/assignments/" + assignment.id() + "/publish", UUID.randomUUID(),
+                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
+        assertStartProblem(command(boris, assignment.path(), UUID.randomUUID(), borisInput), 409, "START_STALE_PUBLICATION");
+        var replaced = new AssignedActivityFixture(assignment.id(), assignment.path(), json.createObjectNode()
+                .put("assignmentPublicationId", current.path("publicationId").asText())
+                .put("assignmentPublicationNumber", current.path("publicationNumber").asInt()));
+        var input = assignedStart(replaced, assignedPreview(replaced, boris));
+        var recent = body(command(boris, replaced.path(), UUID.randomUUID(), input), 200);
+        assertThat(recent.path("attemptId")).isNotEqualTo(started.path("attemptId"));
+        assertThat(recent.path("quizRevisionId")).isEqualTo(started.path("quizRevisionId"));
+        assertThat(fresh(() -> sql.queryForObject("""
+                SELECT BIN_TO_UUID(assignment_version_id) FROM attempt_assignment_start_binding WHERE attempt_id=UUID_TO_BIN(?)
+                """, String.class, started.path("attemptId").asText())))
+                .isEqualTo(assignment.reference().path("assignmentPublicationId").asText());
+    }
+
+    private ActivityFixture publishCompletionActivity(Persona author, int questions, int requirements) throws Exception {
+        var draft = draft(author, questions, QuestionType.TRUE_FALSE);
+        var flat = publishBody(author, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var settings = activityPublication(flat, 0);
+        var required = settings.putArray("requiredQuestionRevisionIds");
+        for (int index = 0; index < requirements; index++) required.add(flat.path("questionRevisionIds").get(index));
+        var published = body(request(author, post(ACTIVITIES, draft.id()), settings), 200);
+        return new ActivityFixture(draft.id(), uuid(flat, "quizRevisionId"), uuid(published, "publicationId"), author);
+    }
+
+    private record AssignedActivityFixture(UUID id, String path, ObjectNode reference) { }
+
+    private AssignedActivityFixture assignActivity(ActivityFixture activity, Persona teacher, List<Persona> learners, UUID organization,
+            Instant opens, Instant closes) throws Exception {
+        var id = UUID.randomUUID();
+        var roster = UUID.randomUUID();
+        var draft = assignedScenarioDraft(id, activity.revision(), roster, learners.get(0).id(), closes);
+        var configuration = (ObjectNode) draft.path("configuration");
+        configuration.put("contentSchemaVersion", 1);
+        if (organization != null) configuration.putObject("scope").put("kind", "ORGANIZATION").put("organizationId", organization.toString());
+        if (opens != null) ((ObjectNode) configuration.path("availability")).put("opensAt", opens.toString());
+        var policy = (ObjectNode) configuration.path("policy");
+        policy.remove("scenario");
+        policy.put("presetId", "ASSIGNED_COMPLETION_ACTIVITY").put("completionActivityPublicationId", activity.publication().toString());
+        var members = ((ObjectNode) configuration.path("audience")).putArray("memberIds");
+        for (var learner : learners) {
+            members.add(learner.id().toString());
+            allowScenarioAssignment(id, teacher.id(), learner.id(), roster, activity.revision(), organization, activity.author().id());
+        }
+        var saved = body(request(teacher, post("/api/v1/assignments/drafts"), draft), 201);
+        var assigned = body(command(teacher, "/api/v1/assignments/" + id + "/publish", UUID.randomUUID(),
+                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
+        return new AssignedActivityFixture(id, "/api/v2/attempts/assignments/" + id + "/activities/" + activity.publication(),
+                json.createObjectNode().put("assignmentPublicationId", assigned.path("publicationId").asText())
+                        .put("assignmentPublicationNumber", assigned.path("publicationNumber").asInt()));
+    }
+
+    private JsonNode assignedPreview(AssignedActivityFixture assignment, Persona learner) throws Exception {
+        return body(request(learner, post(assignment.path() + "/preview"), assignment.reference()), 200);
+    }
+
+    private ObjectNode assignedStart(AssignedActivityFixture assignment, JsonNode preview) {
+        return assignment.reference().deepCopy().put("noticeId", preview.path("noticeId").asText())
+                .put("noticeVersion", preview.path("noticeVersion").asInt());
+    }
+
+    @Test
     void assignedScenarioPublishesStartsAndFinishesThroughLearnerHttp() throws Exception {
         var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
         var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
@@ -1031,7 +1368,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var problem = body(result, status);
         assertThat(result.getResponse().getContentType()).startsWith("application/problem+json");
         assertThat(problem.path("code").asText()).isEqualTo(code);
-        assertThat(problem.path("detail").asText()).isEqualTo("Assigned scenario could not be started");
+        var detail = result.getRequest().getRequestURI().contains("/activities/")
+                ? "Completion activity request could not be processed" : "Assigned scenario could not be started";
+        assertThat(problem.path("detail").asText()).isEqualTo(detail);
     }
 
     private int assignedReceiptCount(UUID assignment) {
@@ -1103,19 +1442,24 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     private void allowScenarioAssignment(UUID assignment, UUID teacher, UUID member, UUID roster, UUID revision,
             UUID organization) {
+        allowScenarioAssignment(assignment, teacher, member, roster, revision, organization, teacher);
+    }
+
+    private void allowScenarioAssignment(UUID assignment, UUID teacher, UUID member, UUID roster, UUID revision,
+            UUID organization, UUID sourceOwner) {
         sql.execute("""
                 CREATE TABLE IF NOT EXISTS fixture_scenario_assignment (
                     assignment_id BINARY(16) NOT NULL, teacher BINARY(16) NOT NULL,
                     member_id BINARY(16) NOT NULL, roster BINARY(16) NOT NULL, revision BINARY(16) NOT NULL,
-                    organization_id BINARY(16),
+                    organization_id BINARY(16), source_owner BINARY(16) NOT NULL,
                     current_access BOOLEAN NOT NULL, PRIMARY KEY (assignment_id, member_id)
                 ) ENGINE=InnoDB
                 """);
         sql.update("""
                 INSERT INTO fixture_scenario_assignment VALUES
-                (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),TRUE)
+                (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),TRUE)
                 """, assignment.toString(), teacher.toString(), member.toString(), roster.toString(), revision.toString(),
-                Objects.toString(organization, null));
+                Objects.toString(organization, null), sourceOwner.toString());
     }
 
     private void enrollScenarioOrganization(UUID user, UUID organization) {
@@ -3192,7 +3536,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
             return (actor, scope, definition) -> {
                 var members = sql.query("""
                         SELECT BIN_TO_UUID(f.member_id) FROM fixture_scenario_assignment f
-                        JOIN quiz_revisions r ON r.id=f.revision AND r.owner_id=f.teacher
+                        JOIN quiz_revisions r ON r.id=f.revision AND r.owner_id=f.source_owner
                         WHERE f.teacher=UUID_TO_BIN(?) AND f.roster=UUID_TO_BIN(?) AND f.revision=UUID_TO_BIN(?)
                             AND f.organization_id <=> UUID_TO_BIN(?)
                         FOR SHARE
@@ -3254,6 +3598,25 @@ class QuizPublicationHttpMySqlIntegrationTest {
         List<Wire> activityMetadataReads;
         final ThreadLocal<CountCheckpoint> activityBindingCheckpoint = new ThreadLocal<>();
         volatile AssignedStartCheckpoint assignedStart;
+        volatile AssignedStartCheckpoint assignedActivityWrites;
+        List<Wire> assignedActivityPreviewReads;
+
+        @Around("execution(* uk.gegc.quizmaker.features.assignment.application.impl.AssignmentStartContextServiceImpl.lockPreviewPublication(..))")
+        Object measureAssignedActivityPreview(ProceedingJoinPoint point) throws Throwable {
+            return measureReads(point, assignedActivityPreviewReads);
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAssignedActivityNoticeRepository.bind(..))")
+        Object afterAssignedActivityNotice(ProceedingJoinPoint point) throws Throwable {
+            var result = point.proceed();
+            var checkpoint = assignedActivityWrites;
+            if (Boolean.TRUE.equals(result) && checkpoint != null) {
+                var notice = (UUID) point.getArgs()[0];
+                var start = (uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Acknowledgement) point.getArgs()[1];
+                checkpoint.reach(notice, start.attemptId());
+            }
+            return result;
+        }
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.infra.repository.JdbcCompletionActivityPublicationRepository.read(..))")
         Object measureActivityMetadata(ProceedingJoinPoint point) throws Throwable {

@@ -17,6 +17,7 @@ public interface AssignmentPublicationRepository {
     Optional<Receipt> receipt(UUID assignmentId, UUID actorId, UUID commandId);
     Optional<Captured> snapshot(UUID assignmentId, UUID id, Status status);
     boolean revisionExists(UUID id, int schemaVersion);
+    boolean completionActivityMatches(UUID publicationId, UUID revisionId);
     Optional<FormalSource> formalSource(UUID revisionId);
     /** Called after locking the assignment head, shared with start and adjustment writers. */
     boolean attemptPolicyFixed(UUID assignmentId);

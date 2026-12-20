@@ -1,5 +1,24 @@
 # QuizMaker Testing Guide
 
+## Assigned completion-only activities (#1072)
+
+Use JDK 17, the offline fixture environment and disposable MySQL.
+
+```bash
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#assignedCompletionActivity*,AssignmentContractTest,AttemptStartValidationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1072-verify-RUN
+```
+
+The real MVC and MySQL journey publishes a reflection, captures the roster and deadline,
+issues the learner notice, starts and explicitly completes the ungraded attempt. Check that
+seven required answers can complete a ten-question form after new entry closes and that
+the remaining roster members have no manufactured attempts. Compare preview statements
+for distinct roster sizes. Negative controls exercise the exact organization, current
+access and foreign notice. After a failure at the binding write checkpoint, retry the
+original command. For concurrent starts, observe two same-entrant requests waiting on the
+notice row and a peer from the same roster committing before the first learner releases it.
+
 ## Completion-only publication and start (#1063)
 
 Use JDK 17, the offline fixture environment and disposable MySQL.

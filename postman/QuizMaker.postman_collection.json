@@ -51670,6 +51670,1046 @@
           }
         }
       ]
+    },
+    {
+      "name": "57 Assigned completion activity",
+      "description": "Independent #1072 localhost scenario. The fixture provides a published reflection and exact roster. The teacher publishes the assignment, the rostered learner completes and reopens it, and an outsider is denied. The fixture verifies durable participation and restores the localhost stack.",
+      "item": [
+        {
+          "name": "01 Discover the assignment and participant groups",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const urls = pm.response.json().groups.map(group => group.specUrl);",
+                  "pm.test(\"Discovery advertises both groups\", () => {",
+                  "    pm.expect(urls).to.include.members([\"/v3/api-docs/assignments\", \"/v3/api-docs/attempts-v2\"]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "description": "Read operation grouping from local API discovery."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "02 Read the assigned activity draft contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const endpoints = pm.response.json().paths;",
+                  "const draft = endpoints[\"/api/v1/assignments/drafts\"].post;",
+                  "pm.test(\"The draft documents the assigned completion policy\", () => {",
+                  "    const example = draft.requestBody.content[\"application/json\"].examples[\"Assigned completion activity\"].value;",
+                  "    pm.expect(example.configuration.policy.presetId).to.eql(\"ASSIGNED_COMPLETION_ACTIVITY\");",
+                  "    pm.expect(endpoints[\"/api/v1/assignments/{assignmentId}/publish\"].post.operationId).to.eql(\"publishAssignmentDraft\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/assignments",
+            "description": "Read the named assignment example and publication operation."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "03 Read the assigned launch contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const paths = pm.response.json().paths;",
+                  "const path = \"/api/v2/attempts/assignments/{assignmentId}/activities/{activityId}\";",
+                  "pm.test(\"The assigned operations use named schemas\", () => {",
+                  "    pm.expect(paths[path + \"/preview\"].post.operationId).to.eql(\"previewAssignedCompletionActivity\");",
+                  "    pm.expect(paths[path].post.operationId).to.eql(\"startAssignedCompletionActivity\");",
+                  "    pm.expect(paths[path].post.requestBody.content[\"application/json\"].schema.$ref).to.include(\"AssignedCompletionActivityStartRequest\");",
+                  "    pm.expect(paths[path].post.responses[\"409\"].content).to.have.property(\"application/problem+json\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/attempts-v2",
+            "description": "Read preview and start in the attempts-v2 OpenAPI group."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "04 Sign in as the teacher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test(\"A synthetic session is available\", () => pm.expect(token).to.be.a(\"string\").and.not.be.empty);",
+                  "pm.variables.set(\"q1072TeacherToken\", token);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "login in the auth OpenAPI group.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{q1072TeacherUsername}}\",\"password\":\"{{q1072TeacherPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "05 Sign in as the learner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test(\"A synthetic session is available\", () => pm.expect(token).to.be.a(\"string\").and.not.be.empty);",
+                  "pm.variables.set(\"q1072LearnerToken\", token);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "login in the auth OpenAPI group.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{q1072LearnerUsername}}\",\"password\":\"{{q1072LearnerPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "06 Sign in as the outsider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test(\"A synthetic session is available\", () => pm.expect(token).to.be.a(\"string\").and.not.be.empty);",
+                  "pm.variables.set(\"q1072OutsiderToken\", token);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "login in the auth OpenAPI group.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{q1072OutsiderUsername}}\",\"password\":\"{{q1072OutsiderPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "07 Create the assigned reflection draft",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 201\", () => pm.response.to.have.status(201));",
+                  "const draft = pm.response.json();",
+                  "pm.test(\"The draft captures the exact activity and roster\", () => {",
+                  "    pm.expect(draft.assignmentId).to.eql(pm.environment.get(\"q1072Assignment\"));",
+                  "    pm.expect(draft.configuration.policy.completionActivityPublicationId).to.eql(pm.environment.get(\"q1072Activity\"));",
+                  "    pm.expect(draft.configuration.audience.memberIds).to.have.length(1);",
+                  "});",
+                  "const publish = JSON.parse(pm.environment.get(\"q1072PublishExample\"));",
+                  "publish.expectedVersion = draft.version;",
+                  "pm.variables.set(\"q1072Publish\", JSON.stringify(publish));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072TeacherToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/drafts",
+            "description": "CreateAssignmentDraftRequest in assignments with the exact activity publication and roster.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Draft}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "08 Publish the immutable assignment",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const publication = pm.response.json();",
+                  "pm.test(\"Publication retains the expected quiz revision\", () => {",
+                  "    pm.expect(publication.quizRevisionId).to.eql(pm.environment.get(\"q1072Revision\"));",
+                  "    pm.expect(publication.validationFindings).to.eql([]);",
+                  "});",
+                  "const preview = JSON.parse(pm.environment.get(\"q1072PreviewExample\"));",
+                  "preview.assignmentPublicationId = publication.publicationId;",
+                  "preview.assignmentPublicationNumber = publication.publicationNumber;",
+                  "pm.variables.set(\"q1072Preview\", JSON.stringify(preview));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072TeacherToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{q1072Assignment}}/publish",
+            "description": "publishAssignmentDraft in assignments, using the captured draft version.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Publish}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "09 Deny preview outside the roster",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 404\", () => pm.response.to.have.status(404));",
+                  "pm.test(\"The denial contains no assigned notice or title\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.status).to.eql(404);",
+                  "    pm.expect(problem).not.to.have.any.keys(\"noticeId\", \"requiredQuestionRevisionIds\");",
+                  "    pm.expect(JSON.stringify(problem)).not.to.include(pm.environment.get(\"q1072Title\"));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072OutsiderToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1072Assignment}}/activities/{{q1072Activity}}/preview",
+            "description": "previewAssignedCompletionActivity returns the unavailable problem to a learner outside the captured roster.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Preview}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "10 Preview the deadline, requirements and notice",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const view = pm.response.json();",
+                  "pm.test(\"The learner receives the captured title, deadline and notice\", () => {",
+                  "    pm.expect(view.title).to.eql(pm.environment.get(\"q1072Title\"));",
+                  "    pm.expect(view.closesAt).to.eql(pm.environment.get(\"q1072Deadline\"));",
+                  "    pm.expect(view.quizRevisionId).to.eql(pm.environment.get(\"q1072Revision\"));",
+                  "    pm.expect(view.requiredQuestionRevisionIds).to.have.length(1);",
+                  "    pm.expect(view.questionCount).to.eql(2);",
+                  "    pm.expect(view.optionalQuestionCount).to.eql(1);",
+                  "    pm.expect(view.notice).to.include(\"checked and discarded\").and.include(\"authorized teacher\");",
+                  "});",
+                  "const start = JSON.parse(pm.environment.get(\"q1072StartExample\"));",
+                  "Object.assign(start, JSON.parse(pm.variables.get(\"q1072Preview\")));",
+                  "start.noticeId = view.noticeId;",
+                  "start.noticeVersion = view.noticeVersion;",
+                  "pm.variables.set(\"q1072Start\", JSON.stringify(start));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1072Assignment}}/activities/{{q1072Activity}}/preview",
+            "description": "previewAssignedCompletionActivity supplies the notice and exact assigned participation requirements.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Preview}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "11 Reject a start with an unissued notice",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.variables.get(\"q1072Start\"));",
+                  "body.noticeId = pm.variables.replaceIn(\"{{$guid}}\");",
+                  "pm.variables.set(\"q1072Unissued\", JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 409\", () => pm.response.to.have.status(409));",
+                  "pm.test(\"The failed start returns a problem without an attempt\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json()).not.to.have.property(\"attemptId\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1072StartKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1072Assignment}}/activities/{{q1072Activity}}",
+            "description": "startAssignedCompletionActivity rejects an unknown notice reference.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Unissued}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "12 Start through assignment authority",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const start = pm.response.json();",
+                  "pm.test(\"A fresh start captures the original quiz revision\", () => {",
+                  "    pm.expect(start.replayed).to.eql(false);",
+                  "    pm.expect(start.quizRevisionId).to.eql(pm.environment.get(\"q1072Revision\"));",
+                  "    pm.expect(start.attemptId).to.be.a(\"string\");",
+                  "});",
+                  "pm.variables.set(\"q1072Attempt\", start.attemptId);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1072StartKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1072Assignment}}/activities/{{q1072Activity}}",
+            "description": "startAssignedCompletionActivity uses the scoped publication and the issued notice.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Start}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "13 Read the required and optional questions",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const view = pm.response.json();",
+                  "pm.test(\"An ungraded form includes both questions and no assessment fields\", () => {",
+                  "    pm.expect(view.activityKind).to.eql(\"UNGRADED\");",
+                  "    pm.expect(view.items.map(item => item.required)).to.eql([true, false]);",
+                  "    pm.expect(view).not.to.have.any.keys(\"score\", \"grade\", \"result\");",
+                  "});",
+                  "const answer = JSON.parse(pm.environment.get(\"q1072ResponseExample\"));",
+                  "answer.formItemId = view.items.find(item => item.required).question.id;",
+                  "answer.expectedStateVersion = view.stateVersion;",
+                  "answer.response = {type:\"TRUE_FALSE\", answer:true};",
+                  "pm.variables.set(\"q1072Response\", JSON.stringify(answer));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1072Attempt}}",
+            "description": "readParticipantAttempt shows the saved form with explicit participation requirements."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "14 Record the required participation",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const participation = pm.response.json();",
+                  "pm.test(\"The response confirms only ungraded participation\", () => {",
+                  "    pm.expect(participation.activityKind).to.eql(\"UNGRADED\");",
+                  "    pm.expect(participation).not.to.have.any.keys(\"score\", \"correct\", \"grade\");",
+                  "});",
+                  "const finish = JSON.parse(pm.environment.get(\"q1072SubmitExample\"));",
+                  "finish.expectedStateVersion = participation.stateVersion;",
+                  "pm.variables.set(\"q1072Finish\", JSON.stringify(finish));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1072Attempt}}/responses",
+            "description": "acceptAttemptResponse validates participation in the saved form without a grade.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Response}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "15 Explicitly complete with the optional question unanswered",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const result = pm.response.json();",
+                  "pm.test(\"Explicit submission records a completion time\", () => {",
+                  "    pm.expect(result.attemptId).to.eql(pm.variables.get(\"q1072Attempt\"));",
+                  "    pm.expect(result.activityKind).to.eql(\"UNGRADED\");",
+                  "    pm.expect(result.completedAt).to.be.a(\"string\");",
+                  "});",
+                  "pm.variables.set(\"q1072CompletedAt\", result.completedAt);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1072Attempt}}/submit",
+            "description": "submitAttempt records explicit completion for the assigned activity.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Finish}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "16 Recover the same attempt with the original key and body",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const ack = pm.response.json();",
+                  "pm.test(\"Exact replay returns the committed attempt\", () => {",
+                  "    pm.expect(ack.attemptId).to.eql(pm.variables.get(\"q1072Attempt\"));",
+                  "    pm.expect(ack.replayed).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1072StartKey}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1072Assignment}}/activities/{{q1072Activity}}",
+            "description": "startAssignedCompletionActivity replays the exact start after completion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Start}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "17 Reopen with a new command key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const ack = pm.response.json();",
+                  "pm.test(\"A new command key does not create a second attempt\", () => {",
+                  "    pm.expect(ack.attemptId).to.eql(pm.variables.get(\"q1072Attempt\"));",
+                  "    pm.expect(ack.replayed).to.eql(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{q1072Assignment}}/activities/{{q1072Activity}}",
+            "description": "startAssignedCompletionActivity reopens the single attempt for the same assignment publication.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1072Start}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "18 Resume the completed reflection",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const view = pm.response.json();",
+                  "pm.test(\"Reopening preserves the original completion\", () => {",
+                  "    pm.expect(view.state).to.eql(\"COMPLETED\");",
+                  "    pm.expect(view.completedAt).to.eql(pm.variables.get(\"q1072CompletedAt\"));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1072Attempt}}",
+            "description": "readParticipantAttempt returns the committed completion after reopening."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "19 Sign out the teacher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204\", () => pm.response.to.have.status(204));",
+                  "pm.variables.unset(\"q1072TeacherToken\");"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072TeacherToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "logout in the auth OpenAPI group."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "20 Sign out the learner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204\", () => pm.response.to.have.status(204));",
+                  "pm.variables.unset(\"q1072LearnerToken\");"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "logout in the auth OpenAPI group."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "21 Sign out the outsider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 204\", () => pm.response.to.have.status(204));",
+                  "pm.variables.unset(\"q1072OutsiderToken\");",
+                  "[\"Publish\", \"Preview\", \"Start\", \"Unissued\", \"Attempt\", \"Response\", \"Finish\", \"CompletedAt\"]",
+                  "    .forEach(name => pm.variables.unset(\"q1072\" + name));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1072OutsiderToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "logout in the auth OpenAPI group."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
     }
   ]
 }

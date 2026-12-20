@@ -37,7 +37,7 @@ def label(name):
     return local.docker('inspect', '--format', '{{index .Config.Labels "' + name + '"}}', local.APP)
 
 
-def prepare(root):
+def prepare(root, attempt_flags=('ASSIGNED_SCENARIO_START_ENABLED', 'BRANCH_PARTICIPANT_ENABLED')):
     local.check_target()
     local.require(label('com.docker.compose.project.config_files') == str(CONFIG) and not label(LABEL),
                   'Another fixture owns the localhost app.')
@@ -59,10 +59,9 @@ def prepare(root):
     database(f"CREATE DATABASE `{catalog}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci; "
              f"GRANT ALL PRIVILEGES ON `{catalog}`.* TO 'quizmaker'@'%';")
     overlay = root / 'overlay.json'
-    flags = ('QUIZMAKER_ASSIGNMENTS_DRAFTS_ENABLED', 'QUIZMAKER_ASSIGNMENTS_PUBLICATION_ENABLED',
-             'QUIZMAKER_ATTEMPTS_ASSIGNED_SCENARIO_START_ENABLED', 'QUIZMAKER_ATTEMPTS_BRANCH_PARTICIPANT_ENABLED',
-             'QUIZMAKER_ATTEMPTS_PARTICIPANT_VIEW_ENABLED', 'QUIZMAKER_ATTEMPTS_RESPONSE_ACCEPTANCE_ENABLED',
-             'QUIZMAKER_ATTEMPTS_SUBMISSION_ENABLED')
+    flags = ['QUIZMAKER_ASSIGNMENTS_DRAFTS_ENABLED', 'QUIZMAKER_ASSIGNMENTS_PUBLICATION_ENABLED']
+    flags.extend('QUIZMAKER_ATTEMPTS_' + flag for flag in (*attempt_flags, 'PARTICIPANT_VIEW_ENABLED',
+                                                        'RESPONSE_ACCEPTANCE_ENABLED', 'SUBMISSION_ENABLED'))
     local.save_private(overlay, {'services': {'app': {
         'labels': {LABEL: catalog},
         'entrypoint': ['java', '-Dloader.path=/q1075/', '-Dloader.main=AssignedScenarioLocal',
@@ -78,6 +77,7 @@ def prepare(root):
         digest = hashlib.file_digest(artifact, 'sha256').hexdigest()
     local.require(local.docker('exec', local.APP, 'sha256sum', '/app/app.jar').split()[0] == digest,
                   'The localhost application JAR differs from the verified build.')
+    (root / 'jar.sha256').write_text(digest + '\n')
     return catalog
 
 

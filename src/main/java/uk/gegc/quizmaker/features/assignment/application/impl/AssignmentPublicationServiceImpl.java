@@ -190,6 +190,8 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         require(sources.size()==1,INVALID_REFERENCE);
         var labels=sources.get(0).verify(actor,scope,definition);
         require(repository.revisionExists(definition.quizRevisionId(),definition.contentSchemaVersion()),INVALID_REFERENCE);
+        var activity = definition.policy().completionActivityPublicationId();
+        require(activity == null || repository.completionActivityMatches(activity, definition.quizRevisionId()), INVALID_REFERENCE);
         return labels;
     }
     private Captured snapshot(Head h,UUID id,Status status) {
@@ -209,6 +211,9 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                 var authored = definition.withPolicy(new PolicyReference(policy.schemaVersion(), policy.preset(),
                         policy.formalExam().draftSettings()));
                 require(verify(actor, h.scope(), authored).equals(captured.designations()), INVALID_REFERENCE);
+            }
+            if (policy.completionActivityPublicationId() != null) {
+                require(verify(actor, h.scope(), definition).equals(captured.designations()), INVALID_REFERENCE);
             }
             return new Result(r.version(), captured, true);
         });

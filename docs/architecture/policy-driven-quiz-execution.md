@@ -6990,6 +6990,55 @@ The new launch switch defaults to false. Pause it to stop new launches while pre
 authorized replay and existing attempts. #695 owns integrated activation. #1073 owns
 retained responses and author explanations.
 
+### Assigned completion-only activities (#1072)
+
+An authorized teacher uses the existing assignment draft and publish commands with
+`ASSIGNED_COMPLETION_ACTIVITY/v1`, the exact flat `quizRevisionId`,
+`policy.completionActivityPublicationId`, an authenticated roster and `availability.closesAt`.
+The published assignment stores the roster, scope, opening and closing instants, and the
+immutable activity reference. Source authorization and roster provenance are checked separately
+from the management permission. Versioned publication preserves the older captured activity and
+its requirements. The assignment can continue to use its original activity after quiz republication
+while its source remains available.
+
+For web and iOS, use `POST /api/v2/attempts/assignments/{assignmentId}/activities/{activityId}/preview`
+with the published `assignmentPublicationId` and `assignmentPublicationNumber`. The authenticated
+learner needs current scoped `ATTEMPT_READ` and the applicable organization membership. The response
+contains the captured title, UTC close, question counts, required revision IDs, and the assigned
+privacy notice. Display this notice before calling the same path without `/preview` with the same
+publication reference, `noticeId`, `noticeVersion` and `Idempotency-Key`. The notice row binds
+presentation evidence to the learner and exact assignment publication. Preview opens zero attempts.
+
+The owner approved a start window of `[opensAt, closesAt)` and one attempt per learner per
+assignment publication. A learner who starts at 17:58 can answer and explicitly submit at 18:03
+after the 18:00 close while still authorized. An otherwise eligible learner without an attempt
+cannot start at 18:00. The close does not introduce an individual timer or complete the activity.
+Current `ATTEMPT_CREATE` is checked before receipt lookup. An exact retry recovers the original
+acknowledgement. A new key with the matching notice reopens the saved attempt. Read current state
+with `GET /api/v2/attempts/{attemptId}`. The existing participant read, response and submit paths
+check the captured assignment and current authority. Revocation of start availability preserves
+access to an already committed attempt while the participant grant holds.
+
+Start holds the shared assignment head and current participant authorization through its writable
+READ_COMMITTED boundary. The entrant's notice row serializes starts before receipt reservation.
+The canonical form, participant, ungraded state, assignment binding, notice and receipt commit
+together. The assigned variant uses the untimed fixed form and the existing ungraded writer, with
+no assessment allowance, response retention, answer digest or grading job. For #644, start with
+the scoped `assignment_versions` roster and `completion_activity_id`. Join the activity's saved
+total and left-join the version's `attempt_assigned_activity_notice` by learner. The optional
+committed attempt points to its canonical participation and lifecycle facts. A learner without
+an attempt has no manufactured attempt or answer. #644 owns classification, access and disclosure
+of report rows. #1054 owns erasure and restoration of the new participation evidence.
+
+V201 leaves existing rows compatible and adds exact activity references and a unique entrant
+notice. New starts require `quizmaker.attempts.assigned-completion-activity-start-enabled=true`
+and the ungraded participant, view, response and submission switches. The start flag defaults to
+false. #695 owns controlled activation with verified installation adapters for management, source
+and participant authority and the required cross-consumer checks. Preserve committed assignment
+and notice facts for forward recovery. An older runtime cannot serve the assigned activity access
+contract. If a rollback requires that runtime, disable its ungraded participant routes until a
+compatible runtime can serve the activity evidence again.
+
 ### Participant API for an existing ungraded attempt (#642)
 
 The three canonical v2 operations support a previously started, authenticated, flat, untimed

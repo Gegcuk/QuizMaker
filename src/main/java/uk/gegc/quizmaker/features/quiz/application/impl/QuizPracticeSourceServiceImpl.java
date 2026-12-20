@@ -85,12 +85,12 @@ public class QuizPracticeSourceServiceImpl implements QuizPracticeSourceService 
 
     @Override public PublishedRevision lockPublishedRevision(UUID revisionId) {
         var locked = source.lockPublishedRevision(revisionId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
-        return new PublishedRevision(locked.quizId(), locked.ownerId(), revisionId);
+        return new PublishedRevision(locked.quizId(), locked.ownerId(), revisionId, locked.title());
     }
 
     @Override public PublishedRevision lockPublishedScenario(UUID revisionId) {
         var locked = source.lockPublishedScenario(revisionId).orElseThrow(() -> new PublicationException(UNAVAILABLE));
-        return new PublishedRevision(locked.quizId(), locked.ownerId(), revisionId);
+        return new PublishedRevision(locked.quizId(), locked.ownerId(), revisionId, locked.title());
     }
 
     @Override public QuizRevision readRevision(PublishedRevision source) {
