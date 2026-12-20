@@ -18,7 +18,8 @@ import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartExcepti
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 
-@RestControllerAdvice(assignableTypes = {PublicPracticeStartController.class, AssignedScenarioStartController.class})
+@RestControllerAdvice(assignableTypes = {PublicPracticeStartController.class, AssignedScenarioStartController.class,
+        CompletionActivityStartController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class PublicPracticeStartErrorHandler {
     @ExceptionHandler(AttemptStartException.class)
@@ -29,7 +30,7 @@ public class PublicPracticeStartErrorHandler {
             case ACCESS_DENIED -> HttpStatus.NOT_FOUND;
             case STALE_PUBLICATION, CONFLICT, IN_PROGRESS, EXPIRED, ACTIVE_ATTEMPT,
                     LIMIT_EXHAUSTED, COOLDOWN, ALLOWANCE_CONFLICT, ENTRY_CLOSED, CAPACITY_EXHAUSTED,
-                    STALE_LANGUAGE_PREVIEW, STALE_LANGUAGE_SELECTION -> HttpStatus.CONFLICT;
+                    STALE_LANGUAGE_PREVIEW, STALE_LANGUAGE_SELECTION, NOTICE_REQUIRED -> HttpStatus.CONFLICT;
             case UNSUPPORTED_VERSION, UNSUPPORTED_CAPABILITY, UNSUPPORTED_PRESET, UNSUPPORTED_LEGACY_MODE,
                     SELECTION_REJECTED, LANGUAGE_UNAVAILABLE -> HttpStatus.UNPROCESSABLE_ENTITY;
             case STARTS_PAUSED, CONTRACT_UNAVAILABLE, MATERIAL_UNAVAILABLE, SELECTION_UNAVAILABLE,
@@ -56,8 +57,10 @@ public class PublicPracticeStartErrorHandler {
             case CONFLICT -> ErrorTypes.ILLEGAL_STATE;
             default -> ErrorTypes.PROCESSING_FAILED;
         };
-        String message = request.getRequestURI().contains("/attempts/assignments/")
-                ? "Assigned scenario could not be started" : "Practice attempt could not be started";
+        String path = request.getRequestURI();
+        String message = "Practice attempt could not be started";
+        if (path.contains("/attempts/assignments/")) message = "Assigned scenario could not be started";
+        if (path.contains("/activities/")) message = "Completion activity request could not be processed";
         var detail = ProblemDetailBuilder.create(status, type, status.getReasonPhrase(), message, request);
         var response = ResponseEntity.status(status).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_PROBLEM_JSON);
         if (paused) response.header(HttpHeaders.RETRY_AFTER, "900");

@@ -97,6 +97,7 @@ computer's localhost.
 | `51 Sectioned attempt completion` | Issue #1080 verifies a confirmed final section, exact replay, and terminal resume |
 | `53 Scenario publication and preview` | Issue #1074 publishes one immutable scenario and checks both preview branches, replay and author authority |
 | `54 Sectioned attempt start` | Issue #1079 starts a prepared sectioned revision through v2, recovers the same clock and explicitly delivers the first Grammar item |
+| `56 Completion-only activity` | Issue #1063 publishes and previews a reflection, rejects an unissued notice, and completes one required question without retaining the response |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1785,3 +1786,26 @@ removes its test catalog, grant and private fixtures.
 Use a fresh private directory for each run. Use `contract` to capture live
 OpenAPI without running the scenario, or `cleanup` with the original directory
 to recover after an interruption.
+
+## Completion-only activity (#1063)
+
+Run **56 Completion-only activity** with the verified JDK 17 JAR and the idle localhost
+stack. Use Newman 6.2.1 on the executable path or in the existing npm offline cache.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1063-postman-XXXXXX)
+python3 -B postman/fixtures/completion_activity.py run "$run_dir"
+```
+
+The helper captures live discovery and the author and participant OpenAPI specifications.
+It prepares a synthetic author and a two-question quiz in a disposable catalog. The
+scenario publishes the reflection, previews and displays the applicable notice in the
+response, rejects an unissued reference, then starts with the same key and the issued
+notice. It answers the required question, leaves the optional question unanswered,
+submits explicitly and recovers the original start receipt.
+
+The SQL check verifies one saved publication, notice, start and participation with an
+empty response payload, zero assessment allowances and zero scored submissions. The
+helper restores the prior application and removes the owned catalog, temporary grant and
+private fixture settings. Repeat with a fresh run directory. Use `contract` to capture
+only the live specifications or `cleanup` with the original directory after interruption.

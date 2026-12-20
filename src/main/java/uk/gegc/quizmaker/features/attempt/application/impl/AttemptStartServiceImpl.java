@@ -509,6 +509,14 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                                   PracticeTranslationService.Selection language, boolean publicPractice) {
         require(command.content().quizRevisionId().equals(access.currentRevisionId())
                 && command.publicationVersion() == access.publicationVersion(), STALE_PUBLICATION);
+        if (ungraded != null && ungraded.publication() != null) {
+            switch (ungraded.publication().admission()) {
+                case ALLOWED -> { }
+                case PAUSED -> throw new AttemptStartException(STARTS_PAUSED);
+                case STALE_PUBLICATION -> throw new AttemptStartException(STALE_PUBLICATION);
+                case NOTICE_REQUIRED -> throw new AttemptStartException(NOTICE_REQUIRED);
+            }
+        }
         require(BuiltInPracticePreset.REFERENCE.equals(command.preset()), UNSUPPORTED_PRESET);
         var mapping = presets.mapLegacy(new LegacyPracticeRequest(1, command.legacyMode(), command.context(), true,
                 access.owner() ? ResourceAuthority.OWNER : ResourceAuthority.FULL_CONTENT_EDITOR,
@@ -661,6 +669,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private static void validateUngraded(Command command, UngradedConfiguration configuration) {
         require(configuration.retention() != null && configuration.requiredSourceItems() != null
                 && configuration.startFacts() != null, INVALID_INPUT);
+        var publication = configuration.publication();
+        if (publication != null) {
+            require(publication.publicationId() != null && publication.noticeId() != null
+                    && publication.noticeVersion() > 0 && publication.admission() != null, INVALID_INPUT);
+        }
         // This internal composition uses the already supported flat online form. It has no
         // timed, sequential, editable-response, or shared assessment allowance integration.
         require(command.delivery() == DeliveryMode.ALL_AT_ONCE
@@ -668,7 +681,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 && command.editable() == null && !command.draftsEnabled() && command.timing().mode() == TimingMode.NONE
                 && command.attemptLimit().equals(new AttemptLimitPolicy(AttemptLimitMode.UNLIMITED)), UNSUPPORTED_CAPABILITY);
         require(configuration.retention() != ActivityContract.ResponseRetention.COMPLETION_ONLY_NO_RESPONSE_RETENTION
-                || configuration.startFacts().privacyNoticePresented(), UNSUPPORTED_CAPABILITY);
+                || configuration.startFacts().privacyNoticePresented()
+                || (publication != null && publication.admission() != ActivityAdmission.ALLOWED), UNSUPPORTED_CAPABILITY);
     }
 
     static void validate(Command c) {
@@ -724,6 +738,13 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     .put("privacyNoticePresented", ungraded.startFacts().privacyNoticePresented());
             var required = activity.putArray("requiredSourceItems");
             ungraded.requiredSourceItems().stream().map(UUID::toString).sorted().forEach(required::add);
+            var publication = ungraded.publication();
+            if (publication != null) {
+                activity.remove("privacyNoticePresented");
+                activity.put("publicationId", publication.publicationId().toString())
+                        .put("noticeId", publication.noticeId().toString())
+                        .put("noticeVersion", publication.noticeVersion());
+            }
         }
         if (language != null) {
             var settings = language.settings();

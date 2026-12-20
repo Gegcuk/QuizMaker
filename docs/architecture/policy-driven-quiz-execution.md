@@ -6946,6 +6946,50 @@ reporting, retention/erasure integration for these new facts and public activati
 their owning tasks. A trusted local composition proves the commands and persistence, without
 establishing that participant-facing notice presentation or a published ungraded start is ready.
 
+### Completion-only publication and start (#1063)
+
+An authorized publisher sends the current flat quiz revision ID and quiz publication version
+to `POST /api/v1/quizzes/{quizId}/publications/activities`. The activity defines its own
+immutable publication ID, activity version, policy version and notice version. Authors
+select required questions by their published question revision IDs. The server resolves
+those IDs to the exact saved occurrences, checks question-source authority and captures
+the existing question contracts. Other occurrences in the publication are optional.
+The first activity uses `expectedActivityVersion: 0`. Replacing the activity advances that
+version. Exact publication replay keeps the original settings and checks current authority.
+
+An owner or full content editor with `ATTEMPT_READ` calls
+`POST /api/v2/attempts/quizzes/{quizId}/activities/{publicationId}/preview`. The server
+returns the applicable notice and requirements and issues one reusable notice reference
+for that participant and publication. The client displays the notice before submitting
+its ID and version to the same path without `/preview`. A start requires `ATTEMPT_CREATE`
+and current quiz and content rights. The server checks the saved notice reference against
+the authenticated participant and exact publication. The reference grants no source or
+assignment access. The assigned notice text describes the authorized teacher's summary;
+#1072 owns the assigned participant flow and its authority.
+
+A fresh launch uses the current activity and current quiz publication. Anna can reuse
+one preview for a second launch of the same version. After replacement she previews the
+new publication. An authorized replay with the original `Idempotency-Key`, path and body
+recovers the original attempt even after replacement or a new-start pause. Changed
+inputs under the same key conflict. The versioned activity and notice references,
+canonical fixed form, attempt, ungraded policy binding and start receipt commit together
+in writable READ COMMITTED. Start locks the participant's notice row before reserving a
+receipt. A duplicate waits on that row while another participant can start the same
+activity. The publication read checks distinct required question and occurrence IDs,
+their exact revision membership and the total count before returning settings. This
+checks indexed item metadata in one statement and discards inconsistent settings.
+The participant can open the existing #642 view and complete
+after participating in the required item. No assessment allowance is consumed. Participation
+and completion use the existing no-response-retention lifecycle, including #1054 ownership
+of erasure and restore reconciliation. Use forward repair for committed facts.
+
+New launches require `quizmaker.attempts.completion-activity-start-enabled=true` and the
+existing ungraded participant, view, response acceptance and submission switches. Each
+switch uses the same case-insensitive `true` check as the participant controller registration.
+The new launch switch defaults to false. Pause it to stop new launches while preserving
+authorized replay and existing attempts. #695 owns integrated activation. #1073 owns
+retained responses and author explanations.
+
 ### Participant API for an existing ungraded attempt (#642)
 
 The three canonical v2 operations support a previously started, authenticated, flat, untimed
