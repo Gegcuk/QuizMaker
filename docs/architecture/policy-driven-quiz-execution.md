@@ -7381,12 +7381,15 @@ when there is more than one. The lowest matching priority wins. The explicit def
 handles a valid evaluation without a match. A fork must use a single condition version.
 Publication checks reachable nodes and the availability of earlier answers after excluding
 transitions that cannot win. Exact point intervals and the saved options of each single-choice
-occurrence are checked independently. An `ALL` group cannot require two choices from the same
-`MCQ_SINGLE` occurrence. If the higher-priority conditions cover every option of that occurrence,
-the default cannot win. The analysis keeps edges whose reachability depends on combinations
-it cannot prove. Preview and execution validate paths with the same analysis and evaluate the
-original rules in priority order. Retained graphs may contain nodes that the newer analysis
-proves unreachable. Their committed decisions and replay receipts retain the original edges.
+occurrence are checked independently. Possible single-choice options carry forward through
+selectable edges and are unioned where paths join. A later Design rule cannot select a branch
+reachable only by learners who chose Programming. If higher-priority conditions cover every
+remaining option, the default cannot win. Within an `ALL` group, an `EXACT` multiple-choice
+set must satisfy the other required comparisons for that occurrence. The analysis keeps edges
+whose reachability depends on combinations it cannot prove. Preview and execution validate
+paths with the same analysis and evaluate the original rules in priority order. Retained graphs
+may contain nodes that the newer analysis proves unreachable. Their committed decisions and
+replay receipts retain the original edges.
 
 For example, after a scored question, the author can add an inline `routingChoice`
 with Programming and Design options. The learner submits its ordinary `MCQ_SINGLE`

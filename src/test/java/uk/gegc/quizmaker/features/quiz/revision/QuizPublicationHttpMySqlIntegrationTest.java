@@ -1995,22 +1995,26 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(sample.path("terminal").asBoolean()).isTrue();
         var expected = nodes.subList(0, 6);
         assertThat(sample.path("path")).extracting(JsonNode::asText).containsExactlyElementsOf(expected);
+        assertAssignedScenarioPath(teacher, revision, learner, expected, steps);
+    }
 
-        var assignment = assignScenario(teacher, revision, UUID.fromString(nodes.get(0)), null, learner);
+    private void assertAssignedScenarioPath(Persona teacher, UUID revision, Persona learner, List<String> expected, JsonNode steps)
+            throws Exception {
+        var assignment = assignScenario(teacher, revision, UUID.fromString(expected.get(0)), null, learner);
         var started = body(command(learner, assignment.path(), UUID.randomUUID(), assignment.startBody()), 200);
         var attempt = uuid(started, "attemptId");
         var path = "/api/v2/attempts/" + attempt;
         long stateVersion = started.path("stateVersion").asLong();
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < steps.size(); i++) {
             var view = body(request(learner, get(path), null), 200);
             var response = json.createObjectNode().put("formItemId", view.at("/branchProgress/currentFormItemId").asText())
                     .put("expectedStateVersion", stateVersion);
-            response.set("response", singleAnswer(i == 1 ? programming : correct));
+            response.set("response", steps.get(i).path("response"));
             stateVersion = body(command(learner, path + "/responses", UUID.randomUUID(), response), 200)
                     .path("stateVersion").asLong();
             var next = json.createObjectNode().put("expectedFormVersion", i + 1).put("expectedStateVersion", stateVersion);
             assertThat(body(command(learner, path + "/branch-progress/next", UUID.randomUUID(), next), 200)
-                    .path("outcome").asText()).isEqualTo(i == 4 ? "TERMINAL_READY" : "APPENDED");
+                    .path("outcome").asText()).isEqualTo(i + 1 == steps.size() ? "TERMINAL_READY" : "APPENDED");
         }
         var targets = fresh(() -> sql.queryForList("""
                 SELECT LOWER(BIN_TO_UUID(d.target_node_id)) FROM attempt_branch_decision d
@@ -2018,6 +2022,115 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 WHERE p.attempt_id=UUID_TO_BIN(?) ORDER BY d.expected_form_version
                 """, String.class, attempt.toString()));
         assertThat(targets).containsExactlyElementsOf(expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void scenarioVersionTwoCarriesTrackRestrictionsAndUnionsThemAtAJoin(boolean practiceByDefault) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var draft = draft(teacher, 1);
+        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var question = flat.at("/questionRevisionIds/0");
+        var programming = UUID.randomUUID().toString();
+        var design = UUID.randomUUID().toString();
+        var nodes = java.util.stream.IntStream.range(0, 7).mapToObj(i -> UUID.randomUUID().toString()).toList();
+        var graph = scenarioCommandHeader(flat, nodes.get(0));
+        var members = graph.putArray("nodes");
+        for (int i = 0; i < nodes.size(); i++) {
+            var node = members.addObject().put("id", nodes.get(i));
+            switch (i) {
+                case 0, 2, 4 -> node.put("type", "ITEM").set("questionRevisionId", question);
+                case 1 -> {
+                    var options = node.put("type", "ITEM").putObject("routingChoice")
+                            .put("prompt", "Choose a study track").putArray("options");
+                    options.addObject().put("id", programming).put("text", "Programming");
+                    options.addObject().put("id", design).put("text", "Design");
+                }
+                case 3 -> node.put("type", "ROUTING");
+                default -> node.put("type", "TERMINAL");
+            }
+        }
+        var edges = graph.putArray("edges");
+        scenarioEdge(edges, nodes, 0, 1);
+        scenarioCondition(scenarioEdge(edges, nodes, 1, practiceByDefault ? 3 : 2), 1,
+                scenarioSelection(nodes.get(1), "IS", practiceByDefault ? design : programming));
+        scenarioEdge(edges, nodes, 1, practiceByDefault ? 2 : 3);
+        scenarioEdge(edges, nodes, 2, 4);
+        scenarioEdge(edges, nodes, 3, 6);
+        scenarioCondition(scenarioEdge(edges, nodes, 4, 5), 1, scenarioSelection(nodes.get(1), "IS", design));
+        scenarioEdge(edges, nodes, 4, 6);
+
+        var rejected = scenarioProblem(request(teacher, post(SCENARIOS, draft.id()), graph), 422, "UNREACHABLE_NODE");
+        assertThat(rejected.path("path").asText()).isEqualTo("nodes[5]");
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
+
+        var joined = graph.deepCopy().put("commandId", UUID.randomUUID().toString());
+        ((ObjectNode) joined.at("/edges/4")).put("to", nodes.get(4));
+        var shared = uuid(body(request(teacher, post(SCENARIOS, draft.id()), joined), 200), "revisionId");
+        var designSample = json.createObjectNode();
+        var designSteps = designSample.putArray("steps");
+        addTrueAnswer(designSteps, nodes.get(0));
+        designSteps.addObject().put("nodeId", nodes.get(1)).set("response", singleAnswer(design));
+        addTrueAnswer(designSteps, nodes.get(4));
+        assertThat(scenarioPreview(teacher, draft.id(), shared, designSample).path("path")).extracting(JsonNode::asText)
+                .containsExactly(nodes.get(0), nodes.get(1), nodes.get(3), nodes.get(4), nodes.get(5));
+
+        ((ObjectNode) graph.at("/edges/5/condition")).set("predicate", scenarioSelection(nodes.get(1), "IS", programming));
+        var published = uuid(body(request(teacher, post(SCENARIOS, draft.id()), graph), 200), "revisionId");
+        assertThat(body(request(teacher, post(SCENARIOS, draft.id()), graph), 200).path("replayed").asBoolean()).isTrue();
+        var programSample = json.createObjectNode();
+        var programSteps = programSample.putArray("steps");
+        addTrueAnswer(programSteps, nodes.get(0));
+        programSteps.addObject().put("nodeId", nodes.get(1)).set("response", singleAnswer(programming));
+        addTrueAnswer(programSteps, nodes.get(2));
+        addTrueAnswer(programSteps, nodes.get(4));
+        var expected = List.of(nodes.get(0), nodes.get(1), nodes.get(2), nodes.get(4), nodes.get(5));
+        assertThat(scenarioPreview(teacher, draft.id(), published, programSample).path("path")).extracting(JsonNode::asText)
+                .containsExactlyElementsOf(expected);
+        assertAssignedScenarioPath(teacher, published, learner, expected, programSteps);
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isEqualTo(2);
+    }
+
+    @Test void scenarioVersionTwoRejectsAnExactMultiChoiceSetIncompatibleWithItsConjunction() throws Exception {
+        var teacher = author("QUIZ_UPDATE");
+        var draft = draft(teacher, 1, QuestionType.MCQ_MULTI);
+        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var question = flat.at("/questionRevisionIds/0");
+        var options = fresh(() -> sql.queryForList("""
+                SELECT LOWER(BIN_TO_UUID(id)) FROM question_option_revisions
+                WHERE question_revision_id=UUID_TO_BIN(?) ORDER BY authored_position
+                """, String.class, question.asText()));
+        var nodes = java.util.stream.IntStream.range(0, 3).mapToObj(i -> UUID.randomUUID().toString()).toList();
+        var graph = scenarioCommandHeader(flat, nodes.get(0));
+        var members = graph.putArray("nodes");
+        members.addObject().put("id", nodes.get(0)).put("type", "ITEM").set("questionRevisionId", question);
+        nodes.subList(1, 3).forEach(id -> members.addObject().put("id", id).put("type", "TERMINAL"));
+        var edges = graph.putArray("edges");
+        var conjunction = json.createObjectNode().put("type", "GROUP").put("operator", "ALL");
+        var predicates = conjunction.putArray("predicates");
+        predicates.add(scenarioSelection(nodes.get(0), "EXACT", options.get(0)));
+        predicates.add(scenarioSelection(nodes.get(0), "CONTAINS", options.get(1)));
+        scenarioCondition(scenarioEdge(edges, nodes, 0, 1), 1, conjunction);
+        scenarioEdge(edges, nodes, 0, 2);
+        var rejected = scenarioProblem(request(teacher, post(SCENARIOS, draft.id()), graph), 422, "UNREACHABLE_NODE");
+        assertThat(rejected.path("path").asText()).isEqualTo("nodes[1]");
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
+
+        predicates.set(1, scenarioSelection(nodes.get(0), "CONTAINS", options.get(0)));
+        var published = uuid(body(request(teacher, post(SCENARIOS, draft.id()), graph), 200), "revisionId");
+        for (int answer : List.of(0, 1)) {
+            var sample = json.createObjectNode();
+            sample.putArray("steps").addObject().put("nodeId", nodes.get(0)).putObject("response").put("type", "MCQ_MULTI")
+                    .putArray("selectedOptionIds").add(options.get(answer));
+            assertThat(scenarioPreview(teacher, draft.id(), published, sample).path("path")).extracting(JsonNode::asText)
+                    .containsExactly(nodes.get(0), nodes.get(answer + 1));
+        }
+        assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isOne();
+    }
+
+    private void addTrueAnswer(com.fasterxml.jackson.databind.node.ArrayNode steps, String node) {
+        steps.addObject().put("nodeId", node).putObject("response").put("type", "TRUE_FALSE").put("answer", true);
     }
 
     @Test void scenarioVersionTwoRejectsUnreachableSingleChoiceTargets() throws Exception {

@@ -106,7 +106,7 @@ public final class ScenarioGraphValidator {
         var compiled = new Routes(routes, extended);
         var questions = publicationItems.stream().collect(Collectors.toMap(QuizRevision.Item::id, QuizRevision.Item::question));
         if (!questions.isEmpty()) compiled.validateSelectionOptions(graph, indexes, questions);
-        excludeLosingTransitions(graph, selectable, extended, optionCounts, indexes);
+        excludeLosingTransitions(graph, selectable, extended, optionCounts, indexes, entry, topological);
         // Retained v2 graphs may contain nodes that were reachable only in an earlier analysis.
         validateSelectablePaths(graph, entry, selectable, topological, publishing || extended.isEmpty());
         validateReferences(graph, indexes, entry, selectable, topological, extended);
@@ -115,29 +115,65 @@ public final class ScenarioGraphValidator {
     }
 
     private static void excludeLosingTransitions(ScenarioGraph graph, List<List<Transition>> selectable,
-            Map<UUID, Fork> extended, Map<UUID, Integer> optionCounts, Map<UUID, Integer> indexes) {
+            Map<UUID, Fork> extended, Map<UUID, Integer> optionCounts, Map<UUID, Integer> indexes,
+            int entry, Iterable<Integer> topological) {
         if (extended.isEmpty()) return;
+        var countsByNode = new HashMap<UUID, Integer>();
+        var optionsByNode = new HashMap<UUID, Set<UUID>>();
         for (int node = 0; node < graph.nodes().size(); node++) {
             var fork = extended.get(graph.nodes().get(node).id());
             if (fork == null) continue;
-            var countsByNode = new HashMap<UUID, Integer>();
-            for (var source : fork.selections().keySet()) {
-                Integer index = indexes.get(source);
+            for (var source : fork.selections().entrySet()) {
+                Integer index = indexes.get(source.getKey());
                 if (index == null || graph.nodes().get(index).type() != ITEM)
                     throw new ScenarioGraphValidationException(INVALID_CONDITION, nodePath(node));
                 var count = optionCounts.get(graph.nodes().get(index).itemId());
-                if (count != null) countsByNode.put(source, count);
+                if (count != null) countsByNode.put(source.getKey(), count);
+                for (var selection : source.getValue()) {
+                    if (selection.operator() == ScenarioPredicate.SelectionOperator.IS) {
+                        optionsByNode.computeIfAbsent(source.getKey(), ignored -> new HashSet<>())
+                                .add(selection.optionIds().get(0));
+                    }
+                }
+            }
+        }
+
+        var choices = new ScenarioRuleCoverage.SingleChoices(optionsByNode, countsByNode);
+        var arrivals = new BitSet[selectable.size()];
+        arrivals[entry] = choices.initial();
+        for (int node : topological) {
+            var incoming = arrivals[node];
+            if (incoming == null) continue;
+            var fork = extended.get(graph.nodes().get(node).id());
+            if (fork == null) {
+                for (var next : selectable.get(node)) mergeChoices(arrivals, next.target(), incoming);
+                continue;
             }
             var coverage = new ScenarioRuleCoverage(fork.rules().stream().map(ExtendedTransition::predicate).toList(),
-                    fork.selections(), countsByNode);
+                    choices, incoming);
             var reachable = new ArrayList<Transition>();
-            for (var rule : fork.rules()) if (coverage.canWin(rule.predicate())) reachable.add(rule.transition());
-            if (coverage.defaultCanWin()) {
-                selectable.get(node).stream().filter(transition -> transition.edge().type() == DEFAULT)
-                        .findFirst().ifPresent(reachable::add);
+            for (var rule : fork.rules()) {
+                var after = coverage.winningChoices(rule.predicate());
+                if (after != null) {
+                    reachable.add(rule.transition());
+                    mergeChoices(arrivals, rule.transition().target(), after);
+                }
+            }
+            var fallback = coverage.defaultChoices();
+            if (fallback != null) {
+                var transition = selectable.get(node).stream().filter(next -> next.edge().type() == DEFAULT)
+                        .findFirst().orElseThrow();
+                reachable.add(transition);
+                mergeChoices(arrivals, transition.target(), fallback);
             }
             selectable.set(node, reachable);
         }
+    }
+
+    private static void mergeChoices(BitSet[] arrivals, int node, BitSet choices) {
+        // A choice is possible after a merge if it was possible on any incoming path.
+        if (arrivals[node] == null) arrivals[node] = (BitSet) choices.clone();
+        else arrivals[node].or(choices);
     }
 
     public enum Evidence { NO_ACCEPTED_ANSWER, FULL_CREDIT, NOT_FULL_CREDIT }

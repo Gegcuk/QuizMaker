@@ -138,6 +138,24 @@ class ScenarioGraphValidatorTest {
                 new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(design)), null))).isEqualTo(designEdge);
     }
 
+    @Test void retainedGraphCanExecuteItsOriginalPathPastAnImpossibleLaterRule() {
+        var programming = UUID.randomUUID();
+        var design = UUID.randomUUID();
+        var practice = node(1, ITEM);
+        var extra = node(3, TERMINAL);
+        var track = extended(practice, 1, singleChoice(programming, 1));
+        var finish = fallback(practice, END, 0);
+        var impossible = new Edge(edgeId(practice, 1), practice.id(), extra.id(), 1, CONDITIONAL, 2, singleChoice(design, 1));
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, practice, END, extra), List.of(
+                fallback(QUESTION, END, 0), track, finish, impossible));
+
+        rejects(graph, UNREACHABLE_NODE, "nodes[3]");
+        var routes = compile(graph, Map.of(QUESTION.itemId(), 2));
+        var evidence = new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(programming)), null);
+        assertThat(routes.selectExtended(QUESTION.id(), evidence)).isEqualTo(track);
+        assertThat(routes.selectExtended(practice.id(), evidence)).isEqualTo(finish);
+    }
+
     private static String singleChoice(UUID option, int priority) {
         return """
                 {"priority":%d,"predicate":{"type":"SELECTION","nodeId":"%s","operator":"IS","optionIds":["%s"]}}

@@ -126,6 +126,10 @@ by all published options, with a third option as a positive default control. The
 compare preview with the stored execution path when an earlier answer is available
 on every selectable route. A reachable bypass still fails publication. The revision
 publication test asserts v2 tags for rejection, insert and exact replay.
+Sequential forks reject contradictory track requirements and retain both options after
+a merge. The HTTP fixtures check both an earlier winning rule and its default, compare
+preview with the committed learner route, and reject an impossible multi-choice
+conjunction while exercising its compatible counterpart.
 
 ## Prepared sectioned attempt conformance (#711)
 

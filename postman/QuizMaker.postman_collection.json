@@ -52976,7 +52976,88 @@
           }
         },
         {
-          "name": "06 Publish the track choice and threshold",
+          "name": "06 Reject a later rule that contradicts the chosen track",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const command = JSON.parse(pm.environment.get(\"q1076Command\"));",
+                  "const newId = () => pm.variables.replaceIn(\"{{$guid}}\");",
+                  "command.commandId = newId();",
+                  "const track = pm.environment.get(\"q1076ChoiceNode\");",
+                  "const opening = command.nodes.find(node => node.id === command.entryNodeId);",
+                  "const winner = command.edges.find(edge => edge.from === track && edge.condition);",
+                  "const finish = command.edges.find(edge => edge.from === track && !edge.condition).to;",
+                  "const practice = command.nodes.find(node => node.id === winner.to);",
+                  "practice.type = \"ITEM\";",
+                  "practice.questionRevisionId = opening.questionRevisionId;",
+                  "const extra = newId();",
+                  "command.nodes.push({id: extra, type: \"TERMINAL\"});",
+                  "const isTrack = option => ({version: 2,",
+                  "    predicate: {type: \"SELECTION\", nodeId: track, operator: \"IS\", optionIds: [pm.environment.get(option)]}});",
+                  "winner.condition = isTrack(\"q1076Programming\");",
+                  "command.edges.push({id: newId(), from: practice.id, to: extra, condition: isTrack(\"q1076Design\")});",
+                  "command.edges.push({id: newId(), from: practice.id, to: finish});",
+                  "pm.variables.set(\"q1076ContradictoryTrackCommand\", JSON.stringify(command));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Publication rejects an exercise requiring Design on a Programming-only path\", () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.equal(\"QUIZ_SCENARIO_UNREACHABLE_NODE\");",
+                  "    pm.expect(problem.path).to.equal(\"nodes[4]\");",
+                  "});",
+                  "pm.variables.unset(\"q1076ContradictoryTrackCommand\");"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios",
+            "description": "Use publishQuizScenario in the quizzes group. Route only Programming learners to practice and require Design to reach the extra exercise from that practice item.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076ContradictoryTrackCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "07 Publish the track choice and threshold",
           "event": [
             {
               "listen": "test",
@@ -53032,7 +53113,7 @@
           }
         },
         {
-          "name": "07 Read the routing-only choice",
+          "name": "08 Read the routing-only choice",
           "event": [
             {
               "listen": "test",
@@ -53088,7 +53169,7 @@
           }
         },
         {
-          "name": "08 Follow Programming with enough points",
+          "name": "09 Follow Programming with enough points",
           "event": [
             {
               "listen": "test",
@@ -53143,7 +53224,7 @@
           }
         },
         {
-          "name": "09 Follow Programming below the threshold",
+          "name": "10 Follow Programming below the threshold",
           "event": [
             {
               "listen": "test",
@@ -53198,7 +53279,7 @@
           }
         },
         {
-          "name": "10 Choose Design with the same points",
+          "name": "11 Choose Design with the same points",
           "event": [
             {
               "listen": "test",
@@ -53253,7 +53334,7 @@
           }
         },
         {
-          "name": "11 Replay the original publication",
+          "name": "12 Replay the original publication",
           "event": [
             {
               "listen": "test",
@@ -53306,7 +53387,7 @@
           }
         },
         {
-          "name": "12 Sign out the scenario author",
+          "name": "13 Sign out the scenario author",
           "event": [
             {
               "listen": "test",
