@@ -70,7 +70,7 @@ public class QuizJobProperties {
     }
 
     /**
-     * Rate limit settings for job starts
+     * Legacy configuration for job cancellation.
      */
     private RateLimitConfig rateLimit = new RateLimitConfig();
 
@@ -108,11 +108,6 @@ public class QuizJobProperties {
     @Data
     public static class RateLimitConfig {
         /**
-         * Rate limits for job starts
-         */
-        private StartLimits start = new StartLimits();
-
-        /**
          * Rate limits for job cancellations
          */
         private CancelLimits cancel = new CancelLimits();
@@ -122,13 +117,6 @@ public class QuizJobProperties {
          * Default: 5 minutes
          */
         private int cooldownOnRapidCancelsMinutes = 5;
-
-        @Data
-        public static class StartLimits {
-            private int perMinute = 3;
-            private int perHour = 15;
-            private int perDay = 100;
-        }
 
         @Data
         public static class CancelLimits {

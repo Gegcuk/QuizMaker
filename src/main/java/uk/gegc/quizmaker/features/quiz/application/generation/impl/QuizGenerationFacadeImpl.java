@@ -42,6 +42,7 @@ import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationFina
 import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationFacade;
 import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationIdempotencyService;
 import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationRequestCanonicalizer;
+import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance;
 import uk.gegc.quizmaker.features.quiz.domain.events.QuizGenerationRequestedEvent;
 import uk.gegc.quizmaker.features.quiz.domain.model.BillingState;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationStatus;
@@ -55,15 +56,19 @@ import uk.gegc.quizmaker.features.quiz.config.QuizJobProperties;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizGenerationJobRepository;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInProgressException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInconsistentException;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationStartAllowanceUnavailableException;
 import uk.gegc.quizmaker.features.tag.domain.model.Tag;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.config.FeatureFlags;
 import uk.gegc.quizmaker.shared.exception.DocumentProcessingCapacityExceededException;
+import uk.gegc.quizmaker.shared.exception.DocumentNotFoundException;
 import uk.gegc.quizmaker.shared.exception.DocumentResourceLimitException;
 import uk.gegc.quizmaker.shared.exception.DocumentTypeMismatchException;
 import uk.gegc.quizmaker.shared.exception.DocumentUploadLimitExceededException;
 import uk.gegc.quizmaker.shared.exception.ResourceNotFoundException;
+import uk.gegc.quizmaker.shared.exception.RateLimitExceededException;
+import uk.gegc.quizmaker.shared.exception.UserNotAuthorizedException;
 import uk.gegc.quizmaker.shared.exception.ValidationException;
 
 import java.io.IOException;
@@ -104,6 +109,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
     private final QuizJobProperties quizJobProperties;
     private final QuizGenerationCheckpointService checkpointService;
     private final GenerationWorkService generationWorkService;
+    private final QuizGenerationStartAllowance startAllowance;
 
     @Override
     public QuizGenerationResponse generateQuizFromDocument(String username, GenerateQuizFromDocumentRequest request) {
@@ -139,7 +145,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                 requestCanonicalizer.forUpload(request, file)
         );
         if (operation.hasStartedJob()) {
-            return existingGenerationResponse(operation);
+            return existingGenerationResponse(user, operation);
         }
 
         try {
@@ -154,7 +160,9 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             );
         } catch (InsufficientTokensException e) {
             throw e;
-        } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException e) {
+        } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException
+                 | RateLimitExceededException | GenerationStartAllowanceUnavailableException
+                 | DocumentNotFoundException | UserNotAuthorizedException e) {
             throw e;
         } catch (DocumentUploadLimitExceededException
                  | DocumentTypeMismatchException
@@ -186,7 +194,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                 requestCanonicalizer.forText(request)
         );
         if (operation.hasStartedJob()) {
-            return existingGenerationResponse(operation);
+            return existingGenerationResponse(user, operation);
         }
 
         try {
@@ -202,7 +210,9 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             );
         } catch (InsufficientTokensException e) {
             throw e;
-        } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException e) {
+        } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException
+                 | RateLimitExceededException | GenerationStartAllowanceUnavailableException
+                 | DocumentNotFoundException | UserNotAuthorizedException e) {
             throw e;
         } catch (Exception e) {
             log.error("Failed to start quiz generation from text");
@@ -283,7 +293,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                 requestCanonicalizer.forDocument(request)
         );
         if (operation.hasStartedJob()) {
-            return existingGenerationResponse(operation);
+            return existingGenerationResponse(user, operation);
         }
         return startQuizGenerationForOperation(user, request, operation.getId());
     }
@@ -297,14 +307,16 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         return transactionTemplate.execute(status -> {
             QuizGenerationOperation operation = idempotencyService.lockForGeneration(operationId, user.getId());
             if (operation.hasStartedJob()) {
-                return existingGenerationResponse(operation);
+                return existingGenerationResponse(user, operation);
             }
 
             try {
                 // The operation is owned by this user; the source document must be as well.
-                documentProcessingService.getDocumentById(request.documentId(), ownerUsername);
+                documentProcessingService.requireDocumentOwner(request.documentId(), ownerUsername);
                 EstimationDto estimation = estimateQuizGeneration(operation, request);
                 long estimatedTokens = estimation.estimatedBillingTokens();
+
+                startAllowance.debit(user.getId(), operation.getOperationType());
 
                 log.info("Estimated {} billing tokens for quiz generation", estimatedTokens);
 
@@ -471,7 +483,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         QuizGenerationIdempotencyService.SourceOperationState sourceState =
                 idempotencyService.acquireSourceProcessing(operation.getId(), user.getId());
         if (sourceState == QuizGenerationIdempotencyService.SourceOperationState.REPLAY) {
-            return SourceResolution.replay(existingGenerationResponse(idempotencyService.get(operation.getId(), user.getId())));
+            return SourceResolution.replay(existingGenerationResponse(user, idempotencyService.get(operation.getId(), user.getId())));
         }
         if (sourceState == QuizGenerationIdempotencyService.SourceOperationState.READY_TO_START) {
             return SourceResolution.document(idempotencyService.get(operation.getId(), user.getId()).getSourceDocumentId());
@@ -496,7 +508,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         QuizGenerationIdempotencyService.SourceOperationState sourceState =
                 idempotencyService.acquireSourceProcessing(operation.getId(), user.getId());
         if (sourceState == QuizGenerationIdempotencyService.SourceOperationState.REPLAY) {
-            return SourceResolution.replay(existingGenerationResponse(idempotencyService.get(operation.getId(), user.getId())));
+            return SourceResolution.replay(existingGenerationResponse(user, idempotencyService.get(operation.getId(), user.getId())));
         }
         if (sourceState == QuizGenerationIdempotencyService.SourceOperationState.READY_TO_START) {
             return SourceResolution.document(idempotencyService.get(operation.getId(), user.getId()).getSourceDocumentId());
@@ -513,11 +525,13 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         }
     }
 
-    private QuizGenerationResponse existingGenerationResponse(QuizGenerationOperation operation) {
+    private QuizGenerationResponse existingGenerationResponse(User user, QuizGenerationOperation operation) {
         UUID jobId = operation.getJobId();
         QuizGenerationJob job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new GenerationOperationInconsistentException(
                         "The existing quiz-generation job is unavailable. Retry with a new Idempotency-Key."));
+        documentProcessingService.requireDocumentOwner(job.getDocumentId(), user.getUsername());
+        startAllowance.recordReplay(operation.getOperationType());
         return new QuizGenerationResponse(
                 job.getId(),
                 job.getStatus(),

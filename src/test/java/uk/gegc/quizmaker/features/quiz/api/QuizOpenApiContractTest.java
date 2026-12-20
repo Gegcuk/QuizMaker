@@ -778,9 +778,18 @@ class QuizOpenApiContractTest {
         assertResponseDocumented(specification, "/paths/~1api~1v1~1quizzes~1bulk-update/patch/responses/400");
         assertResponseDocumented(specification, "/paths/~1api~1v1~1quizzes~1bulk-update/patch/responses/403");
         for (String source : java.util.List.of("document", "upload", "text")) {
-            assertThat(specification.at("/paths/~1api~1v1~1quizzes~1generate-from-" + source + "/post/description").asText())
-                    .contains("global FIFO", "four active jobs", "two concurrent chunks", "five-minute", "retained across restart", "80%");
+            var operation = specification.at("/paths/~1api~1v1~1quizzes~1generate-from-" + source + "/post");
+            assertThat(operation.path("description").asText())
+                    .contains("global FIFO", "four active jobs", "two concurrent chunks", "five-minute", "retained across restart", "80%",
+                            "three accepted starts", "Authorized exact retries");
+            var limited = operation.at("/responses/429");
+            assertThat(limited.at("/headers/Retry-After/schema/type").asText()).isEqualTo("integer");
+            assertThat(limited.at("/content/application~1problem+json/schema/$ref").asText())
+                    .isEqualTo("#/components/schemas/QuizGenerationRateLimitProblem");
+            assertThat(operation.at("/responses/503/description").asText()).contains("start allowance");
         }
+        assertThat(specification.at("/components/schemas/QuizGenerationRateLimitProblem/properties/retryAfterSeconds/minimum").asInt())
+                .isOne();
         assertIdempotencyHeader(specification, "/paths/~1api~1v1~1quizzes~1generate-from-document/post");
         assertIdempotencyHeader(specification, "/paths/~1api~1v1~1quizzes~1generate-from-upload/post");
         assertIdempotencyHeader(specification, "/paths/~1api~1v1~1quizzes~1generate-from-text/post");

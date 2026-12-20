@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.ExampleObject;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -116,7 +117,14 @@ public class QuizController {
             + "On expiry, strictly more than 80% validated coverage may complete under the existing billing tariff; otherwise the job fails without charge. "
             + "Invalid generation settings return a 400 problem without echoing supplied values. After acceptance, "
             + "check generation status for a safe failure description. "
-            + "Finalization can finish after the deadline. Jobs already started before this policy was introduced retain their previous deadline behavior.";
+            + "Finalization can finish after the deadline. Jobs already started before this policy was introduced retain their previous deadline behavior. "
+            + "One account shares three accepted starts across document, text, and upload in the 60 seconds from its first accepted start. "
+            + "The account can have one active job, including a queued job. Authorized exact retries return the existing job without consuming a start.";
+
+    private static final String GENERATION_START_LIMIT_EXAMPLE = """
+            {"type":"https://quizzence.com/docs/errors/rate-limit-exceeded","title":"Rate Limit Exceeded",
+             "status":429,"detail":"Three quiz-generation jobs have already been accepted in this minute.","retryAfterSeconds":15}
+            """;
 
     private static final String BULK_QUIZ_UPDATE_REQUEST_EXAMPLE = """
             {
@@ -853,12 +861,16 @@ public class QuizController {
                     ),
                     @ApiResponse(
                             responseCode = "429",
-                            description = "Generation-start rate limit exceeded",
-                            content = @Content(schema = @Schema(implementation = ProblemDetail.class))
+                            description = "Shared quiz-generation start allowance exhausted",
+                            headers = @Header(name = "Retry-After", description = "Whole seconds until the allowance resets",
+                                    schema = @Schema(type = "integer", minimum = "1", maximum = "60", example = "15")),
+                            content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE,
+                                    schema = @Schema(implementation = QuizGenerationRateLimitProblem.class),
+                                    examples = @ExampleObject(value = GENERATION_START_LIMIT_EXAMPLE))
                     ),
                     @ApiResponse(
                             responseCode = "503",
-                            description = "Matching generation request is still initializing or cannot be resumed safely",
+                            description = "The matching request is pending or cannot be resumed safely, or the start allowance is unavailable",
                             content = @Content(schema = @Schema(implementation = ProblemDetail.class))
                     )
             }
@@ -878,9 +890,6 @@ public class QuizController {
     ) {
         GenerationLanguagePolicy.requireSupportedOrDefault(request.language());
 
-        // Rate limit quiz generation starts: 3 per minute per user
-        rateLimitService.checkRateLimit("quiz-generation-start", authentication.getName(), 3);
-        
         QuizGenerationResponse response = quizService.startQuizGeneration(authentication.getName(), request, idempotencyKey);
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
     }
@@ -948,12 +957,16 @@ public class QuizController {
                     ),
                     @ApiResponse(
                             responseCode = "429",
-                            description = "Generation-start rate limit exceeded",
-                            content = @Content(schema = @Schema(implementation = ProblemDetail.class))
+                            description = "Shared quiz-generation start allowance exhausted",
+                            headers = @Header(name = "Retry-After", description = "Whole seconds until the allowance resets",
+                                    schema = @Schema(type = "integer", minimum = "1", maximum = "60", example = "15")),
+                            content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE,
+                                    schema = @Schema(implementation = QuizGenerationRateLimitProblem.class),
+                                    examples = @ExampleObject(value = GENERATION_START_LIMIT_EXAMPLE))
                     ),
                     @ApiResponse(
                             responseCode = "503",
-                            description = "Matching generation request is still initializing, or document processing capacity is temporarily unavailable",
+                            description = "The matching request is pending, or document processing capacity or the start allowance is unavailable",
                             content = @Content(schema = @Schema(implementation = ProblemDetail.class))
                     )
             }
@@ -1034,9 +1047,6 @@ public class QuizController {
         }
         documentValidationService.validateFileUpload(file, chunkingStrategy, maxChunkSize);
 
-        // Rate limit quiz generation starts: 3 per minute per user
-        rateLimitService.checkRateLimit("quiz-generation-start", authentication.getName(), 3);
-        
         QuizGenerationResponse response = quizService.generateQuizFromUpload(authentication.getName(), file, request, idempotencyKey);
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
     }
@@ -1085,12 +1095,16 @@ public class QuizController {
                     ),
                     @ApiResponse(
                             responseCode = "429",
-                            description = "Generation-start rate limit exceeded",
-                            content = @Content(schema = @Schema(implementation = ProblemDetail.class))
+                            description = "Shared quiz-generation start allowance exhausted",
+                            headers = @Header(name = "Retry-After", description = "Whole seconds until the allowance resets",
+                                    schema = @Schema(type = "integer", minimum = "1", maximum = "60", example = "15")),
+                            content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE,
+                                    schema = @Schema(implementation = QuizGenerationRateLimitProblem.class),
+                                    examples = @ExampleObject(value = GENERATION_START_LIMIT_EXAMPLE))
                     ),
                     @ApiResponse(
                             responseCode = "503",
-                            description = "Matching generation request is still initializing or cannot be resumed safely",
+                            description = "The matching request is pending or cannot be resumed safely, or the start allowance is unavailable",
                             content = @Content(schema = @Schema(implementation = ProblemDetail.class))
                     )
             }
@@ -1110,9 +1124,6 @@ public class QuizController {
     ) {
         GenerationLanguagePolicy.requireSupportedOrDefault(request.language());
 
-        // Rate limit quiz generation starts: 3 per minute per user
-        rateLimitService.checkRateLimit("quiz-generation-start", authentication.getName(), 3);
-        
         QuizGenerationResponse response = quizService.generateQuizFromText(authentication.getName(), request, idempotencyKey);
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
     }

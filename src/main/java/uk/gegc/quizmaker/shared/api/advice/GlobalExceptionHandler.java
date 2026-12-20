@@ -35,6 +35,7 @@ import uk.gegc.quizmaker.features.documentProcess.domain.ValidationErrorExceptio
 import uk.gegc.quizmaker.features.repetition.application.exception.RepetitionAlreadyProcessedException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInconsistentException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInProgressException;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationStartAllowanceUnavailableException;
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 import uk.gegc.quizmaker.shared.exception.*;
@@ -502,7 +503,8 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(problem);
     }
 
-    @ExceptionHandler({GenerationOperationInProgressException.class, GenerationOperationInconsistentException.class})
+    @ExceptionHandler({GenerationOperationInProgressException.class, GenerationOperationInconsistentException.class,
+            GenerationStartAllowanceUnavailableException.class})
     public ResponseEntity<ProblemDetail> handleGenerationOperationUnavailable(RuntimeException ex, HttpServletRequest request) {
         ProblemDetail problem = ProblemDetailBuilder.create(
                 HttpStatus.SERVICE_UNAVAILABLE,

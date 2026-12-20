@@ -29,6 +29,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.jdbc.Sql;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.http.MediaType;
@@ -108,6 +109,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.flyway.enabled=false",
         "quizmaker.features.billing=true"
 })
+@Sql(scripts = "/db/migration/V204__create_quiz_generation_start_windows.sql",
+        executionPhase = Sql.ExecutionPhase.BEFORE_TEST_CLASS)
+@Sql(statements = "DROP TABLE IF EXISTS quiz_generation_start_windows",
+        executionPhase = Sql.ExecutionPhase.AFTER_TEST_CLASS)
 
 class RealAiStripeEndToEndIntegrationTest{
 

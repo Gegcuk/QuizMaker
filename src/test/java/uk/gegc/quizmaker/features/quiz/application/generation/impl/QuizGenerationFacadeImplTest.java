@@ -138,6 +138,8 @@ class QuizGenerationFacadeImplTest {
     
     @org.mockito.Mock
     private uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkService generationWorkService;
+    @Mock
+    private uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance startAllowance;
 
     @InjectMocks
     private QuizGenerationFacadeImpl facade;
@@ -423,8 +425,8 @@ class QuizGenerationFacadeImplTest {
         @Test
         @DisplayName("Checks document ownership before reserving billing tokens")
         void inaccessibleDocument_failsBeforeBillingOrJobCreation() {
-            when(documentProcessingService.getDocumentById(documentId, "testuser"))
-                    .thenThrow(new ResourceNotFoundException("Document not found"));
+            doThrow(new ResourceNotFoundException("Document not found"))
+                    .when(documentProcessingService).requireDocumentOwner(documentId, "testuser");
             when(transactionTemplate.execute(any())).thenAnswer(invocation -> {
                 var callback = invocation.getArgument(0, org.springframework.transaction.support.TransactionCallback.class);
                 return callback.doInTransaction(null);
@@ -433,7 +435,7 @@ class QuizGenerationFacadeImplTest {
             assertThatThrownBy(() -> facade.startQuizGeneration("testuser", documentRequest, "retry-key"))
                     .isInstanceOf(ResourceNotFoundException.class);
 
-            verify(documentProcessingService).getDocumentById(documentId, "testuser");
+            verify(documentProcessingService).requireDocumentOwner(documentId, "testuser");
             verifyNoInteractions(estimationService, internalBillingService, jobService, applicationEventPublisher);
         }
 

@@ -127,6 +127,8 @@ class QuizGenerationFacadeImplBillingTest {
     
     @org.mockito.Mock
     private uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkService generationWorkService;
+    @Mock
+    private uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance startAllowance;
 
     @InjectMocks
     private QuizGenerationFacadeImpl facade;
@@ -1043,7 +1045,7 @@ class QuizGenerationFacadeImplBillingTest {
                     documentProcessingService, billingService, internalBillingService,
                     estimationService, generationTariffService, featureFlags, applicationEventPublisher,
                     transactionTemplate, quizAssemblyService,
-                    idempotencyService, requestCanonicalizer, quizJobProperties, checkpointService, generationWorkService
+                    idempotencyService, requestCanonicalizer, quizJobProperties, checkpointService, generationWorkService, startAllowance
             );
             
             job.setBillingIdempotencyKeys(null); // Start with null to test creation path

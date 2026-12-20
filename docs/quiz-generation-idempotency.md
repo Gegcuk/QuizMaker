@@ -36,7 +36,8 @@ Content-Type: application/json
 - An exact retry returns `202 Accepted` with the existing `QuizGenerationResponse` and job ID. A replay may report a terminal job status when the original job has already completed or failed.
 - `409 Conflict` means the key was already used for a materially different command. Do not retry it. Ask the user to confirm the changed command, then create a new key.
 - `503 Service Unavailable` with `Retry-After: 3` means the matching upload/text request is still being initialized or cannot yet be resumed safely. Retry later with the same key.
-- `429 Too Many Requests` is the generation-start rate limit. Retry after the normal client backoff using the same key.
+- `429 Too Many Requests` applies to a new start while its shared allowance is exhausted. Wait the whole seconds in `Retry-After` or `retryAfterSeconds`, then retry with the same key and payload.
+- A new start returns `503 Service Unavailable` when the allowance cannot be checked. Retry later with the same key. An exact authorized replay can recover an already accepted job without checking the start allowance.
 - `401`, `403`, and source `404` errors must not be retried until authentication, permission, or ownership is corrected.
 
 Persist the key across iOS reconnects and app restarts. Remove it only after the client has stored the terminal result or the user explicitly abandons the command. Server retention is 30 days; after that window a retry is a new command and must use a new key.
@@ -67,3 +68,11 @@ Operations created before source-digest canonicalization remain compatible. A le
 An operation record links the authenticated user, canonical request fingerprint, immutable tariff snapshot, reservation, and generation job. Concurrent exact retries share one operation. Concurrent different commands using one key produce one operation and one `409`, without a reservation for the rejected command. A different key creates an independent operation even when the estimate is the same. A failed job start rolls back its reservation/job linkage, and cleanup never releases a reservation belonging to another operation.
 
 Operation metadata expires after 30 days and is purged by a scheduled cleanup. It contains no source content and no full key is written to logs.
+
+## Shared start allowance
+
+One account can have one active job, including queued work. Document, text and upload share three durably accepted starts per 60-second window. The first counted start anchors the window using MySQL UTC time, and a fresh start at the expiry instant opens the next window. There are no hourly or daily start limits. A later job failure or cancellation frees the active slot without refunding the start. Rejected commands and exact replays consume no start. Replay still checks the current permission and source owner.
+
+Apply Flyway V204 before serving starts with this version. The migration adds one bounded window row per account that starts generation. Existing job and idempotency records remain readable. Counts from the old in-memory counters cannot carry over. During a mixed-version rollout, old instances still apply their own counters, so the shared limit is authoritative once all three routes are served only by updated instances. If an installation must keep the shared limit throughout a rollout, pause new starts at routing until the updated instances serve them. Rolling back to old code restores its per-process behavior and leaves the additive table intact.
+
+The `quizmaker.quiz.generation.start` counter has bounded `source` and `outcome` tags. The `quizmaker.quiz.generation.start.retry.seconds` summary records retry delays for exhausted windows. Track unavailable outcomes separately from ordinary rate denials. The first acknowledgement and allowance debit commit with the job, billing reservation and durable work.

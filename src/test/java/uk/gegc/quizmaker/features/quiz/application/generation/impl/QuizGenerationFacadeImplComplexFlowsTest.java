@@ -135,6 +135,8 @@ class QuizGenerationFacadeImplComplexFlowsTest {
     
     @org.mockito.Mock
     private uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkService generationWorkService;
+    @Mock
+    private uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance startAllowance;
 
     @InjectMocks
     private QuizGenerationFacadeImpl facade;
@@ -239,7 +241,7 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             // Verify all steps
             verify(userRepository).findByUsername("testuser");
             verify(estimationService).estimateQuizGeneration(documentId, documentRequest);
-            verify(documentProcessingService).getDocumentById(documentId, "testuser");
+            verify(documentProcessingService).requireDocumentOwner(documentId, "testuser");
             verify(internalBillingService).reserve(eq(testUser.getId()), eq(1200L), eq("quiz-generation"),
                     eq("quiz-generation:reserve:" + operationId));
             verify(jobService).createJob(eq(testUser), eq(documentId), anyString(), eq(3), eq(120));
@@ -297,7 +299,7 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             assertThat(response).isNotNull();
             verify(userRepository).findByUsername("user@example.com");
             verify(userRepository).findByEmail("user@example.com");
-            verify(documentProcessingService).getDocumentById(documentId, testUser.getUsername());
+            verify(documentProcessingService).requireDocumentOwner(documentId, testUser.getUsername());
         }
         
         @Test

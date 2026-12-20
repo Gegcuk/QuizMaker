@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -22,6 +23,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.jdbc.Sql;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import uk.gegc.quizmaker.features.billing.domain.model.Balance;
@@ -66,12 +68,19 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @TestPropertySource(properties = {
     "spring.jpa.hibernate.ddl-auto=create"
 })
+@Sql(scripts = "/db/migration/V204__create_quiz_generation_start_windows.sql",
+        executionPhase = Sql.ExecutionPhase.BEFORE_TEST_CLASS)
+@Sql(statements = "DROP TABLE IF EXISTS quiz_generation_start_windows",
+        executionPhase = Sql.ExecutionPhase.AFTER_TEST_CLASS)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @DisplayName("Quiz Controller Generate From Text Tests")
 class QuizControllerGenerateFromTextTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private JdbcTemplate jdbc;
 
     @Autowired
     private ObjectMapper objectMapper;
@@ -224,6 +233,37 @@ class QuizControllerGenerateFromTextTest {
                 null, // categoryId
                 null  // tagIds
         );
+    }
+
+    @Test
+    void unavailableAllowanceDeniesFreshHttpStartAndPermitsExactReplay() throws Exception {
+        var author = user("testuser").authorities(new SimpleGrantedAuthority("ROLE_ADMIN"),
+                new SimpleGrantedAuthority("QUIZ_CREATE"));
+        byte[] body = objectMapper.writeValueAsBytes(validRequest);
+        String key = UUID.randomUUID().toString();
+        var started = mockMvc.perform(post("/api/v1/quizzes/generate-from-text").with(author)
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isAccepted()).andReturn().getResponse();
+        String jobId = objectMapper.readTree(started.getContentAsByteArray()).path("jobId").asText();
+        long jobsBefore = jobRepository.count();
+        long reservationsBefore = reservations.count();
+        jdbc.execute("RENAME TABLE quiz_generation_start_windows TO unavailable_http_start_windows");
+        try {
+            mockMvc.perform(post("/api/v1/quizzes/generate-from-text").with(author)
+                            .header("Idempotency-Key", key + "-new").contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(header().string("Retry-After", "3"))
+                    .andExpect(jsonPath("$.type").value("https://quizzence.com/docs/errors/quiz-generation-unavailable"))
+                    .andExpect(jsonPath("$.jobId").doesNotExist());
+            mockMvc.perform(post("/api/v1/quizzes/generate-from-text").with(author)
+                            .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.jobId").value(jobId));
+            assertThat(jobRepository.count()).isEqualTo(jobsBefore);
+            assertThat(reservations.count()).isEqualTo(reservationsBefore);
+        } finally {
+            jdbc.execute("RENAME TABLE unavailable_http_start_windows TO quiz_generation_start_windows");
+        }
     }
 
     @Test
