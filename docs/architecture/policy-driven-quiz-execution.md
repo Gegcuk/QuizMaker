@@ -7020,18 +7020,30 @@ check the captured assignment and current authority. Revocation of start availab
 access to an already committed attempt while the participant grant holds.
 
 Start holds the shared assignment head and current participant authorization through its writable
-READ_COMMITTED boundary. The entrant's notice row serializes starts before receipt reservation.
-The canonical form, participant, ungraded state, assignment binding, notice and receipt commit
-together. The assigned variant uses the untimed fixed form and the existing ungraded writer, with
+READ_COMMITTED boundary. The entrant's notice row serializes initial starts before receipt reservation.
+A replay takes a shared lock on a bound notice. The first-start path takes an exclusive lock directly
+and checks the record again after waiting. Participant commands validate the immutable notice without
+locking it while they hold the lifecycle row. Start recovery takes a shared lifecycle lock before the
+receipt, matching the participant command order for those records. The canonical form, participant, ungraded state,
+assignment binding, notice and receipt commit together. The assigned variant uses the untimed
+fixed form and the existing ungraded writer, with
 no assessment allowance, response retention, answer digest or grading job. For #644, start with
 the scoped `assignment_versions` roster and `completion_activity_id`. Join the activity's saved
-total and left-join the version's `attempt_assigned_activity_notice` by learner. The optional
-committed attempt points to its canonical participation and lifecycle facts. A learner without
-an attempt has no manufactured attempt or answer. #644 owns classification, access and disclosure
-of report rows. #1054 owns erasure and restoration of the new participation evidence.
+total and left-join `attempt_assigned_activity_entrant` by version and learner. The committed
+entrant points to the canonical participation and lifecycle facts. Missing presentation evidence
+must preserve the known start, and a canonical binding without an entrant row requires reconciliation.
+#644 owns classification, access and disclosure of report rows. #1054 owns erasure and restoration
+of the new participation evidence.
 
-V201 leaves existing rows compatible and adds exact activity references and a unique entrant
-notice. New starts require `quizmaker.attempts.assigned-completion-activity-start-enabled=true`
+V201 adds exact activity references and a unique entrant notice. V202 makes bound notices immutable
+and records one entrant per learner and version alongside the immutable canonical start binding. Its
+census uses the saved assignment and authenticated subject, including starts whose notice is missing. Duplicate
+or unclassifiable starts stop the upgrade before persistent DDL. Pause assigned launches during this
+migration if they are enabled. A mismatch between notice and canonical binding requires recovery and
+blocks preview or start without creating another attempt. Draft and publication use the same retained
+item and question-count validation as participant preview.
+
+New starts require `quizmaker.attempts.assigned-completion-activity-start-enabled=true`
 and the ungraded participant, view, response and submission switches. The start flag defaults to
 false. #695 owns controlled activation with verified installation adapters for management, source
 and participant authority and the required cross-consumer checks. Preserve committed assignment

@@ -100,6 +100,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -720,6 +721,161 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private record ActivityFixture(UUID quizId, UUID revision, UUID publication, Persona author) { }
 
     @ParameterizedTest
+    @CsvSource({"false,true", "false,false", "true,true"})
+    void assignedCompletionActivityStartRecoveryAndParticipantWritesDoNotDeadlock(boolean submit, boolean exact) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var activity = publishCompletionActivity(teacher, 2, 1);
+        var assigned = assignActivity(activity, teacher, List.of(learner), null, null, Instant.now().plusSeconds(600));
+        var input = assignedStart(assigned, assignedPreview(assigned, learner));
+        var startKey = UUID.randomUUID();
+        var started = body(command(learner, assigned.path(), startKey, input), 200);
+        var attempt = started.path("attemptId").asText();
+        var path = "/api/v2/attempts/" + attempt;
+        var view = body(request(learner, get(path), null), 200);
+        var answer = scenarioResponse(view.at("/items/0/question/id").asText(), view.path("stateVersion").asLong());
+        var participantInput = submit ? json.createObjectNode().put("completionConfirmed", true).put("expectedStateVersion",
+                body(command(learner, path + "/responses", UUID.randomUUID(), answer), 200).path("stateVersion").asLong()) : answer;
+        var participantPath = path + (submit ? "/submit" : "/responses");
+        var participantKey = UUID.randomUUID();
+        var before = deadlocks();
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var lifecycleOwner = new java.util.concurrent.atomic.AtomicLong();
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var write = workers.submit(() -> {
+                faults.assignedActivityLifecycleCheckpoint.set(() -> {
+                    lifecycleOwner.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                    reached.countDown();
+                    assertThat(release.await(35, TimeUnit.SECONDS)).isTrue();
+                });
+                try { return command(learner, participantPath, participantKey, participantInput); }
+                finally { faults.assignedActivityLifecycleCheckpoint.remove(); }
+            });
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var reopen = workers.submit(() -> command(learner, assigned.path(), exact ? startKey : UUID.randomUUID(), input));
+            org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID
+                    WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='attempt_lifecycle_state' AND b.PROCESSLIST_ID=?
+                    """, Integer.class, lifecycleOwner.get()) > 0);
+            var noticeLocks = sql.queryForList("""
+                    SELECT DISTINCT n.LOCK_MODE FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID
+                    JOIN performance_schema.data_locks n ON n.ENGINE_TRANSACTION_ID=w.REQUESTING_ENGINE_TRANSACTION_ID
+                    WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='attempt_lifecycle_state' AND b.PROCESSLIST_ID=?
+                      AND n.OBJECT_SCHEMA=DATABASE() AND n.OBJECT_NAME='attempt_assigned_activity_notice' AND n.LOCK_TYPE='RECORD'
+                    """, String.class, lifecycleOwner.get());
+            assertThat(noticeLocks).isNotEmpty().allSatisfy(mode -> assertThat(mode).startsWith("S"));
+            release.countDown();
+            var written = body(write.get(15, TimeUnit.SECONDS), 200);
+            assertThat(written.path("stateVersion").asLong()).isEqualTo(participantInput.path("expectedStateVersion").asLong() + 1);
+            var recovered = reopen.get(15, TimeUnit.SECONDS);
+            assertThat(recovered.getResponse().getStatus()).as("start recovery code=%s, deadlocks=%s",
+                    json.readTree(recovered.getResponse().getContentAsString()).path("code").asText(), deadlocks() - before).isEqualTo(200);
+            assertThat(body(recovered, 200)).isEqualTo(((ObjectNode) started).deepCopy().put("replayed", exact));
+            assertThat(deadlocks()).isEqualTo(before);
+            assertThat(assignedCount(assigned.id())).isOne();
+            assertThat(fresh(() -> sql.queryForObject("SELECT COUNT(*) FROM attempt_ungraded_participation WHERE attempt_id=UUID_TO_BIN(?)",
+                    Integer.class, attempt))).isOne();
+            var current = body(request(learner, get(path), null), 200);
+            assertThat(current.path("state").asText()).isEqualTo(submit ? "COMPLETED" : "IN_PROGRESS");
+            if (submit) assertThat(current.path("completedAt")).isEqualTo(written.path("completedAt"));
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private long deadlocks() {
+        return sql.queryForObject("SELECT count FROM information_schema.innodb_metrics WHERE name='lock_deadlocks' AND status='enabled'", Long.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void assignedCompletionActivityRejectsMissingOrUnboundNoticeWhenAnAttemptExists(boolean delete) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var activity = publishCompletionActivity(teacher, 2, 1);
+        var assigned = assignActivity(activity, teacher, List.of(learner), null, null, Instant.now().plusSeconds(600));
+        var input = assignedStart(assigned, assignedPreview(assigned, learner));
+        var key = UUID.randomUUID();
+        var started = body(command(learner, assigned.path(), key, input), 200);
+        String notice = input.path("noticeId").asText();
+        String mutation = delete ? "DELETE FROM attempt_assigned_activity_notice WHERE id=UUID_TO_BIN(?)"
+                : "UPDATE attempt_assigned_activity_notice SET attempt_id=NULL,start_state_version=NULL WHERE id=UUID_TO_BIN(?)";
+        assertThatThrownBy(() -> sql.update(mutation, notice)).isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasRootCauseMessage("Bound assigned activity notice is immutable");
+
+        // The production trigger rejects this change. Simulate a partial restore in the suite's disposable catalog.
+        String event = delete ? "DELETE" : "UPDATE";
+        String trigger = "assigned_activity_notice_bound_no_" + event.toLowerCase(Locale.ROOT);
+        String action = sql.queryForObject("SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND TRIGGER_NAME=?",
+                String.class, trigger);
+        sql.execute("DROP TRIGGER " + trigger);
+        try { assertThat(sql.update(mutation, notice)).isOne(); }
+        finally { sql.execute("CREATE TRIGGER " + trigger + " BEFORE " + event + " ON attempt_assigned_activity_notice FOR EACH ROW " + action); }
+
+        expect(request(learner, get("/api/v2/attempts/" + started.path("attemptId").asText()), null), 404);
+        assertStartProblem(request(learner, post(assigned.path() + "/preview"), assigned.reference()), 503, "START_PERSISTENCE_UNAVAILABLE");
+        assertStartProblem(command(learner, assigned.path(), key, input), 503, "START_PERSISTENCE_UNAVAILABLE");
+        assertStartProblem(command(learner, assigned.path(), UUID.randomUUID(), input), 503, "START_PERSISTENCE_UNAVAILABLE");
+        assertThat(assignedCount(assigned.id())).isOne();
+        assertThat(assignedReceiptCount(assigned.id())).isOne();
+        assertThat(fresh(() -> countActivityAttempts(activity.quizId()))).isOne();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_assigned_activity_notice WHERE id=UUID_TO_BIN(?)",
+                Integer.class, notice)).isEqualTo(delete ? 0 : 1);
+        assertThat(sql.queryForObject("""
+                SELECT BIN_TO_UUID(participant_id) FROM attempt_assigned_activity_entrant WHERE attempt_id=UUID_TO_BIN(?)
+                """, String.class, started.path("attemptId").asText())).isEqualTo(learner.id().toString());
+        if (delete) {
+            // A partial restore may omit both the notice and the entrant while retaining the canonical start.
+            assertThat(sql.update("DELETE FROM attempt_assigned_activity_entrant WHERE attempt_id=UUID_TO_BIN(?)",
+                    started.path("attemptId").asText())).isOne();
+            assertStartProblem(command(learner, assigned.path(), UUID.randomUUID(), input), 503, "START_PERSISTENCE_UNAVAILABLE");
+            assertThat(assignedCount(assigned.id())).isOne();
+            assertThat(assignedReceiptCount(assigned.id())).isOne();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void assignedCompletionActivityRejectsCorruptSourceBeforeDraftAndPublication(boolean wrongCount) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var activity = publishCompletionActivity(teacher, 2, 1);
+        var draft = assignedActivityDraft(activity, teacher, List.of(learner), null, null, Instant.now().plusSeconds(600));
+        var original = sql.queryForObject("SELECT required_items FROM quiz_activity_publications WHERE id=UUID_TO_BIN(?)",
+                String.class, activity.publication().toString());
+        var corrupt = json.readTree(original).deepCopy();
+        if (!wrongCount) ((ObjectNode) corrupt.get(0)).put("sourceItemId", UUID.randomUUID().toString());
+        var mutation = "UPDATE quiz_activity_publications SET question_count=?, required_items=? WHERE id=UUID_TO_BIN(?)";
+        assertThat(sql.update(mutation, wrongCount ? 3 : 2, corrupt.toString(), activity.publication().toString())).isOne();
+        expect(request(teacher, post("/api/v1/assignments/drafts"), draft), 422);
+        var id = uuid(draft, "assignmentId");
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM assignment_drafts WHERE assignment_id=UUID_TO_BIN(?)",
+                Integer.class, id.toString())).isZero();
+
+        assertThat(sql.update(mutation, 2, original, activity.publication().toString())).isOne();
+        var saved = body(request(teacher, post("/api/v1/assignments/drafts"), draft), 201);
+        var publishPath = "/api/v1/assignments/" + id + "/publish";
+        var publishKey = UUID.randomUUID();
+        var publish = json.createObjectNode().put("expectedVersion", saved.path("version").asLong());
+        assertThat(sql.update(mutation, wrongCount ? 3 : 2, corrupt.toString(), activity.publication().toString())).isOne();
+        var denied = body(command(teacher, publishPath, publishKey, publish), 422);
+        assertThat(denied.path("validationFindings")).hasSize(1);
+        assertThat(denied.at("/validationFindings/0").asText()).isEqualTo("INVALID_REFERENCE");
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM assignment_versions WHERE assignment_id=UUID_TO_BIN(?)",
+                Integer.class, id.toString())).isZero();
+        assertThat(sql.update(mutation, 2, original, activity.publication().toString())).isOne();
+        expect(command(teacher, publishPath, publishKey, publish), 200);
+    }
+
+    @ParameterizedTest
     @EnumSource(FaultMode.class)
     void assignedCompletionActivityReconcilesReachedWriteAndExactReplay(FaultMode mode) throws Exception {
         var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
@@ -925,6 +1081,18 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     private AssignedActivityFixture assignActivity(ActivityFixture activity, Persona teacher, List<Persona> learners, UUID organization,
             Instant opens, Instant closes) throws Exception {
+        var draft = assignedActivityDraft(activity, teacher, learners, organization, opens, closes);
+        var id = uuid(draft, "assignmentId");
+        var saved = body(request(teacher, post("/api/v1/assignments/drafts"), draft), 201);
+        var assigned = body(command(teacher, "/api/v1/assignments/" + id + "/publish", UUID.randomUUID(),
+                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
+        return new AssignedActivityFixture(id, "/api/v2/attempts/assignments/" + id + "/activities/" + activity.publication(),
+                json.createObjectNode().put("assignmentPublicationId", assigned.path("publicationId").asText())
+                        .put("assignmentPublicationNumber", assigned.path("publicationNumber").asInt()));
+    }
+
+    private ObjectNode assignedActivityDraft(ActivityFixture activity, Persona teacher, List<Persona> learners, UUID organization,
+            Instant opens, Instant closes) {
         var id = UUID.randomUUID();
         var roster = UUID.randomUUID();
         var draft = assignedScenarioDraft(id, activity.revision(), roster, learners.get(0).id(), closes);
@@ -940,12 +1108,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
             members.add(learner.id().toString());
             allowScenarioAssignment(id, teacher.id(), learner.id(), roster, activity.revision(), organization, activity.author().id());
         }
-        var saved = body(request(teacher, post("/api/v1/assignments/drafts"), draft), 201);
-        var assigned = body(command(teacher, "/api/v1/assignments/" + id + "/publish", UUID.randomUUID(),
-                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
-        return new AssignedActivityFixture(id, "/api/v2/attempts/assignments/" + id + "/activities/" + activity.publication(),
-                json.createObjectNode().put("assignmentPublicationId", assigned.path("publicationId").asText())
-                        .put("assignmentPublicationNumber", assigned.path("publicationNumber").asInt()));
+        return draft;
     }
 
     private JsonNode assignedPreview(AssignedActivityFixture assignment, Persona learner) throws Exception {
@@ -3597,9 +3760,18 @@ class QuizPublicationHttpMySqlIntegrationTest {
         UUID activityAttemptWritten;
         List<Wire> activityMetadataReads;
         final ThreadLocal<CountCheckpoint> activityBindingCheckpoint = new ThreadLocal<>();
+        final ThreadLocal<CountCheckpoint> assignedActivityLifecycleCheckpoint = new ThreadLocal<>();
         volatile AssignedStartCheckpoint assignedStart;
         volatile AssignedStartCheckpoint assignedActivityWrites;
         List<Wire> assignedActivityPreviewReads;
+
+        @Around("execution(* uk.gegc.quizmaker.features.attempt.application.impl.AttemptLifecycleServiceImpl.lock(..))")
+        Object afterAssignedParticipantLifecycleLock(ProceedingJoinPoint point) throws Throwable {
+            var result = point.proceed();
+            var checkpoint = assignedActivityLifecycleCheckpoint.get();
+            if (checkpoint != null) checkpoint.reach();
+            return result;
+        }
 
         @Around("execution(* uk.gegc.quizmaker.features.assignment.application.impl.AssignmentStartContextServiceImpl.lockPreviewPublication(..))")
         Object measureAssignedActivityPreview(ProceedingJoinPoint point) throws Throwable {

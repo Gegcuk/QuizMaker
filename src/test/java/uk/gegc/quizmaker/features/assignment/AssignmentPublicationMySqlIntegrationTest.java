@@ -203,7 +203,9 @@ class AssignmentPublicationMySqlIntegrationTest {
         return new AssignmentPublicationServiceImpl(repo,new AuthenticatedUserLookupImpl(users),verifiers,authorities,List.of(),new MembershipResolver() {
             @Override public boolean isMemberOfOrganization(UUID actor,UUID org) { return organizations.contains(org); }
         },Clock.fixed(TIME,ZoneOffset.UTC),metrics,mapper,manager,new ReleaseConfigurationReaderImpl(
-                new JdbcReleaseConfigurationRepository(new NamedParameterJdbcTemplate(sql)), manager));
+                new JdbcReleaseConfigurationRepository(new NamedParameterJdbcTemplate(sql)), manager),
+                new org.springframework.beans.factory.support.StaticListableBeanFactory()
+                        .getBeanProvider(uk.gegc.quizmaker.features.quiz.application.CompletionActivityPublicationService.class));
     }
     static void login(String name) {
         var principal=org.springframework.security.core.userdetails.User.withUsername(name).password("unused").authorities("STALE_CACHED_AUTHORITY").build();

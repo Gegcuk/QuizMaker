@@ -180,14 +180,6 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
         return safe(() -> !sql.query(source, ids(id).addValue("version",version),(rs,row)->rs.getBytes(1)).isEmpty());
     }
 
-    @Override public boolean completionActivityMatches(UUID publicationId, UUID revisionId) {
-        return safe(() -> !sql.query("""
-                SELECT id FROM quiz_activity_publications WHERE id=UUID_TO_BIN(:id)
-                  AND quiz_revision_id=UUID_TO_BIN(:revision) AND policy_version=1 AND notice_version=1 FOR SHARE
-                """, new MapSqlParameterSource("id", PrivateSqlText.of(publicationId.toString()))
-                        .addValue("revision", PrivateSqlText.of(revisionId.toString())),
-                (rs, row) -> 1).isEmpty());
-    }
     @Override public Optional<FormalSource> formalSource(UUID revisionId) {
         return safe(() -> sql.query("""
                 SELECT r.owner_id, r.quiz_id, COUNT(i.id) AS question_count,

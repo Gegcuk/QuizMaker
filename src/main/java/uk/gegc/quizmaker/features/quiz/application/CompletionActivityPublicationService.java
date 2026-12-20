@@ -29,5 +29,7 @@ public interface CompletionActivityPublicationService {
 
     /** These reads require an already authorized, locked quiz in the caller's transaction. */
     Optional<Publication> read(UUID quizId, UUID publicationId);
+    /** Validates and locks the exact activity after the caller has verified assignment source authority. */
+    boolean validAssignmentSource(UUID publicationId, UUID revisionId);
     long currentVersion(UUID quizId);
 }

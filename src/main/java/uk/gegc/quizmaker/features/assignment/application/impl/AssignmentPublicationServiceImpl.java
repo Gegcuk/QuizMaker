@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.assignment.application.impl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
@@ -14,6 +15,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
+import uk.gegc.quizmaker.features.quiz.application.CompletionActivityPublicationService;
 import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationReader;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.security.MembershipResolver;
@@ -41,11 +43,13 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     private final ObjectMapper mapper;
     private final TransactionTemplate transaction;
     private final FormalAssignmentPublication formal;
+    private final ObjectProvider<CompletionActivityPublicationService> activities;
 
     public AssignmentPublicationServiceImpl(AssignmentPublicationRepository repository, AuthenticatedUserLookup users,
             List<AssignmentSourceVerifier> sources, List<AssignmentManagementAuthority> authorities,
             List<AssignmentAdministrationService> administration, MembershipResolver memberships, Clock clock, MeterRegistry metrics,
-            ObjectMapper mapper, PlatformTransactionManager manager, ReleaseConfigurationReader releases) {
+            ObjectMapper mapper, PlatformTransactionManager manager, ReleaseConfigurationReader releases,
+            ObjectProvider<CompletionActivityPublicationService> activities) {
         this.repository=repository; this.users=users; this.sources=List.copyOf(sources); this.memberships=memberships;
         this.authorities=List.copyOf(authorities);
         this.administration=List.copyOf(administration);
@@ -53,6 +57,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         this.transaction=new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.formal = new FormalAssignmentPublication(repository, releases);
+        this.activities = activities;
     }
     @Override public Result create(Save command) { return save(command,Operation.CREATE); }
     @Override public Result save(Save command) { return save(command,Operation.SAVE); }
@@ -191,7 +196,11 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         var labels=sources.get(0).verify(actor,scope,definition);
         require(repository.revisionExists(definition.quizRevisionId(),definition.contentSchemaVersion()),INVALID_REFERENCE);
         var activity = definition.policy().completionActivityPublicationId();
-        require(activity == null || repository.completionActivityMatches(activity, definition.quizRevisionId()), INVALID_REFERENCE);
+        if (activity != null) {
+            var publications = activities.getIfUnique();
+            require(publications != null, PERSISTENCE_UNAVAILABLE);
+            require(publications.validAssignmentSource(activity, definition.quizRevisionId()), INVALID_REFERENCE);
+        }
         return labels;
     }
     private Captured snapshot(Head h,UUID id,Status status) {

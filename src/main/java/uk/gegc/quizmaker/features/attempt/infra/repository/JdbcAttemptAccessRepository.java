@@ -115,7 +115,6 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                     LEFT JOIN attempt_assignment_start_binding b ON b.attempt_id=l.attempt_id
                     LEFT JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
                     LEFT JOIN attempt_start_binding practice ON practice.attempt_id=l.attempt_id
-                    %s
                     WHERE l.attempt_id=UUID_TO_BIN(:attempt)
                       AND l.activity_kind=:kind
                       AND s.schema_version=1 AND s.last_sequence>=2 AND f.schema_version=1
@@ -125,19 +124,23 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                     FOR SHARE
                     """.formatted(formKind == FormKind.BRANCH ? SCENARIO_BINDING
                     : "(BINARY v.preset_id='ASSIGNED_SCENARIO') assigned_scenario, FALSE valid_scenario_binding",
+                    // The immutable bound notice is read through a subquery without a locking clause.
+                    // A participant writer holding the lifecycle row must never wait for a first-start notice lock.
                     activityKind == Kind.UNGRADED ? """
-                        (n.id IS NOT NULL OR BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY') assigned_activity,
-                        (n.participant_id=UUID_TO_BIN(:user) AND n.assignment_version_id=v.id
-                          AND q.quiz_revision_id=r.id AND q.quiz_id=r.quiz_id AND q.policy_version=1 AND q.notice_version=1
-                          AND BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY' AND BINARY v.status='PUBLISHED'
+                        (BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY'
+                          OR EXISTS (SELECT 1 FROM attempt_assigned_activity_notice n WHERE n.attempt_id=l.attempt_id)) assigned_activity,
+                        (BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY' AND BINARY v.status='PUBLISHED'
                           AND v.quiz_revision_id=r.id AND v.content_schema_version=1 AND v.schema_version=1
                           AND v.policy_schema_version=1 AND v.preset_version=1 AND v.audience_schema_version=1
-                          AND BINARY v.audience_kind='ROSTER' AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_activity
+                          AND BINARY v.audience_kind='ROSTER' AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))
+                          AND EXISTS (SELECT 1 FROM attempt_assigned_activity_notice n
+                            JOIN attempt_assigned_activity_entrant e ON e.attempt_id=n.attempt_id
+                              AND e.assignment_version_id=n.assignment_version_id AND e.participant_id=n.participant_id
+                            JOIN quiz_activity_publications q ON q.id=v.completion_activity_id
+                            WHERE n.attempt_id=l.attempt_id AND n.participant_id=UUID_TO_BIN(:user)
+                              AND n.assignment_version_id=v.id AND q.quiz_revision_id=r.id AND q.quiz_id=r.quiz_id
+                              AND q.policy_version=1 AND q.notice_version=1)) valid_activity
                         """ : "(BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY') assigned_activity, FALSE valid_activity",
-                    activityKind == Kind.UNGRADED ? """
-                        LEFT JOIN attempt_assigned_activity_notice n ON n.attempt_id=l.attempt_id
-                        LEFT JOIN quiz_activity_publications q ON q.id=v.completion_activity_id
-                        """ : "",
                     switch (formKind) {
                 case FLAT -> "r.schema_version=1";
                 case BRANCH -> """
