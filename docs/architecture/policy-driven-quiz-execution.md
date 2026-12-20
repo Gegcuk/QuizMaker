@@ -7464,6 +7464,41 @@ assignment authoring or learner start. Enable the start switch and the relevant
 participant command switches only when that authority is available. Apply V199 before enabling the new profile.
 Keep committed evidence for forward recovery after starts exist.
 
+### Protected scenario inspection (#1077)
+
+Enable `quizmaker.attempts.scenario-inspection-enabled` in an installation only
+when its scoped authority is available and #670 has verified activation. The
+switch defaults to off. The installation grants the current caller access for the
+exact operation and purpose, with an independent `ATTEMPT_BRANCH_HISTORY_READ`
+grant for the assignment, organization and learner. A current quiz author also
+needs source rights. An operator needs an explicit graph grant in the installation.
+Global roles or graph access alone cannot open another participant's history.
+
+The graph endpoint returns the exact immutable publication, ordered nodes and
+edges, and typed v1 score or v2 predicate conditions. The history endpoint reads the
+assigned attempt's committed decisions in order. Compare the recorded edge ID with
+the graph to see whether a condition won or the default was selected. Evidence
+references identify saved form items and accepted responses. They carry no answer
+content. For example, when Programming, choices A and C, and three points select
+the advanced route, a teacher can see the selected transitions in the original
+revision after a later publication. Learner views remain limited to delivered
+content and the permitted review.
+
+A history continuation keeps the `through` value and uses `nextOffset`. The
+decision prefix remains stable as the attempt advances. Progress and versions
+describe the current committed attempt. Reaching the terminal and submitting are
+separate states. An unanswered item referenced by a later rule can block advance
+even when its own edge is unconditional. The history uses the same captured
+answer requirements as branch advance. Expiry requires the matching persisted
+submission, timing and expiry receipt. Voluntary submission requires a
+terminal-ready path and no expiry receipt. The server reauthorizes every page,
+verifies the saved path, and uses #698's mandatory read boundary to commit local
+`PROTECTED_INVESTIGATION` audit evidence and its delivery row before responding.
+Operator graph and history grants must agree on installation and purpose. A
+graph grant with an organization scope must match the history organization.
+Unavailable evidence returns a bounded error. A failed audit denies disclosure.
+The inspection does not evaluate grading or routing or change the attempt.
+
 ### Executable graph publication validation (#573)
 
 New format-4 publications validate the complete graph under the existing per-revision key before

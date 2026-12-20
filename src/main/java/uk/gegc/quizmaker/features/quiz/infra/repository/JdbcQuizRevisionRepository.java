@@ -734,6 +734,20 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
+    public List<UUID> sourceQuestionIds(UUID quiz, UUID revision) {
+        try {
+            return jdbc.query("""
+                    SELECT DISTINCT q.question_id FROM quiz_revisions r
+                    JOIN quiz_revision_items i ON i.quiz_revision_id=r.id
+                    JOIN question_revisions q ON q.id=i.question_revision_id
+                    WHERE r.id=:revision AND r.quiz_id=:quiz AND r.schema_version=4 AND q.schema_version=1
+                    """, Map.of("revision", bytes(revision), "quiz", bytes(quiz)),
+                    (row, index) -> uuid(row, "question_id"));
+        } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
     public QuestionRevision readQuestion(UUID owner, UUID revision, UUID sourceItem) {
         try {
             var ids = jdbc.query("""

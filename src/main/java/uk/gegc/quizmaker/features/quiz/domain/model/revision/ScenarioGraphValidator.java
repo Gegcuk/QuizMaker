@@ -55,6 +55,27 @@ public final class ScenarioGraphValidator {
 
     private ScenarioGraphValidator() { }
 
+    public record StoredRule(int version, String score, Integer priority, ScenarioPredicate predicate) {
+        @Override public String toString() { return "ScenarioRule[redacted]"; }
+    }
+
+    /** Reads an authored rule for inspection without evaluating it or changing the retained graph. */
+    public static StoredRule readRule(ScenarioGraph.Edge edge) {
+        if (edge.type() == ScenarioGraph.EdgeType.DEFAULT) return null;
+        if (Integer.valueOf(1).equals(edge.conditionVersion())) {
+            conditionSize(edge.condition(), "condition", MAX_CONDITION_BYTES);
+            var rule = ScenarioConditionV1.parse(edge.condition(), "condition");
+            return new StoredRule(1, rule.score().name(), rule.priority(), null);
+        }
+        if (Integer.valueOf(2).equals(edge.conditionVersion())) {
+            conditionSize(edge.condition(), "condition", MAX_EXTENDED_CONDITION_BYTES);
+            var rule = extendedCondition(edge.condition(), "condition");
+            ScenarioPredicate.validate(rule.predicate(), "condition");
+            return new StoredRule(2, null, rule.priority(), rule.predicate());
+        }
+        throw new ScenarioGraphValidationException(INVALID_CONDITION, "condition");
+    }
+
     public static void validateForPublication(ScenarioGraph graph) {
         compile(graph, true, Map.of(), List.of());
     }

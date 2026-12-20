@@ -216,6 +216,7 @@ public class QuizScenarioAuthoringController {
     @Schema(name = "QuizScenarioGraphEdge", description = "Omit condition for the explicit default edge.")
     public record GraphEdge(@NotNull UUID id, @NotNull UUID from, @NotNull UUID to, @Valid ScoreCondition condition) {}
 
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     @Schema(name = "QuizScenarioScoreCondition", description = "Version 1 requires score. Version 2 requires predicate instead.")
     public record ScoreCondition(@NotNull @Min(1) @Schema(minimum = "1", maximum = "2") Integer version,
                                  QuizScenarioAuthoring.Score score, @Min(0) @Schema(minimum = "0") Integer priority,

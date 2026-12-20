@@ -50000,6 +50000,7 @@
                   "    pm.response.to.have.status(200);",
                   "    pm.expect(pm.response.text()).to.include('/v3/api-docs/assignments');",
                   "    pm.expect(pm.response.text()).to.include('/v3/api-docs/attempts-v2');",
+                  "    pm.expect(pm.response.text()).to.include('/v3/api-docs/quizzes');",
                   "});"
                 ]
               }
@@ -50029,6 +50030,47 @@
                   "    pm.expect(operation.operationId).to.eql('startAssignedScenario');",
                   "    pm.expect(operation.requestBody.content['application/json'].schema.$ref).to.include('AssignedScenarioStartRequest');",
                   "    pm.expect(operation.responses['200'].content['application/json'].schema.$ref).to.include('AssignedScenarioStartAcknowledgement');",
+                  "});",
+                  "",
+                  "pm.test('D-026 Branch history declares integer page controls and nullable continuation', () => {",
+                  "    const spec = pm.response.json();",
+                  "    const operation = spec.paths['/api/v2/attempts/{attemptId}/branch-history'].get;",
+                  "    pm.expect(operation.operationId).to.eql('inspectAssignedScenarioHistory');",
+                  "    const query = Object.fromEntries(operation.parameters.filter(p => p.in === 'query').map(p => [p.name, p.schema.type]));",
+                  "    pm.expect(query).to.eql({offset: 'integer', through: 'integer', limit: 'integer'});",
+                  "    pm.expect(spec.components.schemas.HistoryPage.properties.nextOffset.type).to.have.members(['integer', 'null']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "02a Read the protected graph contract",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes",
+            "description": "#1077 and D-026 in #938. Read the live quizzes OpenAPI contract for inspectPublishedScenarioGraph."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('D-026 The published graph declares integer page controls and nullable continuation', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const operation = spec.paths['/api/v1/quizzes/{quizId}/publications/scenarios/{revisionId}/graph'].get;",
+                  "    pm.expect(operation.operationId).to.eql('inspectPublishedScenarioGraph');",
+                  "    const query = Object.fromEntries(operation.parameters.filter(p => p.in === 'query').map(p => [p.name, p.schema.type]));",
+                  "    pm.expect(query).to.eql({offset: 'integer', limit: 'integer'});",
+                  "    pm.expect(spec.components.schemas.PublishedScenarioGraphPage.properties.nextOffset.type).to.have.members(['integer', 'null']);",
                   "});"
                 ]
               }
@@ -50763,6 +50805,209 @@
           "response": []
         },
         {
+          "name": "17a Inspect the saved graph as the teacher",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1075Quiz}}/publications/scenarios/{{q1075Revision}}/graph",
+            "description": "#1077. quizzes / inspectPublishedScenarioGraph. Only a current authorized author sees both alternatives."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The exact graph distinguishes the DNS rule from the router default', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.eql('no-store');",
+                  "    const graph = pm.response.json();",
+                  "    pm.expect(graph.revisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.expect(graph.graphVersion).to.eql(1);",
+                  "    pm.expect(graph.nodes.map(node => node.id)).to.include.members([",
+                  "        pm.environment.get('q1075DnsNode'), pm.environment.get('q1075RouterNode')",
+                  "    ]);",
+                  "    const dns = graph.edges.find(edge => edge.to === pm.environment.get('q1075DnsNode'));",
+                  "    const router = graph.edges.find(edge => edge.to === pm.environment.get('q1075RouterNode'));",
+                  "    pm.expect(dns.type).to.eql('CONDITIONAL');",
+                  "    pm.expect(dns.condition.score).to.eql('FULL_CREDIT');",
+                  "    pm.expect(router.type).to.eql('DEFAULT');",
+                  "    pm.expect(router).not.to.have.property('condition');",
+                  "    pm.variables.set('q1077DnsEdge', dns.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "17b Check the recorded DNS decision and terminal readiness",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-history?limit=2",
+            "description": "#1077. attempts-v2 / inspectAssignedScenarioHistory. Read an authorized prefix of the committed history."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The selected rule uses the original revision and has a response reference only', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.eql('no-store');",
+                  "    const history = pm.response.json();",
+                  "    pm.expect(history.revisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.expect(history.progress).to.eql('TERMINAL_READY');",
+                  "    pm.expect(history.decisions.map(item => item.formVersionBefore)).to.eql([0, 1]);",
+                  "    const decision = history.decisions[1];",
+                  "    pm.expect(decision.toNodeId).to.eql(pm.environment.get('q1075DnsNode'));",
+                  "    pm.expect(decision.transitions[0].edgeId).to.eql(pm.variables.get('q1077DnsEdge'));",
+                  "    pm.expect(decision.evidence).to.have.lengthOf(1);",
+                  "    pm.expect(Object.keys(decision.evidence[0]).sort()).to.eql(['acceptedResponseId', 'formItemId']);",
+                  "    pm.expect(history.nextOffset).to.eql(2);",
+                  "    pm.variables.set('q1077Offset', history.nextOffset);",
+                  "    pm.variables.set('q1077Through', history.through);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "17c Continue the same committed history",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-history?offset={{q1077Offset}}&through={{q1077Through}}&limit=2",
+            "description": "#1077. Continue with the original through value and the nextOffset from the previous response."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The continuation contains only the terminal transition of the same prefix', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const history = pm.response.json();",
+                  "    pm.expect(history.revisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.expect(history.through).to.eql(Number(pm.variables.get('q1077Through')));",
+                  "    pm.expect(history.decisions).to.have.lengthOf(1);",
+                  "    pm.expect(history.decisions[0].formVersionBefore).to.eql(2);",
+                  "    pm.expect(history.decisions[0].deliveredItemId).to.eql(null);",
+                  "    pm.expect(history.nextOffset).to.eql(null);",
+                  "    pm.expect(JSON.stringify(history)).not.to.include(pm.environment.get('q1075RouterNode'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "17d Deny an ordinary learner access to branch history",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-history",
+            "description": "#1077. Participant access to the delivered path confers no inspection permission."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('A learner receives a non-enumerating problem without route data', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.eql('SCENARIO_INSPECTION_NOT_FOUND');",
+                  "    pm.expect(problem).not.to.have.property('decisions');",
+                  "    pm.expect(problem).not.to.have.property('revisionId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "17e Reject a noninteger page size",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-history?limit=2.5",
+            "description": "#1077 and D-026 in #938. The public page-size boundary requires an integer."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('D-026 A fractional page size is rejected with the named problem', () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.eql('SCENARIO_INSPECTION_INVALID_PAGE');",
+                  "    pm.expect(problem).not.to.have.property('decisions');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
           "name": "18 Confirm submission",
           "request": {
             "auth": {
@@ -50807,6 +51052,43 @@
                   "    pm.response.to.have.status(200);",
                   "    pm.expect(pm.response.json().execution).to.eql('SUBMITTED');",
                   "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "18a Read the submitted route",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-history",
+            "description": "#1077. The teacher reads the protected history after the learner confirms submission."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The committed terminal outcome keeps the same selected transition', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const history = pm.response.json();",
+                  "    pm.expect(history.progress).to.eql('SUBMITTED');",
+                  "    pm.expect(history.revisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.expect(history.decisions[1].transitions[0].edgeId).to.eql(pm.variables.get('q1077DnsEdge'));",
+                  "});",
+                  "['q1077DnsEdge', 'q1077Offset', 'q1077Through'].forEach(name => pm.variables.unset(name));"
                 ]
               }
             }

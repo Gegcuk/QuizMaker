@@ -82,6 +82,9 @@ import uk.gegc.quizmaker.shared.security.MembershipResolver;
 
 import java.sql.SQLException;
 import java.time.Clock;
+import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -122,6 +125,7 @@ import static uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenA
 @TestPropertySource(properties = {"spring.flyway.enabled=true", "spring.jpa.hibernate.ddl-auto=validate",
         "stripe.price-small=", "stripe.price-medium=", "stripe.price-large=",
         "quizmaker.assignments.drafts-enabled=true", "quizmaker.assignments.publication-enabled=true",
+        "quizmaker.attempts.scenario-inspection-enabled=true",
         "quizmaker.attempts.assigned-scenario-start-enabled=true", "quizmaker.attempts.branch-participant-enabled=true",
         "quizmaker.attempts.participant-view-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true",
         "quizmaker.attempts.submission-enabled=true",
@@ -139,6 +143,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String SCENARIOS = PUBLICATIONS + "/scenarios";
     private static final String SCENARIO_PREVIEW = SCENARIOS + "/{revisionId}/preview";
     private static final String RUBRICS = API + "/{quizId}/questions/{questionId}/rubrics";
+    private static final UUID SCENARIO_INSTALLATION = UUID.randomUUID();
     private static final String CATALOG = "publication_http_" + UUID.randomUUID().toString().replace("-", "");
     private static final String PORT = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
     private static final String ADMIN_USER = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root");
@@ -1326,6 +1331,13 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(expired.outcome().name()).isEqualTo("EXPIRED");
             CLOCK.at(deadline.plus(1, ChronoUnit.MICROS));
             assertThat(worker.expire(attempt).acknowledgement()).isEqualTo(expired.acknowledgement());
+            createScenarioInspectionGrants();
+            allowScenarioInspection(teacher.id(), assignment, boris.id(), null);
+            var history = body(request(teacher, get("/api/v2/attempts/{attemptId}/branch-history", attempt), null), 200);
+            assertThat(history.path("progress").asText()).isEqualTo("EXPIRED");
+            assertThat(history.path("graphVersion").asInt()).isOne();
+            assertThat(history.path("decisions")).hasSize(1);
+            verifyScenarioExpiryEvidence(teacher, attempt);
             assertThat(fresh(() -> sql.queryForObject("""
                     SELECT COUNT(*) FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?)
                     """, Integer.class, attempt.toString()))).isOne();
@@ -1337,6 +1349,46 @@ class QuizPublicationHttpMySqlIntegrationTest {
             threads.shutdownNow();
             assertThat(threads.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    private void verifyScenarioExpiryEvidence(Persona teacher, UUID attempt) throws Exception {
+        String path = "/api/v2/attempts/" + attempt + "/branch-history";
+        String id = attempt.toString();
+        int audit = scenarioHistoryAuditCount(attempt);
+
+        assertThat(sql.update("UPDATE attempt_submission SET completion_cause='VOLUNTARY' WHERE attempt_id=UUID_TO_BIN(?)", id))
+                .isOne();
+        expectUnavailableHistory(teacher, path);
+        assertThat(sql.update("UPDATE attempt_submission SET completion_cause='EXPIRY' WHERE attempt_id=UUID_TO_BIN(?)", id)).isOne();
+
+        assertThat(sql.update("UPDATE attempt_expiry_receipt SET state_version=state_version+1 WHERE attempt_id=UUID_TO_BIN(?)", id))
+                .isOne();
+        expectUnavailableHistory(teacher, path);
+        assertThat(sql.update("UPDATE attempt_expiry_receipt SET state_version=state_version-1 WHERE attempt_id=UUID_TO_BIN(?)", id))
+                .isOne();
+
+        assertThat(sql.update("DELETE FROM attempt_expiry_receipt WHERE attempt_id=UUID_TO_BIN(?)", id)).isOne();
+        expectUnavailableHistory(teacher, path);
+        assertThat(sql.update("UPDATE attempt_submission SET completion_cause='VOLUNTARY' WHERE attempt_id=UUID_TO_BIN(?)", id))
+                .isOne();
+        expectUnavailableHistory(teacher, path);
+        assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isEqualTo(audit);
+
+        assertThat(sql.update("UPDATE attempt_submission SET completion_cause='EXPIRY' WHERE attempt_id=UUID_TO_BIN(?)", id)).isOne();
+        assertThat(sql.update("""
+                INSERT INTO attempt_expiry_receipt
+                (attempt_id,schema_version,command_id,submission_id,state_version,effective_deadline,recorded_at)
+                SELECT s.attempt_id,1,s.command_id,s.id,s.state_version,t.effective_deadline,t.effective_deadline
+                FROM attempt_submission s JOIN attempt_timing t ON t.attempt_id=s.attempt_id
+                WHERE s.attempt_id=UUID_TO_BIN(?)
+                """, id)).isOne();
+        assertThat(body(request(teacher, get(path), null), 200).path("progress").asText()).isEqualTo("EXPIRED");
+    }
+
+    private void expectUnavailableHistory(Persona teacher, String path) throws Exception {
+        var failure = body(request(teacher, get(path), null), 409);
+        assertThat(failure.path("code").asText()).isEqualTo("SCENARIO_INSPECTION_EVIDENCE_UNAVAILABLE");
+        assertThat(failure.has("decisions")).isFalse();
     }
 
     private int assignedCount(UUID assignment) {
@@ -1779,6 +1831,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         scenarioProblem(request(teacher, post(SCENARIOS, draft.id()), foreignOption), 422, "INVALID_CONDITION");
         assertThat(fresh(() -> count("quiz_scenario_author_receipts", draft.id()))).isZero();
 
+        all.add(scenarioSelection(nodeIds.get(0), "ALL", options.get(0), options.get(1)));
         var published = body(request(teacher, post(SCENARIOS, draft.id()), graph), 200);
         var revision = uuid(published, "revisionId");
         assertThat(body(request(teacher, post(SCENARIOS, draft.id()), graph), 200).path("replayed").asBoolean()).isTrue();
@@ -1816,6 +1869,29 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var attemptPath = "/api/v2/attempts/" + attempt;
         var advancePath = attemptPath + "/branch-progress/next";
         expect(request(outsider, get(attemptPath), null), 404);
+        String historyPath = attemptPath + "/branch-history";
+        String graphPath = "/api/v1/quizzes/" + draft.id() + "/publications/scenarios/" + revision + "/graph";
+        createScenarioInspectionGrants();
+        var graphFirst = request(teacher, get(graphPath).param("limit", "2"), null);
+        assertThat(graphFirst.getResponse().getHeader("Cache-Control")).isEqualTo("no-store");
+        assertThat(body(graphFirst, 200).path("nodes")).hasSize(2);
+        assertThat(body(request(teacher, get(graphPath).param("limit", "2.5"), null), 400).path("code").asText())
+                .isEqualTo("SCENARIO_INSPECTION_INVALID_PAGE");
+        var graphTail = body(request(teacher, get(graphPath).param("offset", "2"), null), 200);
+        assertThat(graphTail.path("nodes")).hasSize(5);
+        assertThat(graphTail.path("edges")).hasSize(7);
+        assertThat(graphTail.path("edges").findValuesAsText("type")).contains("DEFAULT", "CONDITIONAL");
+        assertThat(graphTail.path("edges").findValuesAsText("operator")).contains("GTE", "ALL", "IS");
+        expect(request(teacher, get(historyPath), null), 404);
+        expect(request(anna, get(graphPath), null), 404);
+        expect(request(anna, get(historyPath), null), 404);
+        expect(request(null, get(historyPath), null), 401);
+        allowScenarioInspection(teacher.id(), assignment, anna.id(), UUID.randomUUID());
+        expect(request(teacher, get(historyPath), null), 404);
+        allowScenarioInspection(teacher.id(), assignment, anna.id(), null);
+        var initialHistory = body(request(teacher, get(historyPath), null), 200);
+        assertThat(initialHistory.path("through").asInt()).isOne();
+        assertThat(initialHistory.path("progress").asText()).isEqualTo("WAITING_FOR_ANSWER");
         var scoredItems = new ArrayList<String>();
         var advanceReads = new ArrayList<Wire>();
         long stateVersion = start.path("stateVersion").asLong();
@@ -1828,10 +1904,13 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     : correct.deepCopy();
             var response = json.createObjectNode().put("formItemId", item).put("expectedStateVersion", stateVersion);
             response.set("response", answer);
-            if (index == 1 || index == 3) {
+            if (index == 0 || index == 1 || index == 3) {
+                assertThat(view.at("/branchProgress/canAdvance").asBoolean()).isFalse();
                 var missing = json.createObjectNode().put("expectedFormVersion", index + 1).put("expectedStateVersion", stateVersion);
                 assertThat(body(command(anna, advancePath, UUID.randomUUID(), missing), 409).path("code").asText())
                         .isEqualTo("BRANCH_ANSWER_REQUIRED");
+                assertThat(body(request(teacher, get(historyPath), null), 200).path("progress").asText())
+                        .isEqualTo("WAITING_FOR_ANSWER");
             }
             if (index == 1) {
                 var forged = response.deepCopy();
@@ -1843,6 +1922,12 @@ class QuizPublicationHttpMySqlIntegrationTest {
             var accepted = body(command(anna, attemptPath + "/responses", answerKey, response), 200);
             assertThat(body(command(anna, attemptPath + "/responses", answerKey, response), 200).path("replayed").asBoolean()).isTrue();
             stateVersion = accepted.path("stateVersion").asLong();
+            if (index == 0) {
+                assertThat(body(request(teacher, get(historyPath), null), 200).path("progress").asText())
+                        .isEqualTo("IN_PROGRESS");
+                assertThat(body(request(anna, get(attemptPath), null), 200).at("/branchProgress/canAdvance").asBoolean())
+                        .isTrue();
+            }
             var nextKey = UUID.randomUUID();
             var advance = json.createObjectNode().put("expectedFormVersion", index + 1).put("expectedStateVersion", stateVersion);
             if (index == 3) {
@@ -1887,8 +1972,53 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 WHERE p.attempt_id=UUID_TO_BIN(?) AND d.expected_form_version=4
                 """, attempt.toString()));
         assertThat(durable).containsEntry("target", nodeIds.get(5)).containsEntry("previous", 3);
+        var beforeSubmit = body(request(teacher, get(historyPath).param("limit", "2"), null), 200);
+        assertThat(beforeSubmit.path("progress").asText()).isEqualTo("TERMINAL_READY");
+        assertThat(beforeSubmit.path("through").asInt()).isEqualTo(5);
+        var continuation = get(historyPath).param("offset", beforeSubmit.path("nextOffset").asText())
+                .param("through", beforeSubmit.path("through").asText());
+        var lastPage = body(request(teacher, continuation, null), 200);
+        faults.scenarioInspectionReads = new ArrayList<>();
+        try {
+            body(request(teacher, get(historyPath).param("limit", "1"), null), 200);
+            body(request(teacher, get(historyPath).param("limit", "5"), null), 200);
+            var reads = faults.scenarioInspectionReads;
+            assertThat(reads).hasSize(2).extracting(Wire::statements).containsOnly(reads.get(0).statements());
+            assertThat(reads.get(1).rows()).isGreaterThan(reads.get(0).rows());
+            reporter.publishEntry("scenarioInspectionReads", "One and five committed decisions: " + reads);
+        } finally {
+            faults.scenarioInspectionReads = null;
+        }
+        assertThat(lastPage.at("/decisions/2/toNodeId").asText()).isEqualTo(nodeIds.get(5));
+        assertThat(lastPage.at("/decisions/2/transitions/0/edgeId").asText()).isEqualTo(graph.at("/edges/5/id").asText());
+        assertThat(lastPage.at("/decisions/2/evidence")).hasSize(4);
+        assertThat(lastPage.toString()).doesNotContain(nodeIds.get(3), nodeIds.get(6), "selectedOptionIds", "predicate");
+        assertThat(lastPage.path("nextOffset").isNull()).isTrue();
+        var auditCount = fresh(() -> scenarioHistoryAuditCount(attempt));
+        assertThat(auditCount).isPositive();
+        faults.rejectScenarioAudit = true;
+        try {
+            var failure = body(request(teacher, get(historyPath), null), 503);
+            assertThat(failure.path("code").asText()).isEqualTo("SCENARIO_INSPECTION_TEMPORARILY_UNAVAILABLE");
+            assertThat(failure.toString()).doesNotContain(nodeIds.get(5), "decisions");
+            assertThat(faults.scenarioAuditReached).isTrue();
+        } finally {
+            faults.rejectScenarioAudit = false;
+            faults.scenarioAuditReached = false;
+        }
+        assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isEqualTo(auditCount);
+        verifyScenarioAuditTransactionParticipation(teacher, attempt, historyPath, auditCount);
+        revokeScenarioInspectionDuringRead(teacher, assignment, attempt, historyPath, auditCount);
+        expect(request(teacher, get(historyPath).param("offset", "2").param("through", "5"), null), 404);
+        assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isEqualTo(auditCount + 1);
+        allowScenarioInspection(teacher.id(), assignment, anna.id(), null);
+        var replacement = graph.deepCopy().put("commandId", UUID.randomUUID().toString());
+        var replacementRevision = uuid(body(request(teacher, post(SCENARIOS, draft.id()), replacement), 200), "revisionId");
+        assertThat(replacementRevision).isNotEqualTo(revision);
+        assertThat(body(request(teacher, get(historyPath), null), 200).path("revisionId").asText()).isEqualTo(revision.toString());
         var done = body(command(anna, attemptPath + "/submit", UUID.randomUUID(),
                 json.createObjectNode().put("expectedStateVersion", stateVersion).put("completionConfirmed", true)), 200);
+        assertThat(body(request(teacher, get(historyPath), null), 200).path("progress").asText()).isEqualTo("SUBMITTED");
         var finalizer = beans.getBean(AutomaticResultService.class);
         var submission = uuid(done, "submissionId");
         var grade = finalizer.finalizeSubmission(submission);
@@ -1896,6 +2026,237 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(grade.score().possible()).isEqualTo(3);
         assertThat(grade.items()).extracting(item -> item.formItemId().toString()).containsExactlyElementsOf(scoredItems);
         assertThat(finalizer.finalizeSubmission(submission)).isEqualTo(grade);
+        sql.update("""
+                DELETE e FROM attempt_branch_edge e JOIN attempt_branch_decision d USING(form_id,decision_id)
+                JOIN attempt_branch_path p ON p.form_id=d.form_id
+                WHERE p.attempt_id=UUID_TO_BIN(?) AND d.expected_form_version=4 AND e.edge_position=0
+                """, attempt.toString());
+        var corrupt = body(request(teacher, get(historyPath).param("limit", "1"), null), 409);
+        assertThat(corrupt.path("code").asText()).isEqualTo("SCENARIO_INSPECTION_EVIDENCE_UNAVAILABLE");
+        assertThat(corrupt.has("decisions")).isFalse();
+    }
+
+    private void verifyScenarioAuditTransactionParticipation(Persona teacher, UUID attempt, String historyPath, int auditCount) {
+        sql.execute("CREATE TABLE IF NOT EXISTS fixture_scenario_tx_marker (id BINARY(16) PRIMARY KEY) ENGINE=InnoDB");
+        var caller = new TransactionTemplate(transactions);
+        caller.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        caller.executeWithoutResult(status -> {
+            try {
+                body(request(teacher, get(historyPath), null), 200);
+            } catch (Exception unexpected) {
+                throw new AssertionError("Expected the authorized read to join the caller", unexpected);
+            }
+            assertThat(scenarioHistoryAuditCount(attempt)).isEqualTo(auditCount + 1);
+            status.setRollbackOnly();
+        });
+        assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isEqualTo(auditCount);
+
+        for (int isolation : List.of(TransactionDefinition.ISOLATION_REPEATABLE_READ, TransactionDefinition.ISOLATION_READ_COMMITTED)) {
+            String marker = UUID.randomUUID().toString();
+            var outer = new TransactionTemplate(transactions);
+            outer.setIsolationLevel(isolation);
+            boolean compatible = isolation == TransactionDefinition.ISOLATION_READ_COMMITTED;
+            faults.rejectScenarioAudit = compatible;
+            try {
+                assertThatThrownBy(() -> outer.executeWithoutResult(status -> {
+                    assertThat(sql.update("INSERT INTO fixture_scenario_tx_marker VALUES(UUID_TO_BIN(?))", marker)).isOne();
+                    try {
+                        var failure = body(request(teacher, get(historyPath), null), 503);
+                        assertThat(failure.path("code").asText()).isEqualTo("SCENARIO_INSPECTION_TEMPORARILY_UNAVAILABLE");
+                    } catch (Exception unexpected) {
+                        throw new AssertionError("Expected the inspection to return a bounded HTTP failure", unexpected);
+                    }
+                    assertThat(faults.scenarioAuditReached).isEqualTo(compatible);
+                    assertThat(status.isRollbackOnly()).isTrue();
+                })).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
+                assertThat(fresh(() -> sql.queryForObject("SELECT COUNT(*) FROM fixture_scenario_tx_marker WHERE id=UUID_TO_BIN(?)",
+                        Integer.class, marker))).isZero();
+                assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isEqualTo(auditCount);
+            } finally {
+                faults.rejectScenarioAudit = false;
+                faults.scenarioAuditReached = false;
+            }
+        }
+    }
+
+    private void revokeScenarioInspectionDuringRead(Persona teacher, UUID assignment, UUID attempt,
+                                                    String path, int auditCount) throws Exception {
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var blockingConnection = new java.util.concurrent.atomic.AtomicLong();
+        faults.scenarioAuditCheckpoint = () -> {
+            blockingConnection.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+            reached.countDown();
+            assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+        };
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var inspection = workers.submit(() -> request(teacher, get(path), null));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var revoke = workers.submit(() -> fresh(() -> sql.update("""
+                    UPDATE fixture_scenario_inspection SET allowed=FALSE WHERE assignment_id=UUID_TO_BIN(?)
+                    """, assignment.toString())));
+            org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    JOIN performance_schema.threads b ON b.THREAD_ID=w.BLOCKING_THREAD_ID
+                    WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='fixture_scenario_inspection' AND b.PROCESSLIST_ID=?
+                    """, Integer.class, blockingConnection.get()) > 0);
+            assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isEqualTo(auditCount);
+            release.countDown();
+            body(inspection.get(15, TimeUnit.SECONDS), 200);
+            assertThat(revoke.get(15, TimeUnit.SECONDS)).isOne();
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            faults.scenarioAuditCheckpoint = null;
+            assertThat(workers.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void scenarioInspectionAppearsInFullAndGroupedOpenApi() throws Exception {
+        var graph = SCENARIOS + "/{revisionId}/graph";
+        String history = "/api/v2/attempts/{attemptId}/branch-history";
+        for (var spec : List.of("/v3/api-docs", "/v3/api-docs/quizzes", "/v3/api-docs/attempts-v2")) {
+            var document = body(request(null, get(spec), null), 200);
+            var paths = document.path("paths");
+            if (!spec.endsWith("/attempts-v2")) {
+                var operation = paths.path(graph).path("get");
+                assertThat(operation.path("operationId").asText()).isEqualTo("inspectPublishedScenarioGraph");
+                assertScenarioPageParameters(operation, "offset", "limit");
+                assertThat(document.at("/components/schemas/InspectedScenarioNode/properties/itemId/type"))
+                        .extracting(JsonNode::asText).containsExactlyInAnyOrder("string", "null");
+                assertThat(document.at("/components/schemas/QuizScenarioPredicate/oneOf")).hasSize(3);
+            } else assertThat(paths.has(graph)).isFalse();
+            if (!spec.endsWith("/quizzes")) {
+                var operation = paths.path(history).path("get");
+                assertThat(operation.path("operationId").asText()).isEqualTo("inspectAssignedScenarioHistory");
+                assertScenarioPageParameters(operation, "offset", "limit", "through");
+                assertThat(document.at("/components/schemas/HistoryPage/properties/nextOffset/type"))
+                        .extracting(JsonNode::asText).containsExactlyInAnyOrder("integer", "null");
+                assertThat(operation.at("/responses/503/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/ScenarioInspectionProblem");
+            } else assertThat(paths.has(history)).isFalse();
+        }
+        assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString())
+                .contains("/v3/api-docs/quizzes", "/v3/api-docs/attempts-v2");
+    }
+
+    private static void assertScenarioPageParameters(JsonNode operation, String... expected) {
+        var types = new java.util.HashMap<String, String>();
+        for (var parameter : operation.path("parameters")) {
+            if ("query".equals(parameter.path("in").asText())) {
+                types.put(parameter.path("name").asText(), parameter.at("/schema/type").asText());
+            }
+        }
+        assertThat(types.keySet()).containsExactlyInAnyOrder(expected);
+        assertThat(types.values()).containsOnly("integer");
+    }
+
+    @Test void scenarioInspectionChecksIndependentOperatorGrantsOnEveryPage() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var operator = persona();
+        var organization = UUID.randomUUID();
+        enrollScenarioOrganization(teacher.id(), organization);
+        enrollScenarioOrganization(learner.id(), organization);
+        when(memberships.isMemberOfOrganization(teacher.id(), organization))
+                .thenAnswer(call -> scenarioOrganizationMember(sql, teacher.id(), organization));
+        var assignment = publishAssignedScenario(teacher, 3, organization, learner);
+        var otherAssignment = assignScenario(teacher, assignment.revision(), assignment.entry(), organization, learner);
+        var start = body(command(learner, assignment.path(), UUID.randomUUID(), assignment.startBody()), 200);
+        var attempt = uuid(start, "attemptId");
+        var attemptPath = "/api/v2/attempts/" + attempt;
+        var currentItem = body(request(learner, get(attemptPath), null), 200).at("/branchProgress/currentFormItemId").asText();
+        var accepted = body(command(learner, attemptPath + "/responses", UUID.randomUUID(),
+                scenarioResponse(currentItem, start.path("stateVersion").asLong())), 200);
+        body(command(learner, attemptPath + "/branch-progress/next", UUID.randomUUID(), json.createObjectNode()
+                .put("expectedFormVersion", 1).put("expectedStateVersion", accepted.path("stateVersion").asLong())), 200);
+
+        String quiz = sql.queryForObject("SELECT BIN_TO_UUID(quiz_id) FROM quiz_revisions WHERE id=UUID_TO_BIN(?)",
+                String.class, assignment.revision().toString());
+        String graph = "/api/v1/quizzes/" + quiz + "/publications/scenarios/" + assignment.revision() + "/graph";
+        String history = attemptPath + "/branch-history";
+        createScenarioInspectionGrants();
+        expect(request(operator, get(graph), null), 404);
+        allowOperatorGraph(operator.id(), quiz, assignment.revision(), SCENARIO_INSTALLATION, organization,
+                ExecutionAudit.Purpose.OPERATIONS);
+        assertThat(body(request(operator, get(graph), null), 200).path("revisionId").asText())
+                .isEqualTo(assignment.revision().toString());
+        expect(request(operator, get(history), null), 404);
+        allowScenarioInspection(operator.id(), otherAssignment.id(), learner.id(), organization, ExecutionAudit.Purpose.OPERATIONS);
+        expect(request(operator, get(history), null), 404);
+        allowScenarioInspection(operator.id(), assignment.id(), learner.id(), organization, ExecutionAudit.Purpose.DISPUTE);
+        expect(request(operator, get(history), null), 404);
+
+        allowScenarioInspection(operator.id(), assignment.id(), learner.id(), organization, ExecutionAudit.Purpose.OPERATIONS);
+        allowOperatorGraph(operator.id(), quiz, assignment.revision(), UUID.randomUUID(), organization, ExecutionAudit.Purpose.OPERATIONS);
+        expect(request(operator, get(history), null), 404);
+        allowOperatorGraph(operator.id(), quiz, assignment.revision(), SCENARIO_INSTALLATION, UUID.randomUUID(),
+                ExecutionAudit.Purpose.OPERATIONS);
+        expect(request(operator, get(history), null), 404);
+        assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isZero();
+
+        allowOperatorGraph(operator.id(), quiz, assignment.revision(), SCENARIO_INSTALLATION, organization,
+                ExecutionAudit.Purpose.OPERATIONS);
+        var first = body(request(operator, get(history).param("limit", "1"), null), 200);
+        assertThat(first.path("nextOffset").asInt()).isOne();
+        assertThat(first.path("through").asInt()).isEqualTo(2);
+        var audit = fresh(() -> sql.queryForMap("""
+                SELECT BIN_TO_UUID(actor_id) actor,BIN_TO_UUID(organization_id) organization,purpose
+                FROM execution_audit_fact WHERE resource_id=UUID_TO_BIN(?) AND resource_type='ATTEMPT'
+                """, attempt.toString()));
+        assertThat(audit).containsEntry("actor", operator.id().toString())
+                .containsEntry("organization", organization.toString()).containsEntry("purpose", "OPERATIONS");
+        assertThat(sql.update("""
+                DELETE FROM fixture_scenario_operator_graph WHERE actor_id=UUID_TO_BIN(?) AND revision_id=UUID_TO_BIN(?)
+                """, operator.id().toString(), assignment.revision().toString())).isOne();
+        expect(request(operator, get(history).param("offset", "1").param("through", "2"), null), 404);
+        assertThat(fresh(() -> scenarioHistoryAuditCount(attempt))).isOne();
+    }
+
+    private void allowOperatorGraph(UUID operator, String quiz, UUID revision, UUID installation, UUID organization,
+                                    ExecutionAudit.Purpose purpose) {
+        assertThat(sql.update("""
+                REPLACE INTO fixture_scenario_operator_graph VALUES
+                (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?)
+                """, operator.toString(), quiz, revision.toString(), installation.toString(), organization.toString(),
+                purpose.name())).isPositive();
+    }
+
+    private int scenarioHistoryAuditCount(UUID attempt) {
+        return sql.queryForObject("""
+                SELECT COUNT(*) FROM execution_audit_fact f JOIN execution_audit_delivery d ON d.fact_id=f.fact_id
+                WHERE f.resource_id=UUID_TO_BIN(?) AND f.operation='PROTECTED_INVESTIGATION'
+                """, Integer.class, attempt.toString());
+    }
+
+    private void createScenarioInspectionGrants() {
+        sql.execute("""
+                CREATE TABLE IF NOT EXISTS fixture_scenario_inspection (
+                    assignment_id BINARY(16) PRIMARY KEY, actor_id BINARY(16) NOT NULL,
+                    learner_id BINARY(16) NOT NULL, organization_id BINARY(16), allowed BOOLEAN NOT NULL,
+                    purpose VARCHAR(30) NOT NULL)
+                ENGINE=InnoDB
+                """);
+        sql.execute("""
+                CREATE TABLE IF NOT EXISTS fixture_scenario_operator_graph (
+                    actor_id BINARY(16) NOT NULL, quiz_id BINARY(16) NOT NULL, revision_id BINARY(16) NOT NULL,
+                    installation_id BINARY(16) NOT NULL, organization_id BINARY(16), purpose VARCHAR(30) NOT NULL,
+                    PRIMARY KEY (actor_id,revision_id))
+                ENGINE=InnoDB
+                """);
+    }
+
+    private void allowScenarioInspection(UUID teacher, UUID assignment, UUID learner, UUID organization) {
+        allowScenarioInspection(teacher, assignment, learner, organization, ExecutionAudit.Purpose.DISPUTE);
+    }
+
+    private void allowScenarioInspection(UUID actor, UUID assignment, UUID learner, UUID organization, ExecutionAudit.Purpose purpose) {
+        sql.update("""
+                INSERT INTO fixture_scenario_inspection VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),TRUE,?)
+                ON DUPLICATE KEY UPDATE organization_id=VALUES(organization_id),allowed=TRUE,purpose=VALUES(purpose)
+                """, assignment.toString(), actor.toString(), learner.toString(), Objects.toString(organization, null), purpose.name());
     }
 
     @Test void scenarioVersionTwoPublishesExactDecimalThresholdsAndRejectsUnreachableBranches() throws Exception {
@@ -4259,6 +4620,37 @@ class QuizPublicationHttpMySqlIntegrationTest {
             };
         }
 
+        @Bean ScenarioInspectionAuthority scenarioInspection(JdbcTemplate sql) {
+            return new ScenarioInspectionAuthority() {
+                private Grant grant(UUID installation, UUID organization, ExecutionAudit.Purpose purpose, boolean operator) {
+                    return new Grant(installation, organization, purpose, CLOCK.instant().plus(90, ChronoUnit.DAYS), operator);
+                }
+
+                @Override public java.util.Optional<Grant> graph(UUID actor, UUID quiz, UUID revision) {
+                    var scoped = sql.query("""
+                            SELECT BIN_TO_UUID(installation_id),BIN_TO_UUID(organization_id),purpose
+                            FROM fixture_scenario_operator_graph
+                            WHERE actor_id=UUID_TO_BIN(?) AND quiz_id=UUID_TO_BIN(?) AND revision_id=UUID_TO_BIN(?) FOR SHARE
+                            """, (row, index) -> grant(UUID.fromString(row.getString(1)), UUID.fromString(row.getString(2)),
+                                    ExecutionAudit.Purpose.valueOf(row.getString(3)), true),
+                            actor.toString(), quiz.toString(), revision.toString()).stream().findFirst();
+                    return scoped.or(() -> java.util.Optional.of(grant(SCENARIO_INSTALLATION, null,
+                            ExecutionAudit.Purpose.DISPUTE, false)));
+                }
+
+                @Override public java.util.Optional<Grant> history(UUID actor, UUID quiz, UUID revision, UUID assignment,
+                        UUID publication, UUID organization, UUID learner, UUID attempt) {
+                    return sql.query("""
+                            SELECT purpose FROM fixture_scenario_inspection
+                            WHERE assignment_id=UUID_TO_BIN(?) AND actor_id=UUID_TO_BIN(?)
+                              AND learner_id=UUID_TO_BIN(?) AND organization_id <=> UUID_TO_BIN(?) AND allowed FOR SHARE
+                            """, (row, index) -> grant(SCENARIO_INSTALLATION, organization, ExecutionAudit.Purpose.valueOf(row.getString(1)),
+                                    false), assignment.toString(), actor.toString(),
+                            learner.toString(), Objects.toString(organization, null)).stream().findFirst();
+                }
+            };
+        }
+
         @Bean PublicationFaults publicationFaults(JdbcTemplate sql) { return new PublicationFaults(sql); }
     }
 
@@ -4366,6 +4758,27 @@ class QuizPublicationHttpMySqlIntegrationTest {
         }
 
         private final JdbcTemplate sql;
+        boolean rejectScenarioAudit;
+        boolean scenarioAuditReached;
+        volatile CountCheckpoint scenarioAuditCheckpoint;
+        List<Wire> scenarioInspectionReads;
+
+        @Around("execution(* uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditRepository.append(..))")
+        Object afterAuditWrite(ProceedingJoinPoint call) throws Throwable {
+            var result = call.proceed();
+            var checkpoint = scenarioAuditCheckpoint;
+            if (checkpoint != null) checkpoint.reach();
+            if (rejectScenarioAudit) {
+                var fact = (ExecutionAudit.Fact) call.getArgs()[0];
+                assertThat(fact.operation()).isEqualTo(ExecutionAudit.Operation.PROTECTED_INVESTIGATION);
+                assertThat(sql.queryForObject("SELECT COUNT(*) FROM execution_audit_delivery WHERE fact_id=UUID_TO_BIN(?)",
+                        Integer.class, fact.id().toString())).isOne();
+                scenarioAuditReached = true;
+                throw new ExecutionAuditException(ExecutionAuditException.Reason.UNAVAILABLE);
+            }
+            return result;
+        }
+
         volatile FaultMode mode;
         volatile CyclicBarrier contenders;
         volatile boolean reached;
@@ -4513,6 +4926,11 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 + " || execution(* uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService.resolve(..))")
         Object measureScenarioReads(ProceedingJoinPoint call) throws Throwable {
             return measureReads(call, scenarioReads);
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.attempt.domain.repository.ScenarioInspectionRepository.decisions(..))")
+        Object measureScenarioInspectionReads(ProceedingJoinPoint call) throws Throwable {
+            return measureReads(call, scenarioInspectionReads);
         }
 
         List<Wire> branchEvidenceReads;

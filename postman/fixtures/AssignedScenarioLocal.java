@@ -1,5 +1,8 @@
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.time.Clock;
+import java.time.temporal.ChronoUnit;
 
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.annotation.Bean;
@@ -13,6 +16,8 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Sco
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority;
+import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.Purpose;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPracticeSourceRepository;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 
@@ -54,6 +59,33 @@ public class AssignedScenarioLocal {
                     definition.audience().sourceVersionId().toString(), member.toString()).isEmpty();
             if (!verified) throw new AssignmentPublicationException(INVALID_REFERENCE);
             return Map.of(member, "Local scenario learner");
+        };
+    }
+
+    @Bean
+    ScenarioInspectionAuthority fixtureInspection(JdbcTemplate sql, Clock clock) {
+        var installation = UUID.fromString("10770000-0000-4000-8000-000000000001");
+        return new ScenarioInspectionAuthority() {
+            private Grant grant() {
+                return new Grant(installation, null, Purpose.DISPUTE, clock.instant().plus(90, ChronoUnit.DAYS), false);
+            }
+
+            @Override public Optional<Grant> graph(UUID actor, UUID quiz, UUID revision) {
+                // Production inspection still checks the current author and source rights.
+                return Optional.of(grant());
+            }
+
+            @Override public Optional<Grant> history(UUID actor, UUID quiz, UUID revision, UUID assignment,
+                    UUID publication, UUID organization, UUID learner, UUID attempt) {
+                if (organization != null) return Optional.empty();
+                return sql.query("""
+                        SELECT 1 FROM fixture_scenario_history_grant g
+                        JOIN fixture_scenario_scope s ON s.assignment_id=g.assignment_id
+                        WHERE g.assignment_id=UUID_TO_BIN(?) AND g.actor_id=UUID_TO_BIN(?)
+                          AND s.member_id=UUID_TO_BIN(?) AND s.revision_id=UUID_TO_BIN(?) FOR SHARE
+                        """, (row, index) -> grant(), assignment.toString(), actor.toString(), learner.toString(),
+                        revision.toString()).stream().findFirst();
+            }
         };
     }
 

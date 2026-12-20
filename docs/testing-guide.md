@@ -98,6 +98,35 @@ latter requires zero binding writes. Additional HTTP regressions hold real
 question-revision locks, corrupt or remove a committed binding in the disposable
 catalog, and check diagnostic paths against the authored JSON order.
 
+## Protected scenario inspection (#1077)
+
+Use JDK 17, disposable MySQL and the offline environment.
+
+```bash
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#scenarioVersionTwoUsesCommittedOccurrencesAndExcludesRoutingChoiceFromTheGrade+scenarioInspectionAppearsInFullAndGroupedOpenApi+scenarioInspectionChecksIndependentOperatorGrantsOnEveryPage+assignedScenarioStartRollsBackAndReconcilesRacesThroughTheOriginalKey,ScenarioInspectionServiceTest,ParticipantAttemptViewActivationTest,ScenarioGraphValidatorTest,ExecutionAuditMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1077-verify-RUN
+```
+
+Use the real publication, assignment, response, advance and submission writers.
+Compare the Programming route with its authored alternatives and original revision.
+Exercise scoped history, graph-only access, a grant for the wrong organization,
+revocation between pages and participant isolation. Verify that revocation waits
+until the audited read commits. A failure after the actual audit fact and outbox
+inserts rolls both back. Observe durable state from a new transaction. The history
+projection reads one and five committed decisions with the same statement count.
+The existing path verifier checks the whole bounded prefix before the page query
+loads its transition and response references. Neither step selects response
+payloads. The timed assignment test reads the captured v1 graph after expiry and
+denies a conflicting completion cause, version mismatch and missing receipt.
+The v2 journey observes a default-only item waiting on an answer referenced by
+a later rule, then accepts the answer and confirms that both views can progress.
+The transaction checks exercise incompatible Repeatable Read and a reached audit
+failure in Read Committed. A fresh transaction finds neither caller marker.
+The operator fixture checks independent graph and history grants, exact scope and
+purpose, and access withdrawal before continuation. A separate guard test denies
+installation setups with a missing or ambiguous authority provider.
+
 ## Versioned scenario rules (#1076)
 
 With JDK 17, a disposable MySQL and the offline environment:
