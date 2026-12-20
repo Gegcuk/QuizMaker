@@ -11,4 +11,11 @@ public interface ExecutionAuditService {
 
     /** The reader enforces ordinary access. Only a successful read can produce its evidence. */
     <T> T read(Operation operation, Supplier<T> authorizedRead, Supplier<Fact> resolvedEvidence);
+
+    /** A mandatory read whose projection and evidence are resolved together under the same grants. */
+    <T> T read(Operation operation, Supplier<AuditedRead<T>> authorizedRead);
+
+    record AuditedRead<T>(T projection, Fact evidence) {
+        @Override public String toString() { return "AuditedRead[redacted]"; }
+    }
 }

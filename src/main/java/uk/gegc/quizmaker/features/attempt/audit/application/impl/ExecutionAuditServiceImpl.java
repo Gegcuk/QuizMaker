@@ -35,12 +35,19 @@ public class ExecutionAuditServiceImpl implements ExecutionAuditService {
     public <T> T read(Operation operation, Supplier<T> authorizedRead, Supplier<Fact> resolvedEvidence) {
         if (operation == null || !operation.isRead()) throw new ExecutionAuditException(DENIED);
         if (!operation.requiresEvidence()) return authorizedRead.get();
+        return read(operation, () -> new AuditedRead<>(authorizedRead.get(), resolvedEvidence.get()));
+    }
+
+    @Override
+    public <T> T read(Operation operation, Supplier<AuditedRead<T>> authorizedRead) {
+        if (operation == null || !operation.isRead() || !operation.requiresEvidence())
+            throw new ExecutionAuditException(DENIED);
         return transactions.write(() -> {
-            T result = authorizedRead.get();
-            Fact fact = resolvedEvidence.get();
+            var result = authorizedRead.get();
+            Fact fact = result.evidence();
             if (fact == null || fact.operation() != operation) throw new ExecutionAuditException(DENIED);
             append(fact);
-            return result;
+            return result.projection();
         });
     }
 

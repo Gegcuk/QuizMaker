@@ -8,6 +8,7 @@ import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptExpiryRepository;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 @Repository
 public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
@@ -54,8 +55,8 @@ public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
     }
     @Override public Optional<Receipt> receipt(UUID attemptId) {
         transaction();
-        // The command owns a fresh REQUIRES_NEW transaction and the lifecycle root before
-        // its first consistent read. Immutable receipt evidence cannot change under that root.
+        // The expiry worker owns a fresh transaction. Audited inspection joins writable RC.
+        // Both hold the lifecycle root before reading immutable receipt evidence.
         // Locking an absent receipt would gap-lock unrelated first inserts under RR.
         return jdbc.query("""
                 SELECT e.*, BIN_TO_UUID(e.command_id) cid, BIN_TO_UUID(e.submission_id) sid,
@@ -64,7 +65,7 @@ public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
                 FROM attempt_expiry_receipt e JOIN attempt_submission s ON s.id=e.submission_id AND s.attempt_id=e.attempt_id
                 JOIN attempt_timing t ON t.attempt_id=e.attempt_id
                 WHERE e.attempt_id=UUID_TO_BIN(:id)
-                """, Map.of("id", attemptId.toString()), (r,n) -> {
+                """, Map.of("id", PrivateSqlText.of(attemptId.toString())), (r,n) -> {
             var deadline = r.getObject("effective_deadline", LocalDateTime.class).toInstant(ZoneOffset.UTC);
             if (r.getInt("timing_version") != 1 || !r.getString("cid").equals(r.getString("submission_command"))
                     || !deadline.equals(r.getObject("captured_deadline", LocalDateTime.class).toInstant(ZoneOffset.UTC))

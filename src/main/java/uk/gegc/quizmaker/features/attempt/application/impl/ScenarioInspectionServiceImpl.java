@@ -13,18 +13,18 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority.Grant;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionService;
-import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService.AuditedRead;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.BranchingException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptExpiryRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubmissionRepository.Cause;
 import uk.gegc.quizmaker.features.attempt.domain.repository.BranchingRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.ScenarioInspectionRepository;
@@ -32,6 +32,7 @@ import uk.gegc.quizmaker.features.quiz.application.ScenarioAuthorInspection;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidationException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidator;
+import uk.gegc.quizmaker.features.quiz.domain.repository.ScenarioExecutionSource;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 
 import static uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionService.Failure.*;
@@ -44,36 +45,39 @@ class ScenarioInspectionServiceImpl implements ScenarioInspectionService {
     private final ScenarioInspectionRepository store;
     private final AttemptAccessRepository attempts;
     private final BranchingRepository branches;
+    private final AttemptExpiryRepository expiry;
+    private final ScenarioExecutionSource scenarios;
     private final ScenarioAuthorInspection authors;
     private final List<ScenarioInspectionAuthority> authorities;
     private final ExecutionAuditService audit;
     private final AuthenticatedUserLookup users;
     private final Clock clock;
     private final MeterRegistry meters;
-    private final TransactionTemplate transaction;
 
     ScenarioInspectionServiceImpl(ScenarioInspectionRepository store, AttemptAccessRepository attempts,
-                                  BranchingRepository branches, ScenarioAuthorInspection authors,
+                                  BranchingRepository branches, AttemptExpiryRepository expiry,
+                                  ScenarioExecutionSource scenarios, ScenarioAuthorInspection authors,
                                   List<ScenarioInspectionAuthority> authorities, ExecutionAuditService audit,
-                                  AuthenticatedUserLookup users, Clock clock, MeterRegistry meters,
-                                  PlatformTransactionManager manager) {
+                                  AuthenticatedUserLookup users, Clock clock, MeterRegistry meters) {
         this.store = store;
         this.attempts = attempts;
         this.branches = branches;
+        this.expiry = expiry;
+        this.scenarios = scenarios;
         this.authors = authors;
         this.authorities = List.copyOf(authorities);
         this.audit = audit;
         this.users = users;
         this.clock = clock;
         this.meters = meters;
-        this.transaction = AttemptTransactions.readCommitted(manager);
     }
 
     @Override public GraphPage graph(UUID quiz, UUID revision, int offset, int limit) {
         return read("graph", () -> {
             validatePage(offset, limit);
+            var authority = authority();
             var actor = actor();
-            var grant = graphGrant(authority(), actor, quiz, revision);
+            var grant = graphGrant(authority, actor, quiz, revision);
             var head = store.graph(quiz, revision).orElseThrow(() -> new InspectionException(NOT_FOUND));
             require(head.entry() != null && supported(head.version()) && head.nodes() > 0 && head.nodes() <= 1024
                     && head.edges() >= 0 && head.edges() <= 4096 && head.nodes() == head.savedNodes()
@@ -89,10 +93,10 @@ class ScenarioInspectionServiceImpl implements ScenarioInspectionService {
                             new Edge(e.id(), e.fromNodeId(), e.toNodeId(), e.authoredPosition(), e.type(),
                                     ScenarioGraphValidator.readRule(e))).toList();
             require(nodes.size() == nodeLimit && edges.size() == edgeLimit, EVIDENCE_UNAVAILABLE);
-            record(grant, actor, Resource.MATERIAL, revision);
             int next = offset + nodes.size() + edges.size();
-            return new GraphPage(revision, head.version(), head.entry(), head.nodes(), head.edges(), nodes, edges,
+            var page = new GraphPage(revision, head.version(), head.entry(), head.nodes(), head.edges(), nodes, edges,
                     next < total ? next : null);
+            return new AuditedRead<>(page, fact(grant, actor, Resource.MATERIAL, revision));
         });
     }
 
@@ -100,14 +104,18 @@ class ScenarioInspectionServiceImpl implements ScenarioInspectionService {
         return read("history", () -> {
             validatePage(offset, limit);
             require((offset == 0) == (through == null), INVALID_PAGE);
-            var actor = actor();
             var authority = authority();
+            var actor = actor();
             var binding = store.binding(attempt).orElseThrow(() -> new InspectionException(NOT_FOUND));
             var grant = requireGrant(authority.history(actor, binding.quiz(), binding.revision(), binding.assignment(),
                     binding.publication(), binding.organization(), binding.learner(), attempt));
             require(Objects.equals(grant.organization(), binding.organization()), NOT_FOUND);
             var graph = graphGrant(authority, actor, binding.quiz(), binding.revision());
             require(grant.installation().equals(graph.installation()), NOT_FOUND);
+            if (graph.operatorGraphAccess()) {
+                require(graph.purpose() == grant.purpose()
+                        && (graph.organization() == null || graph.organization().equals(grant.organization())), NOT_FOUND);
+            }
 
             // Resolve current grants first; branches and terminal writers already serialize on the lifecycle.
             var saved = attempts.lockBranchEvidence(attempt, binding.learner())
@@ -127,24 +135,46 @@ class ScenarioInspectionServiceImpl implements ScenarioInspectionService {
             int count = Math.min(limit, cut - offset);
             var decisions = store.decisions(saved.formId(), offset, count);
             require(decisions.size() == count, EVIDENCE_UNAVAILABLE);
-            var position = store.position(attempt, saved.formId(), saved.revisionId(), path.currentNode(), path.formVersion());
-            var progress = progress(saved.lifecycle().state().execution(), path.terminalReady(), position);
-            record(grant, actor, Resource.ATTEMPT, attempt);
-            return new HistoryPage(saved.quizId(), saved.revisionId(), path.graphVersion(), assignment.snapshotId(),
+            var position = store.position(attempt, saved.formId(), saved.revisionId(), path.formVersion());
+            var progress = progress(saved, path, position);
+            var page = new HistoryPage(saved.quizId(), saved.revisionId(), path.graphVersion(), assignment.snapshotId(),
                     progress, saved.lifecycle().rowVersion(), path.formVersion(), cut, decisions,
                     offset + count < cut ? offset + count : null);
+            return new AuditedRead<>(page, fact(grant, actor, Resource.ATTEMPT, attempt));
         });
     }
 
-    private static Progress progress(Execution execution, boolean terminal, ScenarioInspectionRepository.Position position) {
+    private Progress progress(AttemptAccessRepository.Evidence saved, BranchingRepository.Head path,
+                              ScenarioInspectionRepository.Position position) {
+        var execution = saved.lifecycle().state().execution();
         require((execution == Execution.SUBMITTED) == (position.completion() != null), EVIDENCE_UNAVAILABLE);
+        require(position.expiryReceipt() == (position.completion() == Cause.EXPIRY), EVIDENCE_UNAVAILABLE);
         return switch (execution) {
-            case SUBMITTED -> position.completion() == Cause.EXPIRY ? Progress.EXPIRED : Progress.SUBMITTED;
+            case SUBMITTED -> completed(saved, path, position.completion());
             case CANCELLED -> Progress.CANCELLED;
-            case IN_PROGRESS -> terminal ? Progress.TERMINAL_READY
-                    : position.waiting() ? Progress.WAITING_FOR_ANSWER : Progress.IN_PROGRESS;
+            case IN_PROGRESS -> path.terminalReady() ? Progress.TERMINAL_READY
+                    : waiting(saved, path, position.currentAnswered()) ? Progress.WAITING_FOR_ANSWER : Progress.IN_PROGRESS;
             case CREATED -> throw new InspectionException(EVIDENCE_UNAVAILABLE);
         };
+    }
+
+    private Progress completed(AttemptAccessRepository.Evidence saved, BranchingRepository.Head path, Cause cause) {
+        if (cause == Cause.VOLUNTARY) {
+            require(path.terminalReady(), EVIDENCE_UNAVAILABLE);
+            return Progress.SUBMITTED;
+        }
+        var lifecycle = saved.lifecycle();
+        var receipt = expiry.receipt(lifecycle.attemptId()).orElseThrow(() -> new InspectionException(EVIDENCE_UNAVAILABLE));
+        require(receipt.version() == 1 && receipt.acknowledgement().stateVersion() == lifecycle.rowVersion()
+                && receipt.deadline().equals(lifecycle.submittedAt()), EVIDENCE_UNAVAILABLE);
+        return Progress.EXPIRED;
+    }
+
+    private boolean waiting(AttemptAccessRepository.Evidence saved, BranchingRepository.Head path, boolean answered) {
+        if (answered) return false;
+        var scenario = scenarios.readGraph(saved.contentOwnerId(), saved.quizId(), saved.revisionId());
+        return ScenarioGraphValidator.compile(scenario.graph(), scenario.optionCounts())
+                .select(path.currentNode(), ScenarioGraphValidator.Evidence.NO_ACCEPTED_ANSWER).isEmpty();
     }
 
     private Grant graphGrant(ScenarioInspectionAuthority authority, UUID actor, UUID quiz, UUID revision) {
@@ -172,10 +202,10 @@ class ScenarioInspectionServiceImpl implements ScenarioInspectionService {
         return users.lockActiveUserId(user.getName()).orElseThrow(() -> new InspectionException(NOT_FOUND));
     }
 
-    private void record(Grant grant, UUID actor, Resource resource, UUID id) {
+    private Fact fact(Grant grant, UUID actor, Resource resource, UUID id) {
         var event = UUID.randomUUID();
-        audit.record(new Fact(event, new Scope(grant.installation(), grant.organization()), actor, grant.purpose(),
-                resource, id, Operation.PROTECTED_INVESTIGATION, Outcome.ACCESSED, event, 1, grant.auditRetainedUntil()));
+        return new Fact(event, new Scope(grant.installation(), grant.organization()), actor, grant.purpose(),
+                resource, id, Operation.PROTECTED_INVESTIGATION, Outcome.ACCESSED, event, 1, grant.auditRetainedUntil());
     }
 
     private static boolean supported(int version) { return version == 1 || version == 2; }
@@ -184,12 +214,11 @@ class ScenarioInspectionServiceImpl implements ScenarioInspectionService {
         require(offset >= 0 && limit >= 1 && limit <= MAX_PAGE_SIZE, INVALID_PAGE);
     }
 
-    private <T> T read(String operation, Supplier<T> action) {
+    private <T> T read(String operation, Supplier<AuditedRead<T>> action) {
         var timer = Timer.start();
         String result = "temporarily_unavailable";
         try {
-            AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
-            var response = transaction.execute(status -> {
+            var response = audit.read(Operation.PROTECTED_INVESTIGATION, () -> {
                 try { return action.get(); }
                 catch (RuntimeException failure) { throw sanitized(failure); }
             });
@@ -212,6 +241,8 @@ class ScenarioInspectionServiceImpl implements ScenarioInspectionService {
                     ? TEMPORARILY_UNAVAILABLE : EVIDENCE_UNAVAILABLE);
         }
         if (failure instanceof ScenarioGraphValidationException
+                || failure instanceof AttemptExpiryService.Failure expiryFailure
+                && expiryFailure.reason() == AttemptExpiryService.Failure.Reason.CORRUPT
                 || failure instanceof AttemptAccessException || failure instanceof IllegalArgumentException) {
             return new InspectionException(EVIDENCE_UNAVAILABLE);
         }

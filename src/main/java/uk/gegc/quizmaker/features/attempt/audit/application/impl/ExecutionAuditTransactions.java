@@ -8,6 +8,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionService.InspectionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
@@ -53,6 +54,7 @@ final class ExecutionAuditTransactions {
     private static RuntimeException sanitized(RuntimeException failure) {
         if (failure instanceof ExecutionAuditException known) return new ExecutionAuditException(known.reason());
         if (failure instanceof TraceQueryException known) return new TraceQueryException(known.reason());
+        if (failure instanceof InspectionException known) return new InspectionException(known.failure());
         if (failure instanceof AttemptTransactionException) return new ExecutionAuditException(INCOMPATIBLE_TRANSACTION);
         if (failure instanceof AccessDeniedException || failure instanceof ForbiddenException) {
             return new ExecutionAuditException(DENIED);

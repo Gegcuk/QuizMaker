@@ -83,7 +83,7 @@ class JdbcScenarioInspectionRepository implements ScenarioInspectionRepository {
                 uuid(row, "learner_id"))).stream().findFirst());
     }
 
-    @Override public Position position(UUID attempt, UUID form, UUID revision, UUID node, long formVersion) {
+    @Override public Position position(UUID attempt, UUID form, UUID revision, long formVersion) {
         return safe(() -> jdbc.queryForObject("""
                 SELECT (SELECT s.completion_cause FROM attempt_submission s
                     JOIN attempt_branch_path p ON p.attempt_id=s.attempt_id AND p.policy_snapshot_id=s.policy_snapshot_id
@@ -91,16 +91,17 @@ class JdbcScenarioInspectionRepository implements ScenarioInspectionRepository {
                     WHERE s.attempt_id=UUID_TO_BIN(:attempt) AND s.form_id=UUID_TO_BIN(:form)
                       AND s.quiz_revision_id=UUID_TO_BIN(:revision) AND s.schema_version=1
                       AND s.submitted_at=l.submitted_at) completion_cause,
-                  EXISTS(SELECT 1 FROM quiz_scenario_edges WHERE quiz_revision_id=UUID_TO_BIN(:revision)
-                    AND from_node_id=UUID_TO_BIN(:node) AND edge_type='CONDITIONAL')
-                  AND NOT EXISTS(SELECT 1 FROM attempt_form_item i JOIN attempt_accepted_response a
+                  EXISTS(SELECT 1 FROM attempt_expiry_receipt WHERE attempt_id=UUID_TO_BIN(:attempt)) expiry_receipt,
+                  EXISTS(SELECT 1 FROM attempt_form_item i JOIN attempt_accepted_response a
                     ON a.form_id=i.form_id AND a.form_item_id=i.id
-                    WHERE i.form_id=UUID_TO_BIN(:form) AND i.position=:position) waiting
-                """, id("attempt", attempt).addValue("revision", privateId(revision)).addValue("node", privateId(node))
+                    WHERE i.form_id=UUID_TO_BIN(:form) AND i.position=:position
+                      AND a.attempt_id=UUID_TO_BIN(:attempt)) current_answered
+                """, id("attempt", attempt).addValue("revision", privateId(revision))
                 .addValue("form", privateId(form)).addValue("position", formVersion - 1),
                 (row, index) -> {
                     String completion = row.getString("completion_cause");
-                    return new Position(completion == null ? null : Cause.valueOf(completion), row.getBoolean("waiting"));
+                    return new Position(completion == null ? null : Cause.valueOf(completion),
+                            row.getBoolean("expiry_receipt"), row.getBoolean("current_answered"));
                 }));
     }
 

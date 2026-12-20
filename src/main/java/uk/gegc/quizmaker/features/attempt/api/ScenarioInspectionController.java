@@ -84,7 +84,8 @@ public class ScenarioInspectionController {
                     request omits through and uses offset=0. Continue using nextOffset and the original through. They delimit
                     the committed transition prefix in ascending form version, including initial delivery. Progress and version
                     fields describe current committed state. Rule links refer to edges in revisionId; evidence references carry
-                    no answer content. WAITING_FOR_ANSWER marks an unanswered current conditional fork. TERMINAL_READY requires
+                    no answer content. WAITING_FOR_ANSWER marks a current item whose answer is required to advance, including
+                    when a later rule references it. TERMINAL_READY requires
                     explicit submission; SUBMITTED and EXPIRED reflect committed terminal outcomes. No participant access.
                     """)
     @ApiResponse(responseCode = "200", description = "Page of decisions and bounded evidence references",

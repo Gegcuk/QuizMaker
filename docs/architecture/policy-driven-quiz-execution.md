@@ -7487,9 +7487,15 @@ content and the permitted review.
 A history continuation keeps the `through` value and uses `nextOffset`. The
 decision prefix remains stable as the attempt advances. Progress and versions
 describe the current committed attempt. Reaching the terminal and submitting are
-separate states. Expiry comes from committed terminal evidence. The server
-reauthorizes every page, verifies the saved path, and commits mandatory local
+separate states. An unanswered item referenced by a later rule can block advance
+even when its own edge is unconditional. The history uses the same captured
+answer requirements as branch advance. Expiry requires the matching persisted
+submission, timing and expiry receipt. Voluntary submission requires a
+terminal-ready path and no expiry receipt. The server reauthorizes every page,
+verifies the saved path, and uses #698's mandatory read boundary to commit local
 `PROTECTED_INVESTIGATION` audit evidence and its delivery row before responding.
+Operator graph and history grants must agree on installation and purpose. A
+graph grant with an organization scope must match the history organization.
 Unavailable evidence returns a bounded error. A failed audit denies disclosure.
 The inspection does not evaluate grading or routing or change the attempt.
 
