@@ -122,7 +122,7 @@ public class AttemptReadFactsServiceImpl implements AttemptReadFactsService {
                 if (items.isEmpty() || items.size() != path.formVersion() || path.currentNode() == null
                         || revision.scenarioGraph() == null)
                     throw new AttemptDeliveryException(CORRUPT);
-                var routes = ScenarioGraphValidator.compile(revision.scenarioGraph());
+                var routes = ScenarioGraphValidator.compile(revision);
                 var current = items.get(items.size() - 1).id();
                 boolean canAdvance = !path.terminalReady() && (accepted.contains(current)
                         || routes.select(path.currentNode(), ScenarioGraphValidator.Evidence.NO_ACCEPTED_ANSWER).isPresent());

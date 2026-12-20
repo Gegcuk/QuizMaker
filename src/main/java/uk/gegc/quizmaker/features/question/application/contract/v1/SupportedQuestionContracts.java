@@ -33,6 +33,7 @@ public final class SupportedQuestionContracts {
 
     public static QuestionContractBinding binding(QuestionRevision question) {
         if (question == null) throw new ContractResolutionException(ContractResolutionException.Reason.INVALID_BINDING);
+        if (question.routingChoice()) return new QuestionContractBinding(question.id(), ScenarioChoiceContract.VERSION, ScenarioChoiceContract.VERSION);
         return new QuestionContractBinding(question.id(), response(question.type()), scoring(question.type()));
     }
 }

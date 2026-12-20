@@ -8,10 +8,14 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph.Edge;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph.Node;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidationException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidationException.Reason;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioPredicate;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.Random;
 import java.util.UUID;
 import java.util.stream.IntStream;
@@ -52,6 +56,120 @@ class ScenarioGraphValidatorTest {
         assertThat(routes.select(QUESTION.id(), NOT_FULL_CREDIT)).contains(defaultEdge);
         assertThat(routes.select(EXPLANATION.id(), NO_ACCEPTED_ANSWER)).contains(onward);
         assertThatThrownBy(() -> routes.select(END.id(), FULL_CREDIT)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void extendedPredicatesUseStableOptionSetsAndAnExactPointsBoundary() {
+        var a = UUID.randomUUID();
+        var b = UUID.randomUUID();
+        var c = UUID.randomUUID();
+        var selected = new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(c, a)), new BigDecimal("3.00"));
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.CONTAINS, List.of(a))
+                .matches(selected)).isTrue();
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.ANY, List.of(b, c))
+                .matches(selected)).isTrue();
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.ALL, List.of(a, c))
+                .matches(selected)).isTrue();
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.EXACT, List.of(a))
+                .matches(selected)).isFalse();
+        var minimum = new ScenarioPredicate.Points(ScenarioPredicate.Comparison.GTE, new BigDecimal("3"));
+        assertThat(minimum.matches(selected)).isTrue();
+        assertThat(minimum.matches(new ScenarioPredicate.Evidence(Map.of(), new BigDecimal("2.999")))).isFalse();
+        var any = new ScenarioPredicate.Group(ScenarioPredicate.Junction.ANY, List.of(minimum,
+                new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.ALL, List.of(a, b))));
+        assertThat(any.matches(selected)).isTrue();
+        assertThat(any.matches(new ScenarioPredicate.Evidence(selected.selections(), new BigDecimal("2")))).isFalse();
+    }
+
+    @Test void versionTwoRejectsTiedRulesAndEarlierOccurrencesAbsentOnAnyIncomingPath() {
+        var skipped = node(5, ITEM);
+        var fork = node(6, ITEM);
+        var reference = """
+                {"priority":1,"predicate":{"type":"SELECTION","nodeId":"%s","operator":"IS","optionIds":["%s"]}}
+                """.formatted(skipped.id(), UUID.randomUUID());
+        var relation = new Edge(edgeId(fork, 1), fork.id(), END.id(), 1, CONDITIONAL, 2, reference);
+        var fallback = fallback(fork, END, 0);
+        var bypass = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, skipped, fork, END), List.of(
+                condition(QUESTION, skipped, 1, FULL), fallback(QUESTION, fork, 0),
+                fallback(skipped, fork, 0), relation, fallback));
+        rejects(bypass, INVALID_CONDITION, "nodes[3]");
+
+        var tie = new Edge(edgeId(fork, 2), fork.id(), END.id(), 2, CONDITIONAL, 2, reference);
+        var ambiguous = new ScenarioGraph(2, skipped.id(), List.of(skipped, fork, END),
+                List.of(fallback(skipped, fork, 0), relation, fallback, tie));
+        rejects(ambiguous, AMBIGUOUS_CONDITIONS, "edges[3].condition.priority");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"priority\":0.4,\"predicate\":{\"type\":\"POINTS\",\"operator\":\"GTE\",\"points\":1}}",
+            "{\"predicate\":{\"type\":\"POINTS\",\"operator\":0,\"points\":1}}",
+            "{\"predicate\":{\"type\":\"POINTS\",\"operator\":\"GTE\",\"points\":\"1\"}}"
+    })
+    void extendedDecoderRejectsScalarCoercions(String payload) {
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, END),
+                List.of(fallback(QUESTION, END, 0), extended(END, 1, payload)));
+        rejects(graph, INVALID_CONDITION, "edges[1].condition");
+    }
+
+    @Test void coveredPointRangesCannotMakeAnOtherwiseUnreachableNodeSelectable() {
+        var routes = List.of(fallback(QUESTION, EXPLANATION, 0), fallback(EXPLANATION, END, 0),
+                extended(END, 1, points("LT", "3", 1)), extended(END, 2, points("GTE", "3.0", 2)));
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, EXPLANATION, END), routes);
+        assertThatThrownBy(() -> validateForPublication(graph)).isInstanceOfSatisfying(ScenarioGraphValidationException.class,
+                problem -> assertThat(problem.reason()).isEqualTo(UNREACHABLE_NODE));
+        var retained = compile(graph);
+        assertThat(retained.selectExtended(QUESTION.id(), new ScenarioPredicate.Evidence(Map.of(), BigDecimal.valueOf(3))))
+                .isEqualTo(routes.get(3));
+    }
+
+    @Test void retainedSingleChoiceGraphKeepsBothAuthoredWinners() {
+        var programming = UUID.randomUUID();
+        var design = UUID.randomUUID();
+        var alternate = node(3, TERMINAL);
+        var programmingEdge = extended(END, 2, singleChoice(programming, 1));
+        var designEdge = extended(alternate, 1, singleChoice(design, 2));
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, EXPLANATION, END, alternate), List.of(
+                fallback(QUESTION, EXPLANATION, 0), fallback(EXPLANATION, END, 0), programmingEdge, designEdge));
+
+        var routes = compile(graph, Map.of(QUESTION.itemId(), 2));
+        assertThat(routes.selectExtended(QUESTION.id(),
+                new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(programming)), null))).isEqualTo(programmingEdge);
+        assertThat(routes.selectExtended(QUESTION.id(),
+                new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(design)), null))).isEqualTo(designEdge);
+    }
+
+    @Test void retainedGraphCanExecuteItsOriginalPathPastAnImpossibleLaterRule() {
+        var programming = UUID.randomUUID();
+        var design = UUID.randomUUID();
+        var practice = node(1, ITEM);
+        var extra = node(3, TERMINAL);
+        var track = extended(practice, 1, singleChoice(programming, 1));
+        var finish = fallback(practice, END, 0);
+        var impossible = new Edge(edgeId(practice, 1), practice.id(), extra.id(), 1, CONDITIONAL, 2, singleChoice(design, 1));
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, practice, END, extra), List.of(
+                fallback(QUESTION, END, 0), track, finish, impossible));
+
+        rejects(graph, UNREACHABLE_NODE, "nodes[3]");
+        var routes = compile(graph, Map.of(QUESTION.itemId(), 2));
+        var evidence = new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(programming)), null);
+        assertThat(routes.selectExtended(QUESTION.id(), evidence)).isEqualTo(track);
+        assertThat(routes.selectExtended(practice.id(), evidence)).isEqualTo(finish);
+    }
+
+    private static String singleChoice(UUID option, int priority) {
+        return """
+                {"priority":%d,"predicate":{"type":"SELECTION","nodeId":"%s","operator":"IS","optionIds":["%s"]}}
+                """.formatted(priority, QUESTION.id(), option);
+    }
+
+    private static Edge extended(Node to, int position, String payload) {
+        return new Edge(edgeId(QUESTION, position), QUESTION.id(), to.id(), position, CONDITIONAL, 2, payload);
+    }
+
+    private static String points(String operator, String threshold, int priority) {
+        return """
+                {"priority":%d,"predicate":{"type":"POINTS","operator":"%s","points":%s}}
+                """.formatted(priority, operator, threshold);
     }
 
     @Test void overlappingConditionsRequireDistinctExplicitPrioritiesRegardlessOfAuthoredOrder() {

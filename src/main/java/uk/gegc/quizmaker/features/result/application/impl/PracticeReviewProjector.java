@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.*;
 import java.util.*;
 import java.util.stream.Collectors;
 import uk.gegc.quizmaker.features.attempt.application.AttemptReadFactsService;
+import uk.gegc.quizmaker.features.attempt.application.StableResponseNormalizer;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.Value;
+import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
 import uk.gegc.quizmaker.features.result.api.dto.ParticipantResultView.*;
 import uk.gegc.quizmaker.features.result.domain.model.*;
@@ -24,8 +26,24 @@ final class PracticeReviewProjector {
         var answers = responses.stream().collect(Collectors.toMap(Value::formItemId, a -> a));
         var questions = facts.revision().items().stream().collect(Collectors.toMap(i -> i.id(), i -> i.question()));
         var projected = new ArrayList<Item>();
+        var scored = ScoredResultItems.from(facts.form(), facts.revision());
+        if (scored.size() != facts.form().items().size()) {
+            for (var item : facts.form().items()) {
+                var question = questions.get(item.sourceItemId());
+                require(question != null, CORRUPT);
+                if (!question.routingChoice()) continue;
+                var answer = answers.remove(item.id());
+                var contracts = facts.contracts().get(question.id());
+                require(contracts != null && contracts.binding().equals(SupportedQuestionContracts.binding(question)), CORRUPT);
+                if (answer == null) continue;
+                require(answer.formId().equals(facts.form().id()) && answer.attemptId().equals(facts.access().attemptId())
+                        && answer.questionRevisionId().equals(question.id())
+                        && answer.contract().equals(contracts.response().version()), CORRUPT);
+                StableResponseNormalizer.validateAcceptedBinding(question, contracts, parse(answer.normalizedResponse()));
+            }
+        }
         for (int index = 0; index < result.items().size(); index++) {
-            var grade = result.items().get(index); var item = facts.form().items().get(index);
+            var grade = result.items().get(index); var item = scored.get(index);
             var question = questions.get(item.sourceItemId()); var answer = answers.remove(item.id());
             var contracts = facts.contracts().get(question.id());
             require(contracts != null, CORRUPT);

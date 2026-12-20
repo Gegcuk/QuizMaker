@@ -98,7 +98,7 @@ public class ImmediateResultReleaseServiceImpl implements ImmediateResultRelease
                 && result.policySnapshotId().equals(s.policySnapshotId()) && result.quizRevisionId().equals(s.quizRevisionId())
                 && result.policyHash().equals(facts.snapshot().resolution().hash())
                 && result.items().stream().map(AutomaticResult.Item::formItemId).toList()
-                .equals(facts.form().items().stream().map(i -> i.id()).toList()), CORRUPT);
+                .equals(ScoredResultItems.from(facts.form(), facts.revision()).stream().map(i -> i.id()).toList()), CORRUPT);
         var policy = ResultDisclosure.Policy.practice(ResultDisclosure.Binding.of(result), facts.snapshot().resolution().policy());
         require(policy.family() == ResultDisclosure.Family.PERSONAL_PRACTICE
                 && policy.permitted().contains(ResultDisclosure.Category.TOTAL_SCORE), UNSUPPORTED);

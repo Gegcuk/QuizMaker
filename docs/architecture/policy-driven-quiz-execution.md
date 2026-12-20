@@ -7362,8 +7362,59 @@ item only. A conditional fork evaluates the exact saved scoring adapter and wait
 answer. The server returns the visited node IDs and the current item or terminal state.
 A path mismatch fails before returning any content. Preview persists no sessions, answers,
 attempts, allowances or results. Assignment consumes the immutable reference in #1075.
-Extended conditions, teacher path inspection and learner activation belong to #1076,
-#1077 and #670 respectively.
+Teacher path inspection and learner activation belong to #1077 and #670 respectively.
+
+#### Scenario rule version 2 (#1076)
+
+Use publication version 2 and an edge condition with `version: 2` and a typed `predicate`.
+The graph retains occurrence IDs even when the same question revision is delivered at
+several nodes. A selection references the exact occurrence and the published option
+UUIDs. Use `IS` for single choice, and `CONTAINS`, `ANY`, `ALL` or `EXACT` for
+multiple selection. Option order and display text do not affect matching.
+
+`POINTS` compares cumulative earned points using `LT`, `LTE`, `EQ`, `GTE` or `GT`.
+The threshold is a nonnegative exact decimal with at most 18 digits and 12 fractional
+digits. Each accepted scored occurrence contributes once through its captured contract.
+`GROUP` evaluates a list of predicates with `ALL` or `ANY`. A rule can have up to
+64 predicates and eight levels. V2 conditional edges at a fork use distinct priorities
+when there is more than one. The lowest matching priority wins. The explicit default
+handles a valid evaluation without a match. A fork must use a single condition version.
+Publication checks reachable nodes and the availability of earlier answers after excluding
+transitions that cannot win. Exact point intervals and the saved options of each single-choice
+occurrence are checked independently. Possible single-choice options carry forward through
+selectable edges and are unioned where paths join. A later Design rule cannot select a branch
+reachable only by learners who chose Programming. If higher-priority conditions cover every
+remaining option, the default cannot win. Within an `ALL` group, an `EXACT` multiple-choice
+set must satisfy the other required comparisons for that occurrence. The analysis keeps edges
+whose reachability depends on combinations it cannot prove. Preview and execution validate
+paths with the same analysis and evaluate the original rules in priority order. Retained graphs
+may contain nodes that the newer analysis proves unreachable. Their committed decisions and
+replay receipts retain the original edges.
+
+For example, after a scored question, the author can add an inline `routingChoice`
+with Programming and Design options. The learner submits its ordinary `MCQ_SINGLE`
+answer. A subsequent `ALL` group can require Programming at that occurrence, both A
+and C at the current question, and at least three points. Two points select the
+authored default. Preview uses the same rules and accepts sample answers for the
+same option IDs. A route-only choice affects delivery and has no answer key or grade
+row. It does not contribute to possible or earned points. The first delivered item
+remains graded, including when an attempt later expires before completion.
+
+An option source must occur on every selectable route to its fork. An item required
+by a later rule needs an accepted response before advancing. Missing required evidence
+leaves the fork open. The advance transaction stores the selected transition and
+references to the accepted current and earlier responses used in evaluation. Resume
+and exact replay verify those references against the saved command fingerprint and use
+the committed path without reevaluating the rule. Released review validates the response
+binding on each delivered route-only item and projects the scored items. Participant
+responses retain the existing delivered-path visibility. Graphs authored with v1
+retain their original behavior. After v2 publications exist, use forward recovery
+with a reader that understands v2.
+
+Authoring, revision publication and branch transaction metrics tag the graph version. The
+`quizmaker.attempt.branch.rule` timer measures evaluation by condition version and
+outcome. The timer records evaluation before persistence. The branch transaction
+counter reports the committed or rolled-back outcome separately.
 
 ### Assigned scenario start (#1075)
 

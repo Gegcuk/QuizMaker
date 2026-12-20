@@ -140,7 +140,7 @@ public final class StableResponseNormalizer {
     }
 
     public static ObjectNode bind(QuestionRevision question, ResolvedQuestionContracts contracts, ObjectNode stable) {
-        require(contracts.response().version().equals(SupportedQuestionContracts.response(question.type())), UNSUPPORTED);
+        require(contracts.response().version().equals(SupportedQuestionContracts.binding(question).response()), UNSUPPORTED);
         var keys = question.options().stream().collect(Collectors.toMap(QuestionRevision.Option::id, QuestionRevision.Option::sourceKey));
         var result = stable.deepCopy();
         switch (question.type()) {

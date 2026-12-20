@@ -98,6 +98,39 @@ latter requires zero binding writes. Additional HTTP regressions hold real
 question-revision locks, corrupt or remove a committed binding in the disposable
 catalog, and check diagnostic paths against the authored JSON order.
 
+## Versioned scenario rules (#1076)
+
+With JDK 17, a disposable MySQL and the offline environment:
+
+```sh
+./mvnw -o test '-Dtest=ScenarioGraphValidatorTest,PracticeReviewProjectorTest,QuizPublicationHttpMySqlIntegrationTest#scenarioVersionTwo*+scenarioRejectsInvalidGraphs*,BranchingAttemptMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1076-verify-RUN
+```
+
+The HTTP scenario publishes a scored opening and a Programming/Design choice,
+previews the three-point threshold, and uses the real assignment and participant
+commands to complete the Programming path. A repeated question revision occupies
+separate form items. A fresh database read confirms the selected terminal and the
+earlier response references. The automatic result contains the three scored items,
+and replay preserves the exact grade. A choice before any scored item, foreign
+options, an unanswered fork and an unrelated participant exercise denial paths.
+Additional fixtures release a graded result and read the attempt and review over
+HTTP, reject conclusively unreachable edges, and publish exact decimal thresholds
+including 10.0. They verify strict stored types, substitution of an earlier response
+from the same attempt, rollback and unknown acknowledgements, and a real overlap
+between two advance calls. The long-path case compares statement counts for
+two and 36 earlier answers and verifies replay without loading response payloads.
+Further HTTP cases reject contradictory single-choice conditions and defaults covered
+by all published options, with a third option as a positive default control. They
+compare preview with the stored execution path when an earlier answer is available
+on every selectable route. A reachable bypass still fails publication. The revision
+publication test asserts v2 tags for rejection, insert and exact replay.
+Sequential forks reject contradictory track requirements and retain both options after
+a merge. The HTTP fixtures check both an earlier winning rule and its default, compare
+preview with the committed learner route, and reject an impossible multi-choice
+conjunction while exercising its compatible counterpart.
+
 ## Prepared sectioned attempt conformance (#711)
 
 With JDK 17, the offline environment and disposable MySQL, run:

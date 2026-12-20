@@ -1735,6 +1735,29 @@ settings. Use a fresh run directory for the second iteration.
 Use `contract` instead of `run` to capture the live contract without seeding
 fixtures. After an interruption, use `cleanup` with the original run directory.
 
+## Versioned scenario rules (#1076)
+
+Run **58 Versioned scenario rules** with the verified JDK 17 JAR and the idle
+localhost stack. Use Newman 6.2.1 on `PATH` or in the offline npm cache.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1076-postman-XXXXXX)
+python3 -B postman/fixtures/scenario_authoring.py run "$run_dir"
+```
+
+The helper checks the mounted JAR and reads the live `quizzes` contract. The
+scenario publishes a graded opening and an unscored Programming/Design choice.
+It first rejects two publications with unreachable defaults. A universal point
+condition covers the first default, and the rules for Programming and Design cover
+every single-choice option in the second. It also rejects an exercise requiring
+Design after a transition reserved for Programming.
+It previews the advanced route with the required points, and the default with
+either insufficient points or the other choice. Publication replay returns the
+original revision. A fresh database read confirms one sealed version 2 scenario,
+one unscored choice and zero attempts. The helper removes the disposable catalog
+and grant and restores the previous app. Use a fresh private directory for each
+run. For an interrupted run, use `cleanup` with the original directory.
+
 ## Sectioned attempt start and result (#1079, #711)
 
 Use the verified JDK 17 JAR and the idle dedicated localhost stack.
