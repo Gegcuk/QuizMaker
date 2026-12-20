@@ -8,10 +8,14 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph.Edge;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph.Node;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidationException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidationException.Reason;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioPredicate;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.Random;
 import java.util.UUID;
 import java.util.stream.IntStream;
@@ -52,6 +56,47 @@ class ScenarioGraphValidatorTest {
         assertThat(routes.select(QUESTION.id(), NOT_FULL_CREDIT)).contains(defaultEdge);
         assertThat(routes.select(EXPLANATION.id(), NO_ACCEPTED_ANSWER)).contains(onward);
         assertThatThrownBy(() -> routes.select(END.id(), FULL_CREDIT)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void extendedPredicatesUseStableOptionSetsAndAnExactPointsBoundary() {
+        var a = UUID.randomUUID();
+        var b = UUID.randomUUID();
+        var c = UUID.randomUUID();
+        var selected = new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(c, a)), new BigDecimal("3.00"));
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.CONTAINS, List.of(a))
+                .matches(selected)).isTrue();
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.ANY, List.of(b, c))
+                .matches(selected)).isTrue();
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.ALL, List.of(a, c))
+                .matches(selected)).isTrue();
+        assertThat(new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.EXACT, List.of(a))
+                .matches(selected)).isFalse();
+        var minimum = new ScenarioPredicate.Points(ScenarioPredicate.Comparison.GTE, new BigDecimal("3"));
+        assertThat(minimum.matches(selected)).isTrue();
+        assertThat(minimum.matches(new ScenarioPredicate.Evidence(Map.of(), new BigDecimal("2.999")))).isFalse();
+        var any = new ScenarioPredicate.Group(ScenarioPredicate.Junction.ANY, List.of(minimum,
+                new ScenarioPredicate.Selection(QUESTION.id(), ScenarioPredicate.SelectionOperator.ALL, List.of(a, b))));
+        assertThat(any.matches(selected)).isTrue();
+        assertThat(any.matches(new ScenarioPredicate.Evidence(selected.selections(), new BigDecimal("2")))).isFalse();
+    }
+
+    @Test void versionTwoRejectsTiedRulesAndEarlierOccurrencesAbsentOnAnyIncomingPath() {
+        var skipped = node(5, ITEM);
+        var fork = node(6, ITEM);
+        var reference = """
+                {"priority":1,"predicate":{"type":"SELECTION","nodeId":"%s","operator":"IS","optionIds":["%s"]}}
+                """.formatted(skipped.id(), UUID.randomUUID());
+        var relation = new Edge(edgeId(fork, 1), fork.id(), END.id(), 1, CONDITIONAL, 2, reference);
+        var fallback = fallback(fork, END, 0);
+        var bypass = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, skipped, fork, END), List.of(
+                condition(QUESTION, skipped, 1, FULL), fallback(QUESTION, fork, 0),
+                fallback(skipped, fork, 0), relation, fallback));
+        rejects(bypass, INVALID_CONDITION, "nodes[3]");
+
+        var tie = new Edge(edgeId(fork, 2), fork.id(), END.id(), 2, CONDITIONAL, 2, reference);
+        var ambiguous = new ScenarioGraph(2, skipped.id(), List.of(skipped, fork, END),
+                List.of(fallback(skipped, fork, 0), relation, fallback, tie));
+        rejects(ambiguous, AMBIGUOUS_CONDITIONS, "edges[3].condition.priority");
     }
 
     @Test void overlappingConditionsRequireDistinctExplicitPrioritiesRegardlessOfAuthoredOrder() {

@@ -24,8 +24,9 @@ final class PracticeReviewProjector {
         var answers = responses.stream().collect(Collectors.toMap(Value::formItemId, a -> a));
         var questions = facts.revision().items().stream().collect(Collectors.toMap(i -> i.id(), i -> i.question()));
         var projected = new ArrayList<Item>();
+        var scored = ScoredResultItems.from(facts.form(), facts.revision());
         for (int index = 0; index < result.items().size(); index++) {
-            var grade = result.items().get(index); var item = facts.form().items().get(index);
+            var grade = result.items().get(index); var item = scored.get(index);
             var question = questions.get(item.sourceItemId()); var answer = answers.remove(item.id());
             var contracts = facts.contracts().get(question.id());
             require(contracts != null, CORRUPT);

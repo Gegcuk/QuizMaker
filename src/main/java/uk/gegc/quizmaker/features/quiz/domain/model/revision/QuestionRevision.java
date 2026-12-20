@@ -15,9 +15,14 @@ public record QuestionRevision(
         String questionText, String content, String hint, String explanation,
         String attachmentUrl, UUID attachmentAssetId, Instant createdAt, List<Option> options
 ) {
+    public static final int ROUTING_CHOICE_FORMAT = 2;
+
     public QuestionRevision {
         RevisionValues.require(id != null && questionId != null && type != null && difficulty != null);
-        RevisionValues.version(schemaVersion);
+        if (schemaVersion == ROUTING_CHOICE_FORMAT) {
+            RevisionValues.require(type == QuestionType.MCQ_SINGLE && hint == null && explanation == null
+                    && attachmentUrl == null && attachmentAssetId == null);
+        } else RevisionValues.version(schemaVersion);
         questionText = RevisionValues.text(questionText, 1000, true);
         content = RevisionValues.json(content);
         hint = RevisionValues.text(hint, 500, false);
@@ -32,6 +37,8 @@ public record QuestionRevision(
                 && keys.add(option.sourceKey()) && positions.add(option.authoredPosition())));
         options = options.stream().sorted(Comparator.comparingInt(Option::authoredPosition)).toList();
     }
+
+    public boolean routingChoice() { return schemaVersion == ROUTING_CHOICE_FORMAT; }
 
     /** The family adapter owns source-key interpretation; this layer never derives IDs from positions. */
     public record Option(UUID id, String sourceKey, int authoredPosition) {

@@ -47,6 +47,7 @@ public record QuizRevision(
         var questions = new HashMap<UUID, QuestionRevision>();
         items.forEach(item -> {
             RevisionValues.require(ids.add(item.id()) && positions.add(item.authoredPosition()));
+            RevisionValues.require(!item.question().routingChoice() || scenarioGraph != null);
             QuestionRevision previous = questions.putIfAbsent(item.question().id(), item.question());
             RevisionValues.require(previous == null || previous.equals(item.question()));
         });

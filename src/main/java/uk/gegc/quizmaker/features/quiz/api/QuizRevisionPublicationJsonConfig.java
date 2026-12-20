@@ -58,7 +58,10 @@ public class QuizRevisionPublicationJsonConfig implements WebMvcConfigurer {
         var rubricMapper = strict.copy().enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
         converters.add(0, new PublicationRequestConverter(rubricMapper, validator, SaveRubricDraftRequest.class));
         converters.add(0, new PublicationRequestConverter(rubricMapper, validator, PublishRubricRequest.class));
-        converters.add(0, new PublicationRequestConverter(rubricMapper, validator, QuizScenarioAuthoringController.PublishRequest.class));
+        var scenarioMapper = rubricMapper.copy();
+        var scenarioFactory = scenarioMapper.getFactory();
+        scenarioFactory.setStreamReadConstraints(scenarioFactory.streamReadConstraints().rebuild().maxNestingDepth(32).build());
+        converters.add(0, new PublicationRequestConverter(scenarioMapper, validator, QuizScenarioAuthoringController.PublishRequest.class));
         converters.add(0, new PublicationRequestConverter(rubricMapper, validator, QuizScenarioAuthoringController.PreviewRequest.class));
         converters.add(0, new PublicationRequestConverter(strict, validator, CompletionActivityPublicationController.PublishRequest.class));
     }

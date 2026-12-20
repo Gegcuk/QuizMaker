@@ -55,7 +55,8 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
                 && granted.policySnapshotId().equals(facts.access().policySnapshotId())
                 && granted.lifecycle().equals(facts.access().lifecycle()), CORRUPT);
         var binding = binding(granted, facts.policyHash());
-        return released(granted, binding, facts.policy(), facts.form().items().size(), EnumSet.allOf(Category.class)).map(visible -> {
+        return released(granted, binding, facts.policy(), ScoredResultItems.from(facts.form(), facts.revision()).size(),
+                EnumSet.allOf(Category.class)).map(visible -> {
             var decisions = visible.decisions();
             boolean itemCategories = List.of(Category.QUESTION_SCORE, Category.CORRECTNESS, Category.CORRECT_ANSWER,
                     Category.EXPLANATION, Category.SUBMITTED_ANSWERS).stream().anyMatch(decisions::allows);

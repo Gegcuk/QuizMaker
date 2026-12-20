@@ -1,9 +1,18 @@
 package uk.gegc.quizmaker.features.quiz.domain.model.revision;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.StreamReadFeature;
+import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -12,6 +21,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph.EdgeType.DEFAULT;
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph.NodeType.ITEM;
@@ -24,12 +34,20 @@ public final class ScenarioGraphValidator {
     private static final int MAX_EDGES = 4_096;
     private static final int MAX_PATH_NODES = 768;
     private static final int MAX_CONDITION_BYTES = 256;
+    private static final int MAX_EXTENDED_CONDITION_BYTES = 16_384;
     private static final int MAX_TOTAL_CONDITION_BYTES = 256 * 1_024;
+    private static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
+                    .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(24).build()).build())
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
 
     private enum Visit { ACTIVE, COMPLETE }
 
     private record Transition(int index, int target, ScenarioGraph.Edge edge) { }
     private record RankedTransition(Transition transition, Integer priority) { }
+    private record ExtendedTransition(Transition transition, Integer priority, ScenarioPredicate predicate) { }
+    private record ExtendedCondition(Integer priority, ScenarioPredicate predicate) { }
 
     private ScenarioGraphValidator() { }
 
@@ -55,37 +73,97 @@ public final class ScenarioGraphValidator {
         }
 
         var routes = new HashMap<UUID, Choices>();
-        var selectable = collectSelectableTransitions(graph, outgoing, routes);
+        var extended = new HashMap<UUID, Fork>();
+        var selectable = collectSelectableTransitions(graph, outgoing, routes, extended);
         var topological = topologicalOrder(outgoing);
         int entry = indexes.get(graph.entryNodeId());
         validateDeclaredDepth(entry, outgoing, topological);
         validateSelectablePaths(graph, entry, selectable, topological);
-        return new Routes(routes);
+        validateReferences(graph, indexes, entry, selectable, topological, extended);
+        return new Routes(routes, extended);
     }
 
     public enum Evidence { NO_ACCEPTED_ANSWER, FULL_CREDIT, NOT_FULL_CREDIT }
 
     private record Choices(ScenarioGraph.Edge full, ScenarioGraph.Edge notFull, ScenarioGraph.Edge unconditional) { }
+    private record Fork(List<ExtendedTransition> rules, ScenarioGraph.Edge fallback,
+                        Map<UUID, Set<ScenarioPredicate.Selection>> selections, boolean points) { }
 
     public static final class Routes {
         private final Map<UUID, Choices> bySource;
+        private final Map<UUID, Fork> extended;
+        private final Set<UUID> requiredResponses;
 
-        private Routes(Map<UUID, Choices> bySource) { this.bySource = Map.copyOf(bySource); }
+        private Routes(Map<UUID, Choices> bySource, Map<UUID, Fork> extended) {
+            this.bySource = Map.copyOf(bySource);
+            this.extended = Map.copyOf(extended);
+            this.requiredResponses = extended.values().stream().flatMap(fork -> fork.selections().keySet().stream())
+                    .collect(Collectors.toUnmodifiableSet());
+        }
 
         /** Empty means wait at a conditional fork. An unknown or terminal source cannot advance. */
         public Optional<ScenarioGraph.Edge> select(UUID source, Evidence evidence) {
+            if (extended.containsKey(source)) {
+                if (evidence == Evidence.NO_ACCEPTED_ANSWER) return Optional.empty();
+                throw new IllegalArgumentException("Extended scenario evidence required");
+            }
             var choices = bySource.get(source);
             if (choices == null || evidence == null) throw new IllegalArgumentException("Invalid scenario transition");
             return Optional.ofNullable(switch (evidence) {
-                case NO_ACCEPTED_ANSWER -> choices.unconditional();
+                case NO_ACCEPTED_ANSWER -> requiredResponses.contains(source) ? null : choices.unconditional();
                 case FULL_CREDIT -> choices.full();
                 case NOT_FULL_CREDIT -> choices.notFull();
             });
         }
+
+        public boolean extended(UUID node) { return extended.containsKey(node); }
+
+        public boolean usesCurrentScore(UUID node) { return bySource.get(node).unconditional() == null; }
+
+        public Set<UUID> selectionSources(UUID node) { return extended.get(node).selections().keySet(); }
+
+        public boolean usesPoints(UUID node) { return extended.get(node).points(); }
+
+        public ScenarioGraph.Edge selectExtended(UUID source, ScenarioPredicate.Evidence evidence) {
+            var fork = extended.get(source);
+            if (!evidence.selections().keySet().containsAll(fork.selections().keySet())
+                    || fork.points() && evidence.points() == null)
+                throw new IllegalArgumentException("Missing scenario evidence");
+            return fork.rules().stream().filter(rule -> rule.predicate().matches(evidence))
+                    .findFirst().map(rule -> rule.transition().edge()).orElse(fork.fallback());
+        }
+
+        /** Content checks bind references to exact options and enforce the graded entry invariant. */
+        public void validateQuestions(ScenarioGraph graph, List<QuizRevision.Item> items) {
+            var questions = items.stream().collect(Collectors.toMap(QuizRevision.Item::id, QuizRevision.Item::question));
+            var nodes = graph.nodes().stream().collect(Collectors.toMap(ScenarioGraph.Node::id, node -> node));
+            for (var fork : extended.values()) {
+                for (var entry : fork.selections().entrySet()) {
+                    var question = questions.get(nodes.get(entry.getKey()).itemId());
+                    var options = question.options().stream().map(QuestionRevision.Option::id).collect(Collectors.toSet());
+                    for (var rule : entry.getValue()) {
+                        var type = rule.operator() == ScenarioPredicate.SelectionOperator.IS
+                                ? QuestionType.MCQ_SINGLE : QuestionType.MCQ_MULTI;
+                        if (question.type() != type || !options.containsAll(rule.optionIds()))
+                            throw new ScenarioGraphValidationException(INVALID_CONDITION, "edges");
+                    }
+                }
+            }
+            var first = nodes.get(graph.entryNodeId());
+            while (first.type() == ScenarioGraph.NodeType.ROUTING) {
+                first = nodes.get(select(first.id(), Evidence.NO_ACCEPTED_ANSWER).orElseThrow().toNodeId());
+            }
+            for (int i = 0; i < graph.nodes().size(); i++) {
+                var node = graph.nodes().get(i);
+                if (node.type() == ITEM && questions.get(node.itemId()).routingChoice()
+                        && (graph.schemaVersion() != 2 || node.equals(first) || !extended(node.id()) && usesCurrentScore(node.id())))
+                    throw new ScenarioGraphValidationException(INVALID_CONDITION_SOURCE, nodePath(i));
+            }
+        }
     }
 
     private static List<List<Transition>> collectSelectableTransitions(ScenarioGraph graph,
-            List<List<Transition>> outgoing, Map<UUID, Choices> routes) {
+            List<List<Transition>> outgoing, Map<UUID, Choices> routes, Map<UUID, Fork> extended) {
         List<List<Transition>> selectable = new ArrayList<>(outgoing.size());
         int conditionBytes = 0;
         for (int nodeIndex = 0; nodeIndex < graph.nodes().size(); nodeIndex++) {
@@ -100,6 +178,7 @@ public final class ScenarioGraphValidator {
             }
 
             Transition fallback = null;
+            var rules = new ArrayList<ExtendedTransition>();
             Map<ScenarioConditionV1.Score, RankedTransition> winners = new EnumMap<>(ScenarioConditionV1.Score.class);
             Map<ScenarioConditionV1.Score, Set<Integer>> scorePriorities = new EnumMap<>(ScenarioConditionV1.Score.class);
             for (var transition : transitions) {
@@ -112,13 +191,19 @@ public final class ScenarioGraphValidator {
 
                 String path = edgePath(transition) + ".condition";
                 if (node.type() != ITEM) throw new ScenarioGraphValidationException(INVALID_CONDITION_SOURCE, path);
-                if (edge.conditionVersion() != 1) {
+                if (edge.conditionVersion() != 1 && !(edge.conditionVersion() == 2 && graph.schemaVersion() == 2)) {
                     throw new ScenarioGraphValidationException(UNSUPPORTED_CONDITION_VERSION,
                             edgePath(transition) + ".conditionVersion");
                 }
-                conditionBytes += conditionSize(edge.condition(), path);
+                conditionBytes += conditionSize(edge.condition(), path,
+                        edge.conditionVersion() == 1 ? MAX_CONDITION_BYTES : MAX_EXTENDED_CONDITION_BYTES);
                 if (conditionBytes > MAX_TOTAL_CONDITION_BYTES) {
                     throw new ScenarioGraphValidationException(TOTAL_CONDITION_SIZE_LIMIT, path);
+                }
+                if (edge.conditionVersion() == 2) {
+                    var condition = extendedCondition(edge.condition(), path);
+                    rules.add(new ExtendedTransition(transition, condition.priority(), condition.predicate()));
+                    continue;
                 }
                 var condition = ScenarioConditionV1.parse(edge.condition(), path);
                 validatePriority(scorePriorities, condition, path);
@@ -129,6 +214,15 @@ public final class ScenarioGraphValidator {
                 }
             }
             if (fallback == null) throw new ScenarioGraphValidationException(MISSING_DEFAULT, nodePath(nodeIndex));
+            if (!rules.isEmpty()) {
+                if (!winners.isEmpty()) throw new ScenarioGraphValidationException(INVALID_CONDITION, nodePath(nodeIndex));
+                extended.put(node.id(), compileFork(rules, fallback.edge()));
+                var possible = new ArrayList<Transition>();
+                rules.forEach(rule -> possible.add(rule.transition()));
+                possible.add(fallback);
+                selectable.add(possible);
+                continue;
+            }
 
             var full = winners.get(ScenarioConditionV1.Score.FULL_CREDIT);
             var notFull = winners.get(ScenarioConditionV1.Score.NOT_FULL_CREDIT);
@@ -144,12 +238,64 @@ public final class ScenarioGraphValidator {
         return selectable;
     }
 
-    private static int conditionSize(String value, String path) {
+    private static int conditionSize(String value, String path, int max) {
         // For well-formed Unicode, the UTF-8 byte count is at least the UTF-16 code unit count.
-        if (value.length() > MAX_CONDITION_BYTES) throw new ScenarioGraphValidationException(CONDITION_SIZE_LIMIT, path);
+        if (value.length() > max) throw new ScenarioGraphValidationException(CONDITION_SIZE_LIMIT, path);
         int bytes = value.getBytes(StandardCharsets.UTF_8).length;
-        if (bytes > MAX_CONDITION_BYTES) throw new ScenarioGraphValidationException(CONDITION_SIZE_LIMIT, path);
+        if (bytes > max) throw new ScenarioGraphValidationException(CONDITION_SIZE_LIMIT, path);
         return bytes;
+    }
+
+    private static ExtendedCondition extendedCondition(String json, String path) {
+        try {
+            var value = JSON.readValue(json, ExtendedCondition.class);
+            if (value != null && value.predicate() != null && (value.priority() == null || value.priority() >= 0))
+                return value;
+        } catch (JsonProcessingException ignored) {
+            // Raw predicates are private author input.
+        }
+        throw new ScenarioGraphValidationException(INVALID_CONDITION, path);
+    }
+
+    private static Fork compileFork(List<ExtendedTransition> rules, ScenarioGraph.Edge fallback) {
+        var priorities = new HashSet<Integer>();
+        var sources = new HashMap<UUID, Set<ScenarioPredicate.Selection>>();
+        boolean points = false;
+        for (var rule : rules) {
+            var path = edgePath(rule.transition()) + ".condition";
+            if (rules.size() > 1 && (rule.priority() == null || !priorities.add(rule.priority())))
+                throw new ScenarioGraphValidationException(AMBIGUOUS_CONDITIONS, path + ".priority");
+            var required = ScenarioPredicate.validate(rule.predicate(), path);
+            required.selections().forEach((id, entries) -> sources.computeIfAbsent(id, ignored -> new HashSet<>()).addAll(entries));
+            points |= required.points();
+        }
+        rules.sort(Comparator.comparingInt(rule -> rule.priority() == null ? 0 : rule.priority()));
+        return new Fork(List.copyOf(rules), fallback, sources, points);
+    }
+
+    private static void validateReferences(ScenarioGraph graph, Map<UUID, Integer> indexes, int entry,
+            List<List<Transition>> selectable, Iterable<Integer> topological, Map<UUID, Fork> extended) {
+        if (extended.isEmpty()) return;
+        var commonPrefix = new BitSet[selectable.size()];
+        commonPrefix[entry] = new BitSet();
+        for (int i : topological) {
+            var seen = commonPrefix[i];
+            if (seen == null) continue;
+            var node = graph.nodes().get(i);
+            if (node.type() == ITEM) seen.set(i);
+            var fork = extended.get(node.id());
+            if (fork != null) {
+                for (var source : fork.selections().keySet()) {
+                    Integer index = indexes.get(source);
+                    if (index == null || !seen.get(index))
+                        throw new ScenarioGraphValidationException(INVALID_CONDITION, nodePath(i));
+                }
+            }
+            for (var next : selectable.get(i)) {
+                if (commonPrefix[next.target()] == null) commonPrefix[next.target()] = (BitSet) seen.clone();
+                else commonPrefix[next.target()].and(seen);
+            }
+        }
     }
 
     private static void validatePriority(Map<ScenarioConditionV1.Score, Set<Integer>> scorePriorities,

@@ -1,9 +1,11 @@
 package uk.gegc.quizmaker.features.quiz.application;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioPredicate;
 
 import java.util.List;
 import java.util.UUID;
@@ -14,11 +16,21 @@ public interface QuizScenarioAuthoring {
         @Override public String toString() { return "ScenarioPublication[redacted]"; }
     }
 
-    record Node(UUID id, ScenarioGraph.NodeType type, UUID questionRevisionId) {}
+    record Node(UUID id, ScenarioGraph.NodeType type, UUID questionRevisionId,
+                @JsonInclude(JsonInclude.Include.NON_NULL) RoutingChoice routingChoice) {
+        public Node(UUID id, ScenarioGraph.NodeType type, UUID questionRevisionId) { this(id, type, questionRevisionId, null); }
+    }
+
+    record RoutingChoice(String prompt, List<ParticipantContent.Option> options) {
+        @Override public String toString() { return "ScenarioRoutingChoice[redacted]"; }
+    }
 
     enum Score { FULL_CREDIT, NOT_FULL_CREDIT }
 
-    record Condition(int version, Score score, Integer priority) {}
+    record Condition(int version, Score score, Integer priority,
+                     @JsonInclude(JsonInclude.Include.NON_NULL) ScenarioPredicate predicate) {
+        public Condition(int version, Score score, Integer priority) { this(version, score, priority, null); }
+    }
 
     /** An edge with no condition is the explicitly authored default. */
     record Edge(UUID id, UUID from, UUID to, Condition condition) {}

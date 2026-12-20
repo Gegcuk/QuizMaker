@@ -117,7 +117,8 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         try {
             var publication = scenarioGraphs.lockPublication(revision.id());
             // Only first publication creates graph authority. Exact replay preserves old snapshots.
-            if (!publication.published()) ScenarioGraphValidator.validateForPublication(revision.scenarioGraph());
+            if (!publication.published()) ScenarioGraphValidator.compile(revision.scenarioGraph())
+                    .validateQuestions(revision.scenarioGraph(), revision.items());
             byte[] fingerprint = ScenarioReplayFingerprint.of(revision);
             if (publication.published()) {
                 if (publication.fingerprint() == null) {
@@ -740,6 +741,26 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
             var value = readQuestions(ids).get(ids.get(0));
             if (value == null) throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
             return value;
+        } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Map<UUID, QuestionRevision> readQuestions(UUID owner, UUID revision, Set<UUID> sourceItems) {
+        if (sourceItems.isEmpty()) return Map.of();
+        try {
+            var ids = new HashMap<UUID, UUID>();
+            jdbc.query("""
+                    SELECT i.id,i.question_revision_id FROM quiz_revision_items i JOIN quiz_revisions r ON r.id=i.quiz_revision_id
+                    WHERE r.id=:revision AND r.owner_id=:owner AND r.schema_version=4 AND i.id IN (:items)
+                    """, Map.of("revision", bytes(revision), "owner", bytes(owner), "items", sourceItems.stream()
+                    .map(JdbcQuizRevisionRepository::bytes).toList()), (org.springframework.jdbc.core.RowCallbackHandler) row ->
+                    ids.put(uuid(row, "id"), uuid(row, "question_revision_id")));
+            var questions = readQuestions(ids.values().stream().distinct().toList());
+            if (ids.size() != sourceItems.size() || !questions.keySet().containsAll(ids.values()))
+                throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+            return ids.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    Map.Entry::getKey, entry -> questions.get(entry.getValue())));
         } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
 

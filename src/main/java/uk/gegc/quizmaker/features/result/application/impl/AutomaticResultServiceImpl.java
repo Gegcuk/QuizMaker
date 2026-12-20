@@ -62,8 +62,7 @@ public class AutomaticResultServiceImpl implements AutomaticResultService {
             long earned=0;
             for(var item:facts.form().items()) {
                 var q=questions.get(item.sourceItemId()); var contracts=facts.contracts().get(q.id());
-                require(contracts!=null && contracts.response().version().equals(SupportedQuestionContracts.response(q.type()))
-                        && contracts.scoring().version().equals(SupportedQuestionContracts.scoring(q.type())),UNSUPPORTED);
+                require(contracts!=null && contracts.binding().equals(SupportedQuestionContracts.binding(q)),UNSUPPORTED);
                 var answer=answers.get(item.id());
                 // Even unanswered items require a valid captured contract/content; missing evidence
                 // must never be mistaken for a permitted unanswered response.
@@ -77,10 +76,13 @@ public class AutomaticResultServiceImpl implements AutomaticResultService {
                     try { StableResponseNormalizer.validateAcceptedBinding(q,contracts,response); }
                     catch (ResponseAcceptanceException invalid) { throw new AutomaticResultException(
                             invalid.reason() == ResponseAcceptanceException.Reason.UNSUPPORTED ? UNSUPPORTED : CORRUPT); }
-                    var score=contracts.scoring().score(q,response);
-                    require(score.possible().compareTo(java.math.BigDecimal.ONE)==0,UNSUPPORTED);
-                    points=score.earned().intValueExact(); require(points==0 || points==1,UNSUPPORTED);
+                    if (!q.routingChoice()) {
+                        var score=contracts.scoring().score(q,response);
+                        require(score.possible().compareTo(java.math.BigDecimal.ONE)==0,UNSUPPORTED);
+                        points=score.earned().intValueExact(); require(points==0 || points==1,UNSUPPORTED);
+                    }
                 }
+                if (q.routingChoice()) continue;
                 earned+=points;
                 grades.add(new AutomaticResult.Item(item.id(),q.id(),answer==null?null:answer.id(),grades.size(),
                         contracts.response().version(),contracts.scoring().version(),points));
@@ -102,11 +104,12 @@ public class AutomaticResultServiceImpl implements AutomaticResultService {
                 && r.policySnapshotId().equals(s.policySnapshotId()) && r.quizRevisionId().equals(s.quizRevisionId())
                 && r.policyHash().equals(f.snapshot().resolution().hash())
                 && r.score().thresholdBasisPoints()==f.snapshot().resolution().policy().results().passThresholdBasisPoints(),CORRUPT);
-        require(r.items().stream().map(AutomaticResult.Item::formItemId).toList().equals(f.form().items().stream().map(i->i.id()).toList()),CORRUPT);
+        var scored = ScoredResultItems.from(f.form(), f.revision());
+        require(r.items().stream().map(AutomaticResult.Item::formItemId).toList().equals(scored.stream().map(i->i.id()).toList()),CORRUPT);
         var answers=f.responses().stream().collect(Collectors.toMap(a->a.formItemId(),a->a.id()));
         var questions=f.revision().items().stream().collect(Collectors.toMap(i->i.id(),i->i.question()));
         for(int i=0;i<r.items().size();i++) {
-            var item=r.items().get(i); var q=questions.get(f.form().items().get(i).sourceItemId());
+            var item=r.items().get(i); var q=questions.get(scored.get(i).sourceItemId());
             var binding=f.contracts().get(q.id());
             require(Objects.equals(item.responseId(),answers.get(item.formItemId())) && item.questionRevisionId().equals(q.id())
                     && binding!=null && item.responseContract().equals(binding.response().version())

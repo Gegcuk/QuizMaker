@@ -39,7 +39,7 @@ public record ScenarioGraph(int schemaVersion, UUID entryNodeId, List<Node> node
     }
 
     public ScenarioGraph {
-        RevisionValues.version(schemaVersion);
+        if (schemaVersion != 2) RevisionValues.version(schemaVersion);
         nodes = snapshot(nodes);
         edges = snapshot(edges);
         require(entryNodeId != null && !nodes.isEmpty());

@@ -48125,7 +48125,7 @@
                   "});",
                   "pm.test('Scenario request examples use versions allowed by the numeric OpenAPI schema', () => {",
                   "    const spec = pm.response.json();",
-                  "    const command = spec.paths['/api/v1/quizzes/{quizId}/publications/scenarios'].post.requestBody.content['application/json'].example;",
+                  "    const command = spec.paths['/api/v1/quizzes/{quizId}/publications/scenarios'].post.requestBody.content['application/json'].examples['Score-based v1 scenario'].value;",
                   "    const schemas = spec.components.schemas;",
                   "    const versions = [command.version, command.edges[0].condition.version];",
                   "    for (const [index, model] of ['PublishQuizScenarioRequest', 'QuizScenarioScoreCondition'].entries()) {",
@@ -52702,6 +52702,496 @@
             ],
             "url": "{{baseUrl}}/api/v1/auth/logout",
             "description": "logout in the auth OpenAPI group."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "58 Versioned scenario rules",
+      "description": "Issue #1076. Publish an exact scenario and preview its routing-only choice, earned-points threshold, default path and publication replay.",
+      "item": [
+        {
+          "name": "01 Discover scenario operations",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Quizzes OpenAPI is discoverable\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().groups.map(group => group.specUrl)).to.include(\"/v3/api-docs/quizzes\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "description": "Resolve the quizzes OpenAPI group."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "02 Read the versioned rule contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The live schema describes version 2 and typed predicates\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const publish = spec.paths[\"/api/v1/quizzes/{quizId}/publications/scenarios\"].post;",
+                  "    const preview = spec.paths[\"/api/v1/quizzes/{quizId}/publications/scenarios/{revisionId}/preview\"].post;",
+                  "    pm.expect(publish.operationId).to.equal(\"publishQuizScenario\");",
+                  "    pm.expect(preview.operationId).to.equal(\"previewQuizScenario\");",
+                  "    pm.expect(publish.security[0]).to.have.property(\"bearerAuth\");",
+                  "    const example = publish.requestBody.content[\"application/json\"].examples[\"Track choice and points\"].value;",
+                  "    pm.expect(example.version).to.equal(2);",
+                  "    pm.expect(spec.components.schemas.QuizScenarioPredicate.oneOf.map(part => part.$ref.split(\"/\").pop()))",
+                  "        .to.have.members([\"QuizScenarioSelectionPredicate\", \"QuizScenarioPointsPredicate\", \"QuizScenarioGroupPredicate\"]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes",
+            "description": "Read publishQuizScenario and previewQuizScenario."
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "03 Sign in as the scenario author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The disposable author can sign in\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const token = pm.response.json().accessToken;",
+                  "    pm.expect(token).to.be.a(\"string\").and.not.be.empty;",
+                  "    pm.variables.set(\"q1076AuthorToken\", token);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Authenticate the disposable author used for publication.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{q1076AuthorUsername}}\",\"password\":\"{{q1076AuthorPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "04 Publish the track choice and threshold",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"One immutable scenario revision is published\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.quizId).to.equal(pm.environment.get(\"q1076Quiz\"));",
+                  "    pm.expect(result.revisionSchemaVersion).to.equal(4);",
+                  "    pm.expect(result.replayed).to.equal(false);",
+                  "    pm.expect(result.revisionId).to.be.a(\"string\").and.not.be.empty;",
+                  "    pm.variables.set(\"q1076Revision\", result.revisionId);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios",
+            "description": "Use the version 2 example with the disposable flat publication.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076Command}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "05 Read the routing-only choice",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The author sees the saved choice IDs without an answer key\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const item = pm.response.json().currentItem;",
+                  "    pm.expect(item.nodeId).to.equal(pm.environment.get(\"q1076ChoiceNode\"));",
+                  "    pm.expect(item.type).to.equal(\"MCQ_SINGLE\");",
+                  "    pm.expect(item.content.options.map(option => option.id))",
+                  "        .to.have.members([pm.environment.get(\"q1076Programming\"), pm.environment.get(\"q1076Design\")]);",
+                  "    item.content.options.forEach(option => pm.expect(Object.keys(option)).to.have.members([\"id\", \"text\"]));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios/{{q1076Revision}}/preview",
+            "description": "Preview the item after answering the scored opening question.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076Choice}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "06 Follow Programming with enough points",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Programming plus the requested points selects the advanced route\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.revisionId).to.equal(pm.variables.get(\"q1076Revision\"));",
+                  "    pm.expect(result.terminal).to.equal(true);",
+                  "    pm.expect(result.path[result.path.length - 1]).to.equal(pm.environment.get(\"q1076Advanced\"));",
+                  "    pm.expect(result).not.to.have.property(\"currentItem\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios/{{q1076Revision}}/preview",
+            "description": "Preview a sample against the exact published revision.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076Combined}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "07 Follow Programming below the threshold",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Programming without sufficient points selects the default\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.revisionId).to.equal(pm.variables.get(\"q1076Revision\"));",
+                  "    pm.expect(result.terminal).to.equal(true);",
+                  "    pm.expect(result.path[result.path.length - 1]).to.equal(pm.environment.get(\"q1076Fallback\"));",
+                  "    pm.expect(result).not.to.have.property(\"currentItem\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios/{{q1076Revision}}/preview",
+            "description": "Preview a sample against the exact published revision.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076Lower}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "08 Choose Design with the same points",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"A different option at the same score selects the default\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.revisionId).to.equal(pm.variables.get(\"q1076Revision\"));",
+                  "    pm.expect(result.terminal).to.equal(true);",
+                  "    pm.expect(result.path[result.path.length - 1]).to.equal(pm.environment.get(\"q1076Fallback\"));",
+                  "    pm.expect(result).not.to.have.property(\"currentItem\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios/{{q1076Revision}}/preview",
+            "description": "Preview a sample against the exact published revision.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076DifferentChoice}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "09 Replay the original publication",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The original command returns the same revision\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.replayed).to.equal(true);",
+                  "    pm.expect(result.revisionId).to.equal(pm.variables.get(\"q1076Revision\"));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios",
+            "description": "Resend the identical command ID and body.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076Command}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "10 Sign out the scenario author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The author session is closed\", () => pm.response.to.have.status(204));",
+                  "[\"q1076AuthorToken\", \"q1076Revision\"].forEach(name => pm.variables.unset(name));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Close the disposable author session and clear temporary variables."
           },
           "response": [],
           "protocolProfileBehavior": {

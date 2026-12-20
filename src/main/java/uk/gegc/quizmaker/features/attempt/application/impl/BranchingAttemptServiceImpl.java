@@ -1,8 +1,10 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -209,6 +211,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         require(node != null, CORRUPT);
         var edges = new ArrayList<UUID>();
         BranchingRepository.Answer accepted = null;
+        List<UUID> earlierAnswers = List.of();
         var bindings = contracts.resolve(granted.contentOwnerId(), granted.quizRevisionId());
         if (head.currentNode() != null) {
             require(node.type() == ScenarioGraph.NodeType.ITEM && !form.items().isEmpty(), CORRUPT);
@@ -218,10 +221,15 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
             if (edge.isEmpty()) {
                 accepted = store.answer(attempt, form.id(), last.id()).orElse(null);
                 if (accepted == null) return new Step(new Result(Outcome.WAITING_FOR_ANSWER, null, head.formVersion()), false);
-                var question = source.readQuestion(granted.contentOwnerId(), form.quizRevisionId(), last.sourceItemId());
-                var pair = bindings.get(question.id());
-                require(pair != null && question.id().equals(accepted.question()) && pair.response().version().equals(accepted.contract()), CORRUPT);
-                edge = routes.select(node.id(), score(accepted, question, pair));
+                if (routes.extended(node.id())) {
+                    var extended = evaluateExtended(granted, form, routes, node.id(), nodes, accepted, bindings);
+                    if (extended == null) return new Step(new Result(Outcome.WAITING_FOR_ANSWER, null, head.formVersion()), false);
+                    edge = Optional.of(extended.edge());
+                    earlierAnswers = extended.earlierAnswers();
+                } else if (routes.usesCurrentScore(node.id())) {
+                    var question = source.readQuestion(granted.contentOwnerId(), form.quizRevisionId(), last.sourceItemId());
+                    edge = routes.select(node.id(), score(accepted, question, bindings.get(question.id())));
+                } else edge = routes.select(node.id(), ScenarioGraphValidator.Evidence.NOT_FULL_CREDIT);
             }
             var chosen = edge.orElseThrow(() -> new BranchingException(CORRUPT));
             edges.add(chosen.id());
@@ -242,8 +250,8 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
                 new ExecutionTrace.Event(1, traceId, ExecutionTrace.Type.BRANCH_DECIDED, ExecutionTrace.Actor.SYSTEM,
                         new ExecutionTrace.Data(command.decisionId(), result.formItemId(), null, null, ExecutionTrace.ReasonCode.ACCEPTED)));
         var saved = new BranchingRepository.Saved(command, result, node.id(), evidenceId);
-        store.record(form.id(), form.quizRevisionId(), head, saved, edges,
-                inputFingerprint(form.quizRevisionId(), command, head.currentNode(), saved.evidenceId()), traceId);
+        store.record(form.id(), form.quizRevisionId(), head, saved, edges, earlierAnswers,
+                inputFingerprint(form.quizRevisionId(), command, head.currentNode(), saved.evidenceId(), earlierAnswers), traceId);
         return new Step(result, false);
     }
 
@@ -253,6 +261,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         var question = source.readQuestion(granted.contentOwnerId(), form.quizRevisionId(), sourceItemId);
         var pair = bindings.get(question.id());
         require(pair != null && question.id().equals(revision.questions().get(sourceItemId)), CORRUPT);
+        require(!question.routingChoice() || !form.items().isEmpty(), CORRUPT);
         var item = new ProgressiveFormAppend.Item(UUID.randomUUID(), sourceItemId, form.items().size());
         var ref = new ProgressiveFormAppend.Reference(form.id(), form.quizRevisionId(), QuizRevision.SCENARIO_FORMAT);
         var request = new ProgressiveFormAppend.Request(1, ref, command.expectedFormVersion(),
@@ -305,24 +314,71 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
         return form;
     }
 
+    private record ExtendedDecision(ScenarioGraph.Edge edge, List<UUID> earlierAnswers) { }
+    private record RetainedAnswer(JsonNode response, JsonNode stable) { }
+
+    private ExtendedDecision evaluateExtended(AttemptAccessService.Access granted, FixedForm form,
+            ScenarioGraphValidator.Routes routes, UUID node, Map<UUID, ScenarioGraph.Node> nodes,
+            BranchingRepository.Answer current, Map<UUID, ResolvedQuestionContracts> bindings) {
+        var last = form.items().get(form.items().size() - 1);
+        var references = new HashMap<UUID, UUID>();
+        routes.selectionSources(node).forEach(id -> references.put(nodes.get(id).itemId(), id));
+        var candidates = form.items().stream().filter(item -> routes.usesPoints(node)
+                || references.containsKey(item.sourceItemId()) || item.equals(last)).toList();
+        var previousItems = candidates.stream().filter(item -> !item.equals(last)).map(FixedForm.Item::id)
+                .collect(Collectors.toSet());
+        var previous = store.answers(granted.attemptId(), form.id(), previousItems);
+        var answered = candidates.stream().filter(item -> item.equals(last) || previous.containsKey(item.id())).toList();
+        var questions = source.readQuestions(granted.contentOwnerId(), form.quizRevisionId(),
+                answered.stream().map(FixedForm.Item::sourceItemId).collect(Collectors.toSet()));
+        var selections = new HashMap<UUID, Set<UUID>>();
+        var points = BigDecimal.ZERO;
+        var earlier = new ArrayList<UUID>();
+        for (var item : answered) {
+            var answer = item.equals(last) ? current : previous.get(item.id());
+            var question = questions.get(item.sourceItemId());
+            var pair = bindings.get(question.id());
+            var response = acceptedResponse(answer, question, pair);
+            var reference = references.get(item.sourceItemId());
+            if (reference != null) selections.put(reference, ScenarioPredicate.selectedOptions(question.type(),
+                    response.stable()));
+            boolean scored = routes.usesPoints(node) && !question.routingChoice();
+            if (scored) points = points.add(pair.scoring().score(question, response.response()).earned());
+            if (!item.equals(last) && (reference != null || scored)) earlier.add(answer.id());
+        }
+        if (!selections.keySet().containsAll(routes.selectionSources(node))) return null;
+        return new ExtendedDecision(routes.selectExtended(node, new ScenarioPredicate.Evidence(selections, points)),
+                List.copyOf(earlier));
+    }
+
     private static ScenarioGraphValidator.Evidence score(BranchingRepository.Answer answer, QuestionRevision question,
                                                           ResolvedQuestionContracts pair) {
+        var response = acceptedResponse(answer, question, pair);
+        try {
+            var score = pair.scoring().score(question, response.response());
+            return score.earned().compareTo(score.possible()) == 0 ? ScenarioGraphValidator.Evidence.FULL_CREDIT
+                    : ScenarioGraphValidator.Evidence.NOT_FULL_CREDIT;
+        } catch (RuntimeException invalid) { throw new BranchingException(CORRUPT); }
+    }
+
+    private static RetainedAnswer acceptedResponse(BranchingRepository.Answer answer, QuestionRevision question,
+                                                    ResolvedQuestionContracts pair) {
+        require(pair != null && question.id().equals(answer.question()) && pair.response().version().equals(answer.contract()), CORRUPT);
         try {
             var response = JSON.readTree(answer.normalized());
             pair.response().validate(question, response);
-            StableResponseNormalizer.validateAcceptedBinding(question, pair, response);
-            var score = pair.scoring().score(question, response);
-            return score.earned().compareTo(score.possible()) == 0 ? ScenarioGraphValidator.Evidence.FULL_CREDIT
-                    : ScenarioGraphValidator.Evidence.NOT_FULL_CREDIT;
+            return new RetainedAnswer(response, StableResponseNormalizer.restore(question, pair, response));
         } catch (JsonProcessingException | RuntimeException invalid) { throw new BranchingException(CORRUPT); }
     }
 
     /** Hash the exact versioned inputs. The immutable revision and accepted row resolve their contracts.
      * The selected destination and traversed edges are stored independently as the decision output. */
-    private static byte[] inputFingerprint(UUID revision, Command command, UUID sourceNode, UUID acceptedResponse) {
+    private static byte[] inputFingerprint(UUID revision, Command command, UUID sourceNode, UUID acceptedResponse,
+                                           List<UUID> earlierAnswers) {
         String metadata = String.join("|", "scenario-input/v1", revision.toString(), command.attemptId().toString(),
                 Long.toString(command.expectedStateVersion()), Long.toString(command.expectedFormVersion()),
                 Objects.toString(sourceNode, "entry"), Objects.toString(acceptedResponse, "unconditional"));
+        if (!earlierAnswers.isEmpty()) metadata += "|" + earlierAnswers.stream().map(UUID::toString).collect(Collectors.joining("|"));
         try {
             return MessageDigest.getInstance("SHA-256").digest(metadata.getBytes(StandardCharsets.US_ASCII));
         } catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }

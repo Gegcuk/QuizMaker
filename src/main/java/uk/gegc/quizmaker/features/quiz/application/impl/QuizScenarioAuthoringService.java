@@ -18,6 +18,9 @@ import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
 import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
 import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.question.domain.model.contract.ContractScore;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
 import uk.gegc.quizmaker.features.question.domain.model.contract.QuestionContractBinding;
@@ -32,12 +35,14 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioAuthoringEx
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidationException;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidator;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioPredicate;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizScenarioAuthoringRepository;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
+import java.math.BigDecimal;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
@@ -98,7 +103,7 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
 
     @Override
     public Published publish(UUID quizId, Publication command) {
-        require(command != null && command.version() == 1 && command.baseRevisionId() != null
+        require(command != null && (command.version() == 1 || command.version() == 2) && command.baseRevisionId() != null
                 && command.expectedPublicationVersion() > 0 && command.commandId() != null && command.entryNodeId() != null
                 && command.nodes() != null && !command.nodes().isEmpty() && command.nodes().size() <= 1024
                 && command.edges() != null && command.edges().size() <= 4096
@@ -186,17 +191,19 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
         var questions = base.items().stream().collect(Collectors.toMap(
                 item -> item.question().id(), QuizRevision.Item::question));
         Map<UUID, QuizRevision.Item> used = new LinkedHashMap<>();
+        var createdAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
         var nodes = new ArrayList<ScenarioGraph.Node>();
         try {
             for (var node : command.nodes()) {
                 UUID itemId = null;
                 if (node.type() == ScenarioGraph.NodeType.ITEM) {
-                    var question = questions.get(node.questionRevisionId());
+                    var question = node.routingChoice() == null ? questions.get(node.questionRevisionId())
+                            : choice(command.version(), node, createdAt, nodes.size());
                     if (question == null) throw new ScenarioAuthoringException(INVALID_SOURCE,
                             "nodes[" + nodes.size() + "].questionRevisionId");
-                    itemId = used.computeIfAbsent(question.id(),
+                    itemId = used.computeIfAbsent(command.version() == 1 ? question.id() : node.id(),
                             ignored -> new QuizRevision.Item(UUID.randomUUID(), used.size(), question)).id();
-                } else if (node.questionRevisionId() != null) {
+                } else if (node.questionRevisionId() != null || node.routingChoice() != null) {
                     throw new ScenarioAuthoringException(INVALID_SOURCE, "nodes[" + nodes.size() + "].questionRevisionId");
                 }
                 nodes.add(new ScenarioGraph.Node(node.id(), nodes.size(), node.type(), itemId));
@@ -206,22 +213,50 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
             for (var edge : command.edges()) {
                 var condition = edge.condition();
                 int position = edgePositions.merge(edge.from(), 1, Integer::sum) - 1;
+                if (condition != null && (condition.version() == 1
+                        ? condition.score() == null || condition.predicate() != null
+                        : condition.version() == 2 && command.version() == 2
+                          && (condition.score() != null || condition.predicate() == null)))
+                    throw new ScenarioAuthoringException(INVALID_GRAPH, "edges[" + edges.size() + "].condition");
                 String encoded = condition == null ? null : encodeCondition(condition);
                 edges.add(new ScenarioGraph.Edge(edge.id(), edge.from(), edge.to(), position,
                         condition == null ? ScenarioGraph.EdgeType.DEFAULT : ScenarioGraph.EdgeType.CONDITIONAL,
                         condition == null ? null : condition.version(), encoded));
             }
-            var graph = new ScenarioGraph(1, command.entryNodeId(), nodes, edges);
+            var graph = new ScenarioGraph(command.version(), command.entryNodeId(), nodes, edges);
             if (used.isEmpty()) throw new ScenarioAuthoringException(INVALID_GRAPH, "nodes");
             return new QuizRevision(UUID.randomUUID(), base.quizId(), base.ownerId(), QuizRevision.SCENARIO_FORMAT,
-                    base.title(), base.description(), clock.instant().truncatedTo(ChronoUnit.MICROS),
+                    base.title(), base.description(), createdAt,
                     List.copyOf(used.values()), List.of(), List.of(), graph);
         } catch (RevisionIntegrityException invalid) {
             throw new ScenarioAuthoringException(INVALID_GRAPH, "graph");
         }
     }
 
+    private static QuestionRevision choice(int version, Node node, java.time.Instant createdAt, int index) {
+        var choice = node.routingChoice();
+        if (version != 2 || node.questionRevisionId() != null || choice.options() == null
+                || choice.options().size() < 2 || choice.options().size() > 100)
+            throw new ScenarioAuthoringException(INVALID_SOURCE, "nodes[" + index + "].routingChoice");
+        var id = UUID.randomUUID();
+        var content = JSON.createObjectNode();
+        var labels = content.putObject("labels");
+        var options = new ArrayList<QuestionRevision.Option>();
+        for (var option : choice.options()) {
+            labels.put(option.id().toString(), option.text());
+            options.add(new QuestionRevision.Option(option.id(), option.id().toString(), options.size()));
+        }
+        return new QuestionRevision(id, id, QuestionRevision.ROUTING_CHOICE_FORMAT, QuestionType.MCQ_SINGLE,
+                Difficulty.MEDIUM, choice.prompt(), content.toString(), null, null, null, null, createdAt, options);
+    }
+
     private static String encodeCondition(Condition condition) {
+        if (condition.version() == 2) {
+            var json = JSON.createObjectNode();
+            json.set("predicate", JSON.valueToTree(condition.predicate()));
+            if (condition.priority() != null) json.put("priority", condition.priority());
+            return json.toString();
+        }
         var json = JSON.createObjectNode().put("operator", "SCORE_IS")
                 .put("value", condition.score() == null ? null : condition.score().name());
         if (condition.priority() != null) json.put("priority", condition.priority());
@@ -249,6 +284,8 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
         var nodes = graph.nodes().stream().collect(Collectors.toMap(ScenarioGraph.Node::id, node -> node));
         var questions = scenario.items().stream().collect(Collectors.toMap(QuizRevision.Item::id, QuizRevision.Item::question));
         List<UUID> path = new ArrayList<>();
+        Map<UUID, Set<UUID>> selections = new HashMap<>();
+        BigDecimal points = BigDecimal.ZERO;
         UUID next = graph.entryNodeId();
         int consumed = 0;
         while (true) {
@@ -269,7 +306,21 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
                 }
                 var step = steps.get(consumed);
                 if (!node.id().equals(step.nodeId())) throw invalidStep(consumed);
-                if (step.response() != null) evidence = score(question, binding, step, consumed);
+                if (step.response() != null) {
+                    var sample = evaluate(question, binding, step, consumed);
+                    if (sample.score() != null) {
+                        points = points.add(sample.score().earned());
+                        evidence = sample.score().earned().compareTo(sample.score().possible()) == 0
+                                ? ScenarioGraphValidator.Evidence.FULL_CREDIT : ScenarioGraphValidator.Evidence.NOT_FULL_CREDIT;
+                    } else evidence = ScenarioGraphValidator.Evidence.NOT_FULL_CREDIT;
+                    if (sample.selection() != null) selections.put(next, sample.selection());
+                    if (routes.extended(next)) {
+                        if (!selections.keySet().containsAll(routes.selectionSources(next))) throw invalidStep(consumed);
+                        next = routes.selectExtended(next, new ScenarioPredicate.Evidence(selections, points)).toNodeId();
+                        consumed++;
+                        continue;
+                    }
+                }
                 if (routes.select(next, evidence).isEmpty()) throw invalidStep(consumed);
                 consumed++;
             }
@@ -278,15 +329,15 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
         }
     }
 
-    private static ScenarioGraphValidator.Evidence score(QuestionRevision question, ResolvedQuestionContracts binding,
-                                                          Step step, int index) {
+    private record Sample(ContractScore score, Set<UUID> selection) { }
+
+    private static Sample evaluate(QuestionRevision question, ResolvedQuestionContracts binding, Step step, int index) {
         if (step.type() != question.type()) throw invalidStep(index);
         try {
             var normalized = StableResponseNormalizer.canonical(question.type(), step.response());
             JsonNode response = StableResponseNormalizer.bind(question, binding, normalized);
-            var score = binding.scoring().score(question, response);
-            return score.earned().compareTo(score.possible()) == 0 ? ScenarioGraphValidator.Evidence.FULL_CREDIT
-                    : ScenarioGraphValidator.Evidence.NOT_FULL_CREDIT;
+            return new Sample(question.routingChoice() ? null : binding.scoring().score(question, response),
+                    ScenarioPredicate.selectedOptions(question.type(), normalized));
         } catch (ResponseAcceptanceException invalid) {
             if (invalid.reason() == ResponseAcceptanceException.Reason.INVALID_INPUT) throw invalidStep(index);
             throw new PublicationException(INVALID_RETAINED_REVISION);
@@ -322,7 +373,8 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
     }
 
     private void verifySources(Actor actor, List<QuizRevision.Item> items) {
-        requireQuestionSources(sources, actor, items.stream().map(item -> item.question().questionId()).distinct().toList());
+        requireQuestionSources(sources, actor, items.stream().map(QuizRevision.Item::question)
+                .filter(question -> !question.routingChoice()).map(QuestionRevision::questionId).distinct().toList());
     }
 
     private static ScenarioAuthoringException invalidStep(int index) {
