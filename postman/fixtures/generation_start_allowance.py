@@ -135,12 +135,14 @@ def check(catalog, authors):
               (SELECT COUNT(*) FROM quiz_generation_operations o WHERE o.user_id={user} AND o.job_id IS NOT NULL),
               (SELECT COUNT(*) FROM token_transactions t WHERE t.user_id={user} AND t.type='RESERVE'),
               (SELECT COUNT(*) FROM token_transactions t WHERE t.user_id={user} AND t.type='COMMIT'),
-              (SELECT reserved_tokens FROM balances b WHERE b.user_id={user})
+              (SELECT reserved_tokens FROM balances b WHERE b.user_id={user}),
+              (SELECT COUNT(*) FROM documents WHERE user_id={user}),
+              (SELECT COUNT(*) FROM document_chunks c JOIN documents d ON d.id=c.document_id WHERE d.user_id={user})
             FROM quiz_generation_start_windows WHERE user_id={user};
             """, catalog)
-        local.require(results == ['\t'.join(map(str, (expected, expected, expected, expected, 0, 0)))],
-                      'Starts, operation links, reservations or allowance differ from the expected durable outcome.')
-    print('Three shared starts and one independent start persisted. No duplicate or charged work remained.')
+        local.require(results == ['\t'.join(map(str, (expected, expected, expected, expected, 0, 0, expected, expected)))],
+                      'Jobs, allowance, billing or prepared sources differ from the expected durable outcome.')
+    print('Three shared starts and one independent start persisted. No extra sources, duplicate jobs or charges remained.')
 
 
 def cleanup(root):

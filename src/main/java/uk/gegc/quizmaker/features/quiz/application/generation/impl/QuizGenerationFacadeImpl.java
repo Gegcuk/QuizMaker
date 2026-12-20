@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -56,6 +57,7 @@ import uk.gegc.quizmaker.features.quiz.config.QuizJobProperties;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizGenerationJobRepository;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInProgressException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInconsistentException;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationJobAlreadyActiveException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationStartAllowanceUnavailableException;
 import uk.gegc.quizmaker.features.tag.domain.model.Tag;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -90,6 +92,7 @@ import java.util.stream.Collectors;
 public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
 
     private static final ObjectMapper objectMapper = new ObjectMapper();
+    private static final String ACTIVE_JOB_CONSTRAINT = "idx_quiz_generation_jobs_one_active_per_user";
 
     private final UserRepository userRepository;
     private final QuizGenerationJobRepository jobRepository;
@@ -161,7 +164,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         } catch (InsufficientTokensException e) {
             throw e;
         } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException
-                 | RateLimitExceededException | GenerationStartAllowanceUnavailableException
+                 | RateLimitExceededException | GenerationStartAllowanceUnavailableException | GenerationJobAlreadyActiveException
                  | DocumentNotFoundException | UserNotAuthorizedException e) {
             throw e;
         } catch (DocumentUploadLimitExceededException
@@ -211,7 +214,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         } catch (InsufficientTokensException e) {
             throw e;
         } catch (IdempotencyConflictException | GenerationOperationInProgressException | GenerationOperationInconsistentException
-                 | RateLimitExceededException | GenerationStartAllowanceUnavailableException
+                 | RateLimitExceededException | GenerationStartAllowanceUnavailableException | GenerationJobAlreadyActiveException
                  | DocumentNotFoundException | UserNotAuthorizedException e) {
             throw e;
         } catch (Exception e) {
@@ -303,6 +306,22 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
             GenerateQuizFromDocumentRequest request,
             UUID operationId
     ) {
+        try {
+            return acceptGenerationOperation(user, request, operationId);
+        } catch (DataIntegrityViolationException failure) {
+            // Hibernate can defer the insert to work enrollment or the transaction flush.
+            if (isActiveJobConstraint(failure)) {
+                throw new GenerationJobAlreadyActiveException();
+            }
+            throw failure;
+        }
+    }
+
+    private QuizGenerationResponse acceptGenerationOperation(
+            User user,
+            GenerateQuizFromDocumentRequest request,
+            UUID operationId
+    ) {
         String ownerUsername = user.getUsername();
         return transactionTemplate.execute(status -> {
             QuizGenerationOperation operation = idempotencyService.lockForGeneration(operationId, user.getId());
@@ -356,13 +375,17 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
                                 job = jobService.createJob(user, request.documentId(),
                                         objectMapper.writeValueAsString(request), totalChunks, estimatedSeconds);
                                 log.info("Successfully created job after auto-cancelling stale job");
-                            } catch (Exception retryEx) {
+                            } catch (Exception retryFailure) {
+                                if (retryFailure instanceof DataIntegrityViolationException integrity
+                                        && isActiveJobConstraint(integrity)) {
+                                    throw new GenerationJobAlreadyActiveException();
+                                }
                                 log.error("Retry of job creation failed after auto-cancel");
                                 throw new ValidationException("User already has an active generation job. Please try again.");
                             }
                         } else {
                             log.info("No stale job found; user has a legitimately active job");
-                            throw new ValidationException("User already has an active generation job. Please wait for it to complete.");
+                            throw new GenerationJobAlreadyActiveException();
                         }
                     } else {
                         throw e;
@@ -490,6 +513,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         }
 
         try {
+            startAllowance.checkAvailable(user.getId(), GenerationOperationType.UPLOAD);
             DocumentDto document = processDocumentCompletely(user.getUsername(), file, request);
             verifyDocumentChunks(document.getId(), request);
             idempotencyService.attachSourceDocument(operation.getId(), user.getId(), document.getId());
@@ -515,6 +539,7 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
         }
 
         try {
+            startAllowance.checkAvailable(user.getId(), GenerationOperationType.TEXT);
             DocumentDto document = processTextAsDocument(user.getUsername(), request);
             verifyDocumentChunks(document.getId(), request);
             idempotencyService.attachSourceDocument(operation.getId(), user.getId(), document.getId());
@@ -541,10 +566,14 @@ public class QuizGenerationFacadeImpl implements QuizGenerationFacade {
     }
 
     private boolean isActiveJobConstraint(DataIntegrityViolationException exception) {
-        String message = exception.getMostSpecificCause().getMessage();
-        return message != null && (message.contains("active_user_id")
-                || message.contains("one_active_per_user")
-                || message.contains("active_username"));
+        for (Throwable cause = exception.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof ConstraintViolationException violation && violation.getErrorCode() == 1062) {
+                String name = violation.getConstraintName();
+                return name != null && (name.equals(ACTIVE_JOB_CONSTRAINT)
+                        || name.equals("quiz_generation_jobs." + ACTIVE_JOB_CONSTRAINT));
+            }
+        }
+        return false;
     }
 
     private IdempotencyKey normalizeIdempotencyKey(String suppliedKey) {

@@ -1,5 +1,8 @@
 package uk.gegc.quizmaker.features.quiz.application.generation.impl;
 
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityNotFoundException;
+import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -36,6 +39,7 @@ public class QuizGenerationIdempotencyServiceImpl implements QuizGenerationIdemp
     private final PlatformTransactionManager transactionManager;
     private final Clock clock;
     private final GenerationTariffService generationTariffService;
+    private final EntityManager entityManager;
 
     @Override
     public QuizGenerationOperation claim(
@@ -58,16 +62,27 @@ public class QuizGenerationIdempotencyServiceImpl implements QuizGenerationIdemp
 
     @Override
     public QuizGenerationOperation lockForGeneration(UUID operationId, UUID userId) {
-        return operationRepository.findByIdAndUserIdForUpdate(operationId, userId)
-                .orElseThrow(() -> new GenerationOperationInconsistentException(
-                        "The quiz-generation operation is no longer available. Retry with a new Idempotency-Key."));
+        QuizGenerationOperation operation = operationRepository.findByIdAndUserIdForUpdate(operationId, userId)
+                .orElseThrow(this::operationUnavailable);
+        // A locking query can return the instance loaded earlier by Open EntityManager in View.
+        // Refresh with a current read so a caller that waited sees the committed job or source.
+        try {
+            entityManager.refresh(operation, LockModeType.PESSIMISTIC_WRITE);
+        } catch (EntityNotFoundException missing) {
+            throw operationUnavailable();
+        }
+        return operation;
     }
 
     @Override
     public QuizGenerationOperation get(UUID operationId, UUID userId) {
         return operationRepository.findByIdAndUserId(operationId, userId)
-                .orElseThrow(() -> new GenerationOperationInconsistentException(
-                        "The quiz-generation operation is no longer available. Retry with a new Idempotency-Key."));
+                .orElseThrow(this::operationUnavailable);
+    }
+
+    private GenerationOperationInconsistentException operationUnavailable() {
+        return new GenerationOperationInconsistentException(
+                "The quiz-generation operation is no longer available. Retry with a new Idempotency-Key.");
     }
 
     @Override

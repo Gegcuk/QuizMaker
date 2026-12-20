@@ -20,9 +20,16 @@ reservation. While the last start is uncommitted, observe the competing command
 at the InnoDB allowance lock before the existing shared FIFO sequence allocation,
 and verify an independent author's committed job from a fresh transaction. The
 MVC test checks the `503` response when the allowance table is unavailable and
-recovers the original job through the same endpoint. The acceptance suite
-rechecks source ownership on replay. Use the local Postman folder for
-the shared document, text and multipart upload scenario.
+recovers the original job through the same endpoint. With Open EntityManager
+in View enabled, hold the original HTTP operation after its work is linked
+and observe its exact retry waiting at the operation row. Both responses
+must return the same job even when the original uses the last start. The MVC
+suite checks active-job conflicts on each route and exhausted text and upload
+starts with fresh, repeated and absent keys. Fresh reads prove the latter
+requests create no documents or chunks. A request that passes the initial
+check and loses the final check retains its prepared document for an exact
+retry. The acceptance suite rechecks source ownership on replay. Use the
+local Postman folder for the shared document, text and multipart upload scenario.
 
 ## Assigned completion-only activities (#1072)
 

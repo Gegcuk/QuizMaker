@@ -53970,6 +53970,118 @@
           "response": []
         },
         {
+          "name": "Reject active job conflict from text",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269TextKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q269TextRequest}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject active job conflict from upload",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269UploadKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"TRUE_FALSE\":1}"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
           "name": "Cancel document job",
           "event": [
             {

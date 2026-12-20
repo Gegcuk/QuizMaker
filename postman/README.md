@@ -627,9 +627,12 @@ can cancel them through the public API without dispatching any provider work.
 Exercise document, text and multipart upload starts, then recover the first
 job with its original key after the common allowance runs out. Check the
 retry header and problem detail, changed-input conflict and a second author's
-independent start. The helper checks committed jobs, operation links, allowance
-counts and billing movements. It restores the original localhost app and
-removes its temporary catalog, grants, upload mount and private fixture files.
+independent start. Busy text and upload commands return the documented conflict
+while the document job is queued, and their original commands can start after
+cancellation. The helper checks committed jobs, operation links, allowances,
+billing and the number of documents and chunks after exhausted attempts. It
+restores the original localhost app and removes its temporary catalog, grants,
+upload mount and private fixture files.
 
 Use a new private directory for the second iteration. Use `contract` to
 capture discovery and OpenAPI, or `cleanup` with the original directory after

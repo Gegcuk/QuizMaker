@@ -7,12 +7,19 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.event.EventListener;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -23,8 +30,11 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.jdbc.Sql;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import uk.gegc.quizmaker.features.billing.domain.model.Balance;
 import uk.gegc.quizmaker.features.billing.infra.repository.BalanceRepository;
@@ -34,8 +44,10 @@ import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromTextRequest;
 import uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkDispatcher;
+import uk.gegc.quizmaker.features.quiz.domain.events.QuizGenerationRequestedEvent;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationOperationType;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizGenerationOperationRepository;
+import uk.gegc.quizmaker.features.quiz.infra.repository.MySqlQuizGenerationStartAllowance;
 import uk.gegc.quizmaker.features.user.domain.model.Permission;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.user.domain.model.Role;
@@ -48,16 +60,25 @@ import uk.gegc.quizmaker.features.document.domain.repository.DocumentRepository;
 import uk.gegc.quizmaker.features.document.domain.repository.DocumentChunkRepository;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.anonymous;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -65,10 +86,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
+@Import(QuizControllerGenerateFromTextTest.ConcurrencyConfiguration.class)
 @TestPropertySource(properties = {
-    "spring.jpa.hibernate.ddl-auto=create"
+    "spring.jpa.hibernate.ddl-auto=create",
+    "spring.jpa.open-in-view=true"
 })
-@Sql(scripts = "/db/migration/V204__create_quiz_generation_start_windows.sql",
+@Sql(scripts = {"/db/migration/V21__add_active_job_constraint.sql", "/db/migration/V204__create_quiz_generation_start_windows.sql"},
         executionPhase = Sql.ExecutionPhase.BEFORE_TEST_CLASS)
 @Sql(statements = "DROP TABLE IF EXISTS quiz_generation_start_windows",
         executionPhase = Sql.ExecutionPhase.AFTER_TEST_CLASS)
@@ -76,11 +99,66 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @DisplayName("Quiz Controller Generate From Text Tests")
 class QuizControllerGenerateFromTextTest {
 
+    @TestConfiguration(proxyBeanMethods = false)
+    static class ConcurrencyConfiguration {
+        @Bean AcceptanceCheckpoint acceptanceCheckpoint(JdbcTemplate jdbc) {
+            return new AcceptanceCheckpoint(jdbc);
+        }
+    }
+
+    static final class AcceptanceCheckpoint {
+        private final JdbcTemplate jdbc;
+        private volatile Gate gate;
+
+        AcceptanceCheckpoint(JdbcTemplate jdbc) {
+            this.jdbc = jdbc;
+        }
+
+        @EventListener
+        public void afterEnrollment(QuizGenerationRequestedEvent event) {
+            Gate current = gate;
+            if (current == null) {
+                return;
+            }
+            var linked = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM quiz_generation_operations o
+                    JOIN quiz_generation_work w ON w.job_id = o.job_id
+                    WHERE o.job_id = UUID_TO_BIN(?)
+                    """, Integer.class, event.getJobId().toString());
+            assertThat(linked).isOne();
+            current.reachAndHold();
+        }
+    }
+
+    static final class Gate {
+        private final CountDownLatch reached = new CountDownLatch(1);
+        private final CountDownLatch proceed = new CountDownLatch(1);
+
+        void reachAndHold() {
+            reached.countDown();
+            try {
+                assertThat(proceed.await(45, TimeUnit.SECONDS)).as("The test must release the reached checkpoint").isTrue();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted while holding the reached checkpoint", interrupted);
+            }
+        }
+    }
+
     @Autowired
     private MockMvc mockMvc;
 
     @Autowired
     private JdbcTemplate jdbc;
+
+    @Autowired
+    private AcceptanceCheckpoint acceptanceCheckpoint;
+
+    @MockitoSpyBean
+    private MySqlQuizGenerationStartAllowance startAllowance;
+
+    @Value("${TEST_MYSQL_PORT:3306}")
+    private int mysqlPort;
 
     @Autowired
     private ObjectMapper objectMapper;
@@ -247,6 +325,8 @@ class QuizControllerGenerateFromTextTest {
         String jobId = objectMapper.readTree(started.getContentAsByteArray()).path("jobId").asText();
         long jobsBefore = jobRepository.count();
         long reservationsBefore = reservations.count();
+        long documentsBefore = documentRepository.count();
+        long chunksBefore = documentChunkRepository.count();
         jdbc.execute("RENAME TABLE quiz_generation_start_windows TO unavailable_http_start_windows");
         try {
             mockMvc.perform(post("/api/v1/quizzes/generate-from-text").with(author)
@@ -261,9 +341,209 @@ class QuizControllerGenerateFromTextTest {
                     .andExpect(jsonPath("$.jobId").value(jobId));
             assertThat(jobRepository.count()).isEqualTo(jobsBefore);
             assertThat(reservations.count()).isEqualTo(reservationsBefore);
+            assertThat(documentRepository.count()).isEqualTo(documentsBefore);
+            assertThat(documentChunkRepository.count()).isEqualTo(chunksBefore);
         } finally {
             jdbc.execute("RENAME TABLE unavailable_http_start_windows TO quiz_generation_start_windows");
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DOCUMENT,2", "TEXT,2", "UPLOAD,2", "DOCUMENT,0"})
+    void exactConcurrentHttpRetrySeesTheCommittedJobWithOsiv(GenerationOperationType type, int priorStarts)
+            throws Exception {
+        User owner = userRepository.findByUsername("testuser").orElseThrow();
+        String json = generationJson(type, owner);
+        long initialReservations = reservations.count();
+        long initialDocuments = documentRepository.count();
+        setAcceptedStarts(owner, priorStarts);
+        String key = UUID.randomUUID().toString();
+        Gate gate = new Gate();
+        acceptanceCheckpoint.gate = gate;
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> startAsAuthor(type, json, key));
+            assertThat(gate.reached.await(25, TimeUnit.SECONDS)).as("The first job must reach durable work enrollment")
+                    .isTrue();
+            var retry = workers.submit(() -> startAsAuthor(type, json, key));
+            awaitOperationWait(retry);
+            gate.proceed.countDown();
+            String firstJob = acceptedJob(first.get(20, TimeUnit.SECONDS));
+            assertThat(acceptedJob(retry.get(20, TimeUnit.SECONDS))).isEqualTo(firstJob);
+            assertThat(jobRepository.count()).isOne();
+            assertThat(reservations.count()).isEqualTo(initialReservations + 1);
+            assertThat(acceptedStarts(owner)).isEqualTo(priorStarts + 1);
+            assertThat(documentRepository.count()).isEqualTo(initialDocuments + (type == GenerationOperationType.DOCUMENT ? 0 : 1));
+        } finally {
+            gate.proceed.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(25, TimeUnit.SECONDS)).isTrue();
+            acceptanceCheckpoint.gate = null;
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(GenerationOperationType.class)
+    void activeJobReturnsTheSameConflictOnEveryStartRoute(GenerationOperationType type) throws Exception {
+        var owner = userRepository.findByUsername("testuser").orElseThrow();
+        String firstJson = generationJson(GenerationOperationType.DOCUMENT, owner);
+        String firstJob = acceptedJob(startAsAuthor(GenerationOperationType.DOCUMENT, firstJson, UUID.randomUUID().toString()));
+        String nextJson = type == GenerationOperationType.DOCUMENT ? firstJson : generationJson(type, owner);
+        long initialReservations = reservations.count();
+        String nextKey = UUID.randomUUID().toString();
+        var conflict = startAsAuthor(type, nextJson, nextKey).getResponse();
+        assertThat(conflict.getStatus()).isEqualTo(409);
+        var problem = objectMapper.readTree(conflict.getContentAsByteArray());
+        assertThat(problem.path("type").asText()).isEqualTo("https://quizzence.com/docs/errors/data-conflict");
+        assertThat(problem.path("title").asText()).isEqualTo("Quiz Generation Already Active");
+        assertThat(jobRepository.count()).isOne();
+        assertThat(reservations.count()).isEqualTo(initialReservations);
+        assertThat(acceptedStarts(owner)).isOne();
+        cancelAsAuthor(firstJob);
+        assertThat(acceptedJob(startAsAuthor(type, nextJson, nextKey))).isNotEqualTo(firstJob);
+        assertThat(acceptedStarts(owner)).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = GenerationOperationType.class, names = {"TEXT", "UPLOAD"})
+    void exhaustedAllowanceLeavesNoSourceForNewRepeatOrKeylessRequests(GenerationOperationType type) throws Exception {
+        var owner = userRepository.findByUsername("testuser").orElseThrow();
+        setAcceptedStarts(owner, 3);
+        long initialReservations = reservations.count();
+        String json = generationJson(type, owner);
+        String key = UUID.randomUUID().toString();
+        for (String commandKey : new String[]{key, key, UUID.randomUUID().toString(), null}) {
+            var denied = startAsAuthor(type, json, commandKey).getResponse();
+            assertThat(denied.getStatus()).isEqualTo(429);
+            assertThat(denied.getHeader("Retry-After")).matches("[1-9][0-9]*");
+            assertThat(documentRepository.count()).isZero();
+            assertThat(documentChunkRepository.count()).isZero();
+            assertThat(jobRepository.count()).isZero();
+            assertThat(reservations.count()).isEqualTo(initialReservations);
+            assertThat(acceptedStarts(owner)).isEqualTo(3);
+        }
+        expireAllowance(owner);
+        acceptedJob(startAsAuthor(type, json, key));
+        assertThat(documentRepository.count()).isOne();
+        assertThat(acceptedStarts(owner)).isOne();
+    }
+
+    @Test
+    void sourcePreparedAfterAWinningPrecheckIsReusedWhenTheSameKeyCanStart() throws Exception {
+        var owner = userRepository.findByUsername("testuser").orElseThrow();
+        String documentJson = generationJson(GenerationOperationType.DOCUMENT, owner);
+        String textJson = generationJson(GenerationOperationType.TEXT, owner);
+        setAcceptedStarts(owner, 2);
+        Gate beforePreparation = new Gate();
+        AtomicBoolean firstRead = new AtomicBoolean(true);
+        doAnswer(call -> {
+            call.callRealMethod();
+            if (firstRead.getAndSet(false)) {
+                beforePreparation.reachAndHold();
+            }
+            return null;
+        }).when(AopTestUtils.<MySqlQuizGenerationStartAllowance>getUltimateTargetObject(startAllowance))
+                .checkAvailable(owner.getId(), GenerationOperationType.TEXT);
+        String key = UUID.randomUUID().toString();
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var loser = worker.submit(() -> startAsAuthor(GenerationOperationType.TEXT, textJson, key));
+            assertThat(beforePreparation.reached.await(25, TimeUnit.SECONDS)).isTrue();
+            assertThat(documentRepository.count()).isOne();
+            String winner = acceptedJob(startAsAuthor(GenerationOperationType.DOCUMENT, documentJson,
+                    UUID.randomUUID().toString()));
+            beforePreparation.proceed.countDown();
+            assertThat(loser.get(20, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(429);
+            var denied = operations.findByUserIdAndOperationTypeAndIdempotencyKey(owner.getId(),
+                    GenerationOperationType.TEXT, key).orElseThrow();
+            UUID prepared = denied.getSourceDocumentId();
+            assertThat(prepared).isNotNull();
+            assertThat(denied.getJobId()).isNull();
+            assertThat(documentRepository.existsById(prepared)).isTrue();
+            assertThat(documentRepository.count()).isEqualTo(2);
+            assertThat(jobRepository.count()).isOne();
+            cancelAsAuthor(winner);
+            expireAllowance(owner);
+            String recovered = acceptedJob(startAsAuthor(GenerationOperationType.TEXT, textJson, key));
+            assertThat(jobRepository.findById(UUID.fromString(recovered)).orElseThrow().getDocumentId()).isEqualTo(prepared);
+            assertThat(documentRepository.count()).isEqualTo(2);
+        } finally {
+            beforePreparation.proceed.countDown();
+            worker.shutdownNow();
+            assertThat(worker.awaitTermination(25, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private MvcResult startAsAuthor(GenerationOperationType type, String json, String key) throws Exception {
+        var request = generationRequest(type, json).with(user("testuser").authorities(
+                new SimpleGrantedAuthority("ROLE_ADMIN"), new SimpleGrantedAuthority("QUIZ_CREATE")));
+        if (key != null) {
+            request.header("Idempotency-Key", key);
+        }
+        return mockMvc.perform(request).andReturn();
+    }
+
+    private String acceptedJob(MvcResult result) throws Exception {
+        assertThat(result.getResponse().getStatus()).as("A successful start or exact replay must be accepted").isEqualTo(202);
+        return objectMapper.readTree(result.getResponse().getContentAsByteArray()).required("jobId").asText();
+    }
+
+    private String generationJson(GenerationOperationType type, User owner) throws Exception {
+        return objectMapper.writeValueAsString(switch (type) {
+            case TEXT -> validRequest;
+            case UPLOAD -> validRequest.questionsPerType();
+            case DOCUMENT -> {
+                var document = documentProcessingService.uploadAndProcessDocument(owner.getUsername(),
+                        validRequest.text().getBytes(StandardCharsets.UTF_8), "notes.txt", validRequest.toProcessDocumentRequest());
+                yield validRequest.toGenerateQuizFromDocumentRequest(document.getId());
+            }
+        });
+    }
+
+    private void cancelAsAuthor(String jobId) throws Exception {
+        mockMvc.perform(delete("/api/v1/quizzes/generation-status/{jobId}", jobId)
+                        .with(user("testuser").authorities(new SimpleGrantedAuthority("ROLE_ADMIN"),
+                                new SimpleGrantedAuthority("QUIZ_CREATE"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"));
+    }
+
+    private void setAcceptedStarts(User owner, int priorStarts) {
+        jdbc.update("""
+                INSERT INTO quiz_generation_start_windows (user_id, window_started_at, accepted_count)
+                VALUES (UUID_TO_BIN(?), UTC_TIMESTAMP(6), ?)
+                """, owner.getId().toString(), priorStarts);
+    }
+
+    private Integer acceptedStarts(User owner) {
+        return jdbc.queryForObject("SELECT accepted_count FROM quiz_generation_start_windows WHERE user_id=UUID_TO_BIN(?)",
+                Integer.class, owner.getId().toString());
+    }
+
+    private void expireAllowance(User owner) {
+        jdbc.update("""
+                UPDATE quiz_generation_start_windows SET window_started_at = UTC_TIMESTAMP(6) - INTERVAL 60 SECOND
+                WHERE user_id = UUID_TO_BIN(?)
+                """, owner.getId().toString());
+    }
+
+    private void awaitOperationWait(Future<MvcResult> retry) throws Exception {
+        var admin = new JdbcTemplate(new DriverManagerDataSource(
+                "jdbc:mysql://127.0.0.1:" + mysqlPort + "/performance_schema",
+                System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root"),
+                System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root")));
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (System.nanoTime() < deadline) {
+            Integer waits = admin.queryForObject("""
+                    SELECT COUNT(*) FROM data_lock_waits w JOIN data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    WHERE l.OBJECT_SCHEMA='quizmaker_test' AND l.OBJECT_NAME='quiz_generation_operations'
+                    """, Integer.class);
+            if (waits != null && waits > 0) return;
+            if (retry.isDone()) fail("Exact retry exited before reaching the operation lock, HTTP "
+                    + retry.get().getResponse().getStatus());
+            Thread.sleep(25);
+        }
+        fail("Exact retry did not reach the operation lock");
     }
 
     @Test

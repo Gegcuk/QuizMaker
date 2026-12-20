@@ -24,6 +24,10 @@ public class MySqlQuizGenerationStartAllowance implements QuizGenerationStartAll
     private static final int MAX_STARTS = 3;
     private static final int WINDOW_SECONDS = 60;
     private static final String LIMIT_DETAIL = "Three quiz-generation jobs have already been accepted in this minute.";
+    private static final String READ_WINDOW = """
+            SELECT window_started_at, accepted_count, UTC_TIMESTAMP(6) AS database_now
+            FROM quiz_generation_start_windows WHERE user_id = UUID_TO_BIN(?)
+            """;
 
     private final JdbcTemplate jdbc;
     private final MeterRegistry metrics;
@@ -31,6 +35,17 @@ public class MySqlQuizGenerationStartAllowance implements QuizGenerationStartAll
     public MySqlQuizGenerationStartAllowance(JdbcTemplate jdbc, MeterRegistry metrics) {
         this.jdbc = jdbc;
         this.metrics = metrics;
+    }
+
+    @Override
+    public void checkAvailable(UUID userId, GenerationOperationType operation) {
+        try {
+            // Source preparation happens outside the job transaction. This read neither locks nor spends the allowance.
+            jdbc.query(READ_WINDOW, this::readWindow, PrivateSqlText.of(userId.toString()))
+                    .stream().findFirst().ifPresent(window -> checkWindow(window, operation));
+        } catch (DataAccessException failure) {
+            throw unavailable(operation);
+        }
     }
 
     @Override
@@ -45,24 +60,8 @@ public class MySqlQuizGenerationStartAllowance implements QuizGenerationStartAll
                     ON DUPLICATE KEY UPDATE accepted_count = accepted_count
                     """, account);
             // Read the database clock in a separate statement, after any wait for the account lock.
-            Window window = jdbc.queryForObject("""
-                    SELECT window_started_at, accepted_count, UTC_TIMESTAMP(6) AS database_now
-                    FROM quiz_generation_start_windows WHERE user_id = UUID_TO_BIN(?) FOR UPDATE
-                    """, (row, index) -> new Window(row.getObject("window_started_at", LocalDateTime.class),
-                    row.getInt("accepted_count"), row.getObject("database_now", LocalDateTime.class)), account);
-            if (window == null || window.startedAt() == null || window.now() == null
-                    || window.count() < 0 || window.count() > MAX_STARTS) {
-                throw unavailable(operation);
-            }
-
-            LocalDateTime expiresAt = window.startedAt().plusSeconds(WINDOW_SECONDS);
-            boolean freshWindow = window.count() == 0 || !window.now().isBefore(expiresAt);
-            if (!freshWindow && window.count() == MAX_STARTS) {
-                Duration remaining = Duration.between(window.now(), expiresAt);
-                long retryAfter = Math.min(WINDOW_SECONDS, remaining.getSeconds() + (remaining.getNano() == 0 ? 0 : 1));
-                record(operation, "limited", retryAfter);
-                throw new RateLimitExceededException(LIMIT_DETAIL, retryAfter);
-            }
+            Window window = jdbc.queryForObject(READ_WINDOW + "FOR UPDATE", this::readWindow, account);
+            boolean freshWindow = checkWindow(window, operation);
 
             int updated = jdbc.update("""
                     UPDATE quiz_generation_start_windows SET window_started_at = ?, accepted_count = ?
@@ -80,6 +79,27 @@ public class MySqlQuizGenerationStartAllowance implements QuizGenerationStartAll
             // A driver exception can include SQL arguments or connection details.
             throw unavailable(operation);
         }
+    }
+
+    private Window readWindow(java.sql.ResultSet row, int index) throws java.sql.SQLException {
+        return new Window(row.getObject("window_started_at", LocalDateTime.class),
+                row.getInt("accepted_count"), row.getObject("database_now", LocalDateTime.class));
+    }
+
+    private boolean checkWindow(Window window, GenerationOperationType operation) {
+        if (window == null || window.startedAt() == null || window.now() == null
+                || window.count() < 0 || window.count() > MAX_STARTS) {
+            throw unavailable(operation);
+        }
+        LocalDateTime expiresAt = window.startedAt().plusSeconds(WINDOW_SECONDS);
+        boolean freshWindow = window.count() == 0 || !window.now().isBefore(expiresAt);
+        if (!freshWindow && window.count() == MAX_STARTS) {
+            Duration remaining = Duration.between(window.now(), expiresAt);
+            long retryAfter = Math.min(WINDOW_SECONDS, remaining.getSeconds() + (remaining.getNano() == 0 ? 0 : 1));
+            record(operation, "limited", retryAfter);
+            throw new RateLimitExceededException(LIMIT_DETAIL, retryAfter);
+        }
+        return freshWindow;
     }
 
     @Override

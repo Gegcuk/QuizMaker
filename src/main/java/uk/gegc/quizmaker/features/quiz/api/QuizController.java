@@ -952,7 +952,7 @@ public class QuizController {
                     ),
                     @ApiResponse(
                             responseCode = "409",
-                            description = "Idempotency-Key was reused for a different command",
+                            description = "Idempotency-Key was reused for a different command, or the user already has an active generation job",
                             content = @Content(schema = @Schema(implementation = ProblemDetail.class))
                     ),
                     @ApiResponse(

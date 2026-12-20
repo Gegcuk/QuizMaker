@@ -587,8 +587,8 @@ class GenerationWorkAcceptanceMySqlIntegrationTest {
     @Test void anActiveJobOrInsufficientBalanceDoesNotSpendAnotherStart() {
         var first = facade.startQuizGeneration(owner.getUsername(), request, key);
         assertThatThrownBy(() -> facade.startQuizGeneration(owner.getUsername(), request, key + "-next"))
-                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class)
-                .hasMessageContaining("idx_quiz_generation_jobs_one_active_per_user");
+                .isInstanceOf(uk.gegc.quizmaker.features.quiz.domain.exception.GenerationJobAlreadyActiveException.class)
+                .hasNoCause();
         inNewTransaction(() -> {
             assertThat(acceptedStarts()).containsExactly(1);
             assertThat(jobs.findByUser_UsernameOrderByStartedAtDesc(owner.getUsername()))
