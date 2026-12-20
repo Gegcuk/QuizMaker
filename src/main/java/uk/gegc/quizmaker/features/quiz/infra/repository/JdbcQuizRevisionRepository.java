@@ -117,8 +117,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         try {
             var publication = scenarioGraphs.lockPublication(revision.id());
             // Only first publication creates graph authority. Exact replay preserves old snapshots.
-            if (!publication.published()) ScenarioGraphValidator.compileForPublication(revision.scenarioGraph())
-                    .validateQuestions(revision.scenarioGraph(), revision.items());
+            if (!publication.published()) ScenarioGraphValidator.validateForPublication(revision);
             byte[] fingerprint = ScenarioReplayFingerprint.of(revision);
             if (publication.published()) {
                 if (publication.fingerprint() == null) {
@@ -715,16 +714,21 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
                     """, p, (row, index) -> row.getInt(1));
             if (counts.size() != 1) throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
             Map<UUID, UUID> members = new HashMap<>();
+            Map<UUID, Integer> optionCounts = new HashMap<>();
             jdbc.query("""
-                    SELECT i.id,i.question_revision_id FROM quiz_revision_items i
+                    SELECT i.id,i.question_revision_id,k.stored_option_count FROM quiz_revision_items i
                     JOIN quiz_scenario_question_keys k ON k.question_revision_id=i.question_revision_id
                     WHERE i.quiz_revision_id=:revision AND (i.scenario_content_evidence=k.content_evidence
                        OR (i.scenario_content_evidence IS NULL AND k.option_count=k.stored_option_count))
                     """, p,
-                    (org.springframework.jdbc.core.RowCallbackHandler) row -> members.put(uuid(row, "id"), uuid(row, "question_revision_id")));
+                    (org.springframework.jdbc.core.RowCallbackHandler) row -> {
+                        var id = uuid(row, "id");
+                        members.put(id, uuid(row, "question_revision_id"));
+                        optionCounts.put(id, row.getInt("stored_option_count"));
+                    });
             if (counts.get(0) != members.size()) throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
             var graph = scenarioGraphs.read(List.of(revision), id -> members.size(), false).get(revision);
-            return new ScenarioExecutionSource.Source(graph, members);
+            return new ScenarioExecutionSource.Source(graph, members, optionCounts);
         } catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
 

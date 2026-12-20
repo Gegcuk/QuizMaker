@@ -8,8 +8,11 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph;
 
 /** Already-authorized revision metadata. Only the current and next occurrence need question content. */
 public interface ScenarioExecutionSource {
-    record Source(ScenarioGraph graph, Map<UUID, UUID> questions) {
-        public Source { questions = Map.copyOf(questions); }
+    record Source(ScenarioGraph graph, Map<UUID, UUID> questions, Map<UUID, Integer> optionCounts) {
+        public Source {
+            questions = Map.copyOf(questions);
+            optionCounts = Map.copyOf(optionCounts);
+        }
         @Override public String toString() { return "ScenarioExecutionSource"; }
     }
 

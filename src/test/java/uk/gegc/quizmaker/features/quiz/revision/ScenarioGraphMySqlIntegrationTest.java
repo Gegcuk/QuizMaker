@@ -531,6 +531,7 @@ class ScenarioGraphMySqlIntegrationTest {
         assertThat(keyWasWritten).isTrue();
         assertThat(rootWriteAttempted).isFalse();
         assertThat(metrics.get("quiz.revision.scenario.publish")
+                .tag("version", "1")
                 .tag("outcome", cycle ? "graph_cycle" : "graph_invalid_condition").counter().count()).isEqualTo(1);
         assertThatThrownBy(() -> repository.insert(candidate)).isInstanceOf(ScenarioGraphValidationException.class);
         assertNoStoredScenario(corrected);

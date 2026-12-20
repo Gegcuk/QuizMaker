@@ -122,6 +122,28 @@ class ScenarioGraphValidatorTest {
                 .isEqualTo(routes.get(3));
     }
 
+    @Test void retainedSingleChoiceGraphKeepsBothAuthoredWinners() {
+        var programming = UUID.randomUUID();
+        var design = UUID.randomUUID();
+        var alternate = node(3, TERMINAL);
+        var programmingEdge = extended(END, 2, singleChoice(programming, 1));
+        var designEdge = extended(alternate, 1, singleChoice(design, 2));
+        var graph = new ScenarioGraph(2, QUESTION.id(), List.of(QUESTION, EXPLANATION, END, alternate), List.of(
+                fallback(QUESTION, EXPLANATION, 0), fallback(EXPLANATION, END, 0), programmingEdge, designEdge));
+
+        var routes = compile(graph, Map.of(QUESTION.itemId(), 2));
+        assertThat(routes.selectExtended(QUESTION.id(),
+                new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(programming)), null))).isEqualTo(programmingEdge);
+        assertThat(routes.selectExtended(QUESTION.id(),
+                new ScenarioPredicate.Evidence(Map.of(QUESTION.id(), Set.of(design)), null))).isEqualTo(designEdge);
+    }
+
+    private static String singleChoice(UUID option, int priority) {
+        return """
+                {"priority":%d,"predicate":{"type":"SELECTION","nodeId":"%s","operator":"IS","optionIds":["%s"]}}
+                """.formatted(priority, QUESTION.id(), option);
+    }
+
     private static Edge extended(Node to, int position, String payload) {
         return new Edge(edgeId(QUESTION, position), QUESTION.id(), to.id(), position, CONDITIONAL, 2, payload);
     }

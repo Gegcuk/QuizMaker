@@ -29,7 +29,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGrap
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph.NodeType.TERMINAL;
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraphValidationException.Reason.*;
 
-/** Executable graph v1 validation. Stored graph decoding and exact replay use structural checks. */
+/** Compiles selectable routes for publication and execution. Exact replay uses the stored decision. */
 public final class ScenarioGraphValidator {
     private static final int MAX_NODES = 1_024;
     private static final int MAX_EDGES = 4_096;
@@ -56,19 +56,32 @@ public final class ScenarioGraphValidator {
     private ScenarioGraphValidator() { }
 
     public static void validateForPublication(ScenarioGraph graph) {
-        compileForPublication(graph);
+        compile(graph, true, Map.of(), List.of());
     }
 
-    public static Routes compileForPublication(ScenarioGraph graph) {
-        return compile(graph, true);
+    public static void validateForPublication(QuizRevision revision) {
+        compile(revision.scenarioGraph(), true, optionCounts(revision.items()), revision.items());
     }
 
-    /** Revalidate retained graphs, including revisions sealed before executable validation existed. */
+    public static Routes compile(QuizRevision revision) {
+        return compile(revision.scenarioGraph(), optionCounts(revision.items()));
+    }
+
     public static Routes compile(ScenarioGraph graph) {
-        return compile(graph, false);
+        return compile(graph, Map.of());
     }
 
-    private static Routes compile(ScenarioGraph graph, boolean publishing) {
+    /** The option counts are for exact sealed source items whose predicates were bound at publication. */
+    public static Routes compile(ScenarioGraph graph, Map<UUID, Integer> optionCounts) {
+        return compile(graph, false, optionCounts, List.of());
+    }
+
+    private static Map<UUID, Integer> optionCounts(List<QuizRevision.Item> items) {
+        return items.stream().collect(Collectors.toMap(QuizRevision.Item::id, item -> item.question().options().size()));
+    }
+
+    private static Routes compile(ScenarioGraph graph, boolean publishing, Map<UUID, Integer> optionCounts,
+                                  List<QuizRevision.Item> publicationItems) {
         int size = graph.nodes().size();
         if (size > MAX_NODES) throw new ScenarioGraphValidationException(NODE_LIMIT, "nodes");
         if (graph.edges().size() > MAX_EDGES) throw new ScenarioGraphValidationException(EDGE_LIMIT, "edges");
@@ -90,24 +103,41 @@ public final class ScenarioGraphValidator {
         var topological = topologicalOrder(outgoing);
         int entry = indexes.get(graph.entryNodeId());
         validateDeclaredDepth(entry, outgoing, topological);
-        validateSelectablePaths(graph, entry, selectable, topological);
+        var compiled = new Routes(routes, extended);
+        var questions = publicationItems.stream().collect(Collectors.toMap(QuizRevision.Item::id, QuizRevision.Item::question));
+        if (!questions.isEmpty()) compiled.validateSelectionOptions(graph, indexes, questions);
+        excludeLosingTransitions(graph, selectable, extended, optionCounts, indexes);
+        // Retained v2 graphs may contain nodes that were reachable only in an earlier analysis.
+        validateSelectablePaths(graph, entry, selectable, topological, publishing || extended.isEmpty());
         validateReferences(graph, indexes, entry, selectable, topological, extended);
-        if (publishing && !extended.isEmpty()) {
-            for (int node = 0; node < size; node++) {
-                var fork = extended.get(graph.nodes().get(node).id());
-                if (fork == null) continue;
-                var coverage = new ScenarioRuleCoverage(fork.rules().stream().map(ExtendedTransition::predicate).toList());
-                var reachable = new ArrayList<Transition>();
-                for (var rule : fork.rules()) if (coverage.canWin(rule.predicate())) reachable.add(rule.transition());
-                if (coverage.defaultCanWin()) {
-                    selectable.get(node).stream().filter(transition -> transition.edge().type() == DEFAULT)
-                            .findFirst().ifPresent(reachable::add);
-                }
-                selectable.set(node, reachable);
+        if (!questions.isEmpty()) compiled.validateRoutingChoices(graph, indexes, questions);
+        return compiled;
+    }
+
+    private static void excludeLosingTransitions(ScenarioGraph graph, List<List<Transition>> selectable,
+            Map<UUID, Fork> extended, Map<UUID, Integer> optionCounts, Map<UUID, Integer> indexes) {
+        if (extended.isEmpty()) return;
+        for (int node = 0; node < graph.nodes().size(); node++) {
+            var fork = extended.get(graph.nodes().get(node).id());
+            if (fork == null) continue;
+            var countsByNode = new HashMap<UUID, Integer>();
+            for (var source : fork.selections().keySet()) {
+                Integer index = indexes.get(source);
+                if (index == null || graph.nodes().get(index).type() != ITEM)
+                    throw new ScenarioGraphValidationException(INVALID_CONDITION, nodePath(node));
+                var count = optionCounts.get(graph.nodes().get(index).itemId());
+                if (count != null) countsByNode.put(source, count);
             }
-            validateSelectablePaths(graph, entry, selectable, topological);
+            var coverage = new ScenarioRuleCoverage(fork.rules().stream().map(ExtendedTransition::predicate).toList(),
+                    fork.selections(), countsByNode);
+            var reachable = new ArrayList<Transition>();
+            for (var rule : fork.rules()) if (coverage.canWin(rule.predicate())) reachable.add(rule.transition());
+            if (coverage.defaultCanWin()) {
+                selectable.get(node).stream().filter(transition -> transition.edge().type() == DEFAULT)
+                        .findFirst().ifPresent(reachable::add);
+            }
+            selectable.set(node, reachable);
         }
-        return new Routes(routes, extended);
     }
 
     public enum Evidence { NO_ACCEPTED_ANSWER, FULL_CREDIT, NOT_FULL_CREDIT }
@@ -160,14 +190,21 @@ public final class ScenarioGraphValidator {
                     .findFirst().map(rule -> rule.transition().edge()).orElse(fork.fallback());
         }
 
-        /** Content checks bind references to exact options and enforce the graded entry invariant. */
-        public void validateQuestions(ScenarioGraph graph, List<QuizRevision.Item> items) {
-            var questions = items.stream().collect(Collectors.toMap(QuizRevision.Item::id, QuizRevision.Item::question));
-            var nodes = graph.nodes().stream().collect(Collectors.toMap(ScenarioGraph.Node::id, node -> node));
-            for (var fork : extended.values()) {
+        private void validateSelectionOptions(ScenarioGraph graph, Map<UUID, Integer> indexes,
+                                              Map<UUID, QuestionRevision> questions) {
+            if (extended.isEmpty()) return;
+            var optionsByItem = new HashMap<UUID, Set<UUID>>();
+            for (int index = 0; index < graph.nodes().size(); index++) {
+                var fork = extended.get(graph.nodes().get(index).id());
+                if (fork == null) continue;
                 for (var entry : fork.selections().entrySet()) {
-                    var question = questions.get(nodes.get(entry.getKey()).itemId());
-                    var options = question.options().stream().map(QuestionRevision.Option::id).collect(Collectors.toSet());
+                    Integer sourceIndex = indexes.get(entry.getKey());
+                    if (sourceIndex == null || graph.nodes().get(sourceIndex).type() != ITEM)
+                        throw new ScenarioGraphValidationException(INVALID_CONDITION, nodePath(index));
+                    var source = graph.nodes().get(sourceIndex);
+                    var question = questions.get(source.itemId());
+                    var options = optionsByItem.computeIfAbsent(source.itemId(), ignored ->
+                            question.options().stream().map(QuestionRevision.Option::id).collect(Collectors.toSet()));
                     for (var rule : entry.getValue()) {
                         var type = rule.operator() == ScenarioPredicate.SelectionOperator.IS
                                 ? QuestionType.MCQ_SINGLE : QuestionType.MCQ_MULTI;
@@ -176,9 +213,13 @@ public final class ScenarioGraphValidator {
                     }
                 }
             }
-            var first = nodes.get(graph.entryNodeId());
+        }
+
+        private void validateRoutingChoices(ScenarioGraph graph, Map<UUID, Integer> indexes,
+                                            Map<UUID, QuestionRevision> questions) {
+            var first = graph.nodes().get(indexes.get(graph.entryNodeId()));
             while (first.type() == ScenarioGraph.NodeType.ROUTING) {
-                first = nodes.get(select(first.id(), Evidence.NO_ACCEPTED_ANSWER).orElseThrow().toNodeId());
+                first = graph.nodes().get(indexes.get(select(first.id(), Evidence.NO_ACCEPTED_ANSWER).orElseThrow().toNodeId()));
             }
             for (int i = 0; i < graph.nodes().size(); i++) {
                 var node = graph.nodes().get(i);
@@ -381,7 +422,7 @@ public final class ScenarioGraphValidator {
     }
 
     private static void validateSelectablePaths(ScenarioGraph graph, int entry, List<List<Transition>> selectable,
-                                                Iterable<Integer> topological) {
+                                                Iterable<Integer> topological, boolean requireAll) {
         Map<UUID, Integer> itemIndexes = new HashMap<>();
         var precedingItems = new BitSet[selectable.size()];
         precedingItems[entry] = new BitSet();
@@ -404,8 +445,10 @@ public final class ScenarioGraphValidator {
                 else precedingItems[target].or(seen);
             }
         }
-        for (int node = 0; node < precedingItems.length; node++) {
-            if (precedingItems[node] == null) throw new ScenarioGraphValidationException(UNREACHABLE_NODE, nodePath(node));
+        if (requireAll) {
+            for (int node = 0; node < precedingItems.length; node++) {
+                if (precedingItems[node] == null) throw new ScenarioGraphValidationException(UNREACHABLE_NODE, nodePath(node));
+            }
         }
     }
 

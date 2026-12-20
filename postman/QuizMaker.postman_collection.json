@@ -52902,7 +52902,81 @@
           }
         },
         {
-          "name": "05 Publish the track choice and threshold",
+          "name": "05 Reject a default covered by both track choices",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const command = JSON.parse(pm.environment.get(\"q1076Command\"));",
+                  "const newId = () => pm.variables.replaceIn(\"{{$guid}}\");",
+                  "command.commandId = newId();",
+                  "const edge = command.edges.find(candidate => candidate.condition);",
+                  "const predicate = option => ({type: \"SELECTION\", nodeId: edge.from, operator: \"IS\", optionIds: [pm.environment.get(option)]});",
+                  "const designTarget = newId();",
+                  "command.nodes.push({id: designTarget, type: \"TERMINAL\"});",
+                  "edge.condition = {version: 2, priority: 1, predicate: predicate(\"q1076Programming\")};",
+                  "command.edges.push({id: newId(), from: edge.from, to: designTarget,",
+                  "    condition: {version: 2, priority: 2, predicate: predicate(\"q1076Design\")}});",
+                  "pm.variables.set(\"q1076CoveredChoiceCommand\", JSON.stringify(command));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Publication rejects a default when the rules cover every single-choice option\", () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.code).to.equal(\"QUIZ_SCENARIO_UNREACHABLE_NODE\");",
+                  "    pm.expect(problem.path).to.equal(\"nodes[3]\");",
+                  "});",
+                  "pm.variables.unset(\"q1076CoveredChoiceCommand\");"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1076AuthorToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1076Quiz}}/publications/scenarios",
+            "description": "Use publishQuizScenario in the quizzes group. Route Programming and Design to different terminals and check the diagnostic for their unreachable default.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1076CoveredChoiceCommand}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "06 Publish the track choice and threshold",
           "event": [
             {
               "listen": "test",
@@ -52958,7 +53032,7 @@
           }
         },
         {
-          "name": "06 Read the routing-only choice",
+          "name": "07 Read the routing-only choice",
           "event": [
             {
               "listen": "test",
@@ -53014,7 +53088,7 @@
           }
         },
         {
-          "name": "07 Follow Programming with enough points",
+          "name": "08 Follow Programming with enough points",
           "event": [
             {
               "listen": "test",
@@ -53069,7 +53143,7 @@
           }
         },
         {
-          "name": "08 Follow Programming below the threshold",
+          "name": "09 Follow Programming below the threshold",
           "event": [
             {
               "listen": "test",
@@ -53124,7 +53198,7 @@
           }
         },
         {
-          "name": "09 Choose Design with the same points",
+          "name": "10 Choose Design with the same points",
           "event": [
             {
               "listen": "test",
@@ -53179,7 +53253,7 @@
           }
         },
         {
-          "name": "10 Replay the original publication",
+          "name": "11 Replay the original publication",
           "event": [
             {
               "listen": "test",
@@ -53232,7 +53306,7 @@
           }
         },
         {
-          "name": "11 Sign out the scenario author",
+          "name": "12 Sign out the scenario author",
           "event": [
             {
               "listen": "test",

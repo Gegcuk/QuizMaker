@@ -30,7 +30,10 @@ public class QuizScenarioRevisionServiceImpl implements QuizScenarioRevisionServ
     @Transactional
     public QuizRevision publish(UUID trustedOwnerId, QuizRevision revision) {
         String outcome = "persistence_unavailable";
+        String version = "unknown";
         try {
+            if (revision != null && revision.scenarioGraph() != null)
+                version = Integer.toString(revision.scenarioGraph().schemaVersion());
             if (trustedOwnerId == null || revision == null || !trustedOwnerId.equals(revision.ownerId()))
                 throw new RevisionIntegrityException(INVALID_CONTENT);
             if (revision.scenarioGraph() == null) throw new RevisionIntegrityException(UNSUPPORTED_VERSION);
@@ -47,7 +50,7 @@ public class QuizScenarioRevisionServiceImpl implements QuizScenarioRevisionServ
             throw new RevisionIntegrityException(PERSISTENCE_UNAVAILABLE);
         } finally {
             // This describes the operation inside the transaction. The enclosing caller may still roll back.
-            try { metrics.counter("quiz.revision.scenario.publish", "version", "1", "outcome", outcome).increment(); }
+            try { metrics.counter("quiz.revision.scenario.publish", "version", version, "outcome", outcome).increment(); }
             catch (RuntimeException ignored) { /* Telemetry cannot change publication. */ }
         }
     }

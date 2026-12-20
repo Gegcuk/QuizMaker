@@ -1747,8 +1747,9 @@ python3 -B postman/fixtures/scenario_authoring.py run "$run_dir"
 
 The helper checks the mounted JAR and reads the live `quizzes` contract. The
 scenario publishes a graded opening and an unscored Programming/Design choice.
-It first rejects a separate publication whose point condition makes the default
-unreachable.
+It first rejects two separate publications with unreachable defaults. A universal
+point condition covers the first default, and the rules for Programming and Design
+cover every single-choice option in the second.
 It previews the advanced route with the required points, and the default with
 either insufficient points or the other choice. Publication replay returns the
 original revision. A fresh database read confirms one sealed version 2 scenario,

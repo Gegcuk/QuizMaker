@@ -7379,10 +7379,14 @@ digits. Each accepted scored occurrence contributes once through its captured co
 64 predicates and eight levels. V2 conditional edges at a fork use distinct priorities
 when there is more than one. The lowest matching priority wins. The explicit default
 handles a valid evaluation without a match. A fork must use a single condition version.
-New publication excludes transitions that cannot win because an earlier rule has the same
-normalized predicate, or the earlier rules cover the possible point intervals. Point bounds use
-exact comparisons. The analysis keeps edges whose reachability depends on selection
-combinations it cannot prove. Historical reads retain their committed paths.
+Publication checks reachable nodes and the availability of earlier answers after excluding
+transitions that cannot win. Exact point intervals and the saved options of each single-choice
+occurrence are checked independently. An `ALL` group cannot require two choices from the same
+`MCQ_SINGLE` occurrence. If the higher-priority conditions cover every option of that occurrence,
+the default cannot win. The analysis keeps edges whose reachability depends on combinations
+it cannot prove. Preview and execution validate paths with the same analysis and evaluate the
+original rules in priority order. Retained graphs may contain nodes that the newer analysis
+proves unreachable. Their committed decisions and replay receipts retain the original edges.
 
 For example, after a scored question, the author can add an inline `routingChoice`
 with Programming and Design options. The learner submits its ordinary `MCQ_SINGLE`
@@ -7404,7 +7408,7 @@ responses retain the existing delivered-path visibility. Graphs authored with v1
 retain their original behavior. After v2 publications exist, use forward recovery
 with a reader that understands v2.
 
-Authoring and branch transaction metrics tag the captured graph version. The
+Authoring, revision publication and branch transaction metrics tag the graph version. The
 `quizmaker.attempt.branch.rule` timer measures evaluation by condition version and
 outcome. The timer records evaluation before persistence. The branch transaction
 counter reports the committed or rolled-back outcome separately.

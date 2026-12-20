@@ -209,7 +209,7 @@ public class BranchingAttemptServiceImpl implements BranchingAttemptService {
                 .orElseThrow(() -> new BranchingException(CORRUPT));
         require(order.policy().equals(snapshot.resolution().policy().answerOrdering()), CORRUPT);
         var revision = source.readGraph(granted.contentOwnerId(), granted.quizId(), granted.quizRevisionId());
-        var routes = ScenarioGraphValidator.compile(revision.graph());
+        var routes = ScenarioGraphValidator.compile(revision.graph(), revision.optionCounts());
         var nodes = revision.graph().nodes().stream().collect(Collectors.toMap(ScenarioGraph.Node::id, n -> n));
         var node = nodes.get(head.currentNode() == null ? revision.graph().entryNodeId() : head.currentNode());
         require(node != null, CORRUPT);

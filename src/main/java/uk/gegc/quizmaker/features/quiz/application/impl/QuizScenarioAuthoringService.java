@@ -291,7 +291,7 @@ public class QuizScenarioAuthoringService implements QuizScenarioAuthoring {
 
     private static Preview walk(QuizRevision scenario, Map<UUID, ResolvedQuestionContracts> bindings, List<Step> steps) {
         var graph = scenario.scenarioGraph();
-        var routes = ScenarioGraphValidator.compile(graph);
+        var routes = ScenarioGraphValidator.compile(scenario);
         var nodes = graph.nodes().stream().collect(Collectors.toMap(ScenarioGraph.Node::id, node -> node));
         var questions = scenario.items().stream().collect(Collectors.toMap(QuizRevision.Item::id, QuizRevision.Item::question));
         List<UUID> path = new ArrayList<>();

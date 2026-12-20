@@ -121,6 +121,11 @@ including 10.0. They verify strict stored types, substitution of an earlier resp
 from the same attempt, rollback and unknown acknowledgements, and a real overlap
 between two advance calls. The long-path case compares statement counts for
 two and 36 earlier answers and verifies replay without loading response payloads.
+Further HTTP cases reject contradictory single-choice conditions and defaults covered
+by all published options, with a third option as a positive default control. They
+compare preview with the stored execution path when an earlier answer is available
+on every selectable route. A reachable bypass still fails publication. The revision
+publication test asserts v2 tags for rejection, insert and exact replay.
 
 ## Prepared sectioned attempt conformance (#711)
 
