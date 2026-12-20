@@ -10,6 +10,7 @@ public interface QuizPublicationRepository {
     Optional<Actor> actor(String principal);
     /** Locks the active account and its current permissions using only the resolved account ID. */
     Optional<Actor> actorById(UUID userId);
+    boolean lockOwnedQuiz(UUID quizId, UUID ownerId);
     Optional<Draft> draft(UUID quizId, boolean exclusive);
     List<Question> lockQuestions(UUID quizId);
     Optional<Current> current(UUID quizId);

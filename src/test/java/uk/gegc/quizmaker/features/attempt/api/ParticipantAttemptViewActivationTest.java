@@ -9,6 +9,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptDetailsDto;
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantAttemptViewService;
+import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionService;
 import uk.gegc.quizmaker.features.attempt.application.impl.ParticipantAttemptViewServiceImpl;
 import uk.gegc.quizmaker.features.attempt.domain.model.AttemptMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.AttemptStatus;
@@ -17,6 +18,17 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ParticipantAttemptViewActivationTest {
+    @Test void scenarioInspectionRequiresItsOwnExplicitSwitch() {
+        var runner = new ApplicationContextRunner().withUserConfiguration(ScenarioInspectionController.class)
+                .withBean(ScenarioInspectionService.class, () -> mock(ScenarioInspectionService.class));
+        runner.withPropertyValues("quizmaker.attempts.branch-participant-enabled=true").run(context ->
+                assertThat(context).hasNotFailed().doesNotHaveBean(ScenarioInspectionController.class));
+        runner.withPropertyValues("quizmaker.attempts.scenario-inspection-enabled=false").run(context ->
+                assertThat(context).hasNotFailed().doesNotHaveBean(ScenarioInspectionController.class));
+        runner.withPropertyValues("quizmaker.attempts.scenario-inspection-enabled=true").run(context ->
+                assertThat(context).hasNotFailed().hasSingleBean(ScenarioInspectionController.class));
+    }
+
     @Test void branchProgressRequiresItsOwnExplicitSwitch() {
         for (String[] properties : List.of(new String[0],
                 new String[]{"quizmaker.attempts.branch-participant-enabled=false"},

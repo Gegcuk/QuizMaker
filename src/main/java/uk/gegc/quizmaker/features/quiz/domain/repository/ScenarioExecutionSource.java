@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.quiz.domain.repository;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -17,6 +18,7 @@ public interface ScenarioExecutionSource {
     }
 
     Source readGraph(UUID owner, UUID quiz, UUID revision);
+    List<UUID> sourceQuestionIds(UUID quiz, UUID revision);
     QuestionRevision readQuestion(UUID owner, UUID revision, UUID sourceItem);
     Map<UUID, QuestionRevision> readQuestions(UUID owner, UUID revision, Set<UUID> sourceItems);
 }

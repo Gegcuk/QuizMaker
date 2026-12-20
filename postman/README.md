@@ -1785,7 +1785,7 @@ directory for the second iteration.
 Use `contract` instead of `run` to capture discovery and grouped OpenAPI.
 Use `cleanup` with the original run directory after an interruption.
 
-## Assigned scenario start (#1075)
+## Assigned scenario start and protected inspection (#1075, #1077)
 
 Run **55 Assigned scenario start** against the verified JDK 17 JAR and the idle
 dedicated localhost stack.
@@ -1799,13 +1799,20 @@ The runner verifies the mounted JAR, reads live discovery and OpenAPI, and
 prepares a synthetic teacher, learner, outsider and published branching
 revision in an isolated catalog. The folder publishes the assignment, denies
 the outsider, checks the captured deadline and exact start replay, advances
-the learner along the DNS path, resumes the saved path and submits explicitly.
-A fresh database read checks the single attempt, path, submission and start
-receipt. The runner restarts the application with branch progress disabled.
+the learner along the DNS path and resumes the saved path. Before explicit
+submission, the teacher reads the original graph and both pages of recorded
+decisions, sees the winning DNS rule and terminal readiness, and confirms that
+the learner cannot read the protected history. The grouped contracts declare
+numeric paging controls and the scenario rejects a fractional limit (D-026).
+After submission the teacher sees the saved terminal outcome. A fresh database
+read checks the single attempt, path, submission and start receipt. The runner
+restarts the application with branch progress disabled and verifies that the
+protected route and its submitted status are reproduced exactly.
 The original start command recovers the same attempt and deadline. A new key
 receives the documented HTTP 503 pause with `Retry-After: 900`. The database
-counts remain one each. The runner restores the previous application and
-removes its test catalog, grant and private fixtures.
+counts remain one each. Every successful inspection has a durable audit fact
+and delivery record. The runner restores the previous application and removes
+its test catalog, grant and private fixtures.
 
 Use a fresh private directory for each run. Use `contract` to capture live
 OpenAPI without running the scenario, or `cleanup` with the original directory

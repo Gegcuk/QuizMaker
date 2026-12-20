@@ -37,7 +37,8 @@ def label(name):
     return local.docker('inspect', '--format', '{{index .Config.Labels "' + name + '"}}', local.APP)
 
 
-def prepare(root, attempt_flags=('ASSIGNED_SCENARIO_START_ENABLED', 'BRANCH_PARTICIPANT_ENABLED')):
+def prepare(root, attempt_flags=('ASSIGNED_SCENARIO_START_ENABLED', 'BRANCH_PARTICIPANT_ENABLED',
+                                 'SCENARIO_INSPECTION_ENABLED')):
     local.check_target()
     local.require(label('com.docker.compose.project.config_files') == str(CONFIG) and not label(LABEL),
                   'Another fixture owns the localhost app.')
@@ -152,10 +153,13 @@ def seed(root, catalog, spec):
         CREATE TABLE fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
             revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
         INSERT INTO fixture_scenario_scope VALUES ({keys});
+        CREATE TABLE fixture_scenario_history_grant (assignment_id BINARY(16) PRIMARY KEY, actor_id BINARY(16) NOT NULL);
+        INSERT INTO fixture_scenario_history_grant VALUES ({local.identifier(assignment)}, {local.identifier(author['id'])});
         """, catalog)
     deadline = (datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)).isoformat().replace('+00:00', 'Z')
     start_key = str(uuid.uuid4())
-    values = {'baseUrl': local.BASE_URL, 'q1075Assignment': assignment, 'q1075Revision': revision,
+    values = {'baseUrl': local.BASE_URL, 'q1075Assignment': assignment, 'q1075Revision': revision, 'q1075Quiz': quiz,
+              'q1075DnsNode': dns, 'q1075RouterNode': router,
               'q1075StartKey': start_key,
               'q1075Roster': roster, 'q1075Member': learner['id'], 'q1075Deadline': deadline}
     for prefix, account in [('q1075Teacher', author), ('q1075Learner', learner), ('q1075Outsider', outsider)]:
@@ -163,7 +167,7 @@ def seed(root, catalog, spec):
     local.save_private(root / 'runner.private.json', {
         'name': 'Disposable assigned scenario fixture', '_postman_variable_scope': 'environment',
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()]})
-    return assignment, learner, start_key, deadline
+    return assignment, author, learner, start_key, deadline
 
 
 def check(catalog, assignment):
@@ -180,7 +184,15 @@ def check(catalog, assignment):
     print('Observed one durable assigned attempt, branch path, submission and start receipt.')
 
 
-def verify_restart(root, catalog, assignment, learner, key, deadline):
+def read_inspection(teacher, attempt):
+    token = local.login(teacher)
+    try:
+        return local.api('GET', f'/api/v2/attempts/{attempt}/branch-history', token=token)
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+
+
+def verify_restart(root, catalog, assignment, teacher, learner, key, deadline):
     rows = database(f"""
         SELECT BIN_TO_UUID(b.attempt_id), BIN_TO_UUID(v.id), v.version
         FROM attempt_assignment_start_binding b
@@ -189,6 +201,7 @@ def verify_restart(root, catalog, assignment, learner, key, deadline):
         """, catalog)
     local.require(len(rows) == 1, 'Expected the original attempt and publication before restart.')
     attempt, publication, number = rows[0].split('\t')
+    before = read_inspection(teacher, attempt)
     local.require(label(LABEL) == catalog, 'The disposable fixture must own the localhost app.')
     overlay = root / 'overlay.json'
     configuration = json.loads(overlay.read_text())
@@ -220,6 +233,20 @@ def verify_restart(root, catalog, assignment, learner, key, deadline):
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     check(catalog, assignment)
+    after = read_inspection(teacher, attempt)
+    local.require(before == after and after['progress'] == 'SUBMITTED',
+                  'The protected inspection did not recover the committed route after restart.')
+    audit = database(f"""
+        SELECT SUM(f.resource_type='MATERIAL'), SUM(f.resource_type='ATTEMPT')
+        FROM execution_audit_fact f JOIN execution_audit_delivery d ON d.fact_id=f.fact_id
+        JOIN attempt_assignment_start_binding b ON b.assignment_id={local.identifier(assignment)}
+        JOIN assignment_versions v ON v.id=b.assignment_version_id AND v.assignment_id=b.assignment_id
+        WHERE f.operation='PROTECTED_INVESTIGATION'
+          AND ((f.resource_type='MATERIAL' AND f.resource_id=v.quiz_revision_id)
+               OR (f.resource_type='ATTEMPT' AND f.resource_id=b.attempt_id));
+        """, catalog)
+    local.require(audit == ['1\t5'], 'Expected one durable audit fact per authorized graph and history read.')
+    print('Protected inspection recovered the identical submitted route after restart. Observed six durable audit facts and deliveries.')
     print('After restart with branch progress disabled, exact replay recovered the attempt and deadline, '
           'and the new key received the documented pause.')
 
@@ -267,13 +294,13 @@ def main():
             catalog = prepare(root)
             specs = contract(root)
             if sys.argv[1] == 'run':
-                assignment, learner, key, deadline = seed(root, catalog, specs['quizzes'])
+                assignment, teacher, learner, key, deadline = seed(root, catalog, specs['quizzes'])
                 execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
                          str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
                          '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
                          '--reporter-cli-no-console'], root / 'postman.log')
                 check(catalog, assignment)
-                verify_restart(root, catalog, assignment, learner, key, deadline)
+                verify_restart(root, catalog, assignment, teacher, learner, key, deadline)
         finally:
             cleanup(root)
 

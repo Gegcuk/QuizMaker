@@ -63,6 +63,14 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
                 .stream().findFirst().map(this::actorWithLockedPermissions));
     }
 
+    @Override public boolean lockOwnedQuiz(UUID quizId, UUID ownerId) {
+        return safe(() -> !sql.query("""
+                SELECT 1 FROM quizzes WHERE quiz_id=UUID_TO_BIN(:quiz) AND creator_id=UUID_TO_BIN(:owner) AND is_deleted=FALSE
+                FOR SHARE
+                """, Map.of("quiz", PrivateSqlText.of(quizId.toString()), "owner", PrivateSqlText.of(ownerId.toString())),
+                (row, index) -> true).isEmpty());
+    }
+
     private Actor actorWithLockedPermissions(UUID userId) {
         // Lock membership and permission rows through commit; use current SQL, never cached User.roles.
         var names = sql.query("""
