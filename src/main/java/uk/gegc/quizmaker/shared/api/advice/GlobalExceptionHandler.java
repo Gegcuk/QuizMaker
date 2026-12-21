@@ -34,7 +34,9 @@ import uk.gegc.quizmaker.features.documentProcess.domain.NormalizationFailedExce
 import uk.gegc.quizmaker.features.documentProcess.domain.ValidationErrorException;
 import uk.gegc.quizmaker.features.repetition.application.exception.RepetitionAlreadyProcessedException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInconsistentException;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationJobAlreadyActiveException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationOperationInProgressException;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationStartAllowanceUnavailableException;
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 import uk.gegc.quizmaker.shared.exception.*;
@@ -502,7 +504,8 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(problem);
     }
 
-    @ExceptionHandler({GenerationOperationInProgressException.class, GenerationOperationInconsistentException.class})
+    @ExceptionHandler({GenerationOperationInProgressException.class, GenerationOperationInconsistentException.class,
+            GenerationStartAllowanceUnavailableException.class})
     public ResponseEntity<ProblemDetail> handleGenerationOperationUnavailable(RuntimeException ex, HttpServletRequest request) {
         ProblemDetail problem = ProblemDetailBuilder.create(
                 HttpStatus.SERVICE_UNAVAILABLE,
@@ -514,6 +517,14 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .header(HttpHeaders.RETRY_AFTER, "3")
                 .body(problem);
+    }
+
+    @ExceptionHandler(GenerationJobAlreadyActiveException.class)
+    public ResponseEntity<ProblemDetail> handleGenerationJobAlreadyActive(
+            GenerationJobAlreadyActiveException ex, HttpServletRequest request) {
+        ProblemDetail problem = ProblemDetailBuilder.create(
+                HttpStatus.CONFLICT, ErrorTypes.DATA_CONFLICT, "Quiz Generation Already Active", ex.getMessage(), request);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(problem);
     }
 
     @ExceptionHandler(InvalidJobStateForCommitException.class)

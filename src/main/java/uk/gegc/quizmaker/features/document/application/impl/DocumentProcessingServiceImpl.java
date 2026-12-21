@@ -196,17 +196,26 @@ public class DocumentProcessingServiceImpl implements DocumentProcessingService 
 
     @Override
     public DocumentDto getDocumentById(UUID documentId, String username) {
+        return documentMapper.toDto(ownedDocument(documentId, username));
+    }
+
+    @Override
+    public void requireDocumentOwner(UUID documentId, String username) {
+        ownedDocument(documentId, username);
+    }
+
+    private Document ownedDocument(UUID documentId, String username) {
         Document document = documentRepository.findById(documentId)
                 .orElseThrow(() -> new DocumentNotFoundException(documentId.toString(), "Document not found"));
 
         User user = userRepository.findByUsername(username)
                 .orElseThrow(() -> new RuntimeException("User not found: " + username));
 
-        if (!document.getUploadedBy().equals(user)) {
+        if (!document.getUploadedBy().getId().equals(user.getId())) {
             throw new UserNotAuthorizedException(username, documentId.toString(), "access");
         }
 
-        return documentMapper.toDto(document);
+        return document;
     }
 
     @Override

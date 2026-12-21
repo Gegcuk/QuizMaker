@@ -13,6 +13,7 @@ import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -28,6 +29,7 @@ import uk.gegc.quizmaker.features.billing.domain.model.ReservationState;
 import uk.gegc.quizmaker.features.document.application.DocumentProcessingService;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationJobAlreadyActiveException;
 import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromDocumentRequest;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizGenerationResponse;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizScope;
@@ -50,6 +52,7 @@ import uk.gegc.quizmaker.shared.config.FeatureFlags;
 import uk.gegc.quizmaker.shared.exception.ResourceNotFoundException;
 import uk.gegc.quizmaker.shared.exception.ValidationException;
 
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -135,6 +138,8 @@ class QuizGenerationFacadeImplComplexFlowsTest {
     
     @org.mockito.Mock
     private uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkService generationWorkService;
+    @Mock
+    private uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance startAllowance;
 
     @InjectMocks
     private QuizGenerationFacadeImpl facade;
@@ -239,7 +244,7 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             // Verify all steps
             verify(userRepository).findByUsername("testuser");
             verify(estimationService).estimateQuizGeneration(documentId, documentRequest);
-            verify(documentProcessingService).getDocumentById(documentId, "testuser");
+            verify(documentProcessingService).requireDocumentOwner(documentId, "testuser");
             verify(internalBillingService).reserve(eq(testUser.getId()), eq(1200L), eq("quiz-generation"),
                     eq("quiz-generation:reserve:" + operationId));
             verify(jobService).createJob(eq(testUser), eq(documentId), anyString(), eq(3), eq(120));
@@ -297,7 +302,7 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             assertThat(response).isNotNull();
             verify(userRepository).findByUsername("user@example.com");
             verify(userRepository).findByEmail("user@example.com");
-            verify(documentProcessingService).getDocumentById(documentId, testUser.getUsername());
+            verify(documentProcessingService).requireDocumentOwner(documentId, testUser.getUsername());
         }
         
         @Test
@@ -399,8 +404,8 @@ class QuizGenerationFacadeImplComplexFlowsTest {
         }
         
         @Test
-        @DisplayName("Active job exists - no stale job - throws ValidationException")
-        void activeJobExists_noStaleJob_throwsValidationException() throws Exception {
+        @DisplayName("Active job exists - no stale job - throws a job conflict")
+        void activeJobExists_noStaleJob_throwsConflict() throws Exception {
             // Given
             when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));
             when(estimationService.estimateQuizGeneration(documentId, documentRequest)).thenReturn(estimation);
@@ -409,7 +414,9 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             when(aiQuizGenerationService.calculateEstimatedGenerationTime(eq(3), any())).thenReturn(120);
             
             DataIntegrityViolationException constraintViolation = 
-                new DataIntegrityViolationException("Duplicate key value violates unique constraint \"active_user_id\"");
+                new DataIntegrityViolationException("duplicate generation job", new ConstraintViolationException(
+                            "duplicate generation job", new SQLException("duplicate key", "23000", 1062),
+                            "quiz_generation_jobs.idx_quiz_generation_jobs_one_active_per_user"));
             when(jobService.createJob(any(), any(), any(), anyInt(), anyInt()))
                     .thenThrow(constraintViolation);
             
@@ -422,8 +429,8 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             
             // When & Then
             assertThatThrownBy(() -> facade.startQuizGeneration("testuser", documentRequest))
-                    .isInstanceOf(ValidationException.class)
-                    .hasMessageContaining("User already has an active generation job. Please wait for it to complete.");
+                    .isInstanceOf(GenerationJobAlreadyActiveException.class)
+                    .hasNoCause();
             
             // Verify stale job check was performed
             verify(jobService).findAndCancelStaleJobForUser("testuser");
@@ -447,7 +454,9 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             when(aiQuizGenerationService.calculateEstimatedGenerationTime(eq(3), any())).thenReturn(120);
             
             DataIntegrityViolationException constraintViolation = 
-                new DataIntegrityViolationException("Duplicate key value violates unique constraint \"active_user_id\"");
+                new DataIntegrityViolationException("duplicate generation job", new ConstraintViolationException(
+                            "duplicate generation job", new SQLException("duplicate key", "23000", 1062),
+                            "quiz_generation_jobs.idx_quiz_generation_jobs_one_active_per_user"));
             
             // First call throws constraint violation, second call succeeds
             when(jobService.createJob(any(), any(), any(), anyInt(), anyInt()))
@@ -492,7 +501,9 @@ class QuizGenerationFacadeImplComplexFlowsTest {
             when(aiQuizGenerationService.calculateEstimatedGenerationTime(eq(3), any())).thenReturn(120);
             
             DataIntegrityViolationException constraintViolation = 
-                new DataIntegrityViolationException("Duplicate key value violates unique constraint \"active_user_id\"");
+                new DataIntegrityViolationException("duplicate generation job", new ConstraintViolationException(
+                            "duplicate generation job", new SQLException("duplicate key", "23000", 1062),
+                            "quiz_generation_jobs.idx_quiz_generation_jobs_one_active_per_user"));
             
             // Both calls fail
             when(jobService.createJob(any(), any(), any(), anyInt(), anyInt()))
@@ -690,7 +701,7 @@ class QuizGenerationFacadeImplComplexFlowsTest {
         }
         
         @Test
-        @DisplayName("Constraint violation - not active_user_id - propagates exception")
+        @DisplayName("An unrelated constraint violation propagates unchanged")
         void constraintViolation_notActiveUser_propagatesException() throws Exception {
             // Given
             when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));

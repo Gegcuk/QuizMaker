@@ -30,6 +30,8 @@ public interface DocumentProcessingService {
      */
     DocumentDto getDocumentById(UUID documentId, String username);
 
+    void requireDocumentOwner(UUID documentId, String username);
+
     /**
      * Get all documents for a user
      */

@@ -1,5 +1,36 @@
 # QuizMaker Testing Guide
 
+## Shared quiz generation start allowance (#269)
+
+Run on JDK 17 with disposable MySQL and the offline provider environment.
+
+```sh
+./mvnw -o test '-Dtest=GenerationWorkAcceptanceMySqlIntegrationTest,QuizControllerGenerateFromTextTest,QuizGenerationIdempotencyMySqlIntegrationTest,QuizOpenApiContractTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-269-verify-RUN
+```
+
+The acceptance suite applies the actual allowance and active-job migrations and
+uses the real job, billing, idempotency and durable work writers. The clock is
+controlled at the MySQL connection. At 45 seconds a fresh command receives a
+15-second retry delay; at the final microsecond it receives one second, and at
+60 seconds it opens a new window. Exact replay recovers the original job after
+exhaustion. A reached failure after work enrollment leaves no count, job or
+reservation. While the last start is uncommitted, observe the competing command
+at the InnoDB allowance lock before the existing shared FIFO sequence allocation,
+and verify an independent author's committed job from a fresh transaction. The
+MVC test checks the `503` response when the allowance table is unavailable and
+recovers the original job through the same endpoint. With Open EntityManager
+in View enabled, hold the original HTTP operation after its work is linked
+and observe its exact retry waiting at the operation row. Both responses
+must return the same job even when the original uses the last start. The MVC
+suite checks active-job conflicts on each route and exhausted text and upload
+starts with fresh, repeated and absent keys. Fresh reads prove the latter
+requests create no documents or chunks. A request that passes the initial
+check and loses the final check retains its prepared document for an exact
+retry. The acceptance suite rechecks source ownership on replay. Use the
+local Postman folder for the shared document, text and multipart upload scenario.
+
 ## Assigned completion-only activities (#1072)
 
 Use JDK 17, the offline fixture environment and disposable MySQL.

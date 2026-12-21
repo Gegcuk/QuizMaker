@@ -257,6 +257,7 @@ class QuizGenerationEntitlementMySqlIntegrationTest {
     @MockitoBean private ApplicationEventPublisher applicationEventPublisher;
     @MockitoBean private QuizGenerationIdempotencyService idempotencyService;
     @MockitoBean private QuizGenerationRequestCanonicalizer requestCanonicalizer;
+    @MockitoBean private uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance startAllowance;
 
     @org.springframework.beans.factory.annotation.Autowired
     private QuizGenerationFacadeImpl facade;

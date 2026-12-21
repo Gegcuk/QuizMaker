@@ -140,6 +140,7 @@ class GenerationWorkBillingMySqlIntegrationTest {
     @Autowired GenerationWorkService work;
     @Autowired GenerationWorkExecutor worker;
     @Autowired QuizGenerationFacade facade;
+    @MockitoBean QuizGenerationStartAllowance startAllowance;
     @MockitoSpyBean QuizGenerationCheckpointService checkpoints;
     @Autowired ProviderUsageService usage;
     @MockitoSpyBean InternalBillingService billing;

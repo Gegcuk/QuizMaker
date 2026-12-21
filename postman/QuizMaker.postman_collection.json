@@ -53704,6 +53704,1090 @@
           }
         }
       ]
+    },
+    {
+      "name": "59 Shared quiz generation start allowance",
+      "description": "Verify the public Quizzes generateQuizFromDocument, generateQuizFromText, generateQuizFromUpload and cancelGenerationJob contracts and the Documents getUserDocuments contract. Exact retries use their original body and Idempotency-Key. The localhost fixture holds dispatch, verifies durable job and billing effects, and removes the isolated catalog and uploads.",
+      "item": [
+        {
+          "name": "Discover Auth, Quizzes and Documents",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "for (const kind of ['Document', 'Text', 'Upload', 'DeniedText', 'DeniedUpload', 'Active']) {",
+                  "    pm.variables.set('q269' + kind + 'Key', pm.variables.replaceIn('{{$guid}}'));",
+                  "}",
+                  "pm.variables.set('q269TextRequest', JSON.stringify({",
+                  "    text: pm.environment.get('q269Text'), questionsPerType: {TRUE_FALSE: 1}",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const groups = pm.response.json().groups;",
+                  "pm.test('Auth, Quizzes and Documents are discoverable', () => {",
+                  "    pm.expect(groups.find(group => group.group === 'auth').specUrl).to.eql('/v3/api-docs/auth');",
+                  "    pm.expect(groups.find(group => group.group === 'quizzes').specUrl).to.eql('/v3/api-docs/quizzes');",
+                  "    pm.expect(groups.find(group => group.group === 'documents').specUrl).to.eql('/v3/api-docs/documents');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "response": []
+        },
+        {
+          "name": "Read the typed start and allowance contracts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const spec = pm.response.json();",
+                  "for (const source of ['document', 'text', 'upload']) {",
+                  "    const operation = spec.paths['/api/v1/quizzes/generate-from-' + source].post;",
+                  "    const response = operation.responses['429'];",
+                  "    const problem = response.content['application/problem+json'];",
+                  "    pm.test(source + ' declares the shared allowance and retry header', () => {",
+                  "        pm.expect(response.headers['Retry-After'].schema.type).to.eql('integer');",
+                  "        pm.expect(problem.schema.$ref).to.eql('#/components/schemas/QuizGenerationRateLimitProblem');",
+                  "        pm.expect(operation.responses['503']).to.be.an('object');",
+                  "    });",
+                  "    pm.variables.set('q269LimitType', problem.example.type);",
+                  "}",
+                  "pm.test('Upload uses a binary multipart file field', () => {",
+                  "    pm.expect(spec.components.schemas.GenerateQuizFromUploadRequest.properties.file.format).to.eql('binary');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes"
+          },
+          "response": []
+        },
+        {
+          "name": "Sign in author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test('The session supplies an access token', () => pm.expect(token).to.be.a('string').and.not.empty);",
+                  "if (pm.response.code === 200) pm.variables.set('q269AuthorToken', token);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q269AuthorUsername}}\",\n  \"password\": \"{{q269AuthorPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Sign in peer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test('The session supplies an access token', () => pm.expect(token).to.be.a('string').and.not.empty);",
+                  "if (pm.response.code === 200) pm.variables.set('q269PeerToken', token);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q269PeerUsername}}\",\n  \"password\": \"{{q269PeerPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Accept the first start from a document",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 202', () => pm.response.to.have.status(202));",
+                  "const job = pm.response.json().jobId;",
+                  "pm.test('Document returns a job identifier', () => pm.expect(job).to.match(/^[0-9a-f-]{36}$/i));",
+                  "if (pm.response.code === 202) pm.variables.set('q269DocumentJob', job);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269DocumentKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-document",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"documentId\": \"{{q269AuthorDocumentId}}\",\n  \"questionsPerType\": {\n    \"TRUE_FALSE\": 1\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject another start while the original job waits in the queue",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The competing command does not receive a job', () => pm.expect(pm.response.json()).to.not.have.property('jobId'));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269ActiveKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-document",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"documentId\": \"{{q269AuthorDocumentId}}\",\n  \"questionsPerType\": {\n    \"TRUE_FALSE\": 1\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject active job conflict from text with its original key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269TextKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q269TextRequest}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject active job conflict from text without a key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q269TextRequest}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject active job conflict from upload with its original key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269UploadKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"TRUE_FALSE\":1}"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject active job conflict from upload without a key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"TRUE_FALSE\":1}"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "List the original document after the active job conflicts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Only the original source is visible to the author', () => {",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.totalElements).to.eql(1);",
+                  "    pm.expect(page.content.map(document => document.id)).to.eql([pm.environment.get('q269AuthorDocumentId')]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/documents"
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel document job",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Cancellation keeps the original document job', () => {",
+                  "    pm.expect(pm.response.json().jobId).to.eql(pm.variables.get('q269DocumentJob'));",
+                  "    pm.expect(pm.response.json().status).to.eql('CANCELLED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generation-status/{{q269DocumentJob}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Accept the second start from text",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 202', () => pm.response.to.have.status(202));",
+                  "const job = pm.response.json().jobId;",
+                  "pm.test('Text returns a job identifier', () => pm.expect(job).to.match(/^[0-9a-f-]{36}$/i));",
+                  "if (pm.response.code === 202) pm.variables.set('q269TextJob', job);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269TextKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q269TextRequest}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel text job",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Cancellation keeps the original text job', () => {",
+                  "    pm.expect(pm.response.json().jobId).to.eql(pm.variables.get('q269TextJob'));",
+                  "    pm.expect(pm.response.json().status).to.eql('CANCELLED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generation-status/{{q269TextJob}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Accept the third start from a multipart upload",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 202', () => pm.response.to.have.status(202));",
+                  "const job = pm.response.json().jobId;",
+                  "pm.test('Upload returns a job identifier', () => pm.expect(job).to.match(/^[0-9a-f-]{36}$/i));",
+                  "if (pm.response.code === 202) pm.variables.set('q269UploadJob', job);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269UploadKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"TRUE_FALSE\":1}"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel upload job",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Cancellation keeps the original upload job', () => {",
+                  "    pm.expect(pm.response.json().jobId).to.eql(pm.variables.get('q269UploadJob'));",
+                  "    pm.expect(pm.response.json().status).to.eql('CANCELLED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generation-status/{{q269UploadJob}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a new text start after exhausting the shared allowance",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 429', () => pm.response.to.have.status(429));",
+                  "const problem = pm.response.json();",
+                  "const delay = Number(pm.response.headers.get('Retry-After'));",
+                  "pm.test('The rate-limit problem and retry header agree', () => {",
+                  "    pm.expect(problem.type).to.eql(pm.variables.get('q269LimitType'));",
+                  "    pm.expect(problem.status).to.eql(429);",
+                  "    pm.expect(delay).to.be.within(1, 60);",
+                  "    pm.expect(problem.retryAfterSeconds).to.eql(delay);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269DeniedTextKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q269TextRequest}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a new upload start after exhausting the shared allowance",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 429', () => pm.response.to.have.status(429));",
+                  "const problem = pm.response.json();",
+                  "const delay = Number(pm.response.headers.get('Retry-After'));",
+                  "pm.test('The rate-limit problem and retry header agree', () => {",
+                  "    pm.expect(problem.type).to.eql(pm.variables.get('q269LimitType'));",
+                  "    pm.expect(problem.status).to.eql(429);",
+                  "    pm.expect(delay).to.be.within(1, 60);",
+                  "    pm.expect(problem.retryAfterSeconds).to.eql(delay);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269DeniedUploadKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"TRUE_FALSE\":1}"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Recover the original document job after exhausting the allowance",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 202', () => pm.response.to.have.status(202));",
+                  "pm.test('Exact replay returns the original cancelled job', () => {",
+                  "    pm.expect(pm.response.json().jobId).to.eql(pm.variables.get('q269DocumentJob'));",
+                  "    pm.expect(pm.response.json().status).to.eql('CANCELLED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269DocumentKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-document",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"documentId\": \"{{q269AuthorDocumentId}}\",\n  \"questionsPerType\": {\n    \"TRUE_FALSE\": 1\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject changing the document command under its original key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('Changing the accepted command returns conflict', () => pm.expect(pm.response.json().status).to.eql(409));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269DocumentKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-document",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"documentId\": \"{{q269AuthorDocumentId}}\",\n  \"questionsPerType\": {\n    \"TRUE_FALSE\": 1\n  },\n  \"quizTitle\": \"A changed command\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Accept the independent author using the same opaque key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 202', () => pm.response.to.have.status(202));",
+                  "const job = pm.response.json().jobId;",
+                  "pm.test('Peer returns a job identifier', () => pm.expect(job).to.match(/^[0-9a-f-]{36}$/i));",
+                  "if (pm.response.code === 202) pm.variables.set('q269PeerJob', job);",
+                  "pm.test('The independent job differs from the first author job', () => {",
+                  "    pm.expect(pm.response.json().jobId).to.not.eql(pm.variables.get('q269DocumentJob'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269PeerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q269DocumentKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-document",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"documentId\": \"{{q269PeerDocumentId}}\",\n  \"questionsPerType\": {\n    \"TRUE_FALSE\": 1\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel peer job",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Cancellation keeps the original peer job', () => {",
+                  "    pm.expect(pm.response.json().jobId).to.eql(pm.variables.get('q269PeerJob'));",
+                  "    pm.expect(pm.response.json().status).to.eql('CANCELLED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269PeerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generation-status/{{q269PeerJob}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Sign out author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 204', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q269AuthorToken');"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Sign out peer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 204', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q269PeerToken');",
+                  "for (const key of ['TextRequest', 'LimitType', 'DocumentKey', 'TextKey', 'UploadKey', 'DeniedTextKey',",
+                  "    'DeniedUploadKey', 'ActiveKey', 'DocumentJob', 'TextJob', 'UploadJob', 'PeerJob']) {",
+                  "    pm.variables.unset('q269' + key);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269PeerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

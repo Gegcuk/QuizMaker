@@ -610,6 +610,35 @@ the submitted chapter title. The folder checks for HTTP 400 without private
 input, compares the author's job count before and after, signs out and clears
 its temporary variables.
 
+## Shared quiz generation start allowance (#269)
+
+Run **59 Shared quiz generation start allowance** against the verified JDK 17
+JAR on the idle dedicated localhost stack.
+
+```sh
+run_dir=$(mktemp -d /private/tmp/quizmaker-269-postman-XXXXXX)
+python3 -B postman/fixtures/generation_start_allowance.py run "$run_dir"
+```
+
+The helper captures live discovery and the Auth, Quizzes and Documents OpenAPI groups.
+It prepares two synthetic authors with one processed document each in an
+isolated catalog. Accepted jobs stay queued in the fixture, so the collection
+can cancel them through the public API without dispatching any provider work.
+Exercise document, text and multipart upload starts, then recover the first
+job with its original key after the common allowance runs out. Check the
+retry header and problem detail, changed-input conflict and a second author's
+independent start. Busy text and upload commands with or without an idempotency
+key return the documented conflict while the document job is queued. The document
+list still contains only the original source. After cancellation, the original
+commands can start with their existing keys. The helper checks committed jobs,
+operation links, allowances, billing and the number of documents and chunks after
+exhausted attempts. It restores the original localhost app and removes its
+temporary catalog, grants, upload mount and private fixture files.
+
+Use a new private directory for the second iteration. Use `contract` to
+capture discovery and OpenAPI, or `cleanup` with the original directory after
+an interruption.
+
 ## Practice hints and feedback (#605)
 
 Reserve the idle local Docker stack and use the verified JDK 17 backend JAR in `target`.

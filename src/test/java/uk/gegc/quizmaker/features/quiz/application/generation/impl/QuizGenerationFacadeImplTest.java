@@ -12,6 +12,7 @@ import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
@@ -31,6 +32,7 @@ import uk.gegc.quizmaker.features.document.api.dto.DocumentDto;
 import uk.gegc.quizmaker.features.document.application.DocumentProcessingService;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationJobAlreadyActiveException;
 import uk.gegc.quizmaker.features.quiz.api.dto.GenerateQuizFromDocumentRequest;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizGenerationResponse;
 import uk.gegc.quizmaker.features.quiz.api.dto.QuizScope;
@@ -54,6 +56,7 @@ import uk.gegc.quizmaker.shared.config.FeatureFlags;
 import uk.gegc.quizmaker.shared.exception.DocumentResourceLimitException;
 import uk.gegc.quizmaker.shared.exception.ResourceNotFoundException;
 
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.*;
 
@@ -138,6 +141,8 @@ class QuizGenerationFacadeImplTest {
     
     @org.mockito.Mock
     private uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkService generationWorkService;
+    @Mock
+    private uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance startAllowance;
 
     @InjectMocks
     private QuizGenerationFacadeImpl facade;
@@ -423,8 +428,8 @@ class QuizGenerationFacadeImplTest {
         @Test
         @DisplayName("Checks document ownership before reserving billing tokens")
         void inaccessibleDocument_failsBeforeBillingOrJobCreation() {
-            when(documentProcessingService.getDocumentById(documentId, "testuser"))
-                    .thenThrow(new ResourceNotFoundException("Document not found"));
+            doThrow(new ResourceNotFoundException("Document not found"))
+                    .when(documentProcessingService).requireDocumentOwner(documentId, "testuser");
             when(transactionTemplate.execute(any())).thenAnswer(invocation -> {
                 var callback = invocation.getArgument(0, org.springframework.transaction.support.TransactionCallback.class);
                 return callback.doInTransaction(null);
@@ -433,7 +438,7 @@ class QuizGenerationFacadeImplTest {
             assertThatThrownBy(() -> facade.startQuizGeneration("testuser", documentRequest, "retry-key"))
                     .isInstanceOf(ResourceNotFoundException.class);
 
-            verify(documentProcessingService).getDocumentById(documentId, "testuser");
+            verify(documentProcessingService).requireDocumentOwner(documentId, "testuser");
             verifyNoInteractions(estimationService, internalBillingService, jobService, applicationEventPublisher);
         }
 
@@ -469,7 +474,9 @@ class QuizGenerationFacadeImplTest {
             when(aiQuizGenerationService.calculateTotalChunks(documentId, documentRequest)).thenReturn(3);
             when(aiQuizGenerationService.calculateEstimatedGenerationTime(3, documentRequest.questionsPerType())).thenReturn(120);
             when(jobService.createJob(eq(testUser), eq(documentId), any(), eq(3), eq(120)))
-                    .thenThrow(new DataIntegrityViolationException("idx_quiz_generation_jobs_one_active_per_user"));
+                    .thenThrow(new DataIntegrityViolationException("duplicate generation job", new ConstraintViolationException(
+                            "duplicate generation job", new SQLException("duplicate key", "23000", 1062),
+                            "quiz_generation_jobs.idx_quiz_generation_jobs_one_active_per_user")));
             when(jobService.findAndCancelStaleJobForUser("testuser")).thenReturn(Optional.empty());
             when(transactionTemplate.execute(any())).thenAnswer(invocation -> {
                 var callback = invocation.getArgument(0, org.springframework.transaction.support.TransactionCallback.class);
@@ -477,8 +484,8 @@ class QuizGenerationFacadeImplTest {
             });
 
             assertThatThrownBy(() -> facade.startQuizGeneration("testuser", documentRequest, "retry-key"))
-                    .isInstanceOf(uk.gegc.quizmaker.shared.exception.ValidationException.class)
-                    .hasMessageContaining("User already has an active generation job");
+                    .isInstanceOf(GenerationJobAlreadyActiveException.class)
+                    .hasNoCause();
 
             verify(internalBillingService, never()).release(any(), any(), any(), any());
             verify(billingService, never()).release(any(), any(), any(), any());

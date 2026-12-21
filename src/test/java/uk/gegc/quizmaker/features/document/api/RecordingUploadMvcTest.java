@@ -7,6 +7,7 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.jdbc.Sql;
 import org.springframework.test.web.servlet.request.MockMultipartHttpServletRequestBuilder;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -42,6 +43,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /** Real security, upload services and staging. Keep all recording processing internal. */
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
+@Sql(scripts = {"/db/migration/V21__add_active_job_constraint.sql", "/db/migration/V204__create_quiz_generation_start_windows.sql"},
+        executionPhase = Sql.ExecutionPhase.BEFORE_TEST_CLASS)
+@Sql(statements = "DROP TABLE IF EXISTS quiz_generation_start_windows",
+        executionPhase = Sql.ExecutionPhase.AFTER_TEST_CLASS)
 class RecordingUploadMvcTest extends BaseIntegrationTest {
     private static final String DOCUMENT = "/api/documents/upload";
     private static final String NORMALIZED = "/api/v1/documentProcess/documents";
