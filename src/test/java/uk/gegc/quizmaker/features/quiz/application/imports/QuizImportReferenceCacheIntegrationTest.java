@@ -1,28 +1,41 @@
 package uk.gegc.quizmaker.features.quiz.application.imports;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.Session;
 import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.autoconfigure.orm.jpa.HibernatePropertiesCustomizer;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.orm.jpa.EntityManagerHolder;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.BaseIntegrationTest;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.Question;
+import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.ImportSummaryDto;
+import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuestionImportDto;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuizImportDto;
 import uk.gegc.quizmaker.features.quiz.domain.model.ExportFormat;
+import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizImportOptions;
 import uk.gegc.quizmaker.features.quiz.domain.model.UpsertStrategy;
 import uk.gegc.quizmaker.features.quiz.domain.model.Visibility;
@@ -33,8 +46,10 @@ import uk.gegc.quizmaker.features.tag.domain.repository.TagRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 
+import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -45,6 +60,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -52,6 +68,11 @@ import static org.mockito.Mockito.doAnswer;
 
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @Import(QuizImportReferenceCacheIntegrationTest.Configuration.class)
+@TestPropertySource(properties = {
+        "spring.jpa.properties.hibernate.jdbc.batch_size=1",
+        "spring.jpa.properties.hibernate.order_inserts=false",
+        "spring.jpa.properties.hibernate.order_updates=false"
+})
 class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
     @Autowired private QuizImportService importService;
     @Autowired private ReferenceResolutionService references;
@@ -61,11 +82,28 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
     @Autowired private UserRepository users;
     @Autowired private ObjectMapper objectMapper;
     @Autowired private ReferenceSql sql;
+    @Autowired private ImportJdbcObserver jdbcObserver;
     @Autowired private PlatformTransactionManager transactionManager;
+    @Autowired private EntityManagerFactory entityManagers;
     @MockitoSpyBean private QuizImportAssembler assembler;
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Configuration {
+        @Bean
+        static ImportJdbcObserver importJdbcObserver() {
+            return new ImportJdbcObserver();
+        }
+
+        @Bean
+        static BeanPostProcessor importJdbcObservation(ImportJdbcObserver observer) {
+            return new BeanPostProcessor() {
+                @Override
+                public Object postProcessAfterInitialization(Object bean, String name) {
+                    return name.equals("dataSource") && bean instanceof DataSource source ? observer.observe(source) : bean;
+                }
+            };
+        }
+
         @Bean
         ReferenceSql referenceSql() {
             return new ReferenceSql();
@@ -74,6 +112,228 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
         @Bean
         HibernatePropertiesCustomizer referenceInspector(ReferenceSql sql) {
             return properties -> properties.put("hibernate.session_factory.statement_inspector", sql);
+        }
+    }
+
+    @ParameterizedTest(name = "{0} quizzes with {1} questions each")
+    @CsvSource({"1,3", "1,50", "3,50"})
+    void importJdbcExecutionsAndCommittedRows(int quizCount, int questionCount) throws Exception {
+        User importer = actor();
+        String category = uniqueName();
+        String reusedTag = uniqueName();
+        saveReferences(category, reusedTag);
+        List<QuizImportDto> input = IntStream.range(0, quizCount)
+                .mapToObj(index -> measuredQuiz(category, reusedTag, "quiz-" + index, questionCount))
+                .toList();
+
+        try (var measurement = jdbcObserver.measure()) {
+            var result = run(importer, input, false, true, UpsertStrategy.CREATE_ONLY);
+            measurement.report("create " + quizCount + "x" + questionCount);
+            assertThat(result.errors()).isEmpty();
+            assertThat(result.created()).isEqualTo(quizCount);
+            assertThat(measurement.committedWrites).isEqualTo(quizCount);
+            assertThat(measurement.writes("insert quizzes")).isEqualTo(quizCount);
+            assertThat(measurement.writes("insert questions")).isEqualTo(quizCount * questionCount);
+            assertThat(measurement.writes("insert question_source_authorities")).isEqualTo(quizCount * questionCount);
+            assertThat(measurement.writes("insert quiz_questions")).isEqualTo(quizCount * questionCount);
+            assertThat(measurement.writes("insert tags")).isEqualTo(quizCount * 2);
+            assertThat(measurement.writes("insert quiz_tags")).isEqualTo(quizCount * 3);
+            assertThat(measurement.batches).isEmpty();
+            assertThat(measurement.reads.get("categories")).isEqualTo(1);
+            assertThat(measurement.reads.get("tags")).isEqualTo(quizCount + 1);
+        }
+
+        List<QuizImportDto> update = assertCommittedAndBuildUpdate(importer, input);
+        try (var measurement = jdbcObserver.measure()) {
+            var result = run(importer, update, false, true, UpsertStrategy.UPSERT_BY_ID);
+            measurement.report("update " + quizCount + "x" + questionCount);
+            assertThat(result.errors()).isEmpty();
+            assertThat(result.updated()).isEqualTo(quizCount);
+            assertThat(measurement.committedWrites).isEqualTo(quizCount);
+            assertThat(measurement.writes("update quizzes")).isEqualTo(quizCount);
+            assertThat(measurement.writes("update questions")).isEqualTo(quizCount * questionCount);
+            assertThat(measurement.writes("insert questions")).isZero();
+            assertThat(measurement.writes("insert tags")).isEqualTo(quizCount * 2);
+            assertThat(measurement.reads.get("categories")).isEqualTo(1);
+            assertThat(measurement.reads.get("tags")).isEqualTo(quizCount + 1);
+            assertThat(measurement.reads.get("questions")).isLessThanOrEqualTo(quizCount);
+        }
+        assertCommittedAndBuildUpdate(importer, update);
+
+        try (var measurement = jdbcObserver.measure()) {
+            var result = run(importer, update, true, true, UpsertStrategy.UPSERT_BY_ID);
+            assertThat(result.errors()).isEmpty();
+            assertThat(measurement.singles).isEmpty();
+            assertThat(measurement.batches).isEmpty();
+            assertThat(measurement.committedWrites).isZero();
+        }
+        assertCommittedAndBuildUpdate(importer, update);
+    }
+
+    @Test
+    void middleItemRollsBackAfterWritingLinksAndLaterItemReusesReferences() throws Exception {
+        User importer = actor();
+        String category = uniqueName();
+        String reusedTag = uniqueName();
+        String retryTag = uniqueName();
+        String failedTag = uniqueName();
+        saveReferences(category, reusedTag);
+        var first = measuredQuiz(category, reusedTag, "first-" + category, 50);
+        var middle = measuredQuiz(category, "middle-" + category, 50,
+                List.of(reusedTag, retryTag, failedTag));
+        var last = measuredQuiz(category, "last-" + category, 50,
+                List.of(reusedTag, retryTag));
+
+        try (var measurement = jdbcObserver.measure("insert quiz_questions")) {
+            var result = run(importer, List.of(first, middle, last), false, true, UpsertStrategy.CREATE_ONLY);
+            assertThat(measurement.faultReachedAfterRows).isEqualTo(1);
+            assertThat(measurement.committedWrites).isEqualTo(2);
+            assertThat(measurement.rolledBackWrites).isEqualTo(1);
+            assertThat(result.created()).isEqualTo(2);
+            assertThat(result.failed()).isEqualTo(1);
+            assertThat(result.errors()).singleElement().satisfies(error -> {
+                assertThat(error.index()).isEqualTo(1);
+                assertThat(error.code()).isEqualTo("DataIntegrityViolationException");
+            });
+        }
+
+        assertCommittedAndBuildUpdate(importer, List.of(first, last));
+        assertThat(tags.findByNameInIgnoreCase(List.of(retryTag, failedTag))).extracting(Tag::getName).containsExactly(retryTag);
+        assertThat(jdbcTemplate.queryForObject("select count(*) from questions where source_owner_id = ?",
+                Long.class, uuidBytes(importer.getId()))).isEqualTo(100L);
+        assertThat(jdbcTemplate.queryForObject("select count(*) from question_source_authorities where owner_id = ?",
+                Long.class, uuidBytes(importer.getId()))).isEqualTo(100L);
+    }
+
+    @Test
+    void partialBatchFailureRollsBackMiddleUpdateAndRestoresRequestSession() throws Exception {
+        User importer = actor();
+        String category = uniqueName();
+        String reusedTag = uniqueName();
+        saveReferences(category, reusedTag);
+        List<QuizImportDto> originals = IntStream.range(0, 3)
+                .mapToObj(index -> measuredQuiz(category, reusedTag, "update-batch-" + index, 50))
+                .toList();
+        assertThat(run(importer, originals, false, true, UpsertStrategy.CREATE_ONLY).created()).isEqualTo(3);
+        var updates = assertCommittedAndBuildUpdate(importer, originals);
+
+        // Model Open EntityManager in View while each item still owns its transaction.
+        var requestEntityManager = entityManagers.createEntityManager();
+        TransactionSynchronizationManager.bindResource(entityManagers, new EntityManagerHolder(requestEntityManager));
+        try (var measurement = jdbcObserver.measure("update questions")) {
+            var result = run(importer, updates, false, true, UpsertStrategy.UPSERT_BY_ID);
+            assertThat(measurement.faultReachedAfterRows).isEqualTo(20);
+            assertThat(measurement.batches.get("update questions")).anySatisfy(length -> assertThat(length).isEqualTo(20));
+            assertThat(measurement.committedWrites).isEqualTo(2);
+            assertThat(measurement.rolledBackWrites).isEqualTo(1);
+            assertThat(result.updated()).isEqualTo(2);
+            assertThat(result.failed()).isEqualTo(1);
+            assertThat(result.errors()).singleElement().satisfies(error -> {
+                assertThat(error.index()).isEqualTo(1);
+                assertThat(error.code()).isEqualTo("DataIntegrityViolationException");
+            });
+            assertThat(requestEntityManager.unwrap(Session.class).getJdbcBatchSize()).isNull();
+        } finally {
+            TransactionSynchronizationManager.unbindResource(entityManagers);
+            requestEntityManager.close();
+        }
+        assertCommittedAndBuildUpdate(importer, List.of(updates.get(0), originals.get(1), updates.get(2)));
+        assertThat(tags.findByNameInIgnoreCase(updates.get(1).tags().subList(1, 3))).isEmpty();
+    }
+
+    @Test
+    void replacingAQuestionWhileUpdatingOtherQuestionsUsesTheOriginalWritePath() throws Exception {
+        User importer = actor();
+        String category = uniqueName();
+        String reusedTag = uniqueName();
+        saveReferences(category, reusedTag);
+        var original = measuredQuiz(category, reusedTag, "Mixed question update", 3);
+        assertThat(run(importer, List.of(original), false, true, UpsertStrategy.CREATE_ONLY).created()).isEqualTo(1);
+        var existing = assertCommittedAndBuildUpdate(importer, List.of(original)).get(0);
+        var questions = new ArrayList<>(existing.questions());
+        var replaced = questions.remove(2);
+        questions.add(new QuestionImportDto(null, QuestionType.MCQ_SINGLE, Difficulty.EASY, "Replacement question",
+                replaced.content(), null, null, null));
+        var update = new QuizImportDto(1, existing.id(), existing.title(), existing.description(), existing.visibility(),
+                existing.difficulty(), existing.estimatedTime(), existing.tags(), existing.category(), null, questions, null, null);
+
+        try (var measurement = jdbcObserver.measure()) {
+            var result = run(importer, List.of(update), false, true, UpsertStrategy.UPSERT_BY_ID);
+            assertThat(result.errors()).isEmpty();
+            assertThat(result.updated()).isEqualTo(1);
+            assertThat(measurement.writes("update questions")).isEqualTo(2);
+            assertThat(measurement.writes("insert questions")).isEqualTo(1);
+            assertThat(measurement.batches).isEmpty();
+        }
+        assertCommittedAndBuildUpdate(importer, List.of(update));
+    }
+
+    private void saveReferences(String categoryName, String tagName) {
+        Category category = new Category();
+        category.setName(categoryName);
+        categories.saveAndFlush(category);
+        Tag tag = new Tag();
+        tag.setName(tagName);
+        tags.saveAndFlush(tag);
+    }
+
+    private QuizImportDto measuredQuiz(String category, String reusedTag, String title, int questionCount) {
+        return measuredQuiz(category, title, questionCount, List.of(reusedTag, uniqueName(), uniqueName()));
+    }
+
+    private QuizImportDto measuredQuiz(String category, String title, int questionCount, List<String> tagNames) {
+        var content = objectMapper.createObjectNode();
+        var options = content.putArray("options");
+        options.addObject().put("id", "1").put("text", "Correct option").put("correct", true);
+        options.addObject().put("id", "2").put("text", "Other option").put("correct", false);
+        var questions = IntStream.range(0, questionCount).mapToObj(index -> new QuestionImportDto(null,
+                QuestionType.MCQ_SINGLE, Difficulty.EASY, title + " question " + index, content, null, null, null))
+                .toList();
+        return new QuizImportDto(1, null, title, "Imported quiz", Visibility.PRIVATE, Difficulty.EASY,
+                10, tagNames, category, null, questions, null, null);
+    }
+
+    private List<QuizImportDto> assertCommittedAndBuildUpdate(User importer, List<QuizImportDto> expected) {
+        return new TransactionTemplate(transactionManager).execute(status -> {
+            var saved = quizzes.findByCreatorId(importer.getId());
+            assertThat(saved).extracting(Quiz::getTitle)
+                    .containsExactlyInAnyOrderElementsOf(expected.stream().map(QuizImportDto::title).toList());
+            return expected.stream().map(dto -> {
+                var summary = saved.stream().filter(quiz -> quiz.getTitle().equals(dto.title())).findFirst().orElseThrow();
+                var quiz = quizzes.findByIdWithTagsAndQuestions(summary.getId()).orElseThrow();
+                if (dto.id() != null) assertThat(quiz.getId()).isEqualTo(dto.id());
+                assertThat(quiz.getDescription()).isEqualTo(dto.description());
+                assertThat(quiz.getCategory().getName()).isEqualTo(dto.category());
+                assertThat(quiz.getVisibility()).isEqualTo(dto.visibility());
+                assertThat(quiz.getTags()).extracting(Tag::getName).containsExactlyInAnyOrderElementsOf(dto.tags());
+                var order = Comparator.comparing(Question::getQuestionText);
+                var questions = quiz.getQuestions().stream().sorted(order).toList();
+                var expectedQuestions = dto.questions().stream().sorted(Comparator.comparing(QuestionImportDto::questionText)).toList();
+                assertThat(questions).extracting(Question::getQuestionText)
+                        .containsExactlyElementsOf(expectedQuestions.stream().map(QuestionImportDto::questionText).toList());
+                var updated = IntStream.range(0, questions.size()).mapToObj(index -> {
+                    Question question = questions.get(index);
+                    QuestionImportDto expectedQuestion = expectedQuestions.get(index);
+                    if (expectedQuestion.id() != null) assertThat(question.getId()).isEqualTo(expectedQuestion.id());
+                    assertThat(question.getSourceOwnerId()).isEqualTo(importer.getId());
+                    assertThat(question.getType()).isEqualTo(expectedQuestion.type());
+                    assertThat(question.getDifficulty()).isEqualTo(expectedQuestion.difficulty());
+                    assertThat(readJson(question.getContent())).isEqualTo(expectedQuestion.content());
+                    return new QuestionImportDto(question.getId(), question.getType(), Difficulty.MEDIUM,
+                            question.getQuestionText() + " updated", expectedQuestion.content(), null, null, null);
+                }).toList();
+                return new QuizImportDto(1, quiz.getId(), quiz.getTitle(), "Updated quiz", quiz.getVisibility(),
+                        quiz.getDifficulty(), quiz.getEstimatedTime(), List.of(dto.tags().get(0), uniqueName(), uniqueName()),
+                        dto.category(), null, updated, null, null);
+            }).toList();
+        });
+    }
+
+    private JsonNode readJson(String content) {
+        try {
+            return objectMapper.readTree(content);
+        } catch (JsonProcessingException failure) {
+            throw new AssertionError("Stored question content is not JSON", failure);
         }
     }
 
