@@ -59,16 +59,80 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
             """)
     List<Question> fetchQuizzes(@Param("ids") List<UUID> ids);
 
-    @Query(value = """
-            SELECT BIN_TO_UUID(id) AS questionId, difficulty, difficulty_scale_version AS scaleVersion, difficulty_grade AS grade
-            FROM questions WHERE id IN (:ids) AND is_deleted=FALSE ORDER BY id FOR UPDATE
-            """, nativeQuery = true)
-    List<LockedDifficulty> lockDifficulty(@Param("ids") List<byte[]> ids);
+    String IMPORT_STATE = """
+            SELECT BIN_TO_UUID(q.id) AS questionId, q.difficulty, q.difficulty_scale_version AS scaleVersion,
+                   q.difficulty_grade AS grade, BIN_TO_UUID(a.owner_id) AS confirmedOwner
+            FROM questions q
+            LEFT JOIN question_source_authorities a ON a.question_id=q.id AND a.owner_id=q.source_owner_id
+            WHERE q.id IN (:ids) AND q.is_deleted=FALSE ORDER BY q.id
+            """;
 
-    interface LockedDifficulty {
+    String IMPORT_QUIZ_OWNERS = """
+            SELECT BIN_TO_UUID(m.question_id) AS questionId, BIN_TO_UUID(q.creator_id) AS quizOwner
+            FROM quiz_questions m JOIN quizzes q ON q.quiz_id=m.quiz_id
+            WHERE m.question_id IN (:ids) AND q.is_deleted=FALSE ORDER BY m.question_id, m.quiz_id
+            """;
+
+    @Query(value = IMPORT_STATE, nativeQuery = true)
+    List<ImportState> readImportState(@Param("ids") List<byte[]> ids);
+
+    @Query(value = IMPORT_STATE + " FOR UPDATE", nativeQuery = true)
+    List<ImportState> lockImportState(@Param("ids") List<byte[]> ids);
+
+    @Query(value = IMPORT_QUIZ_OWNERS, nativeQuery = true)
+    List<ImportQuizOwner> readImportQuizOwners(@Param("ids") List<byte[]> ids);
+
+    @Query(value = IMPORT_QUIZ_OWNERS + " FOR SHARE", nativeQuery = true)
+    List<ImportQuizOwner> lockImportQuizOwners(@Param("ids") List<byte[]> ids);
+
+    String HASH_IMPORT_QUESTIONS = """
+            SELECT BIN_TO_UUID(q.id) AS questionId, q.type AS questionType, q.difficulty, q.difficulty_grade AS grade,
+                   q.question AS prompt, q.content, q.hint, q.explanation, q.attachment_url AS attachmentUrl,
+                   BIN_TO_UUID(q.attachment_asset_id) AS attachmentAssetId
+            FROM quiz_questions m JOIN questions q ON m.question_id=q.id
+            WHERE m.quiz_id=UUID_TO_BIN(:quizId) AND q.is_deleted=FALSE ORDER BY q.id
+            """;
+
+    @Query(value = HASH_IMPORT_QUESTIONS, nativeQuery = true)
+    List<HashImportQuestion> readHashImportQuestions(@Param("quizId") String quizId);
+
+    @Query(value = HASH_IMPORT_QUESTIONS + " FOR SHARE", nativeQuery = true)
+    List<HashImportQuestion> lockHashImportQuestions(@Param("quizId") String quizId);
+
+    @Query(value = """
+            SELECT COUNT(*) FROM questions q JOIN question_source_authorities a
+              ON a.question_id=q.id AND a.owner_id=q.source_owner_id
+            WHERE q.id=UUID_TO_BIN(:questionId) AND a.owner_id=UUID_TO_BIN(:actorId) AND q.is_deleted=FALSE
+              AND NOT EXISTS (
+                  SELECT 1 FROM quiz_questions m JOIN quizzes z ON z.quiz_id=m.quiz_id
+                  WHERE m.question_id=q.id AND z.is_deleted=FALSE
+              )
+            """, nativeQuery = true)
+    long countConfirmedDetachedOwner(@Param("questionId") String questionId, @Param("actorId") String actorId);
+
+    interface ImportState {
         String getQuestionId();
         String getDifficulty();
         String getScaleVersion();
         Integer getGrade();
+        String getConfirmedOwner();
+    }
+
+    interface ImportQuizOwner {
+        String getQuestionId();
+        String getQuizOwner();
+    }
+
+    interface HashImportQuestion {
+        String getQuestionId();
+        String getQuestionType();
+        String getDifficulty();
+        Integer getGrade();
+        String getPrompt();
+        String getContent();
+        String getHint();
+        String getExplanation();
+        String getAttachmentUrl();
+        String getAttachmentAssetId();
     }
 }

@@ -238,6 +238,9 @@ public class QuestionServiceImpl implements QuestionService {
                     || appPermissionEvaluator.hasPermission(user, PermissionName.QUIZ_ADMIN);
             if (hasModerationPermissions) {
                 canAccess = true;
+            } else if (question.getQuizId().isEmpty() && user.isActive() && !user.isDeleted()
+                    && user.getId().equals(question.getSourceOwnerId())) {
+                canAccess = questionRepository.countConfirmedDetachedOwner(questionId.toString(), user.getId().toString()) == 1;
             } else {
                 // Check if user owns any of the quizzes this question belongs to
                 for (Quiz quiz : question.getQuizId()) {

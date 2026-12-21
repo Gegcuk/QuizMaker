@@ -155,7 +155,20 @@ snapshots after a reached failure, and replay the same publication command.
 The author structure read measures statement and byte counts for two different
 publication sizes. The assigned attempt retains the original grade after the
 revised quiz is published. The legacy import case verifies that an unrelated
-edit preserves the grade and that a conflicting import rolls back the update.
+edit preserves the grade and that both a dry run and a write reject a
+conflicting category. The same authoring suite reads a detached question
+through confirmed source ownership and denies an otherwise authorized author
+and a legacy row without authority evidence.
+
+The import regressions in `QuizImportControllerIntegrationTest` check that
+`UPSERT_BY_ID` denies a foreign question when importing into either a
+new or an existing quiz. Fresh reads check the title, question text, grades,
+and links after rejection. Repeating the same file by content hash preserves
+grades 5 and 1 with their original question IDs. Two identical questions with
+recorded grades 5 and 4 produce a per-quiz error in both modes and both
+recorded rows survive. `QuizImportReferenceCacheIntegrationTest` exercises
+multiple committed quiz imports and the bounded question lookup and write
+budgets.
 
 ## Assigned scenario start (#1075)
 

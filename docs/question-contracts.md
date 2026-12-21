@@ -53,8 +53,9 @@ and preserves the saved grade on patch. If the request includes both
 `difficulty` and `difficultyLevel`, the old category must match the numeric
 projection.
 
-An exact difficulty edit on a detached question requires confirmed source
-ownership or the existing moderation authority.
+An active, confirmed source owner can read a detached question by ID. An exact
+difficulty edit on a detached question requires confirmed source ownership or
+the existing moderation authority.
 
 An author can read the grade on the draft and in the saved revision structure.
 Editing the draft only affects future publications. A historical enum is
@@ -62,6 +63,18 @@ reported with `LEGACY_ENUM` provenance, using 2, 3, or 4. An exact grade
 recorded in the revision has `RECORDED` provenance. See
 [versioned question difficulty](architecture/policy-driven-quiz-execution.md#versioned-question-difficulty-1067)
 for the legacy edit and rollout rules.
+
+### Legacy quiz import
+
+`UPSERT_BY_ID` checks every reused question across its active quiz memberships,
+or checks confirmed source ownership for a detached question. It rejects a
+different legacy category for grade 1 or 5. `UPSERT_BY_CONTENT_HASH` keeps the
+original question and recorded grade when its legacy authoring fields match
+exactly one incoming question and one saved question. If a recorded grade
+cannot be matched uniquely, use the saved IDs with `UPSERT_BY_ID` and review
+the legacy categories in the file. Import dry runs apply the same checks.
+The write path checks current rows under locks and rolls back the entire quiz
+on failure.
 
 ## Bulk question updates (#90)
 

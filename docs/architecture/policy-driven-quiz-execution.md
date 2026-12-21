@@ -7271,9 +7271,14 @@ that item. An import update reports a per-quiz failure and rolls back the quiz
 and questions together. A numeric request can change either extreme explicitly.
 Existing import and generation input formats still accept the original enum.
 Copying a question internally preserves its recorded grade.
+Import dry runs report the same authoring-scope and compatibility failures as
+the writer. A repeat import by content hash keeps an unambiguously matched
+recorded question, including its ID. An unmatched or ambiguous recorded
+question blocks the replacement of that quiz.
 
 Authorized question detail and list reads include the exact value, label,
-and provenance. The author structure read under
+and provenance. An active author with confirmed source ownership can read
+their detached question by ID. The author structure read under
 `GET /api/v1/quizzes/{quizId}/publications/{revisionId}/structure` reads the
 saved grade for that revision. A historical `HARD` without numeric evidence
 appears as 4 with `LEGACY_ENUM`, whereas a recorded 4 has `RECORDED` provenance.

@@ -1936,7 +1936,7 @@ python3 -B postman/fixtures/question_difficulty.py run "$run_dir"
 
 The helper verifies the mounted JAR, captures live API discovery and the
 questions, quizzes and auth OpenAPI groups, and prepares two synthetic
-authors and an empty private quiz in its own catalog. The folder creates
+authors, private quizzes and disposable import files in its own catalog. The folder creates
 two questions at grades 5 and 1, edits the first prompt using the existing
 legacy category, and checks that a different legacy category, a fractional
 grade and a foreign author cannot replace the grade. It publishes the quiz,
@@ -1944,8 +1944,15 @@ records grade 2 on the first question and publishes again. The first command
 replays with its original acknowledgement, and the author can read both
 revisions in their saved order. The second author cannot read the history.
 
-The helper checks the committed rows and reads both revisions again after an
-application restart. It restores the original localhost application and
-removes the disposable catalog, grant and private settings. Use a fresh
+The owner can reload a detached question by ID. A second author receives
+403. The same file reports a legacy category conflict in dry-run and write
+modes. The second author cannot import a question outside their authoring
+scope. Repeating the original import by content hash preserves the precise
+grade and question ID.
+
+The helper checks the committed rows and reads both revisions and the
+imported question again after an application restart. It restores the original
+localhost application and removes the disposable catalog, grant, import files
+and private settings. Use a fresh
 directory for each run. Use `contract` to capture OpenAPI only, or `cleanup`
 with the original directory after an interruption.

@@ -56900,6 +56900,446 @@
           "response": []
         },
         {
+          "name": "Create a detached question at grade 1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 201\", () => pm.response.to.have.status(201));",
+                  "const ids = Object.values(pm.response.json());",
+                  "pm.test(\"The acknowledgement contains one question UUID\", () => {",
+                  "    pm.expect(ids).to.have.lengthOf(1);",
+                  "    pm.expect(ids[0]).to.match(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);",
+                  "});",
+                  "pm.variables.set(\"q1067DetachedQuestion\", ids[0]);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions",
+            "description": "OpenAPI: questions / createQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"All cells contain a nucleus.\",\n  \"content\": {\n    \"answer\": false\n  },\n  \"difficultyLevel\": {\n    \"scaleVersion\": \"difficulty-scale/v1\",\n    \"grade\": 1\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reload the confirmed owner\u2019s detached question",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"The confirmed owner can reload grade 1\", () => {",
+                  "    const question = pm.response.json();",
+                  "    pm.expect(question.id).to.eql(pm.variables.get(\"q1067DetachedQuestion\"));",
+                  "    pm.expect(question.difficultyLevel).to.deep.include({",
+                  "        scaleVersion: \"difficulty-scale/v1\", grade: 1, label: \"Very Easy\", provenance: \"RECORDED\"",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067DetachedQuestion}}",
+            "description": "OpenAPI: questions / getQuestion."
+          },
+          "response": []
+        },
+        {
+          "name": "Deny detached question access to the other author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 403\", () => pm.response.to.have.status(403));",
+                  "pm.test(\"The denied read returns ProblemDetail\", () => {",
+                  "    pm.expect(pm.response.json().status).to.eql(403);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067PeerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067DetachedQuestion}}",
+            "description": "OpenAPI: questions / getQuestion."
+          },
+          "response": []
+        },
+        {
+          "name": "Preview the conflicting grade edit in a legacy import",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "const summary = pm.response.json();",
+                  "pm.test(\"The dry run reports the conflict on the imported quiz\", () => {",
+                  "    pm.expect(summary).to.include({total: 1, created: 0, updated: 0, failed: 1});",
+                  "    pm.expect(summary.errors).to.have.lengthOf(1);",
+                  "    pm.expect(summary.errors[0]).to.include({index: 0});",
+                  "});",
+                  "pm.variables.set(\"q1067ImportConflict\", JSON.stringify(summary.errors));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/import",
+            "description": "OpenAPI: quizzes / importQuizzes.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "format",
+                  "value": "JSON_EDITABLE",
+                  "type": "text"
+                },
+                {
+                  "key": "strategy",
+                  "value": "UPSERT_BY_ID",
+                  "type": "text"
+                },
+                {
+                  "key": "dryRun",
+                  "value": "true",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "difficulty-conflict.json",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject the same conflicting grade edit on write",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"The same file reports the same per-quiz error on write\", () => {",
+                  "    const summary = pm.response.json();",
+                  "    pm.expect(summary).to.include({total: 1, created: 0, updated: 0, failed: 1});",
+                  "    pm.expect(summary.errors).to.deep.eql(JSON.parse(pm.variables.get(\"q1067ImportConflict\")));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/import",
+            "description": "OpenAPI: quizzes / importQuizzes.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "format",
+                  "value": "JSON_EDITABLE",
+                  "type": "text"
+                },
+                {
+                  "key": "strategy",
+                  "value": "UPSERT_BY_ID",
+                  "type": "text"
+                },
+                {
+                  "key": "dryRun",
+                  "value": "false",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "difficulty-conflict.json",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Deny importing a question outside the author\u2019s scope",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Question ownership is checked even for the importing author\u2019s own quiz\", () => {",
+                  "    const summary = pm.response.json();",
+                  "    pm.expect(summary).to.include({total: 1, created: 0, updated: 0, failed: 1});",
+                  "    pm.expect(summary.errors).to.have.lengthOf(1);",
+                  "    pm.expect(summary.errors[0]).to.include({index: 0});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067PeerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/import",
+            "description": "OpenAPI: quizzes / importQuizzes.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "format",
+                  "value": "JSON_EDITABLE",
+                  "type": "text"
+                },
+                {
+                  "key": "strategy",
+                  "value": "UPSERT_BY_ID",
+                  "type": "text"
+                },
+                {
+                  "key": "dryRun",
+                  "value": "false",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "difficulty-foreign.json",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Repeat the unambiguous import by content hash",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"The original file updates the quiz successfully\", () => {",
+                  "    const summary = pm.response.json();",
+                  "    pm.expect(summary).to.include({total: 1, created: 0, updated: 1, failed: 0});",
+                  "    pm.expect(summary.errors).to.deep.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/import",
+            "description": "OpenAPI: quizzes / importQuizzes.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "format",
+                  "value": "JSON_EDITABLE",
+                  "type": "text"
+                },
+                {
+                  "key": "strategy",
+                  "value": "UPSERT_BY_CONTENT_HASH",
+                  "type": "text"
+                },
+                {
+                  "key": "dryRun",
+                  "value": "false",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "difficulty-repeat.json",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reload the original exact question after repeat import",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"The imported question retains its ID and recorded grade\", () => {",
+                  "    const question = pm.response.json();",
+                  "    pm.expect(question.id).to.eql(pm.environment.get(\"q1067ImportedQuestion\"));",
+                  "    pm.expect(question.difficultyLevel).to.deep.include({",
+                  "        scaleVersion: \"difficulty-scale/v1\", grade: 5, label: \"Very Hard\", provenance: \"RECORDED\"",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067ImportedQuestion}}",
+            "description": "OpenAPI: questions / getQuestion."
+          },
+          "response": []
+        },
+        {
           "name": "Sign out the other author",
           "event": [
             {
@@ -56948,7 +57388,8 @@
                   "[",
                   "    \"AuthorToken\", \"FirstQuestion\", \"SecondQuestion\", \"LegacyCategory\", \"DifferentCategory\",",
                   "    \"FirstBody\", \"SecondBody\", \"FirstReceipt\", \"SecondReceipt\", \"FirstRevision\", \"SecondRevision\"",
-                  "].forEach(key => pm.variables.unset(\"q1067\" + key));"
+                  "].forEach(key => pm.variables.unset(\"q1067\" + key));",
+                  "[\"q1067DetachedQuestion\", \"q1067ImportConflict\"].forEach(key => pm.variables.unset(key));"
                 ]
               }
             }
@@ -56976,7 +57417,7 @@
           "response": []
         }
       ],
-      "description": "Issue #1067. Run with the disposable local question difficulty fixture. Checks the questions, quizzes and auth contracts for exact authoring, legacy compatibility and immutable publication history."
+      "description": "Issue #1067. Run with the disposable local question difficulty fixture. Checks the questions, quizzes and auth contracts for exact authoring, legacy compatibility and immutable publication history. Reuses the original question during content-hash import and checks detached ownership and per-quiz import errors."
     }
   ]
 }

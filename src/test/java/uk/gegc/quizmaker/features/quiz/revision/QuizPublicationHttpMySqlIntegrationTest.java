@@ -3661,10 +3661,21 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
         var detached = uuid(body(request(teacher, post("/api/v1/questions"),
                 addDifficulty(difficultyQuestion("A question outside any quiz"), 1)), 201), "questionId");
+        assertDifficulty(readQuestion(teacher, detached), 1, "Very Easy", "RECORDED");
+        expect(request(outsider, get("/api/v1/questions/{id}", detached), null), 403);
         var change = addDifficulty(difficultyQuestion("Edit by the confirmed question owner"), 4);
         expect(request(outsider, patch("/api/v1/questions/{id}", detached), change), 403);
         assertDifficulty(body(request(teacher, patch("/api/v1/questions/{id}", detached), change), 200),
                 4, "Hard", "RECORDED");
+        assertDifficulty(readQuestion(teacher, detached), 4, "Hard", "RECORDED");
+
+        UUID unconfirmed = UUID.randomUUID();
+        sql.update("""
+                INSERT INTO questions (id, type, difficulty, question, content, source_owner_id)
+                VALUES (UUID_TO_BIN(?), 'TRUE_FALSE', 'HARD', 'Legacy question without authority evidence',
+                        '{"answer":true}', UUID_TO_BIN(?))
+                """, unconfirmed.toString(), teacher.id().toString());
+        expect(request(teacher, get("/api/v1/questions/{id}", unconfirmed), null), 403);
     }
 
     @Test

@@ -118,11 +118,17 @@ public class QuestionController {
 
     @Operation(
             summary = "Get question by ID",
-            description = "Retrieve a single question by its UUID",
+            description = """
+                    Retrieve a single question by its UUID. An active, confirmed source owner can read their own
+                    detached question. Associated quiz ownership, public visibility and moderation rules still apply.
+                    Authorized authors receive the versioned difficulty and its provenance.
+                    """,
             tags = {"Questions"}
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Question returned"),
+            @ApiResponse(responseCode = "403", description = "The question is outside the caller's read scope",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "404", description = "Question not found",
                     content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     })
