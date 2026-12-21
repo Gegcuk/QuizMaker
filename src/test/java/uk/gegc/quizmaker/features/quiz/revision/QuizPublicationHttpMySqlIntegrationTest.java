@@ -4438,7 +4438,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
             CLOCK.at(close.minus(1, ChronoUnit.MICROS));
             assertThat(expiry.expire(peerAttempt).outcome())
                     .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.NOT_DUE);
-            assertThat(worker.runFormalExamBatch(100, null).released()).isZero();
+            worker.runFormalExamBatch(100, null);
+            assertThat(releasedAttemptIds(attempt, peerAttempt)).isEmpty();
             assertThat(body(request(learner, get(path), null), 200).has("result")).isFalse();
             CLOCK.at(close);
             assertThat(expiry.expire(peerAttempt).outcome())
@@ -4460,18 +4461,22 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(expired.at("/totalScore/possible").asLong()).isEqualTo(20);
             assertThat(expired.path("passed").isBoolean()).isTrue();
             assertThat(expired.path("passed").booleanValue()).isFalse();
-            assertThat(fresh(() -> sql.queryForList("""
-                    SELECT BIN_TO_UUID(s.attempt_id) FROM attempt_result_release p
-                    JOIN attempt_automatic_result r ON r.id=p.result_id
-                    JOIN attempt_submission s ON s.id=r.submission_id
-                    WHERE s.attempt_id IN (UUID_TO_BIN(?),UUID_TO_BIN(?))
-                    """, String.class, attempt.toString(), peerAttempt.toString())))
+            assertThat(releasedAttemptIds(attempt, peerAttempt))
                     .containsExactlyInAnyOrder(attempt.toString(), peerAttempt.toString());
             expect(request(outsider, get(path), null), 404);
             expect(request(learner, get(path + "/answer-key"), null), 409);
         } finally {
             CLOCK.at(null);
         }
+    }
+
+    private List<String> releasedAttemptIds(UUID attempt, UUID peerAttempt) {
+        return fresh(() -> sql.queryForList("""
+                SELECT BIN_TO_UUID(s.attempt_id) FROM attempt_result_release p
+                JOIN attempt_automatic_result r ON r.id=p.result_id
+                JOIN attempt_submission s ON s.id=r.submission_id
+                WHERE s.attempt_id IN (UUID_TO_BIN(?),UUID_TO_BIN(?))
+                """, String.class, attempt.toString(), peerAttempt.toString()));
     }
 
     @Test
