@@ -643,6 +643,49 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         return learningItems(learner, source, ids, "i.id IN (:ids)", BoundItem::id);
     }
 
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Map<LearningPublicationItems.Reference, LearningPublicationItems.Item> occurrences(
+            UUID learner, List<LearningPublicationItems.Reference> references, boolean first) {
+        var result = new HashMap<LearningPublicationItems.Reference, LearningPublicationItems.Item>();
+        String key = first ? "i.question_revision_id" : "i.id";
+        String occurrence = first ? """
+                AND i.authored_position=(SELECT MIN(x.authored_position) FROM quiz_revision_items x
+                    WHERE x.quiz_revision_id=i.quiz_revision_id AND x.question_revision_id=i.question_revision_id)
+                """ : "";
+        try {
+            for (int start = 0; start < references.size(); start += SQL_BATCH) {
+                var part = references.subList(start, Math.min(start + SQL_BATCH, references.size()));
+                var keys = part.stream().map(ref ->
+                        new Object[]{bytes(ref.publication().quizRevisionId()), bytes(ref.id())}).toList();
+                record Selected(LearningPublicationItems.Reference reference, BoundItem item) { }
+                var selected = jdbc.query("""
+                        SELECT r.quiz_id,r.id revision_id,r.schema_version,i.id source_id,i.question_revision_id,
+                               b.response_contract_id,b.response_contract_version,b.scoring_contract_id,b.scoring_contract_version,b.binding_hash
+                        FROM quiz_revision_items i JOIN quiz_revisions r ON r.id=i.quiz_revision_id
+                        JOIN question_revision_contract_bindings b ON b.question_revision_id=i.question_revision_id
+                        WHERE r.owner_id=:owner AND (i.quiz_revision_id,%s) IN (:keys)
+                        """.formatted(key) + occurrence, Map.of("owner", bytes(learner), "keys", keys), (row, index) -> {
+                    var source = new LearningSession.Source(1, uuid(row, "quiz_id"), uuid(row, "revision_id"), row.getInt("schema_version"));
+                    var item = new BoundItem(uuid(row, "source_id"), verifiedBinding(row));
+                    var reference = new LearningPublicationItems.Reference(source, first ? item.binding().questionRevisionId() : item.id());
+                    return new Selected(reference, item);
+                });
+                var questions = readQuestions(selected.stream().map(row -> row.item().binding().questionRevisionId()).distinct().toList());
+                for (var row : selected) {
+                    var item = row.item();
+                    result.put(row.reference(), new LearningPublicationItems.Item(
+                            item.id(), questions.get(item.binding().questionRevisionId()), item.binding()));
+                }
+            }
+            return result;
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        } catch (ContractResolutionException | IllegalArgumentException failure) {
+            throw new LearningFormException(LearningFormException.Reason.CORRUPT);
+        }
+    }
+
     private Map<UUID, LearningPublicationItems.Item> learningItems(UUID learner, LearningSession.Source source, List<UUID> ids,
             String membershipPredicate, Function<BoundItem, UUID> key) {
         var result = new HashMap<UUID, LearningPublicationItems.Item>();

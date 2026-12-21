@@ -8117,9 +8117,9 @@ or replaced by library defaults. A read that overlaps the committing final or su
 finds the next capture already released; it rereads the progress and returns the committed terminal
 state. The read takes no new lock, and an active session without its capture remains a 500 integrity error.
 
-This is the first single-quiz FSRS gate only. NESTED-REVIEW-INTEGRATION still requires real #841,
-custom variants #839/#840 and optional mistake/unseen selection #648. They need their own added
-scenarios before activation; their absence is not reported as passing.
+This is the first single-quiz FSRS gate only. NESTED-REVIEW-INTEGRATION is owned by #1083 and uses
+real #841 and, in the enabled custom profile, #839/#840. History-based selection from #648 has
+its own scenarios and activation gate in #1084.
 
 **Activation boundary (owner decision, 21 November 2026).** The setting stays `false` by default.
 The [#935](https://github.com/Gegcuk/QuizMaker/issues/935) author command provides the revision
@@ -8246,7 +8246,7 @@ V126 adds current calendar evidence, reached generated stages and immutable cust
 V125 cycle store. Old untouched cycles keep immediate availability; reads do not manufacture review
 history. Unknown strategies/configurations fail closed. All mutations join writable RC and caller
 rollback. The dedicated local profile is an explicit synthetic opt-in; remote activation and the
-separate #841 nested-review composition retain their own gates.
+separate #1083 nested-review composition retain their own gates.
 
 Calculated custom due instants are normalized to microseconds before state/history/receipt
 construction, matching MySQL DATETIME(6). Accepted nanosecond local-time definitions remain
@@ -8267,9 +8267,7 @@ full metadata that the next mutation already initializes, without changing immut
 
 `quizmaker.learning.sets-enabled=true`, together with `sessions-enabled`, exposes private set
 organization and schedule metadata. Both remain opt-in; the dedicated local Docker profile
-enables synthetic checks. This does not enable a nested session source. The existing session
-start still accepts only `QUIZ_REVISION`; #667 owns `NESTED-REVIEW-INTEGRATION` with real #650
-commands before nested review activation.
+enables synthetic checks. Organization and views are independent of #1083 nested session starts.
 
 A set belongs to the authenticated active account. A member is another set owned by that
 account, an exact published quiz revision, or one question revision in that publication.
@@ -8323,6 +8321,31 @@ bodies or complete history. A page limit bounds returned rows; recursive graph t
 sorting still examine the reachable graph and authorized slots. Database recursion/resource
 failure returns an explicit unavailable outcome without a partial page or silent truncation.
 The multi-parent SQL evidence is recorded in the testing guide.
+
+### Sessions from a private nested set (#1083)
+
+With `quizmaker.learning.nested-sessions-enabled=true` in addition to the Learning session and set
+switches, `POST /api/v1/learning/sessions` accepts
+`"source":{"kind":"NESTED_SET","setId":"<uuid>","version":1}`. The default due selection uses
+the set view's due order and limit. A question reached through both Biology and its child Anatomy
+appears once. The same question in a separate publication retains its separate quiz-local cycle.
+`EARLY` and `PRACTICE` require limit one and the question's exact `selection.publication`. Both
+reuse the existing session response command. Practice leaves the cycle untouched.
+
+V206 retains the set identity and each saved occurrence's exact publication. A nested item returns
+its publication in the session view and exposes a session-specific `sourceItemId` for answering.
+This keeps even identical occurrence IDs from different publications distinct. The fixed form,
+response contract, captured cycle and order survive membership edits. Current set ownership and
+access to every captured publication are checked on resume, response and exact replay. Deletion or
+loss of source authority denies access while preserving existing evidence. A scheduled response
+advances the quiz-local cycle and supersedes other scheduled sessions still waiting on that step in
+the same transaction. Both custom opt-ins are required to select and review custom cycles.
+
+The nested-start switch defaults to off. Apply V206 before enabling it. Turning it off pauses new
+nested sessions while keeping authorized resume, response and replay available on the same backend.
+Keep the reader and strategy switches for already committed sessions during recovery. The single-quiz
+request, response shape and v1 form fingerprint remain supported without backfill. Author grants for
+other learners and public Learning activation belong to #1081 and #1082.
 
 `quizmaker.learning.sets` uses only bounded operation/version/outcome labels. Successful work
 records the transaction's actual completion; an uncertain commit is `unknown`, preserving the

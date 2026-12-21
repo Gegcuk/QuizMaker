@@ -199,7 +199,9 @@ public class JdbcLearningScheduleRepository implements LearningScheduleRepositor
         return safe(() -> !jdbc.query("""
                 SELECT f.id FROM learning_session s JOIN learning_form f ON f.session_id=s.id
                 JOIN learning_form_item i ON i.form_id=f.id
-                WHERE s.id=:session AND s.learner_id=:learner AND s.quiz_id=:quiz AND s.quiz_revision_id=:revision
+                JOIN quiz_revisions r ON r.id=i.quiz_revision_id
+                WHERE s.id=:session AND s.learner_id=:learner AND r.quiz_id=:quiz AND i.quiz_revision_id=:revision
+                AND (s.quiz_revision_id=i.quiz_revision_id OR s.set_id IS NOT NULL)
                 AND i.question_revision_id=:question LIMIT 1
                 """, parameters(key).addValue("session", bytes(sessionId)), (row, index) -> row.getBytes(1)).isEmpty());
     }

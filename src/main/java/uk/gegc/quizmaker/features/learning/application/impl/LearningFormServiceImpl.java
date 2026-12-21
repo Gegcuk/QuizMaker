@@ -65,11 +65,16 @@ public class LearningFormServiceImpl implements LearningFormService {
     }
 
     private View present(LearningSession session, LearningForm form, LearningFormException.Reason onSourceMismatch) {
-        require(form.sessionId().equals(session.id()) && form.source().equals(session.source()), CORRUPT);
-        require(repository.matchesSourceItems(session, form.items()), onSourceMismatch);
+        require(form.sessionId().equals(session.id()) && Objects.equals(form.source(), session.source())
+                && Objects.equals(form.setId(), session.setId()), CORRUPT);
         require(content.size() == 1, SOURCE_UNAVAILABLE);
         List<LearningFormContent.PresentedItem> shown;
-        try { shown = content.get(0).read(session, form.items()); }
+        try {
+            var source = content.get(0);
+            if (session.setId() != null) source.authorizeNested(session, form.items());
+            require(repository.matchesSourceItems(session, form.items()), onSourceMismatch);
+            shown = source.read(session, form.items());
+        }
         catch (LearningFormException failure) { throw new LearningFormException(failure.reason()); }
         catch (DataAccessException | TransactionException failure) { throw safe(failure); }
         catch (RuntimeException failure) {

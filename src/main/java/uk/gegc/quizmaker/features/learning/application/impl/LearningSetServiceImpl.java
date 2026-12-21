@@ -10,6 +10,7 @@ import uk.gegc.quizmaker.features.learning.application.*;
 import uk.gegc.quizmaker.features.learning.config.LearningDueSelectionConfig;
 import uk.gegc.quizmaker.features.learning.domain.model.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSet.*;
+import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.repository.*;
 import uk.gegc.quizmaker.features.learning.infra.scheduling.LearningPlanFormat;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
@@ -107,6 +108,18 @@ public class LearningSetServiceImpl implements LearningSetService {
             return new ItemPage(window,now,page,next);
         });
     }
+    @Override public void requireItem(UUID setId, Source source, UUID question) {
+        require(setId != null && source != null && question != null, INVALID_INPUT);
+        run("select_one", false, () -> {
+            UUID learner = LearningActor.lock(users);
+            repository.lockGraph(learner, false);
+            owned(learner, setId, false);
+            authorize(learner, new Member(Kind.QUESTION, null, source, question));
+            require(repository.includes(learner, setId, source, question), SOURCE_UNAVAILABLE);
+            return null;
+        });
+    }
+
     private Acknowledgement mutate(String op,UUID setId,UUID command,Object input,Member added,Function<UUID,View> work) {
         require(command!=null && (op.equals("create") || setId!=null),INVALID_INPUT);
         String canonical=format.encode(Arrays.asList(op,setId,input));

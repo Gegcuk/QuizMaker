@@ -92,7 +92,7 @@ public class LearningScheduleServiceImpl implements LearningScheduleService {
                     LearningSession session;
                     try { session = sessions.read(sessionId); }
                     catch (LearningSessionException failure) { throw new LearningScheduleException(SESSION_UNAVAILABLE); }
-                    require(session.learnerId().equals(key.learnerId()) && session.source().equals(key.source())
+                    require(session.learnerId().equals(key.learnerId()) && (session.setId() != null || session.source().equals(key.source()))
                             && session.configuration().equals(previous.state().manifest())
                             && repository.sessionContains(key, sessionId), SESSION_UNAVAILABLE);
                     if (command instanceof Capture) repository.capture(key, previous, sessionId);

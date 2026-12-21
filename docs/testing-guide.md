@@ -1,5 +1,29 @@
 # QuizMaker Testing Guide
 
+## Sessions from private nested Learning sets (#1083)
+
+Use JDK 17, the offline environment and disposable MySQL. Run scoped tests before the full gate:
+
+```sh
+./mvnw -o test '-Dtest=LearningConformanceMySqlIntegrationTest,LearningSessionOpenApiTest,LearningFormMySqlIntegrationTest,LearningSetMySqlIntegrationTest,LearningSessionMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1083-verify-RUN
+```
+
+The HTTP journey enrolls source publications and creates a parent and child through the real
+operations. It compares due order with the saved form, removes an overlapping path and verifies
+resume. It observes response and cycle writes before rolling back the caller, then races two
+original commands and verifies one committed response and advancement. A peer session waiting on
+that same step is superseded, and the separate quiz copy remains due. The test checks the same
+upcoming instant in the child and quiz views, existing practice and early-review semantics,
+source revocation on all replay/read paths, an explicit empty outcome and the nested start pause.
+The custom test uses a published quiz, a real calendar plan and the actual response endpoint.
+
+The material adapter measures selected rows and statements across one and two publications.
+The form suite also applies V206 over a retained V205 single-publication session, receipt, form
+and options and reads the exact records through the current repositories. The named source union
+and examples are checked in the Learning OpenAPI group.
+
 ## JDBC executions during quiz import (#358)
 
 Use JDK 17, the offline fixture environment, and a disposable MySQL instance.

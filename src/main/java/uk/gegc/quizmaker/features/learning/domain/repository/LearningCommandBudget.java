@@ -13,4 +13,7 @@ public interface LearningCommandBudget {
 
     /** Share the mutation lock before inspecting progress/schedules, without debit or refill. */
     void lockForInspection(UUID trustedLearnerId);
+
+    /** Order a nested start or response before graph and progress locks, without charging. */
+    void lockForMutation(UUID trustedLearnerId);
 }

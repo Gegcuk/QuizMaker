@@ -233,6 +233,18 @@ public class JdbcLearningSetRepository implements LearningSetRepository {
             """.formatted(authorized,window==Window.DUE?"<=":">",position);
         return safe(() -> jdbc.query(query,p,(r,n)->item(r,learner,custom)));
     }
+    @Override public boolean includes(UUID learner, UUID setId, Source source, UUID question) {
+        var scope = new Scope(setId, null);
+        var p = scope(learner, scope).addValue("quiz", source.quizId().toString())
+                .addValue("revision", source.quizRevisionId().toString()).addValue("schema", source.revisionSchemaVersion())
+                .addValue("question", question.toString());
+        return safe(() -> Boolean.TRUE.equals(jdbc.queryForObject(targets(scope) + """
+                SELECT EXISTS(SELECT 1 FROM targets WHERE quiz_id=UUID_TO_BIN(:quiz)
+                    AND quiz_revision_id=UUID_TO_BIN(:revision) AND revision_schema_version=:schema
+                    AND (question_revision_id IS NULL OR question_revision_id=UUID_TO_BIN(:question)))
+                """, p, Boolean.class)));
+    }
+
     private Item item(ResultSet r,UUID learner,boolean custom) throws SQLException {
         Source source=new Source(1,uuid(r,"quiz_id"),uuid(r,"quiz_revision_id"),r.getInt("revision_schema_version"));
         UUID question=uuid(r,"question_revision_id");

@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.learning.domain.repository;
 import java.time.Instant;
 import java.util.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSet.*;
+import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 
 /** All operations join the caller's transaction; source reads retain current authority. */
 public interface LearningSetRepository {
@@ -20,6 +21,7 @@ public interface LearningSetRepository {
     List<View> list(UUID learner, int take, UUID after);
     List<Member> members(UUID learner, UUID set, int take, String after);
     List<Item> items(UUID learner, Scope scope, Window window, Instant now, int take, Cursor after, boolean custom);
+    boolean includes(UUID learner, UUID setId, Source source, UUID question);
     Optional<Receipt> receipt(UUID learner, UUID command);
     void record(UUID learner, UUID command, String input, Acknowledgement ack, Instant at);
 }

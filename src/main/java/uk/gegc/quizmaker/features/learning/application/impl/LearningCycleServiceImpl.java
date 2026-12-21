@@ -57,7 +57,7 @@ public class LearningCycleServiceImpl implements LearningCycleService {
         var key=key(source,question); var current=snapshot(key,true);
         require(current.expected().equals(expected) && (practice || !current.completed() && !current.paused()),STALE_REVIEW);
         var session=sessions.read(sessionId);
-        require(session.learnerId().equals(key.learnerId()) && session.source().equals(source)
+        require(session.learnerId().equals(key.learnerId()) && (session.setId() != null || session.source().equals(source))
                 && slots.sessionContains(key,sessionId),UNAVAILABLE);
         slots.captureCycle(key,expected,sessionId);
     }
@@ -79,7 +79,7 @@ public class LearningCycleServiceImpl implements LearningCycleService {
         var key=key(source,question); var current=snapshot(key,true);
         require(current.expected().equals(expected),STALE_REVIEW);
         var session=sessions.read(sessionId);
-        require(session.learnerId().equals(key.learnerId()) && session.source().equals(source)
+        require(session.learnerId().equals(key.learnerId()) && (session.setId() != null || session.source().equals(source))
                 && slots.sessionContains(key,sessionId) && completions.size()==1
                 && completions.get(0).completed(session),CONFLICT);
         slots.releaseCycle(key,expected,sessionId);

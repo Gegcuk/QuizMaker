@@ -236,8 +236,9 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
                     AND NOT EXISTS(SELECT 1 FROM learning_session se JOIN learning_session_response response_row ON response_row.session_id=se.id
                         AND response_row.learner_id=se.learner_id
                         JOIN learning_form_item fi ON fi.form_id=response_row.form_id AND fi.position=response_row.item_position
-                        WHERE se.learner_id=UUID_TO_BIN(:learner) AND se.quiz_id=UUID_TO_BIN(:quiz)
-                        AND se.quiz_revision_id=UUID_TO_BIN(:revision) AND fi.question_revision_id=i.question_revision_id)))
+                        WHERE se.learner_id=UUID_TO_BIN(:learner) AND fi.quiz_revision_id=UUID_TO_BIN(:revision)
+                        AND fi.question_revision_id=i.question_revision_id
+                        AND (se.set_id IS NOT NULL OR (se.quiz_id=UUID_TO_BIN(:quiz) AND se.quiz_revision_id=fi.quiz_revision_id)))))
                 ORDER BY i.authored_position LIMIT :take
             )
             SELECT availability.availability, BIN_TO_UUID(selected.id) source_item,
