@@ -167,6 +167,12 @@ final class ImportJdbcObserver {
             return singles.getOrDefault(key, 0) + batches.getOrDefault(key, List.of()).stream().mapToInt(Integer::intValue).sum();
         }
 
+        int writeExecutions() {
+            int singleExecutions = singles.values().stream().mapToInt(Integer::intValue).sum();
+            int batchExecutions = batches.values().stream().mapToInt(List::size).sum();
+            return singleExecutions + batchExecutions;
+        }
+
         void report(String scenario) {
             long elapsedMillis = (System.nanoTime() - started) / 1_000_000;
             System.out.printf("Import JDBC %s: %d ms; singles=%s; batches=%s; reads=%s%n",

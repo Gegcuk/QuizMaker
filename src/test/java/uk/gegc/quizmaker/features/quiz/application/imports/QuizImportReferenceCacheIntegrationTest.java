@@ -154,6 +154,11 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
             assertThat(measurement.writes("update questions")).isEqualTo(quizCount * questionCount);
             assertThat(measurement.writes("insert questions")).isZero();
             assertThat(measurement.writes("insert tags")).isEqualTo(quizCount * 2);
+            if (questionCount == 50) {
+                assertThat(measurement.writeExecutions())
+                        .as("JDBC write executions for the %s x 50-question fixture", quizCount)
+                        .isLessThanOrEqualTo(12 * quizCount);
+            }
             assertThat(measurement.reads.get("categories")).isEqualTo(1);
             assertThat(measurement.reads.get("tags")).isEqualTo(quizCount + 1);
             assertThat(measurement.reads.get("questions")).isLessThanOrEqualTo(quizCount);
