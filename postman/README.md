@@ -1847,6 +1847,37 @@ Use a fresh private directory for each run. Use `contract` to capture live
 OpenAPI without running the scenario, or `cleanup` with the original directory
 to recover after an interruption.
 
+## Formal exam D38 (#668)
+
+Run **60 Formal exam D38** using the verified JDK 17 JAR and the idle dedicated
+localhost stack. The fixture uses the `attempts-v2` formal start and participant
+operations, reads the live API summary and grouped OpenAPI, and works in its own
+disposable catalog.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-668-postman-XXXXXX)
+python3 -B postman/fixtures/formal_exam.py run "$run_dir"
+```
+
+The runner prepares a published synthetic exam with 40 true/false items for
+focused HTTP coverage. The automated MySQL conformance test exercises the fixed
+five-family D38 bank. The runner denies next before an answer, accepts the
+first response and advances to the second question. It recreates the application
+container with the same JAR and checks that the accepted response and all
+twenty ordered item identities survived in MySQL. The folder then checks
+roster access, exact start, answer and navigation replay, the same deadline
+and second question, and submission of all 20 responses.
+The result remains hidden before the scheduled instant and then exposes the
+14/20 score and pass flag to the learner. Use a new private directory on each run.
+
+The runner restarts the application with fresh starts paused after release. The
+original key and body recover the same attempt, a different key returns the
+documented pause, and the released result remains readable. The runner verifies
+durable counts, signs out fixture sessions, restores the original application,
+and removes the disposable catalog, grant and private environment files.
+Use the same directory with `cleanup` if interrupted. Use `contract` to read the
+live grouped API specifications without running the folder.
+
 ## Completion-only activity (#1063)
 
 Run **56 Completion-only activity** with the verified JDK 17 JAR and the idle localhost

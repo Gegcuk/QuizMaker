@@ -6150,6 +6150,72 @@ the scoped metadata. It does not load a roster or an assignment-wide attempt
 list into the application. #668 owns public activation and validation with the
 installation's authority adapter and the full D38 scenario.
 
+### Authenticated D38 exam (#668)
+
+`POST /api/v2/attempts/assignments/{assignmentId}/formal` admits the current
+authenticated roster member to the exact published formal exam. The request
+contains `publicationId`, `publicationNumber`, and one UUID `Idempotency-Key`.
+Fresh admission verifies both scoped `ATTEMPT_CREATE` and `ATTEMPT_READ` in
+the start transaction. A learner missing read access can retry the same request
+after receiving it without losing the one allowed start. Exact start receipt
+recovery continues to require current start access. Reading the form and
+participant view independently requires current read access.
+The acknowledgement identifies the committed attempt and form. Read its
+participant view for the effective deadline. The D38 profile uses one attempt,
+zero cooldown, 20 randomly selected items, a 30-minute timer, and a saved
+scheduled rule granting total score and pass/fail. The closed reference fixture
+uses a bank of forty items. Family counts describe the deterministic fixture.
+
+`quizmaker.attempts.formal-exam-flow-enabled` controls registration and OpenAPI
+discovery. Fresh starts also require `formal-exam-start-enabled`, the formal
+result worker, attempt expiry, and the flat delivery, participant view,
+navigation, response acceptance and submission routes. Both formal start
+switches are off by default. Pause fresh starts by turning off just
+`formal-exam-start-enabled`. A currently authorized exact retry can recover the
+original acknowledgement while paused. Keep the participant routes, expiry and
+result workers available until the already admitted attempts are processed.
+
+With the flow enabled, publication binds the supported question contracts in the
+same transaction as the assigned version and its receipt. An already published
+exam can be prepared by an authorized publication command with a fresh key.
+Reusing the unchanged draft preserves the assignment version and attaches any
+missing contract bindings. Learner starts take the existing shared read path.
+
+The formal result worker finds committed finalization intents for D38. It
+finalizes through the existing automatic grade writer and registers a scheduled
+release using the configuration captured by the immutable assignment binding.
+A restart between those two independent commits finds the unresolved intent
+again. The release worker verifies the exact configuration ID, version, rule,
+subject, revision and assignment closing bound before disclosure. It uses the
+existing scheduled result retry and receipt rules. After a committed release,
+the authorized participant sees `totalScore` and `passed`. Per-item evidence and
+review stay withheld. The pass flag comes from the saved score decision.
+
+Monitor `quizmaker.result.formal.prepare.oldest_pending_ms` for the age in
+milliseconds of the oldest committed D38 finalization intent with neither a
+scheduled registration nor a committed release. The gauge covers that backlog independently
+of the worker's page cursor and returns to zero when it clears. Use the
+`quizmaker.result.formal.prepare` outcome counter to investigate repeated
+preparation failures and `quizmaker.result.scheduled.oldest_due_ms` for
+delays after registration. Before enabling fresh starts, agree and configure the target
+installation's escalation and pause thresholds for both stages. During a
+pause, keep draining existing work using the captured release configuration.
+
+For example, a learner starts at 17:45 for an exam that closes at 18:00, submits
+at 17:55, and earns 14 of 20 points. The effective deadline is 18:00. The score
+and pass flag appear only after the worker commits the release at or after the
+saved 18:00 schedule. A later authoring configuration cannot substitute its
+schedule for the one captured by the assignment.
+
+An installation supplies current assignment management, source and participant
+authority, a supported selection seed configuration, and explicit batch sizes
+and polling delays for the formal result and expiry workers. This delivery
+adds no production defaults for polling. Configure and prove those prerequisites
+on the target installation before enabling fresh starts. Keep the captured
+records and repair forward when admitted attempts already exist. Guest exams,
+translations, deadline extensions and manual result release are separate
+activation scopes.
+
 ### Internal retake eligibility calculation (#548)
 
 `RetakeEligibilityService` evaluates current server-verified immutable facts without reading or

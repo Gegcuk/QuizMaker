@@ -217,7 +217,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         var result = view.result();
         if (!reviewAvailable(result)) throw new AttemptDeliveryException(INACTIVE);
         var filtered = new ParticipantResultView(result.releaseVersion(), result.releasedAt(),
-                result.totalScore(), result.reviewAvailable(), result.items() == null ? null : result.items().stream().map(item ->
+                result.totalScore(), result.passed(), result.reviewAvailable(), result.items() == null ? null : result.items().stream().map(item ->
                 new ParticipantResultView.Item(item.formItemId(), item.score(), item.correctness(),
                         includeUserAnswers ? item.responseState() : null, includeUserAnswers ? item.submittedAnswer() : null,
                         includeCorrectAnswers ? item.correctAnswer() : null, includeCorrectAnswers ? item.explanation() : null)).toList());

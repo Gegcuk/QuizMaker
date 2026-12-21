@@ -12,6 +12,8 @@ public interface AssignmentStartContextService {
     Context lockAuthorizedPublication(Reference reference, AttemptSubject subject);
     Context lockPreviewPublication(Reference reference, AttemptSubject subject);
 
+    void requireParticipantReadAccess(Context context);
+
     Decision evaluateFreshStart(Context context);
 
     void lockCapacityForStart(Context context);

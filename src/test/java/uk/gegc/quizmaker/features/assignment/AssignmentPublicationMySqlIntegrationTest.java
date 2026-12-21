@@ -205,7 +205,7 @@ class AssignmentPublicationMySqlIntegrationTest {
         },Clock.fixed(TIME,ZoneOffset.UTC),metrics,mapper,manager,new ReleaseConfigurationReaderImpl(
                 new JdbcReleaseConfigurationRepository(new NamedParameterJdbcTemplate(sql)), manager),
                 new org.springframework.beans.factory.support.StaticListableBeanFactory()
-                        .getBeanProvider(uk.gegc.quizmaker.features.quiz.application.CompletionActivityPublicationService.class));
+                        .getBeanProvider(uk.gegc.quizmaker.features.quiz.application.CompletionActivityPublicationService.class), List.of());
     }
     static void login(String name) {
         var principal=org.springframework.security.core.userdetails.User.withUsername(name).password("unused").authorities("STALE_CACHED_AUTHORITY").build();

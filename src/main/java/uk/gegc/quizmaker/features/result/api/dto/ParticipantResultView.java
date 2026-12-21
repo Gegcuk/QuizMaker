@@ -11,9 +11,14 @@ public record ParticipantResultView(
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, minimum = "1", maximum = "1") int releaseVersion,
         @Schema(requiredMode = Schema.RequiredMode.REQUIRED, description = "UTC release instant.") Instant releasedAt,
         Score totalScore,
+        @Schema(description = "Present only when the saved result and current disclosure authorize pass/fail.") Boolean passed,
         @Schema(description = "Present and true only when completed review is currently authorized.") Boolean reviewAvailable,
         List<Item> items) {
     public ParticipantResultView { items = items == null ? null : List.copyOf(items); }
+    public ParticipantResultView(int releaseVersion, Instant releasedAt, Score totalScore, Boolean reviewAvailable,
+            List<Item> items) {
+        this(releaseVersion, releasedAt, totalScore, null, reviewAvailable, items);
+    }
     @Override public String toString() { return "ParticipantResultView"; }
 
     @Schema(name = "ReleasedPracticeScore", description = "Exact raw points and normalized integer basis points, 10000 = 100%. No floating-point authority.")

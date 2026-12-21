@@ -11,6 +11,8 @@ import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfigurati
 public interface ResultReleaseRepository {
     /** Serializes first release with grading and other release commands under the intent/lifecycle locks. */
     Source lockSource(UUID submissionId);
+    /** Read the exact immutable release reference of a classified formal start, if any. */
+    Optional<FormalConfiguration> formalConfiguration(Source source);
     Optional<UUID> submission(UUID attemptId);
     /** Retained assignment-start evidence is independent of readiness and release rows. */
     boolean assignmentBound(UUID attemptId);
@@ -21,6 +23,8 @@ public interface ResultReleaseRepository {
     Optional<ReleaseConfiguration> scheduledRule(UUID resultId);
     Optional<ReleaseConfiguration> manualRule(UUID resultId);
     void insert(ResultRelease release);
+
+    record FormalConfiguration(UUID id, long version, Instant closesAt) { }
 
     record Source(UUID submissionId, UUID resultId, Binding binding, UUID quizId, UUID ownerId,
                   UUID subjectId, Instant createdAt) {

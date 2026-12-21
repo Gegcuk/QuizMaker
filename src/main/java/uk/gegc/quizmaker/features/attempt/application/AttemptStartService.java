@@ -113,6 +113,9 @@ public interface AttemptStartService {
     /** Public assigned scenario start. Only the exact scenario assignment variant is eligible. */
     AssignedScenarioStart startAssignedScenario(AssignmentCommand command);
 
+    /** Explicit D38 admission. A pause denies fresh starts but permits authorized exact replay. */
+    Result startFormalExam(AssignmentCommand command, boolean newStartsEnabled);
+
     Result startAssignedCompletionActivity(AssignedActivityCommand command);
 
     record AssignedActivityCommand(Reference assignment, UUID activityId, UUID noticeId, int noticeVersion, Key key) {

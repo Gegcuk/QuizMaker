@@ -84,6 +84,39 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
         return UUID.fromString(row.getString(column));
     }
 
+    @Override public Optional<FormalConfiguration> formalConfiguration(Source source) {
+        try {
+            return jdbc.getJdbcTemplate().query("""
+                    SELECT BIN_TO_UUID(c.id) configuration_id,c.publication_version,v.closes_at,
+                        v.schema_version=1 AND BINARY v.status='PUBLISHED' AND v.policy_schema_version=1
+                        AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
+                        AND b.formal_participant_id=UUID_TO_BIN(?) AND v.quiz_revision_id=UUID_TO_BIN(?)
+                        AND c.quiz_id=UUID_TO_BIN(?) AND c.revision_id=v.quiz_revision_id
+                        AND v.formal_exam->'$.release.rule'=CAST(c.canonical_configuration AS JSON) AS consistent
+                    FROM attempt_assignment_start_binding b
+                    JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
+                    LEFT JOIN result_release_configurations c
+                        ON c.id=UUID_TO_BIN(v.formal_exam->>'$.release.configurationId')
+                        AND c.publication_version=CAST(v.formal_exam->>'$.release.publicationVersion' AS UNSIGNED)
+                    WHERE b.attempt_id=UUID_TO_BIN(?)
+                        AND (b.formal_participant_id IS NOT NULL OR BINARY v.preset_id='FORMAL_EXAM')
+                    """, ps -> {
+                ps.setString(1, source.subjectId().toString());
+                ps.setString(2, source.binding().quizRevisionId().toString());
+                ps.setString(3, source.quizId().toString());
+                ps.setString(4, source.binding().attemptId().toString());
+            }, (row, index) -> {
+                require(row.getBoolean("consistent"), CORRUPT);
+                var close = row.getObject("closes_at", LocalDateTime.class);
+                require(close != null, CORRUPT);
+                return new FormalConfiguration(uuid(row, "configuration_id"), row.getLong("publication_version"),
+                        close.toInstant(ZoneOffset.UTC));
+            }).stream().findFirst();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
     @Override public Optional<UUID> submission(UUID attemptId) {
         try {
             return jdbc.query("SELECT BIN_TO_UUID(id) id FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(:id) FOR SHARE",

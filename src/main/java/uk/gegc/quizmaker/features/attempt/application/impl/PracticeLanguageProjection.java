@@ -72,7 +72,7 @@ public class PracticeLanguageProjection {
                         required(fields, new Key(EXPLANATION, null, null)));
             }).toList();
             result = new ParticipantResultView(result.releaseVersion(), result.releasedAt(),
-                    result.totalScore(), result.reviewAvailable(), localized);
+                    result.totalScore(), result.passed(), result.reviewAvailable(), localized);
         }
         return new Localized(choice, new ParticipantForm(permitted.id(), permitted.schemaVersion(), projected),
                 Set.copyOf(originalItems), result, texts);

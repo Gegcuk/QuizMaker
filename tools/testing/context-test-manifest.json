@@ -73,6 +73,7 @@
     "uk.gegc.quizmaker.features.attempt.api.AttemptSubmissionOpenApiTest",
     "uk.gegc.quizmaker.features.attempt.api.DraftCommandActivationTest",
     "uk.gegc.quizmaker.features.attempt.api.DraftCommandOpenApiTest",
+    "uk.gegc.quizmaker.features.attempt.api.FormalExamStartActivationTest",
     "uk.gegc.quizmaker.features.attempt.api.NavigationActivationTest",
     "uk.gegc.quizmaker.features.attempt.api.NavigationOpenApiTest",
     "uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayOpenApiContractTest",

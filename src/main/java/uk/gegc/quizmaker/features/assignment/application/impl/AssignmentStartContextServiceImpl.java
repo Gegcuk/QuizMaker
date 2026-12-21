@@ -8,6 +8,7 @@ import uk.gegc.quizmaker.features.assignment.application.AssignmentEligibilitySe
 import uk.gegc.quizmaker.features.assignment.application.AssignmentParticipantAuthority;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentStartContextService;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.CapacityEnforcement;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Snapshot;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Status;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.*;
@@ -52,7 +53,13 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
         return lockPublication(reference, subject, true);
     }
 
-    private Context lockPublication(Reference reference, AttemptSubject subject, boolean preview) {
+    @Override
+    public void requireParticipantReadAccess(Context context) {
+        requireAccess(context.assignment(), context.subject(), context.facts().binding(),
+                context.facts().publication(), true);
+    }
+
+    private Context lockPublication(Reference reference, AttemptSubject subject, boolean readAccess) {
         var head = publications.headForStart(reference.assignmentId())
                 .orElseThrow(() -> new AssignmentPublicationException(UNAVAILABLE));
         require(head.publicationId() != null, UNAVAILABLE);
@@ -63,10 +70,15 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
                 && snapshot.scope().equals(head.scope()) && publications.matchesCapturedOwner(head, snapshot.ownerId()), UNAVAILABLE);
 
         var binding = Binding.of(snapshot, subject);
-        var access = lockParticipantAccess(binding, snapshot.definition().quizRevisionId(), preview);
-        require(access != null, UNAVAILABLE);
         var publication = head.revoked() ? Publication.REVOKED
                 : snapshot.id().equals(head.publicationId()) ? Publication.CURRENT : Publication.SUPERSEDED;
+        return requireAccess(snapshot, subject, binding, publication, readAccess);
+    }
+
+    private Context requireAccess(Snapshot snapshot,
+            AttemptSubject subject, Binding binding, Publication publication, boolean readAccess) {
+        var access = lockParticipantAccess(binding, snapshot.definition().quizRevisionId(), readAccess);
+        require(access != null, UNAVAILABLE);
         var facts = new Facts(AssignmentEligibility.VERSION, binding, publication,
                 access.resourceAccess(), access.visibility(), access.organizationMembership());
         var context = new Context(AssignmentEligibility.VERSION, snapshot, subject, facts);
@@ -74,13 +86,13 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
         return context;
     }
 
-    private AssignmentParticipantAuthority.Access lockParticipantAccess(Binding binding, UUID quizRevisionId, boolean preview) {
+    private AssignmentParticipantAuthority.Access lockParticipantAccess(Binding binding, UUID quizRevisionId, boolean readAccess) {
         try {
             // A primary bean cannot override ambiguous authority providers.
             var providers = authorities.stream().limit(2).toList();
             require(providers.size() == 1, UNAVAILABLE);
             var authority = providers.get(0);
-            if (!preview) return authority.lockAccess(binding, quizRevisionId);
+            if (!readAccess) return authority.lockAccess(binding, quizRevisionId);
             var grant = authority.lockAttemptAccess(binding, quizRevisionId, PermissionName.ATTEMPT_READ);
             return grant == null ? null : grant.access();
         } catch (AssignmentPublicationException bounded) {

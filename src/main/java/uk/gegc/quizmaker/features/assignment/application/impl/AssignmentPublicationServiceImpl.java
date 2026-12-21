@@ -44,12 +44,13 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
     private final TransactionTemplate transaction;
     private final FormalAssignmentPublication formal;
     private final ObjectProvider<CompletionActivityPublicationService> activities;
+    private final List<FormalAssignmentQuestionBinding> formalBindings;
 
     public AssignmentPublicationServiceImpl(AssignmentPublicationRepository repository, AuthenticatedUserLookup users,
             List<AssignmentSourceVerifier> sources, List<AssignmentManagementAuthority> authorities,
             List<AssignmentAdministrationService> administration, MembershipResolver memberships, Clock clock, MeterRegistry metrics,
             ObjectMapper mapper, PlatformTransactionManager manager, ReleaseConfigurationReader releases,
-            ObjectProvider<CompletionActivityPublicationService> activities) {
+            ObjectProvider<CompletionActivityPublicationService> activities, List<FormalAssignmentQuestionBinding> formalBindings) {
         this.repository=repository; this.users=users; this.sources=List.copyOf(sources); this.memberships=memberships;
         this.authorities=List.copyOf(authorities);
         this.administration=List.copyOf(administration);
@@ -58,6 +59,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.formal = new FormalAssignmentPublication(repository, releases);
         this.activities = activities;
+        this.formalBindings = List.copyOf(formalBindings);
     }
     @Override public Result create(Save command) { return save(command,Operation.CREATE); }
     @Override public Result save(Save command) { return save(command,Operation.SAVE); }
@@ -142,6 +144,7 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                         published.snapshot().id(),head.draftId());
                 repository.point(head,next);
             }
+            for (var binding : formalBindings) binding.bind(published.snapshot().definition());
             repository.record(head.assignmentId(),actor,c.commandId(),new Receipt(Operation.PUBLISH,hash,next.version(),published.snapshot().id()),now);
             return new Result(next.version(),published,false);
         });
