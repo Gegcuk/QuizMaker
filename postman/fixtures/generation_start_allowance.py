@@ -75,7 +75,7 @@ def prepare(root):
 
 def contract(root):
     for name, route in [('discovery', '/api/v1/api-summary'), ('auth', '/v3/api-docs/auth'),
-                        ('quizzes', '/v3/api-docs/quizzes')]:
+                        ('quizzes', '/v3/api-docs/quizzes'), ('documents', '/v3/api-docs/documents')]:
         local.save_private(root / (name + '.json'), local.api('GET', route))
     spec = json.loads((root / 'quizzes.json').read_text())
     for source in ('document', 'text', 'upload'):
@@ -83,6 +83,10 @@ def contract(root):
         local.require('Retry-After' in operation['responses']['429']['headers']
                       and '503' in operation['responses'],
                       f'The live {source} start contract must document allowance failures.')
+    documents = json.loads((root / 'documents.json').read_text())
+    page = documents['paths']['/api/documents']['get']['responses']['200']['content']['application/json']
+    local.require(page['schema']['$ref'] == '#/components/schemas/DocumentPageResponse',
+                  'The live document listing contract must return a typed page.')
 
 
 def seed(root, catalog):

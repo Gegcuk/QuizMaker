@@ -34,7 +34,8 @@ Content-Type: application/json
 ```
 
 - An exact retry returns `202 Accepted` with the existing `QuizGenerationResponse` and job ID. A replay may report a terminal job status when the original job has already completed or failed.
-- `409 Conflict` means the key was already used for a materially different command. Do not retry it. Ask the user to confirm the changed command, then create a new key.
+- `409 Conflict` with type `https://quizzence.com/docs/errors/idempotency-conflict` means the key was already used for a materially different command. Ask the user to confirm the changed command, then create a new key for it.
+- `409 Conflict` with type `https://quizzence.com/docs/errors/data-conflict` and title `Quiz Generation Already Active` means another generation is queued or running. Wait until that job reaches a terminal status, then retry the original command with the same key and payload.
 - `503 Service Unavailable` with `Retry-After: 3` means the matching upload/text request is still being initialized or cannot yet be resumed safely. Retry later with the same key.
 - `429 Too Many Requests` applies to a new start while its shared allowance is exhausted. Wait the whole seconds in `Retry-After` or `retryAfterSeconds`, then retry with the same key and payload.
 - A new start returns `503 Service Unavailable` when the allowance cannot be checked. Retry later with the same key. An exact authorized replay can recover an already accepted job without checking the start allowance.
@@ -75,7 +76,7 @@ One account can have one active job, including queued work. Document, text and u
 
 If an exact retry is waiting for the operation lock while the original request accepts a job, the server reloads the committed operation and returns the original job. A distinct request rejected by the active-job constraint receives `409 Conflict` through any of the three routes.
 
-Before preparing a new text or upload source, the server checks the current allowance without spending it. An exhausted window or unavailable allowance store stops source preparation. The final acceptance transaction still checks and spends the allowance atomically. If a source was prepared during a concurrent start and loses admission at the final check, the operation retains that source for an exact retry.
+Before preparing a new text or upload source, the server checks the current allowance and then looks for an active job. An exhausted window, unavailable allowance store or active job stops source preparation. The final acceptance transaction checks and spends the allowance atomically and enforces the one-active-job constraint. If a source was prepared during a concurrent start and loses admission at the final check, the operation retains that source for an exact retry.
 
 Apply Flyway V204 before serving starts with this version. The migration adds one bounded window row per account that starts generation. Existing job and idempotency records remain readable. Counts from the old in-memory counters cannot carry over. During a mixed-version rollout, old instances still apply their own counters, so the shared limit is authoritative once all three routes are served only by updated instances. If an installation must keep the shared limit throughout a rollout, pause new starts at routing until the updated instances serve them. Rolling back to old code restores its per-process behavior and leaves the additive table intact.
 

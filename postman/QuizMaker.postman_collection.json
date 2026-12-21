@@ -53707,10 +53707,10 @@
     },
     {
       "name": "59 Shared quiz generation start allowance",
-      "description": "Verify the public Quizzes generateQuizFromDocument, generateQuizFromText, generateQuizFromUpload and cancelGenerationJob contracts. Exact retries use their original body and Idempotency-Key. The localhost fixture holds dispatch, verifies durable job and billing effects, and removes the isolated catalog and uploads.",
+      "description": "Verify the public Quizzes generateQuizFromDocument, generateQuizFromText, generateQuizFromUpload and cancelGenerationJob contracts and the Documents getUserDocuments contract. Exact retries use their original body and Idempotency-Key. The localhost fixture holds dispatch, verifies durable job and billing effects, and removes the isolated catalog and uploads.",
       "item": [
         {
-          "name": "Discover Auth and Quizzes",
+          "name": "Discover Auth, Quizzes and Documents",
           "event": [
             {
               "listen": "prerequest",
@@ -53733,9 +53733,10 @@
                 "exec": [
                   "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
                   "const groups = pm.response.json().groups;",
-                  "pm.test('Auth and Quizzes are discoverable', () => {",
+                  "pm.test('Auth, Quizzes and Documents are discoverable', () => {",
                   "    pm.expect(groups.find(group => group.group === 'auth').specUrl).to.eql('/v3/api-docs/auth');",
                   "    pm.expect(groups.find(group => group.group === 'quizzes').specUrl).to.eql('/v3/api-docs/quizzes');",
+                  "    pm.expect(groups.find(group => group.group === 'documents').specUrl).to.eql('/v3/api-docs/documents');",
                   "});"
                 ]
               }
@@ -53970,7 +53971,7 @@
           "response": []
         },
         {
-          "name": "Reject active job conflict from text",
+          "name": "Reject active job conflict from text with its original key",
           "event": [
             {
               "listen": "test",
@@ -54022,7 +54023,55 @@
           "response": []
         },
         {
-          "name": "Reject active job conflict from upload",
+          "name": "Reject active job conflict from text without a key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-text",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q269TextRequest}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject active job conflict from upload with its original key",
           "event": [
             {
               "listen": "test",
@@ -54078,6 +54127,96 @@
                 }
               ]
             }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject active job conflict from upload without a key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "pm.test('The active-job conflict has a safe business problem', () => {",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem.type).to.eql('https://quizzence.com/docs/errors/data-conflict');",
+                  "    pm.expect(problem.title).to.eql('Quiz Generation Already Active');",
+                  "    pm.expect(problem).to.not.have.property('jobId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/generate-from-upload",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "fixtures/generation-notes.txt",
+                  "contentType": "text/plain"
+                },
+                {
+                  "key": "difficulty",
+                  "type": "text",
+                  "value": "MEDIUM"
+                },
+                {
+                  "key": "questionsPerType",
+                  "type": "text",
+                  "value": "{\"TRUE_FALSE\":1}"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "List the original document after the active job conflicts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Only the original source is visible to the author', () => {",
+                  "    const page = pm.response.json();",
+                  "    pm.expect(page.totalElements).to.eql(1);",
+                  "    pm.expect(page.content.map(document => document.id)).to.eql([pm.environment.get('q269AuthorDocumentId')]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q269AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/documents"
           },
           "response": []
         },

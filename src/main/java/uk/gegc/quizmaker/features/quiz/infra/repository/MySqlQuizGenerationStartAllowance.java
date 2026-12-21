@@ -9,6 +9,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationStartAllowance;
+import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationJobAlreadyActiveException;
 import uk.gegc.quizmaker.features.quiz.domain.exception.GenerationStartAllowanceUnavailableException;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationOperationType;
 import uk.gegc.quizmaker.shared.exception.RateLimitExceededException;
@@ -39,10 +40,20 @@ public class MySqlQuizGenerationStartAllowance implements QuizGenerationStartAll
 
     @Override
     public void checkAvailable(UUID userId, GenerationOperationType operation) {
+        var account = PrivateSqlText.of(userId.toString());
         try {
-            // Source preparation happens outside the job transaction. This read neither locks nor spends the allowance.
-            jdbc.query(READ_WINDOW, this::readWindow, PrivateSqlText.of(userId.toString()))
+            // Source preparation happens outside the job transaction. These reads leave admission to that transaction.
+            jdbc.query(READ_WINDOW, this::readWindow, account)
                     .stream().findFirst().ifPresent(window -> checkWindow(window, operation));
+            Boolean active = jdbc.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM quiz_generation_jobs
+                        WHERE active_username = (SELECT username FROM users WHERE user_id = UUID_TO_BIN(?))
+                    )
+                    """, Boolean.class, account);
+            if (Boolean.TRUE.equals(active)) {
+                throw new GenerationJobAlreadyActiveException();
+            }
         } catch (DataAccessException failure) {
             throw unavailable(operation);
         }

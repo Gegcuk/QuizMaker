@@ -389,19 +389,26 @@ class QuizControllerGenerateFromTextTest {
         String firstJson = generationJson(GenerationOperationType.DOCUMENT, owner);
         String firstJob = acceptedJob(startAsAuthor(GenerationOperationType.DOCUMENT, firstJson, UUID.randomUUID().toString()));
         String nextJson = type == GenerationOperationType.DOCUMENT ? firstJson : generationJson(type, owner);
+        long initialDocuments = documentRepository.count();
+        long initialChunks = documentChunkRepository.count();
         long initialReservations = reservations.count();
         String nextKey = UUID.randomUUID().toString();
-        var conflict = startAsAuthor(type, nextJson, nextKey).getResponse();
-        assertThat(conflict.getStatus()).isEqualTo(409);
-        var problem = objectMapper.readTree(conflict.getContentAsByteArray());
-        assertThat(problem.path("type").asText()).isEqualTo("https://quizzence.com/docs/errors/data-conflict");
-        assertThat(problem.path("title").asText()).isEqualTo("Quiz Generation Already Active");
+        for (String commandKey : new String[]{nextKey, nextKey, null, null, null, null, null, null}) {
+            var conflict = startAsAuthor(type, nextJson, commandKey).getResponse();
+            assertThat(conflict.getStatus()).isEqualTo(409);
+            var problem = objectMapper.readTree(conflict.getContentAsByteArray());
+            assertThat(problem.path("type").asText()).isEqualTo("https://quizzence.com/docs/errors/data-conflict");
+            assertThat(problem.path("title").asText()).isEqualTo("Quiz Generation Already Active");
+        }
+        assertThat(documentRepository.count()).isEqualTo(initialDocuments);
+        assertThat(documentChunkRepository.count()).isEqualTo(initialChunks);
         assertThat(jobRepository.count()).isOne();
         assertThat(reservations.count()).isEqualTo(initialReservations);
         assertThat(acceptedStarts(owner)).isOne();
         cancelAsAuthor(firstJob);
         assertThat(acceptedJob(startAsAuthor(type, nextJson, nextKey))).isNotEqualTo(firstJob);
         assertThat(acceptedStarts(owner)).isEqualTo(2);
+        assertThat(documentRepository.count()).isEqualTo(initialDocuments + (type == GenerationOperationType.DOCUMENT ? 0 : 1));
     }
 
     @ParameterizedTest
@@ -428,12 +435,14 @@ class QuizControllerGenerateFromTextTest {
         assertThat(acceptedStarts(owner)).isOne();
     }
 
-    @Test
-    void sourcePreparedAfterAWinningPrecheckIsReusedWhenTheSameKeyCanStart() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"1,409", "2,429"})
+    void sourcePreparedAfterAWinningPrecheckIsReusedWhenTheSameKeyCanStart(int priorStarts, int denialStatus)
+            throws Exception {
         var owner = userRepository.findByUsername("testuser").orElseThrow();
         String documentJson = generationJson(GenerationOperationType.DOCUMENT, owner);
         String textJson = generationJson(GenerationOperationType.TEXT, owner);
-        setAcceptedStarts(owner, 2);
+        setAcceptedStarts(owner, priorStarts);
         Gate beforePreparation = new Gate();
         AtomicBoolean firstRead = new AtomicBoolean(true);
         doAnswer(call -> {
@@ -452,8 +461,9 @@ class QuizControllerGenerateFromTextTest {
             assertThat(documentRepository.count()).isOne();
             String winner = acceptedJob(startAsAuthor(GenerationOperationType.DOCUMENT, documentJson,
                     UUID.randomUUID().toString()));
+            long winnerReservations = reservations.count();
             beforePreparation.proceed.countDown();
-            assertThat(loser.get(20, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(429);
+            assertThat(loser.get(20, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(denialStatus);
             var denied = operations.findByUserIdAndOperationTypeAndIdempotencyKey(owner.getId(),
                     GenerationOperationType.TEXT, key).orElseThrow();
             UUID prepared = denied.getSourceDocumentId();
@@ -462,8 +472,12 @@ class QuizControllerGenerateFromTextTest {
             assertThat(documentRepository.existsById(prepared)).isTrue();
             assertThat(documentRepository.count()).isEqualTo(2);
             assertThat(jobRepository.count()).isOne();
+            assertThat(acceptedStarts(owner)).isEqualTo(priorStarts + 1);
+            assertThat(reservations.count()).isEqualTo(winnerReservations);
             cancelAsAuthor(winner);
-            expireAllowance(owner);
+            if (denialStatus == 429) {
+                expireAllowance(owner);
+            }
             String recovered = acceptedJob(startAsAuthor(GenerationOperationType.TEXT, textJson, key));
             assertThat(jobRepository.findById(UUID.fromString(recovered)).orElseThrow().getDocumentId()).isEqualTo(prepared);
             assertThat(documentRepository.count()).isEqualTo(2);

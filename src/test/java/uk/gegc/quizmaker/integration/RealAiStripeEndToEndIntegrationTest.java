@@ -109,7 +109,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.flyway.enabled=false",
         "quizmaker.features.billing=true"
 })
-@Sql(scripts = "/db/migration/V204__create_quiz_generation_start_windows.sql",
+@Sql(scripts = {"/db/migration/V21__add_active_job_constraint.sql", "/db/migration/V204__create_quiz_generation_start_windows.sql"},
         executionPhase = Sql.ExecutionPhase.BEFORE_TEST_CLASS)
 @Sql(statements = "DROP TABLE IF EXISTS quiz_generation_start_windows",
         executionPhase = Sql.ExecutionPhase.AFTER_TEST_CLASS)
