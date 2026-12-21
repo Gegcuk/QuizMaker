@@ -24,6 +24,7 @@ LABEL = 'quizmaker.formal-exam-conformance-fixture'
 CATALOG = re.compile(r'quizmaker_668_[a-f0-9]{12}')
 FOLDER = '60 Formal exam D38'
 START = '/api/v2/attempts/assignments/{assignmentId}/formal'
+PARTICIPANT = '/api/v2/attempts/{attemptId}'
 QUIZ_PUBLICATION = '/api/v1/quizzes/{quizId}/publications'
 RELEASE_CONFIGURATION = '/api/v1/quizzes/{quizId}/revisions/{revisionId}/release-configurations'
 ASSIGNMENT_PUBLICATION = '/api/v1/assignments/{assignmentId}/publish'
@@ -114,6 +115,87 @@ def command(path, body, token, key, expected=200):
         return json.load(response), response.headers
 
 
+def restart(root, phase, pause=False):
+    overlay = root / 'overlay.json'
+    settings = json.loads(overlay.read_text())
+    app = settings['services']['app']
+    app['labels'][LABEL + '-phase'] = phase
+    if pause:
+        app['environment']['QUIZMAKER_ATTEMPTS_FORMAL_EXAM_START_ENABLED'] = 'false'
+    previous = local.docker('inspect', '--format', '{{.Id}}', local.APP)
+    local.save_private(overlay, settings)
+    switch_app(root, overlay)
+    local.require(local.docker('inspect', '--format', '{{.Id}}', local.APP) != previous,
+                  'Expected a new application container.')
+    local.require(local.docker('exec', local.APP, 'sha256sum', '/app/app.jar').split()[0]
+                  == (root / 'jar.sha256').read_text().strip(), 'The restarted application JAR changed.')
+
+
+def form_rows(catalog, attempt, form):
+    return [row.split('\t') for row in database(f"""
+        SELECT LOWER(BIN_TO_UUID(i.id)), LOWER(BIN_TO_UUID(i.source_item_id)), LOWER(BIN_TO_UUID(a.id))
+        FROM attempt_form_item i LEFT JOIN attempt_accepted_response a
+            ON a.form_id=i.form_id AND a.form_item_id=i.id AND a.attempt_id={local.identifier(attempt)}
+        WHERE i.form_id={local.identifier(form)} ORDER BY i.position;
+        """, catalog)]
+
+
+def prepare_active_restart(root, catalog, paths, learner, assignment, launch, start_key, closes_at):
+    token = local.login(learner)
+    try:
+        started, _ = command(START.format(assignmentId=assignment), launch, token, start_key)
+        local.require(started['replayed'] is False, 'Expected a new formal start.')
+        attempt, form = started['attemptId'], started['formId']
+        route = PARTICIPANT.format(attemptId=attempt)
+        first = local.api('GET', route + '/form', token=token)
+        local.require(first['formId'] == form and len(first['items']) == 1
+                      and first['items'][0]['position'] == 0, 'Expected the first item of the saved form.')
+        next_item = example(paths[PARTICIPANT + '/navigation/next']['post'], 'next')
+        next_item.update(expectedStateVersion=first['stateVersion'], expectedNavigationVersion=first['navigation']['version'])
+        command(route + '/navigation/next', next_item, token, str(uuid.uuid4()), expected=409)
+        answer = example(paths[PARTICIPANT + '/responses']['post'])
+        answer.update(formItemId=first['items'][0]['id'], expectedStateVersion=first['stateVersion'])
+        answer_key, move_key = (str(uuid.uuid4()) for _ in range(2))
+        accepted, _ = command(route + '/responses', answer, token, answer_key)
+        local.require(accepted['replayed'] is False and 'feedback' not in accepted,
+                      'Expected an original acceptance with feedback withheld.')
+        next_item['expectedStateVersion'] = accepted['stateVersion']
+        moved, _ = command(route + '/navigation/next', next_item, token, move_key)
+        view = local.api('GET', route, token=token)
+        local.require(moved['replayed'] is False and view['execution'] == 'IN_PROGRESS'
+                      and view['timingDetails']['effectiveDeadline'] == closes_at,
+                      'Expected an active exam with the captured deadline.')
+        rows = form_rows(catalog, attempt, form)
+        local.require(len(rows) == 20 and rows[0][0] == answer['formItemId']
+                      and rows[0][2] == accepted['acceptedResponseId'] and rows[1][0] == moved['formItemId']
+                      and all(row[2] == 'NULL' for row in rows[1:]), 'Expected the original answer and ordered form.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+
+    restart(root, 'active-resume')
+    local.require(form_rows(catalog, attempt, form) == rows,
+                  'The active restart changed the accepted answer or the twenty ordered items.')
+    token = local.login(learner)
+    try:
+        resumed = local.api('GET', route, token=token)
+        second = local.api('GET', route + '/form', token=token)
+        local.require(resumed['execution'] == 'IN_PROGRESS' and resumed['formId'] == form
+                      and resumed['timingDetails']['effectiveDeadline'] == view['timingDetails']['effectiveDeadline'],
+                      'The active restart changed the form, execution state or saved deadline.')
+        local.require(second['formId'] == form and len(second['items']) == 1
+                      and second['items'][0]['id'] == moved['formItemId'] and second['items'][0]['position'] == 1
+                      and second['navigation']['version'] == moved['navigation']['version'],
+                      'Expected the saved second item before replaying any command.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    observation = 'Recreated the active application and verified the same second item, deadline, answer and ordered form.'
+    (root / 'active-restart.log').write_text(observation + '\n')
+    print(observation, flush=True)
+    return {'d38ResumeAttempt': attempt, 'd38ResumeForm': form, 'd38ResumeItem': moved['formItemId'],
+            'd38AnswerKey': answer_key, 'd38AnswerBody': json.dumps(answer), 'd38AnswerAck': json.dumps(accepted),
+            'd38MoveKey': move_key, 'd38MoveBody': json.dumps(next_item), 'd38MoveAck': json.dumps(moved)}
+
+
 def seed(root, catalog, specs):
     local.sql = lambda statement: database(statement, catalog)
     local.STATE_PATH = root / 'users.private.json'
@@ -163,7 +245,7 @@ def seed(root, catalog, specs):
             INSERT INTO fixture_scenario_scope VALUES ({keys});
             """, catalog)
         now = datetime.now(timezone.utc).replace(microsecond=0)
-        close = now + timedelta(seconds=45)
+        close = now + timedelta(seconds=120)
         closes_at = close.isoformat().replace('+00:00', 'Z')
         scheduled = example(quiz_paths[RELEASE_CONFIGURATION + '/preview']['post'])
         scheduled['schedule'].update(localTime=close.replace(tzinfo=None).isoformat(), zoneId='UTC', offset='Z')
@@ -184,10 +266,12 @@ def seed(root, catalog, specs):
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
 
-    launch = example(specs['attempts-v2']['paths'][START]['post'])
+    attempt_paths = specs['attempts-v2']['paths']
+    launch = example(attempt_paths[START]['post'])
     launch.update(publicationId=published['publicationId'], publicationNumber=published['publicationNumber'])
     values = {'baseUrl': local.BASE_URL, 'd38Assignment': assignment, 'd38Revision': revision,
               'd38StartKey': start_key, 'd38StartBody': json.dumps(launch), 'd38Deadline': closes_at}
+    values.update(prepare_active_restart(root, catalog, attempt_paths, learner, assignment, launch, start_key, closes_at))
     for prefix, account in [('d38Learner', learner), ('d38Outsider', outsider)]:
         values.update({prefix + field.capitalize(): account[field] for field in ('username', 'password')})
     local.save_private(root / 'runner.private.json', {'name': 'Disposable D38 fixture', '_postman_variable_scope': 'environment',
@@ -220,11 +304,7 @@ def check(catalog, assignment, release_id):
 
 def verify_restart(root, catalog, assignment, learner, launch, key, release_id):
     attempt = check(catalog, assignment, release_id)
-    overlay = root / 'overlay.json'
-    paused = json.loads(overlay.read_text())
-    paused['services']['app']['environment']['QUIZMAKER_ATTEMPTS_FORMAL_EXAM_START_ENABLED'] = 'false'
-    local.save_private(overlay, paused)
-    switch_app(root, overlay)
+    restart(root, 'paused-replay', pause=True)
     token = local.login(learner)
     try:
         route = START.format(assignmentId=assignment)
@@ -240,7 +320,9 @@ def verify_restart(root, catalog, assignment, learner, launch, key, release_id):
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     local.require(check(catalog, assignment, release_id) == attempt, 'Restart or replay changed the durable outcome.')
-    print('Verified one attempt, submission, grade, release, receipt and twenty responses after restart.')
+    observation = 'Verified one attempt, submission, grade, release, start receipt and twenty responses after paused restart.'
+    (root / 'paused-restart.log').write_text(observation + '\n')
+    print(observation, flush=True)
 
 
 def cleanup(root):

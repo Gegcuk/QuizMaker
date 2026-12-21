@@ -5158,6 +5158,13 @@ family counts of 8, 4, 4, 2 and 2. Read one question at a time, deny next before
 answering, and deny return to a previously answered question. Exact start,
 advance and submit replays recover the original outcomes. A foreign learner
 with attempt permissions cannot start or read the same assignment attempt.
+For a rostered learner with start permission alone, verify that a denied start
+leaves no binding, form, timer, expiry work, allowance guard or receipt. Grant
+read permission and retry with the original key. After revoking read access,
+the start receipt still replays under current start authority. The form is
+unavailable. On a separate bank published through the regular authoring APIs,
+two learners receive distinct selection contexts tied to their own committed
+start commands. Each gets twenty distinct items from the same revision.
 
 Grade the submission through the real formal worker. Its scheduled record must
 reference the original release configuration after a newer one is published.
@@ -5168,6 +5175,17 @@ explicit false pass flag. Both results omit per-item evidence and review. The
 existing last-allowance, replay, caller rollback and independent-entrant tests
 exercise the admission transaction, while the scheduled release suite covers
 the underlying worker's failure and restart behavior.
+
+In the same-attempt terminal race, hold the winner's real lifecycle lock.
+When submit holds it, the deadline worker skips the busy row and subsequently
+observes the committed voluntary result. When expiry holds it, observe the
+participant request waiting on that MySQL row before allowing expiry to commit.
+The submit returns a conflict. Read the terminal state, original accepted answer,
+winning receipt and single finalization intent in a fresh transaction. Check
+release uniqueness by counting the durable rows for each attempt. The preparation
+age check rolls back a reached scheduled-registration insert, observes the
+pending intent age across pages, then verifies one registration and a cleared
+gauge after retry.
 
 ### Assignment participant capacity (#1065)
 

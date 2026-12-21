@@ -50,8 +50,9 @@ public class FormalExamStartController {
                     including current organization membership where applicable. The saved publication supplies the form,
                     one personal attempt, timer, and scheduled score and pass/fail release. Read the participant view
                     for the saved deadline and current state. No client policy or timing overrides are accepted.
-                    Fresh starts require the current publication and open window. Repeat the original key and body
-                    after a lost acknowledgement. With current access, exact replay works during a new-start pause
+                    Fresh starts also require current ATTEMPT_READ for that scope, the current publication and an open
+                    window. Repeat the original key and body after a lost acknowledgement. With current start access,
+                    exact replay works during a new-start pause
                     and after publication replacement. Disabling the flow removes this operation from discovery.
                     """)
     @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true,

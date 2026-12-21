@@ -1861,8 +1861,12 @@ python3 -B postman/fixtures/formal_exam.py run "$run_dir"
 
 The runner prepares a published synthetic exam with 40 true/false items for
 focused HTTP coverage. The automated MySQL conformance test exercises the fixed
-five-family D38 bank. The folder checks roster access, the captured deadline,
-exact start replay, current-item delivery, and submission of 20 responses.
+five-family D38 bank. The runner denies next before an answer, accepts the
+first response and advances to the second question. It recreates the application
+container with the same JAR and checks that the accepted response and all
+twenty ordered item identities survived in MySQL. The folder then checks
+roster access, exact start, answer and navigation replay, the same deadline
+and second question, and submission of all 20 responses.
 The result remains hidden before the scheduled instant and then exposes the
 14/20 score and pass flag to the learner. Use a new private directory on each run.
 

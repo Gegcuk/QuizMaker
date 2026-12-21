@@ -20,8 +20,9 @@ public interface AssignmentParticipantAuthority {
     Access lockAccess(Binding binding, UUID quizRevisionId);
 
     /**
-     * Verify the exact operation permission and current scoped access to a committed attempt's
-     * captured publication. The same transaction and diagnostic rules as lockAccess apply.
+     * Verify the exact operation permission and current scoped access to the captured publication.
+     * Also used to verify read access before starting or previewing an assigned attempt.
+     * The same transaction and diagnostic rules as lockAccess apply.
      * Use the caller's existing lifecycle lock order. Do not acquire the assignment head here:
      * administrative cancellation acquires it before the lifecycle. Current participant rights
      * must come from their authoritative scope, independently of availability for new starts.

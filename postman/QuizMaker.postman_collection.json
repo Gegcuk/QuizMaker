@@ -54791,7 +54791,7 @@
     },
     {
       "name": "60 Formal exam D38",
-      "description": "Issue #668. Use the isolated D38 fixture with the live attempts-v2 operations startFormalExamAttempt, readParticipantAttempt, readAttemptForm, deliverNextAttemptItem, acceptAttemptResponse and submitAttempt. Verify the captured deadline, exact replay, one-at-a-time delivery and scheduled release. The fixture runner restores the local application and drops only its disposable catalog.",
+      "description": "Issue #668. Use the isolated D38 fixture with the live attempts-v2 operations startFormalExamAttempt, readParticipantAttempt, readAttemptForm, deliverNextAttemptItem, acceptAttemptResponse and submitAttempt. The fixture starts an exam, saves the first answer, advances to the second item and recreates the application. Verify the original command acknowledgements, the same current item and deadline, and scheduled release. The runner restores the local application and drops only its disposable catalog.",
       "item": [
         {
           "name": "Discover the attempts-v2 group",
@@ -54866,6 +54866,7 @@
                   "    const spec = pm.response.json();",
                   "    const operation = spec.paths['/api/v2/attempts/assignments/{assignmentId}/formal'].post;",
                   "    pm.expect(operation.operationId).to.equal('startFormalExamAttempt');",
+                  "    pm.expect(operation.description).to.include('Fresh starts also require current ATTEMPT_READ');",
                   "    pm.expect(operation.parameters.some(function (parameter) {",
                   "        return parameter.name === 'Idempotency-Key' && parameter.required && parameter.schema.format === 'uuid';",
                   "    })).to.equal(true);",
@@ -55069,7 +55070,7 @@
           }
         },
         {
-          "name": "Start the exact formal publication",
+          "name": "Recover the active formal attempt after restart",
           "request": {
             "method": "POST",
             "header": [
@@ -55122,19 +55123,20 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('The rostered learner starts one saved form', function () {",
+                  "pm.test('The original start recovers the same saved attempt and form', function () {",
                   "    pm.response.to.have.status(200);",
                   "    const start = pm.response.json();",
-                  "    pm.expect(start.attemptId).to.be.a('string').and.not.be.empty;",
-                  "    pm.expect(start.formId).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(start.attemptId).to.equal(pm.environment.get('d38ResumeAttempt'));",
+                  "    pm.expect(start.formId).to.equal(pm.environment.get('d38ResumeForm'));",
                   "    pm.expect(start.quizRevisionId.toLowerCase()).to.equal(pm.environment.get('d38Revision').toLowerCase());",
-                  "    pm.expect(start.replayed).to.equal(false);",
+                  "    pm.expect(start.replayed).to.equal(true);",
                   "});",
                   "if (pm.response.code === 200) {",
                   "    const start = pm.response.json();",
                   "    pm.variables.set('d38Attempt', start.attemptId);",
                   "    pm.variables.set('d38Form', start.formId);",
-                  "    pm.variables.set('d38Index', 0);",
+                  "    pm.variables.set('d38Index', 1);",
+                  "    pm.variables.set('d38ExpectedItem', pm.environment.get('d38ResumeItem'));",
                   "}"
                 ]
               }
@@ -55147,7 +55149,7 @@
           }
         },
         {
-          "name": "Replay the original start",
+          "name": "Replay the first accepted answer",
           "request": {
             "method": "POST",
             "header": [
@@ -55157,7 +55159,7 @@
               },
               {
                 "key": "Idempotency-Key",
-                "value": "{{d38StartKey}}"
+                "value": "{{d38AnswerKey}}"
               }
             ],
             "auth": {
@@ -55171,7 +55173,7 @@
               ]
             },
             "url": {
-              "raw": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal",
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/responses",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -55179,14 +55181,13 @@
                 "api",
                 "v2",
                 "attempts",
-                "assignments",
-                "{{d38Assignment}}",
-                "formal"
+                "{{d38Attempt}}",
+                "responses"
               ]
             },
             "body": {
               "mode": "raw",
-              "raw": "{{d38StartBody}}",
+              "raw": "{{d38AnswerBody}}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -55200,12 +55201,81 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('The original key and body recover the same attempt and form', function () {",
+                  "pm.test('The original answer keeps its acknowledgement after restart', function () {",
                   "    pm.response.to.have.status(200);",
-                  "    const start = pm.response.json();",
-                  "    pm.expect(start.attemptId).to.equal(pm.variables.get('d38Attempt'));",
-                  "    pm.expect(start.formId).to.equal(pm.variables.get('d38Form'));",
-                  "    pm.expect(start.replayed).to.equal(true);",
+                  "    const previous = JSON.parse(pm.environment.get('d38AnswerAck'));",
+                  "    previous.replayed = true;",
+                  "    pm.expect(pm.response.json()).to.deep.equal(previous);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Replay the move to the second question",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38MoveKey}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/navigation/next",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}",
+                "navigation",
+                "next"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38MoveBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The original move keeps its acknowledgement after restart', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const previous = JSON.parse(pm.environment.get('d38MoveAck'));",
+                  "    previous.replayed = true;",
+                  "    pm.expect(pm.response.json()).to.deep.equal(previous);",
                   "});"
                 ]
               }
@@ -55254,6 +55324,7 @@
                   "pm.test('The learner sees a timed attempt and its captured assignment bound', function () {",
                   "    pm.response.to.have.status(200);",
                   "    const view = pm.response.json();",
+                  "    pm.expect(view.execution).to.equal('IN_PROGRESS');",
                   "    pm.expect(view.timing).to.equal('TIMED');",
                   "    pm.expect(Date.parse(view.timingDetails.effectiveDeadline)).to.equal(Date.parse(pm.environment.get('d38Deadline')));",
                   "    pm.expect(view).not.to.have.property('result');",
@@ -55317,74 +55388,6 @@
                   "    pm.variables.set('d38ExpectedItem', form.items[0].id);",
                   "    pm.variables.set('d38Navigation', form.navigation.version);",
                   "    pm.variables.set('d38State', form.stateVersion);",
-                  "});",
-                  "if (Number(pm.variables.get('d38Index')) > 0) pm.execution.setNextRequest('Accept the current answer');"
-                ]
-              }
-            }
-          ],
-          "response": [],
-          "protocolProfileBehavior": {
-            "followRedirects": false,
-            "disableCookies": true
-          }
-        },
-        {
-          "name": "Deny next before the first answer",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              },
-              {
-                "key": "Idempotency-Key",
-                "value": "{{$guid}}"
-              }
-            ],
-            "auth": {
-              "type": "bearer",
-              "bearer": [
-                {
-                  "key": "token",
-                  "value": "{{d38LearnerToken}}",
-                  "type": "string"
-                }
-              ]
-            },
-            "url": {
-              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/navigation/next",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "api",
-                "v2",
-                "attempts",
-                "{{d38Attempt}}",
-                "navigation",
-                "next"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"expectedStateVersion\":{{d38State}},\"expectedNavigationVersion\":{{d38Navigation}}}",
-              "options": {
-                "raw": {
-                  "language": "json"
-                }
-              }
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('Unanswered navigation returns a conflict', function () {",
-                  "    pm.response.to.have.status(409);",
                   "});"
                 ]
               }
@@ -55872,7 +55875,7 @@
                   "pm.test('The learner session was revoked', function () { pm.response.to.have.status(204); });",
                   "pm.variables.unset('d38LearnerToken');",
                   "",
-                  "['Attempt', 'Form', 'ExpectedItem', 'Index', 'NextDenied', 'Navigation', 'State', 'Command'].forEach(function (key) {",
+                  "['Attempt', 'Form', 'ExpectedItem', 'Index', 'Navigation', 'State', 'Command'].forEach(function (key) {",
                   "    pm.variables.unset('d38' + key);",
                   "});"
                 ]

@@ -212,6 +212,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 return new AssignmentInput(context, source, allowanceScope);
             }, (authorized, commandId) -> {
                 require(channel != AssignmentChannel.FORMAL_PAUSED, STARTS_PAUSED);
+                if (channel == AssignmentChannel.FORMAL_OPEN) service.requireParticipantReadAccess(authorized.context);
                 return createAssignment(command, subject, service, authorized, commandId);
             },
                     (authorized, receipt) -> authorized.replayWarning =

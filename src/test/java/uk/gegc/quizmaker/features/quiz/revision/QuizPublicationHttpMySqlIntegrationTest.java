@@ -59,10 +59,14 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Sco
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
 import uk.gegc.quizmaker.features.attempt.application.impl.AssignedScenarioParticipantFlow;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CompletionActivityNotice;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPracticeSourceRepository;
 import uk.gegc.quizmaker.features.result.application.AutomaticResultService;
+import uk.gegc.quizmaker.features.result.application.FormalExamResultWork;
+import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
+import uk.gegc.quizmaker.features.result.domain.model.release.ScheduledRelease;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
@@ -111,6 +115,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -4319,22 +4324,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var release = body(request(teacher, post(configurationPath), schedule), 200);
         var alternative = formalSchedule(close.plusSeconds(3600)).put("expectedVersion", 1);
         var laterRelease = body(request(teacher, post(configurationPath), alternative), 200);
-        var assignment = UUID.randomUUID();
-        var audience = UUID.randomUUID();
-        for (var member : roster) allowScenarioAssignment(assignment, teacher.id(), member.id(), audience, revision);
-        var configuration = assignedScenarioDraft(assignment, revision, audience, learner.id(), close);
-        var definition = (ObjectNode) configuration.path("configuration");
-        definition.put("contentSchemaVersion", 1);
-        definition.putObject("policy").put("schemaVersion", 1).put("presetId", "FORMAL_EXAM").put("presetVersion", 1)
-                .putObject("formalExam").put("attemptLimit", 1).put("cooldownSeconds", 0).put("examTimeZone", "UTC")
-                .put("policyReleaseConfigurationId", release.path("id").asText());
-        var members = ((ObjectNode) definition.path("audience")).putArray("memberIds");
-        roster.forEach(member -> members.add(member.id().toString()));
-        var saved = body(request(teacher, post("/api/v1/assignments/drafts"), configuration), 201);
-        var publication = body(command(teacher, "/api/v1/assignments/" + assignment + "/publish", UUID.randomUUID(),
-                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
-        var launch = json.createObjectNode().put("publicationId", publication.path("publicationId").asText())
-                .put("publicationNumber", publication.path("publicationNumber").asInt());
+        var exam = publishFormalExam(teacher, roster, revision, close, uuid(release, "id"));
+        var assignment = exam.assignment();
+        var launch = exam.launch();
         var standardPath = "/api/v2/attempts/assignments/" + assignment;
         var startPath = standardPath + "/formal";
         var key = UUID.randomUUID();
@@ -4348,6 +4340,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var startSpec = spec.at("/paths/~1api~1v2~1attempts~1assignments~1{assignmentId}~1formal/post");
         assertThat(startSpec.path("operationId").asText()).isEqualTo("startFormalExamAttempt");
         assertThat(startSpec.toString()).contains("FormalExamStartRequest", "FormalExamStartAcknowledgement", "application/problem+json");
+        assertThat(startSpec.path("description").asText()).contains("ATTEMPT_CREATE", "Fresh starts also require current ATTEMPT_READ");
         assertThat(spec.at("/components/schemas/ParticipantResultView/properties/passed/type").asText()).isEqualTo("boolean");
         assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString()).contains("attempts-v2");
 
@@ -4359,10 +4352,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var path = "/api/v2/attempts/" + attempt;
         assertThat(uuid(start, "quizRevisionId")).isEqualTo(revision);
         var formId = uuid(start, "formId");
-        var selected = fresh(() -> sql.queryForList("""
-                SELECT BIN_TO_UUID(source_item_id) FROM attempt_form_item
-                WHERE form_id=UUID_TO_BIN(?) ORDER BY position
-                """, String.class, formId.toString()));
+        var selected = formalSelection(formId);
         assertThat(selected).containsExactlyElementsOf(java.util.stream.IntStream.of(1000, 1004, 1005, 1009, 1011,
                 1013, 1014, 1015, 1017, 1018, 1020, 1023, 1024, 1025, 1027, 1028, 1032, 1034, 1036, 1039)
                 .mapToObj(i -> new UUID(0, i).toString()).toList());
@@ -4456,7 +4446,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(expiry.expire(attempt).outcome())
                     .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.ALREADY_TERMINAL);
             results.prepareBatch(100, null);
-            assertThat(worker.runFormalExamBatch(100, null).released()).isEqualTo(2);
+            worker.runFormalExamBatch(100, null);
             assertThat(worker.execute(submission).outcome())
                     .isEqualTo(uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.Outcome.REPLAYED);
             var visible = body(request(learner, get(path), null), 200).path("result");
@@ -4470,11 +4460,305 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(expired.at("/totalScore/possible").asLong()).isEqualTo(20);
             assertThat(expired.path("passed").isBoolean()).isTrue();
             assertThat(expired.path("passed").booleanValue()).isFalse();
+            assertThat(fresh(() -> sql.queryForList("""
+                    SELECT BIN_TO_UUID(s.attempt_id) FROM attempt_result_release p
+                    JOIN attempt_automatic_result r ON r.id=p.result_id
+                    JOIN attempt_submission s ON s.id=r.submission_id
+                    WHERE s.attempt_id IN (UUID_TO_BIN(?),UUID_TO_BIN(?))
+                    """, String.class, attempt.toString(), peerAttempt.toString())))
+                    .containsExactlyInAnyOrder(attempt.toString(), peerAttempt.toString());
             expect(request(outsider, get(path), null), 404);
             expect(request(learner, get(path + "/answer-key"), null), 409);
         } finally {
             CLOCK.at(null);
         }
+    }
+
+    @Test
+    void formalD38RequiresReadAccessBeforeConsumingTheOnlyStartAndPreservesAuthorizedReplay() throws Exception {
+        var learner = persona("ATTEMPT_CREATE");
+        var exam = publishFormalExam(List.of(learner));
+        var before = formalStartCounts(exam, learner);
+        assertThat(before).containsEntry("bindings", 0L).containsEntry("receipts", 0L)
+                .containsEntry("allowance_guards", 0L).containsEntry("forms", 0L);
+        var key = UUID.randomUUID();
+        expect(command(learner, exam.startPath(), key, exam.launch()), 404);
+        assertThat(formalStartCounts(exam, learner)).isEqualTo(before);
+
+        assertThat(sql.update("""
+                INSERT INTO role_permissions(role_id,permission_id)
+                SELECT ur.role_id,p.permission_id FROM user_roles ur CROSS JOIN permissions p
+                WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='ATTEMPT_READ'
+                """, learner.id().toString())).isOne();
+        var started = body(command(learner, exam.startPath(), key, exam.launch()), 200);
+        assertThat(started.path("replayed").isBoolean()).isTrue();
+        assertThat(started.path("replayed").asBoolean()).isFalse();
+        var path = "/api/v2/attempts/" + uuid(started, "attemptId");
+        assertThat(body(request(learner, get(path + "/form"), null), 200).path("items")).hasSize(1);
+        assertThat(sql.update("""
+                DELETE rp FROM role_permissions rp JOIN permissions p ON p.permission_id=rp.permission_id
+                JOIN user_roles ur ON ur.role_id=rp.role_id
+                WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='ATTEMPT_READ'
+                """, learner.id().toString())).isOne();
+
+        var committed = formalStartCounts(exam, learner);
+        assertThat(committed).containsEntry("bindings", 1L).containsEntry("receipts", 1L)
+                .containsEntry("allowance_guards", 1L).containsEntry("forms", 1L)
+                .containsEntry("timings", before.get("timings") + 1L).containsEntry("expiry", before.get("expiry") + 1L);
+        assertThat(body(command(learner, exam.startPath(), key, exam.launch()), 200))
+                .isEqualTo(((ObjectNode) started).deepCopy().put("replayed", true));
+        expect(request(learner, get(path + "/form"), null), 404);
+        assertThat(formalStartCounts(exam, learner)).isEqualTo(committed);
+    }
+
+    @Test
+    void formalD38PersistsIndividualSelectionsFromEachRealStartContext() throws Exception {
+        var first = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var second = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(List.of(first, second));
+        var firstKey = UUID.randomUUID();
+        var a = body(command(first, exam.startPath(), firstKey, exam.launch()), 200);
+        var b = body(command(second, exam.startPath(), UUID.randomUUID(), exam.launch()), 200);
+        var firstForm = uuid(a, "formId");
+        var secondForm = uuid(b, "formId");
+        assertThat(firstForm).isNotEqualTo(secondForm);
+        var aItems = formalSelection(firstForm);
+        var bItems = formalSelection(secondForm);
+        assertThat(aItems).hasSize(20).doesNotHaveDuplicates().isNotEqualTo(bItems);
+        assertThat(bItems).hasSize(20).doesNotHaveDuplicates();
+        for (var entry : Map.of(first, a, second, b).entrySet()) {
+            assertThat(uuid(entry.getValue(), "quizRevisionId")).isEqualTo(exam.revision());
+            var evidence = fresh(() -> sql.queryForMap("""
+                    SELECT BIN_TO_UUID(c.id) command_id,
+                           JSON_UNQUOTE(JSON_EXTRACT(s.evidence_json,'$.random.context.operationId')) selection_context,
+                           BIN_TO_UUID(c.user_id) participant
+                    FROM attempt_form_selection s
+                    JOIN attempt_trace_stream t ON t.form_id=s.form_id
+                    JOIN attempt_command_receipt c ON c.attempt_id=t.attempt_id AND c.operation='START'
+                    WHERE s.form_id=UUID_TO_BIN(?)
+                    """, uuid(entry.getValue(), "formId").toString()));
+            assertThat(evidence.get("command_id")).isEqualTo(evidence.get("selection_context"));
+            assertThat(evidence.get("participant")).isEqualTo(entry.getKey().id().toString());
+        }
+        assertThat(body(command(first, exam.startPath(), firstKey, exam.launch()), 200))
+                .isEqualTo(((ObjectNode) a).deepCopy().put("replayed", true));
+        assertThat(formalSelection(firstForm)).containsExactlyElementsOf(aItems);
+    }
+
+    @ParameterizedTest(name = "formal D38 terminal race, submit locks first = {0}")
+    @ValueSource(booleans = {true, false})
+    void formalD38SubmitAndExpiryCommitOneTerminalOutcome(boolean submitFirst) throws Exception {
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(List.of(learner));
+        var attempt = uuid(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 200), "attemptId");
+        var path = "/api/v2/attempts/" + attempt;
+        var form = body(request(learner, get(path + "/form"), null), 200);
+        var item = form.at("/items/0/id").asText();
+        var answer = json.createObjectNode().put("formItemId", item).put("expectedStateVersion", form.path("stateVersion").asLong());
+        answer.set("response", formalAnswer(QuestionType.TRUE_FALSE, form.at("/items/0/content"), true));
+        var accepted = body(command(learner, path + "/responses", UUID.randomUUID(), answer), 200);
+        var version = accepted.path("stateVersion").asLong();
+        var submitBody = json.createObjectNode().put("expectedStateVersion", version).put("completionConfirmed", true);
+        var submitKey = UUID.randomUUID();
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var blocker = new AtomicLong();
+        CountCheckpoint holdLifecycle = () -> {
+            blocker.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+            reached.countDown();
+            assertThat(release.await(20, TimeUnit.SECONDS)).isTrue();
+        };
+        var threads = Executors.newFixedThreadPool(2);
+        try {
+            UUID submission;
+            Instant onTime = exam.close().minus(1, ChronoUnit.MICROS);
+            if (submitFirst) {
+                CLOCK.at(onTime);
+                var submitting = threads.submit(() -> withLifecycleCheckpoint(holdLifecycle,
+                        () -> command(learner, path + "/submit", submitKey, submitBody)));
+                assertThat(reached.await(12, TimeUnit.SECONDS)).isTrue();
+                CLOCK.at(exam.close());
+                assertThat(threads.submit(() -> expiry.expire(attempt)).get(10, TimeUnit.SECONDS).outcome())
+                        .isEqualTo(AttemptExpiryService.Outcome.BUSY);
+                release.countDown();
+                var submitted = body(submitting.get(12, TimeUnit.SECONDS), 200);
+                submission = uuid(submitted, "submissionId");
+                assertThat(expiry.expire(attempt).outcome()).isEqualTo(AttemptExpiryService.Outcome.ALREADY_TERMINAL);
+                assertThat(body(command(learner, path + "/submit", submitKey, submitBody), 200))
+                        .isEqualTo(((ObjectNode) submitted).deepCopy().put("replayed", true));
+            } else {
+                CLOCK.at(exam.close());
+                var expiring = threads.submit(() -> withLifecycleCheckpoint(holdLifecycle, () -> expiry.expire(attempt)));
+                assertThat(reached.await(12, TimeUnit.SECONDS)).isTrue();
+                var submitting = threads.submit(() -> command(learner, path + "/submit", submitKey, submitBody));
+                org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                        SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID
+                        WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='attempt_lifecycle_state' AND t.PROCESSLIST_ID=?
+                        """, Integer.class, blocker.get()) > 0);
+                release.countDown();
+                var expired = expiring.get(12, TimeUnit.SECONDS);
+                assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+                submission = expired.acknowledgement().resultId();
+                assertThat(body(submitting.get(12, TimeUnit.SECONDS), 409).path("code").asText()).isEqualTo("SUBMISSION_INACTIVE");
+                assertThat(body(command(learner, path + "/submit", submitKey, submitBody), 409).path("code").asText())
+                        .isEqualTo("SUBMISSION_INACTIVE");
+                assertThat(expiry.expire(attempt)).isEqualTo(new AttemptExpiryService.Result(
+                        AttemptExpiryService.Outcome.REPLAYED, expired.acknowledgement()));
+            }
+            assertFormalTerminal(attempt, submission, accepted, item, submitFirst, exam.close());
+            beans.getBean(FormalExamResultWork.class).prepareBatch(100, null);
+        } finally {
+            release.countDown();
+            threads.shutdownNow();
+            try { assertThat(threads.awaitTermination(15, TimeUnit.SECONDS)).isTrue(); }
+            finally { CLOCK.at(null); }
+        }
+    }
+
+    @Test
+    void formalD38PendingPreparationAgeIncludesFailedRegistrationOutsideTheCurrentPage() throws Exception {
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(List.of(learner));
+        var attempt = uuid(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 200), "attemptId");
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        var work = beans.getBean(FormalExamResultWork.class);
+        var age = metrics.get("quizmaker.result.formal.prepare.oldest_pending_ms").gauge();
+        try {
+            CLOCK.at(exam.close());
+            var expired = expiry.expire(attempt);
+            assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            var submission = expired.acknowledgement().resultId();
+            var cutoff = exam.close().plusSeconds(120);
+            CLOCK.at(cutoff);
+            faults.rejectScheduledRegistration.set(submission);
+            work.prepareBatch(100, null);
+            assertThat(age.value()).isEqualTo(120_000);
+            assertThat(formalPreparationRows(submission)).containsExactly(1L, 0L);
+            CLOCK.at(cutoff.plusSeconds(30));
+            work.prepareBatch(100, new FormalExamResultWork.Cursor(cutoff, submission));
+            assertThat(age.value()).isEqualTo(150_000);
+            assertThat(formalPreparationRows(submission)).containsExactly(1L, 0L);
+
+            faults.rejectScheduledRegistration.remove();
+            work.prepareBatch(100, null);
+            assertThat(formalPreparationRows(submission)).containsExactly(1L, 1L);
+            assertThat(age.value()).isZero();
+        } finally {
+            faults.rejectScheduledRegistration.remove();
+            CLOCK.at(null);
+        }
+    }
+
+    private <T> T withLifecycleCheckpoint(CountCheckpoint checkpoint, java.util.concurrent.Callable<T> command) throws Exception {
+        faults.assignedActivityLifecycleCheckpoint.set(checkpoint);
+        try { return command.call(); }
+        finally { faults.assignedActivityLifecycleCheckpoint.remove(); }
+    }
+
+    private void assertFormalTerminal(UUID attempt, UUID submission, JsonNode accepted, String item,
+            boolean voluntary, Instant terminalAt) {
+        fresh(() -> {
+            var id = attempt.toString();
+            var version = accepted.path("stateVersion").asLong() + 1;
+            assertThat(sql.query("""
+                    SELECT BIN_TO_UUID(s.id),s.completion_cause,s.accepted_count,s.unanswered_count,l.execution_state,
+                           l.answer_collection_state,l.row_version,s.state_version,l.submitted_at,s.submitted_at,
+                           BIN_TO_UUID(i.submission_id)
+                    FROM attempt_lifecycle_state l JOIN attempt_submission s ON s.attempt_id=l.attempt_id
+                    JOIN attempt_finalization_intent i ON i.attempt_id=l.attempt_id
+                    WHERE l.attempt_id=UUID_TO_BIN(?)
+                    """, (row, index) -> List.of(row.getString(1), row.getString(2), row.getInt(3), row.getInt(4),
+                    row.getString(5), row.getString(6), row.getLong(7), row.getLong(8),
+                    row.getObject(9, LocalDateTime.class).toInstant(ZoneOffset.UTC),
+                    row.getObject(10, LocalDateTime.class).toInstant(ZoneOffset.UTC), row.getString(11)), id))
+                    .containsExactly(List.of(submission.toString(), voluntary ? "VOLUNTARY" : "EXPIRY", 1, 19,
+                            "SUBMITTED", "COMPLETE", version, version, terminalAt, terminalAt, submission.toString()));
+            assertThat(sql.query("""
+                    SELECT BIN_TO_UUID(id), BIN_TO_UUID(form_item_id) FROM attempt_accepted_response WHERE attempt_id=UUID_TO_BIN(?)
+                    """, (row, index) -> List.of(row.getString(1), row.getString(2)), id))
+                    .containsExactly(List.of(accepted.path("acceptedResponseId").asText(), item));
+            var submitReceipts = sql.queryForList("""
+                    SELECT BIN_TO_UUID(result_id) FROM attempt_command_receipt
+                    WHERE context_id=UUID_TO_BIN(?) AND operation='SUBMIT_ATTEMPT'
+                    """, String.class, id);
+            var expiryReceipts = sql.queryForList("""
+                    SELECT BIN_TO_UUID(submission_id) FROM attempt_expiry_receipt WHERE attempt_id=UUID_TO_BIN(?)
+                    """, String.class, id);
+            assertThat(submitReceipts).containsExactlyElementsOf(voluntary ? List.of(submission.toString()) : List.of());
+            assertThat(expiryReceipts).containsExactlyElementsOf(voluntary ? List.of() : List.of(submission.toString()));
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_expiry_work WHERE attempt_id=UUID_TO_BIN(?)
+                    """, Integer.class, id)).isZero();
+            return null;
+        });
+    }
+
+    private List<Long> formalPreparationRows(UUID submission) {
+        return fresh(() -> sql.queryForObject("""
+                SELECT (SELECT COUNT(*) FROM attempt_automatic_result WHERE submission_id=UUID_TO_BIN(?)),
+                       (SELECT COUNT(*) FROM attempt_scheduled_release WHERE submission_id=UUID_TO_BIN(?))
+                """, (row, index) -> List.of(row.getLong(1), row.getLong(2)), submission.toString(), submission.toString()));
+    }
+
+    private Map<String, Long> formalStartCounts(FormalExam exam, Persona learner) {
+        return fresh(() -> sql.queryForObject("""
+                SELECT (SELECT COUNT(*) FROM attempt_assignment_start_binding WHERE assignment_id=UUID_TO_BIN(?)) bindings,
+                       (SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id=UUID_TO_BIN(?)
+                           AND user_id=UUID_TO_BIN(?) AND operation='START') receipts,
+                       (SELECT COUNT(*) FROM attempt_formal_assignment_allowance_guard WHERE assignment_id=UUID_TO_BIN(?)
+                           AND participant_id=UUID_TO_BIN(?)) allowance_guards,
+                       (SELECT COUNT(*) FROM attempt_form WHERE quiz_revision_id=UUID_TO_BIN(?)) forms,
+                       (SELECT COUNT(*) FROM attempt_timing) timings,
+                       (SELECT COUNT(*) FROM attempt_expiry_work) expiry
+                """, (row, index) -> Map.of("bindings", row.getLong("bindings"), "receipts", row.getLong("receipts"),
+                "allowance_guards", row.getLong("allowance_guards"), "forms", row.getLong("forms"),
+                "timings", row.getLong("timings"), "expiry", row.getLong("expiry")), exam.assignment().toString(),
+                exam.assignment().toString(), learner.id().toString(), exam.assignment().toString(),
+                learner.id().toString(), exam.revision().toString()));
+    }
+
+    private List<String> formalSelection(UUID form) {
+        return fresh(() -> sql.queryForList("""
+                SELECT BIN_TO_UUID(source_item_id) FROM attempt_form_item WHERE form_id=UUID_TO_BIN(?) ORDER BY position
+                """, String.class, form.toString()));
+    }
+
+    private FormalExam publishFormalExam(List<Persona> roster) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var draft = draft(teacher, 40);
+        var revision = uuid(publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions()), "quizRevisionId");
+        var close = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(900);
+        var release = body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
+                + "/release-configurations"), formalSchedule(close)), 200);
+        return publishFormalExam(teacher, roster, revision, close, uuid(release, "id"));
+    }
+
+    private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
+            UUID release) throws Exception {
+        var assignment = UUID.randomUUID();
+        var audience = UUID.randomUUID();
+        for (var member : roster) allowScenarioAssignment(assignment, teacher.id(), member.id(), audience, revision);
+        var configuration = assignedScenarioDraft(assignment, revision, audience, roster.get(0).id(), close);
+        var definition = (ObjectNode) configuration.path("configuration");
+        definition.put("contentSchemaVersion", 1);
+        definition.putObject("policy").put("schemaVersion", 1).put("presetId", "FORMAL_EXAM").put("presetVersion", 1)
+                .putObject("formalExam").put("attemptLimit", 1).put("cooldownSeconds", 0).put("examTimeZone", "UTC")
+                .put("policyReleaseConfigurationId", release.toString());
+        var members = ((ObjectNode) definition.path("audience")).putArray("memberIds");
+        roster.forEach(member -> members.add(member.id().toString()));
+        var saved = body(request(teacher, post("/api/v1/assignments/drafts"), configuration), 201);
+        var publication = body(command(teacher, "/api/v1/assignments/" + assignment + "/publish", UUID.randomUUID(),
+                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
+        var launch = json.createObjectNode().put("publicationId", publication.path("publicationId").asText())
+                .put("publicationNumber", publication.path("publicationNumber").asInt());
+        return new FormalExam(assignment, revision, close, launch);
+    }
+
+    private record FormalExam(UUID assignment, UUID revision, Instant close, ObjectNode launch) {
+        String startPath() { return "/api/v2/attempts/assignments/" + assignment + "/formal"; }
     }
 
     private UUID installGoldenExamBank(Persona teacher, UUID quiz, UUID previous) {
@@ -4938,6 +5222,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         List<Wire> activityMetadataReads;
         final ThreadLocal<CountCheckpoint> activityBindingCheckpoint = new ThreadLocal<>();
         final ThreadLocal<CountCheckpoint> assignedActivityLifecycleCheckpoint = new ThreadLocal<>();
+        final ThreadLocal<UUID> rejectScheduledRegistration = new ThreadLocal<>();
         volatile AssignedStartCheckpoint assignedStart;
         volatile AssignedStartCheckpoint assignedActivityWrites;
         List<Wire> assignedActivityPreviewReads;
@@ -4947,6 +5232,16 @@ class QuizPublicationHttpMySqlIntegrationTest {
             var result = point.proceed();
             var checkpoint = assignedActivityLifecycleCheckpoint.get();
             if (checkpoint != null) checkpoint.reach();
+            return result;
+        }
+
+        @Around("execution(* uk.gegc.quizmaker.features.result.infra.repository.JdbcScheduledReleaseRepository.insert(..))")
+        Object afterScheduledRegistration(ProceedingJoinPoint point) throws Throwable {
+            var result = point.proceed();
+            var work = (ScheduledRelease) point.getArgs()[0];
+            if (work.submissionId().equals(rejectScheduledRegistration.get())) {
+                throw new ResultReleaseException(ResultReleaseException.Reason.UNAVAILABLE);
+            }
             return result;
         }
 

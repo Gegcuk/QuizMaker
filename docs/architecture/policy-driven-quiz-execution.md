@@ -6155,6 +6155,11 @@ installation's authority adapter and the full D38 scenario.
 `POST /api/v2/attempts/assignments/{assignmentId}/formal` admits the current
 authenticated roster member to the exact published formal exam. The request
 contains `publicationId`, `publicationNumber`, and one UUID `Idempotency-Key`.
+Fresh admission verifies both scoped `ATTEMPT_CREATE` and `ATTEMPT_READ` in
+the start transaction. A learner missing read access can retry the same request
+after receiving it without losing the one allowed start. Exact start receipt
+recovery continues to require current start access. Reading the form and
+participant view independently requires current read access.
 The acknowledgement identifies the committed attempt and form. Read its
 participant view for the effective deadline. The D38 profile uses one attempt,
 zero cooldown, 20 randomly selected items, a 30-minute timer, and a saved
@@ -6185,6 +6190,16 @@ subject, revision and assignment closing bound before disclosure. It uses the
 existing scheduled result retry and receipt rules. After a committed release,
 the authorized participant sees `totalScore` and `passed`. Per-item evidence and
 review stay withheld. The pass flag comes from the saved score decision.
+
+Monitor `quizmaker.result.formal.prepare.oldest_pending_ms` for the age in
+milliseconds of the oldest committed D38 finalization intent with neither a
+scheduled registration nor a committed release. The gauge covers that backlog independently
+of the worker's page cursor and returns to zero when it clears. Use the
+`quizmaker.result.formal.prepare` outcome counter to investigate repeated
+preparation failures and `quizmaker.result.scheduled.oldest_due_ms` for
+delays after registration. Before enabling fresh starts, agree and configure the target
+installation's escalation and pause thresholds for both stages. During a
+pause, keep draining existing work using the captured release configuration.
 
 For example, a learner starts at 17:45 for an exam that closes at 18:00, submits
 at 17:55, and earns 14 of 20 points. The effective deadline is 18:00. The score
