@@ -251,6 +251,66 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
+    void independentImportsCanAttachTheirFirstQuestionConcurrently() throws Exception {
+        var firstAuthor = mvcAuthor();
+        var secondAuthor = mvcAuthor();
+        var firstQuiz = importFixtures(firstAuthor, 1).get(0);
+        var secondQuiz = importFixtures(secondAuthor, 1).get(0);
+        // Consecutive missing keys fall in the same quiz_questions index gap regardless of other fixtures.
+        var firstQuestion = UUID.fromString("00000000-0000-4000-8000-000000001067");
+        var secondQuestion = UUID.fromString("00000000-0000-4000-8000-000000001068");
+        saveDetachedQuestion(firstAuthor, firstQuiz.questions().get(0), firstQuestion);
+        saveDetachedQuestion(secondAuthor, secondQuiz.questions().get(0), secondQuestion);
+        var first = editQuiz(firstQuiz, firstQuestion, Difficulty.HARD, "First attachment");
+        var second = editQuiz(secondQuiz, secondQuestion, Difficulty.HARD, "Second attachment");
+
+        var attaching = new CountDownLatch(2);
+        sql.observer = statement -> {
+            // Both imports must finish the locking read of existing links before either inserts.
+            if (statement.startsWith("insert into quiz_questions ")) {
+                attaching.countDown();
+                awaitImport(attaching);
+            }
+        };
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var firstImport = executor.submit(() -> importThroughMvc(firstAuthor, first));
+            var secondImport = executor.submit(() -> importThroughMvc(secondAuthor, second));
+            var firstResult = firstImport.get(30, TimeUnit.SECONDS);
+            var secondResult = secondImport.get(30, TimeUnit.SECONDS);
+            assertThat(attaching.getCount()).isZero();
+            assertSuccessful(firstResult);
+            assertSuccessful(secondResult);
+        } finally {
+            sql.observer = ignored -> {};
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+
+        for (var edit : List.of(first, second)) {
+            var saved = quizzes.findByIdWithTagsAndQuestions(edit.id()).orElseThrow();
+            assertThat(saved.getTitle()).isEqualTo(edit.title());
+            assertThat(saved.getQuestions()).singleElement().satisfies(question -> {
+                assertThat(question.getId()).isEqualTo(edit.questions().get(0).id());
+                assertThat(question.getQuestionText()).isEqualTo(edit.questions().get(0).questionText());
+                assertThat(question.getSourceOwnerId()).isEqualTo(saved.getCreator().getId());
+                assertThat(question.recordedDifficulty().grade()).isEqualTo(5);
+            });
+        }
+    }
+
+    private void saveDetachedQuestion(User owner, QuestionImportDto source, UUID id) {
+        assertThat(jdbcTemplate.update("""
+                INSERT INTO questions (id,type,difficulty,difficulty_scale_version,difficulty_grade,
+                                      question,content,source_owner_id,created_at,updated_at,is_deleted)
+                SELECT ?,type,'HARD','difficulty-scale/v1',5,question,content,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,FALSE
+                FROM questions WHERE id=?
+                """, uuidBytes(id), uuidBytes(owner.getId()), uuidBytes(source.id()))).isEqualTo(1);
+        jdbcTemplate.update("INSERT INTO question_source_authorities (question_id,owner_id) VALUES (?,?)",
+                uuidBytes(id), uuidBytes(owner.getId()));
+    }
+
+    @Test
     void importRechecksLinksAfterLockingTheQuestion() throws Exception {
         var importer = mvcAuthor();
         var source = importFixtures(importer, 1).get(0);

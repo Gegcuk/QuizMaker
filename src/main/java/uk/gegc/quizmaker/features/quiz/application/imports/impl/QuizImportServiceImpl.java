@@ -138,6 +138,10 @@ public class QuizImportServiceImpl implements QuizImportService {
 
         TransactionTemplate template = new TransactionTemplate(transactionManager);
         template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        if (options.strategy() == UpsertStrategy.UPSERT_BY_ID && !options.dryRun()) {
+            // Avoid locking gaps for absent quiz-question links. Keep the ordered row locks and link recheck.
+            template.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        }
 
         try {
             ImportReferenceSnapshot references = preloadReferences(quizzes);
