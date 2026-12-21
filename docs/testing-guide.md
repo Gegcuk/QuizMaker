@@ -1,5 +1,60 @@
 # QuizMaker Testing Guide
 
+## JDBC executions during quiz import (#358)
+
+Use JDK 17, the offline fixture environment, and a disposable MySQL instance.
+Run the measured cases and the import compatibility tests from the repository root.
+
+```sh
+./mvnw -o test '-Dtest=QuizImportReferenceCacheIntegrationTest,QuizImportServiceImplTest,ReferenceResolutionServiceImplTest,QuizImportControllerIntegrationTest,QuizImportEdgeCasesIntegrationTest,QuizImportPerformanceIntegrationTest,QuizImportSecurityIntegrationTest,QuizImportExportRoundTripTest,RetainedImageMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-358-verify-RUN
+```
+
+`QuizImportReferenceCacheIntegrationTest#importJdbcExecutionsAndCommittedRows`
+runs the regular import service with fixtures of one 3-question quiz, one
+50-question quiz, and three 50-question quizzes. Each item uses a shared category,
+one existing tag, and two new tags. The test measures creates and updates after
+fixture setup and checks committed question IDs, payloads, ownership, and links.
+It reports single executions, the lengths of `executeBatch` calls by operation
+and table, and reads by table, without SQL parameters or imported content. The
+baseline used the same measurement cases on `f1743764` with Hibernate batch size
+`1` and insert and update ordering disabled, matching the checked-in application
+defaults. Both runs used MySQL 8.4.11 and Connector/J 9.1.0 with the driver's
+default `rewriteBatchedStatements=false`. These figures count driver calls.
+
+| Operation | Fixture | Baseline singles | Final singles | Final batch calls | Reads in both runs | Baseline / final time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Create | 1 × 3 | 15 | 15 | 0 | 4 | 43 / 17 ms |
+| Create | 1 × 50 | 156 | 156 | 0 | 4 | 108 / 91 ms |
+| Create | 3 × 50 | 468 | 468 | 0 | 6 | 304 / 247 ms |
+| Update | 1 × 3 | 10 | 2 | 5 | 6 | 72 / 27 ms |
+| Update | 1 × 50 | 57 | 2 | 7 | 6 | 68 / 52 ms |
+| Update | 3 × 50 | 171 | 6 | 21 | 12 | 185 / 137 ms |
+
+The 50-question update sent question mutations in batches of `1, 20, 20, 9` per
+quiz. The quiz update and quiz-tag delete each used one single-row batch, and the
+three quiz-tag links used one three-row batch. The two new tags were inserted
+individually before this batch scope. Elapsed times are single local observations.
+Existing quiz and question lookups stayed at one call per quiz when moving from
+3 to 50 questions. Category preload stayed at one read for the import, and tag
+reads were one preload plus one lookup per quiz with new tags.
+
+The size-20 probe across all item transactions reduced driver calls for creates
+but took longer in the larger create cases. The implementation uses size 20
+only for `UPSERT_BY_ID` of an existing quiz when the payload contains at least two
+questions and all supplied IDs are already attached. It retains an explicit
+session batch size or an already-enabled factory batch size. Each import item
+still owns its original transaction. After commit or rollback, a request-bound
+session recovers its previous setting. A mixed update that replaces a question
+and an ordinary create still take the original write path.
+
+For three 50-question quizzes, the reached-write fault tests throw after a link
+insert and after a 20-row update batch, respectively. A fresh transaction sees
+only the first and third changes. The first import reports two creations and the
+second reports two updates, both with a failure at index `1`. The tests verify
+question and tag state, reference-cache recovery and zero writes during dry runs.
+
 ## Shared quiz generation start allowance (#269)
 
 Run on JDK 17 with disposable MySQL and the offline provider environment.

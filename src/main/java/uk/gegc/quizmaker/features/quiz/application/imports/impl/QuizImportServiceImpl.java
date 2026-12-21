@@ -1,13 +1,17 @@
 package uk.gegc.quizmaker.features.quiz.application.imports.impl;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.persistence.EntityManager;
 import uk.gegc.quizmaker.features.media.application.RetainedImageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.hibernate.Session;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
@@ -64,6 +68,7 @@ import java.util.stream.Collectors;
 public class QuizImportServiceImpl implements QuizImportService {
 
     private static final String DEFAULT_CATEGORY_DESCRIPTION = "Category created by import";
+    private static final int QUESTION_UPDATE_BATCH_SIZE = 20;
 
     private final ImportParserFactory parserFactory;
     private final QuizImportValidationService validationService;
@@ -82,6 +87,7 @@ public class QuizImportServiceImpl implements QuizImportService {
     private final QuizHashCalculator quizHashCalculator;
     private final QuizMapper quizMapper;
     private final RetainedImageService retainedImages;
+    private final EntityManager entityManager;
 
     @Override
     public ImportSummaryDto importQuizzes(InputStream input,
@@ -246,6 +252,7 @@ public class QuizImportServiceImpl implements QuizImportService {
                 return ImportOutcome.UPDATED;
             }
 
+            enableBatchingForQuestionUpdates(quiz, dto.questions());
             applyUpdateFields(quiz, dto, category, tags);
             applyUpdateRules(quiz, hasModerationPermissions);
             updateHashes(quiz);
@@ -266,6 +273,28 @@ public class QuizImportServiceImpl implements QuizImportService {
         attachQuestions(quiz, dto, UpsertStrategy.UPSERT_BY_ID, actor);
         quizRepository.save(quiz);
         return ImportOutcome.CREATED;
+    }
+
+    private void enableBatchingForQuestionUpdates(Quiz quiz, List<QuestionImportDto> questions) {
+        if (questions == null || questions.size() < 2) {
+            return;
+        }
+        Set<UUID> attachedIds = quiz.getQuestions().stream().map(Question::getId).collect(Collectors.toSet());
+        if (!questions.stream().allMatch(question -> attachedIds.contains(question.id()))) {
+            return;
+        }
+        Session session = entityManager.unwrap(Session.class);
+        if (session.getJdbcBatchSize() == null
+                && session.getSessionFactory().getSessionFactoryOptions().getJdbcBatchSize() <= 1) {
+            // Keep batching through the commit flush, then restore any request-bound session.
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    session.setJdbcBatchSize(null);
+                }
+            });
+            session.setJdbcBatchSize(QUESTION_UPDATE_BATCH_SIZE);
+        }
     }
 
     private ImportOutcome handleUpsertByContentHash(QuizImportDto dto,

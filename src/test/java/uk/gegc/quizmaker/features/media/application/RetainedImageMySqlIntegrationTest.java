@@ -1329,7 +1329,8 @@ class RetainedImageMySqlIntegrationTest {
                 quizzes, questions, categories, importTags,
                 new uk.gegc.quizmaker.features.quiz.config.QuizDefaultsProperties(), users, policy, manager,
                 new uk.gegc.quizmaker.features.quiz.application.QuizHashCalculator(),
-                new uk.gegc.quizmaker.features.quiz.infra.mapping.QuizMapper(), images);
+                new uk.gegc.quizmaker.features.quiz.infra.mapping.QuizMapper(), images,
+                org.springframework.orm.jpa.SharedEntityManagerCreator.createSharedEntityManager(emf));
     }
 
     private uk.gegc.quizmaker.features.quiz.api.dto.imports.ImportSummaryDto importImages(
