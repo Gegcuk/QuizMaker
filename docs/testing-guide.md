@@ -170,6 +170,16 @@ recorded rows survive. `QuizImportReferenceCacheIntegrationTest` exercises
 multiple committed quiz imports and the bounded question lookup and write
 budgets.
 
+The concurrent MVC checks in `QuizImportReferenceCacheIntegrationTest` hold
+the first import after acquiring its question lock and observe the second
+import waiting for a quiz row in MySQL. An independent import commits while
+the first remains open. Both overlapping imports then commit and a fresh
+read checks the shared question ID and grade 5. A separate case inserts a
+new link after the scope read and verifies `ImportConflict` and the original
+quiz contents. The database-error case injects a classified conflict at the
+locking statement and checks the fixed per-quiz response. The 3- and
+50-question fixtures both use two membership reads per affected quiz.
+
 ## Assigned scenario start (#1075)
 
 Run the assigned scenario HTTP and compatibility tests with JDK 17, disposable

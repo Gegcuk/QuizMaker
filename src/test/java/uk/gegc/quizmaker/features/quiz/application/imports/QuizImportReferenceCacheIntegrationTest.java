@@ -16,6 +16,10 @@ import org.springframework.boot.autoconfigure.orm.jpa.HibernatePropertiesCustomi
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.orm.jpa.EntityManagerHolder;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.test.context.TestPropertySource;
@@ -44,14 +48,20 @@ import uk.gegc.quizmaker.features.quiz.infra.mapping.QuizImportAssembler;
 import uk.gegc.quizmaker.features.tag.domain.model.Tag;
 import uk.gegc.quizmaker.features.tag.domain.repository.TagRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
+import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
+import uk.gegc.quizmaker.features.user.domain.model.Role;
+import uk.gegc.quizmaker.features.user.domain.repository.PermissionRepository;
+import uk.gegc.quizmaker.features.user.domain.repository.RoleRepository;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 
 import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -65,6 +75,9 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @Import(QuizImportReferenceCacheIntegrationTest.Configuration.class)
@@ -80,6 +93,8 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
     @Autowired private TagRepository tags;
     @Autowired private QuizRepository quizzes;
     @Autowired private UserRepository users;
+    @Autowired private PermissionRepository permissions;
+    @Autowired private RoleRepository roles;
     @Autowired private ObjectMapper objectMapper;
     @Autowired private ReferenceSql sql;
     @Autowired private ImportJdbcObserver jdbcObserver;
@@ -162,6 +177,8 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
             assertThat(measurement.reads.get("categories")).isEqualTo(1);
             assertThat(measurement.reads.get("tags")).isEqualTo(quizCount + 1);
             assertThat(measurement.reads.get("questions")).isLessThanOrEqualTo(quizCount);
+            assertThat(measurement.reads.get("quiz_questions")).isEqualTo(2 * quizCount);
+            assertThat(measurement.reads.get("quizzes")).isEqualTo(2 * quizCount);
         }
         assertCommittedAndBuildUpdate(importer, update);
 
@@ -173,6 +190,200 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
             assertThat(measurement.committedWrites).isZero();
         }
         assertCommittedAndBuildUpdate(importer, update);
+    }
+
+    @Test
+    void overlappingQuizImportsCommitWhileAnUnrelatedImportCanProceed() throws Exception {
+        var importer = mvcAuthor();
+        var originals = importFixtures(importer, 3);
+        var pair = originals.subList(0, 2).stream().sorted(Comparator.comparing(quiz -> quiz.id().toString())).toList();
+        var shared = pair.get(0).questions().get(0).id();
+        jdbcTemplate.update("UPDATE questions SET difficulty='HARD', difficulty_scale_version='difficulty-scale/v1', "
+                + "difficulty_grade=5 WHERE id=?", uuidBytes(shared));
+        jdbcTemplate.update("DELETE FROM quiz_questions WHERE quiz_id=?", uuidBytes(pair.get(1).id()));
+        jdbcTemplate.update("INSERT INTO quiz_questions(quiz_id,question_id) VALUES (?,?)",
+                uuidBytes(pair.get(1).id()), uuidBytes(shared));
+        var first = editQuiz(pair.get(1), shared, Difficulty.HARD, "First");
+        var second = editQuiz(pair.get(0), shared, Difficulty.HARD, "Second");
+        var independent = editQuiz(originals.get(2), originals.get(2).questions().get(0).id(), Difficulty.EASY, "Independent");
+        var firstThread = new AtomicReference<Thread>();
+        var firstConnection = new AtomicReference<Long>();
+        var lockedQuestion = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        sql.observer = statement -> {
+            if (Thread.currentThread() == firstThread.get() && statement.contains(" from quiz_questions ")
+                    && statement.endsWith("for share")) {
+                firstConnection.set(jdbcTemplate.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                lockedQuestion.countDown();
+                awaitImport(release);
+            }
+        };
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            var held = executor.submit(() -> {
+                firstThread.set(Thread.currentThread());
+                return importThroughMvc(importer, first);
+            });
+            awaitImport(lockedQuestion);
+            var waiting = executor.submit(() -> importThroughMvc(importer, second));
+            awaitQuizLockWait(firstConnection.get());
+            assertSuccessful(executor.submit(() -> importThroughMvc(importer, independent)).get(15, TimeUnit.SECONDS));
+            assertThat(quizzes.findById(independent.id()).orElseThrow().getTitle()).isEqualTo(independent.title());
+            assertThat(quizzes.findById(first.id()).orElseThrow().getTitle()).isEqualTo(pair.get(1).title());
+            release.countDown();
+            assertSuccessful(held.get(15, TimeUnit.SECONDS));
+            assertSuccessful(waiting.get(15, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            sql.observer = ignored -> {};
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        for (var edit : List.of(first, second)) {
+            var saved = quizzes.findByIdWithTagsAndQuestions(edit.id()).orElseThrow();
+            assertThat(saved.getTitle()).isEqualTo(edit.title());
+            assertThat(saved.getQuestions()).singleElement().satisfies(question -> {
+                assertThat(question.getId()).isEqualTo(shared);
+                assertThat(question.recordedDifficulty().grade()).isEqualTo(5);
+                assertThat(question.getQuestionText()).isEqualTo(second.questions().get(0).questionText());
+            });
+        }
+    }
+
+    @Test
+    void importRechecksLinksAfterLockingTheQuestion() throws Exception {
+        var importer = mvcAuthor();
+        var source = importFixtures(importer, 1).get(0);
+        var foreign = importFixtures(actor(), 1).get(0);
+        var id = source.questions().get(0).id();
+        var beforeQuestionLock = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        sql.observer = statement -> {
+            if (statement.contains(" from questions q left join question_source_authorities ")
+                    && statement.endsWith("for update")) {
+                beforeQuestionLock.countDown();
+                awaitImport(release);
+            }
+        };
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var edit = executor.submit(() -> importThroughMvc(importer, editQuiz(source, id, Difficulty.HARD, "Denied")));
+            awaitImport(beforeQuestionLock);
+            jdbcTemplate.update("INSERT INTO quiz_questions(quiz_id,question_id) VALUES (?,?)",
+                    uuidBytes(foreign.id()), uuidBytes(id));
+            release.countDown();
+            var result = edit.get(15, TimeUnit.SECONDS);
+            assertThat(result.updated()).isZero();
+            assertThat(result.errors()).singleElement().extracting(error -> error.code()).isEqualTo("ImportConflict");
+            var saved = quizzes.findByIdWithTagsAndQuestions(source.id()).orElseThrow();
+            assertThat(saved.getTitle()).isEqualTo(source.title());
+            assertThat(saved.getQuestions()).singleElement().satisfies(question -> {
+                assertThat(question.getId()).isEqualTo(id);
+                assertThat(question.getDifficulty()).isEqualTo(Difficulty.EASY);
+            });
+        } finally {
+            release.countDown();
+            sql.observer = ignored -> {};
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void importConflictResponseHidesDatabaseDiagnostics() throws Exception {
+        var importer = mvcAuthor();
+        var original = importFixtures(importer, 1).get(0);
+        var attempted = new CountDownLatch(1);
+        sql.observer = statement -> {
+            if (statement.contains(" from questions q left join question_source_authorities ")
+                    && statement.endsWith("for update")) {
+                attempted.countDown();
+                throw new CannotAcquireLockException("private diagnostic: SELECT from internal_import_table",
+                        new SQLException("private JDBC details", "40001", 1213));
+            }
+        };
+        try {
+            var result = importThroughMvc(importer, editQuiz(original, original.questions().get(0).id(), Difficulty.EASY, "Retry"));
+            assertThat(attempted.getCount()).isZero();
+            assertThat(result.updated()).isZero();
+            assertThat(result.errors()).singleElement().satisfies(error -> {
+                assertThat(error.code()).isEqualTo("ImportConflict");
+                assertThat(error.message()).isEqualTo("Quiz data changed or is busy. Reload the quiz before retrying the import.");
+            });
+        } finally {
+            sql.observer = ignored -> {};
+        }
+        var persisted = quizzes.findByIdWithTagsAndQuestions(original.id()).orElseThrow();
+        assertThat(persisted.getTitle()).isEqualTo(original.title());
+    }
+
+    private List<QuizImportDto> importFixtures(User importer, int count) throws Exception {
+        String category = uniqueName();
+        String tag = uniqueName();
+        saveReferences(category, tag);
+        var originals = IntStream.range(0, count)
+                .mapToObj(i -> measuredQuiz(category, "Concurrency quiz " + i, 1, List.of(tag))).toList();
+        assertThat(run(importer, originals, false, false, UpsertStrategy.CREATE_ONLY).created()).isEqualTo(count);
+        return assertCommittedAndBuildUpdate(importer, originals);
+    }
+
+    private User mvcAuthor() {
+        var actor = actor();
+        var permission = permissions.findByPermissionName(PermissionName.QUIZ_CREATE.name()).orElseThrow();
+        var role = roles.save(Role.builder().roleName("ROLE_" + uniqueName()).permissions(Set.of(permission)).build());
+        actor.setRoles(Set.of(role));
+        actor.setActive(true);
+        return users.saveAndFlush(actor);
+    }
+
+    private QuizImportDto editQuiz(QuizImportDto quiz, UUID questionId, Difficulty difficulty, String suffix) {
+        var current = quiz.questions().get(0);
+        var edit = new QuestionImportDto(questionId, current.type(), difficulty,
+                "Updated question " + suffix, current.content(), null, null, null);
+        return new QuizImportDto(1, quiz.id(), quiz.title() + " " + suffix, quiz.description(),
+                Visibility.PRIVATE, quiz.difficulty(), 10, List.of(quiz.tags().get(0)), quiz.category(), null,
+                List.of(edit), null, null);
+    }
+
+    private ImportSummaryDto importThroughMvc(User actor, QuizImportDto quiz) throws Exception {
+        var file = new MockMultipartFile("file", "quiz.json", "application/json", objectMapper.writeValueAsBytes(List.of(quiz)));
+        var response = mockMvc.perform(multipart("/api/v1/quizzes/import").file(file).param("format", "JSON_EDITABLE")
+                        .param("strategy", "UPSERT_BY_ID").with(user(actor.getUsername())))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        return objectMapper.readValue(response.getContentAsByteArray(), ImportSummaryDto.class);
+    }
+
+    private static void assertSuccessful(ImportSummaryDto summary) {
+        assertThat(summary.errors()).isEmpty();
+        assertThat(summary.updated()).isEqualTo(1);
+    }
+
+    private static void awaitImport(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(20, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
+    private void awaitQuizLockWait(long holder) throws InterruptedException {
+        String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
+        var admin = new JdbcTemplate(new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + port
+                + "/?useSSL=false&allowPublicKeyRetrieval=true&connectTimeout=5000&socketTimeout=5000",
+                System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root"),
+                System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root")));
+        for (int attempt = 0; attempt < 200; attempt++) {
+            if (Boolean.TRUE.equals(admin.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID
+                        JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        WHERE t.PROCESSLIST_ID=? AND l.OBJECT_NAME='quizzes')
+                    """, Boolean.class, holder))) return;
+            Thread.sleep(25);
+        }
+        throw new AssertionError("The overlapping import did not reach the held quiz locks");
     }
 
     @Test
@@ -199,6 +410,7 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
             assertThat(result.errors()).singleElement().satisfies(error -> {
                 assertThat(error.index()).isEqualTo(1);
                 assertThat(error.code()).isEqualTo("DataIntegrityViolationException");
+                assertThat(error.message()).isEqualTo("The imported quiz conflicts with stored data.");
             });
         }
 

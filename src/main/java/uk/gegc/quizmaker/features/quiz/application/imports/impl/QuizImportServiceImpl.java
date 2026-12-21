@@ -5,10 +5,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
+import jakarta.persistence.LockTimeoutException;
+import jakarta.persistence.OptimisticLockException;
+import jakarta.persistence.PessimisticLockException;
 import uk.gegc.quizmaker.features.media.application.RetainedImageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.hibernate.Session;
+import org.springframework.dao.ConcurrencyFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.TransactionDefinition;
@@ -50,8 +55,10 @@ import uk.gegc.quizmaker.features.tag.domain.repository.TagRepository;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 import uk.gegc.quizmaker.shared.exception.ForbiddenException;
 import uk.gegc.quizmaker.shared.exception.ResourceNotFoundException;
+import uk.gegc.quizmaker.shared.exception.UnsupportedQuestionTypeException;
 import uk.gegc.quizmaker.shared.exception.ValidationException;
 import uk.gegc.quizmaker.shared.security.AccessPolicy;
 
@@ -77,7 +84,7 @@ public class QuizImportServiceImpl implements QuizImportService {
 
     private static final String DEFAULT_CATEGORY_DESCRIPTION = "Category created by import";
     private static final int QUESTION_UPDATE_BATCH_SIZE = 20;
-    private static final int QUESTION_LOCK_BATCH_SIZE = 500;
+    private static final int IMPORT_LOCK_BATCH_SIZE = 500;
 
     private final ImportParserFactory parserFactory;
     private final QuizImportValidationService validationService;
@@ -150,11 +157,7 @@ public class QuizImportServiceImpl implements QuizImportService {
                     }
                 } catch (Exception ex) {
                     failed++;
-                    errors.add(new ImportErrorDto(index,
-                            quiz != null ? quiz.id() : null,
-                            null,
-                            ex.getMessage(),
-                            ex.getClass().getSimpleName()));
+                    errors.add(importError(index, quiz != null ? quiz.id() : null, ex));
                 }
             }
         } finally {
@@ -167,6 +170,25 @@ public class QuizImportServiceImpl implements QuizImportService {
         }
 
         return new ImportSummaryDto(quizzes.size(), created, updated, skipped, failed, errors);
+    }
+
+    private static ImportErrorDto importError(int index, UUID quizId, Exception failure) {
+        if (DatabaseConflictException.from(failure).isPresent()
+                || failure instanceof ConcurrencyFailureException || failure instanceof LockTimeoutException
+                || failure instanceof PessimisticLockException || failure instanceof OptimisticLockException) {
+            return new ImportErrorDto(index, quizId, null,
+                    "Quiz data changed or is busy. Reload the quiz before retrying the import.", "ImportConflict");
+        }
+        if (failure instanceof ValidationException || failure instanceof ForbiddenException
+                || failure instanceof ResourceNotFoundException || failure instanceof UnsupportedQuestionTypeException) {
+            return new ImportErrorDto(index, quizId, null, failure.getMessage(), failure.getClass().getSimpleName());
+        }
+        if (failure instanceof DataIntegrityViolationException) {
+            return new ImportErrorDto(index, quizId, null,
+                    "The imported quiz conflicts with stored data.", "DataIntegrityViolationException");
+        }
+        return new ImportErrorDto(index, quizId, null,
+                "The quiz could not be imported.", "ImportFailed");
     }
 
     private ImportReferenceSnapshot preloadReferences(List<QuizImportDto> quizzes) {
@@ -258,10 +280,6 @@ public class QuizImportServiceImpl implements QuizImportService {
                     PermissionName.QUIZ_ADMIN);
             validateImportedImages(dto, actor.getUsername());
 
-            if (!options.dryRun()) {
-                // Follow publication's quiz-before-question order before Hibernate has pending writes.
-                entityManager.lock(quiz, LockModeType.PESSIMISTIC_WRITE);
-            }
             var questionEdits = prepareQuestionEdits(quiz, dto.questions(), actor, !options.dryRun());
             if (options.dryRun()) return ImportOutcome.UPDATED;
 
@@ -477,7 +495,33 @@ public class QuizImportServiceImpl implements QuizImportService {
     }
 
     private QuestionEdits prepareQuestionEdits(Quiz quiz, List<QuestionImportDto> questions, User actor, boolean lock) {
-        if (questions == null || questions.isEmpty()) return new QuestionEdits(Map.of(), Map.of());
+        var existing = findQuestionsForImport(quiz, questions);
+        if (existing.isEmpty()) {
+            if (lock && quiz != null) entityManager.lock(quiz, LockModeType.PESSIMISTIC_WRITE);
+            return new QuestionEdits(Map.of(), Map.of());
+        }
+        var ids = existing.keySet();
+        var initialLinks = readQuizLinks(ids, false);
+        var quizzes = readQuizScope(quiz, initialLinks, lock);
+        var states = readQuestionStates(ids, lock);
+        // Recheck links with a current read after locking the sources. A newly linked quiz
+        // is outside the locked scope, so abort this item instead of taking a late quiz lock.
+        if (lock && !initialLinks.equals(readQuizLinks(ids, true))) {
+            throw new ConcurrencyFailureException("Question links changed during quiz import");
+        }
+        validateQuestionOwners(states, initialLinks, quizzes, actor);
+        for (var input : questions) {
+            var state = states.get(input.id());
+            var level = state == null ? null : level(state);
+            if (level != null && level.conflictsWithLegacyEdit(input.difficulty())) {
+                throw new ValidationException("Use difficultyLevel to change an exact difficulty grade");
+            }
+        }
+        return new QuestionEdits(existing, states);
+    }
+
+    private Map<UUID, Question> findQuestionsForImport(Quiz quiz, List<QuestionImportDto> questions) {
+        if (questions == null || questions.isEmpty()) return Map.of();
         var requested = questions.stream().filter(Objects::nonNull).map(QuestionImportDto::id)
                 .filter(Objects::nonNull).collect(Collectors.toSet());
         Map<UUID, Question> existing = new HashMap<>();
@@ -492,21 +536,43 @@ public class QuizImportServiceImpl implements QuizImportService {
                 existing.put(question.getId(), question);
             }
         }
-        var states = readQuestionStates(existing.keySet(), lock);
-        if (!states.isEmpty()) {
-            validateQuestionOwners(states, actor, lock);
-            for (var input : questions) {
-                var state = states.get(input.id());
-                var level = state == null ? null : level(state);
-                if (level != null && level.conflictsWithLegacyEdit(input.difficulty())) {
-                    throw new ValidationException("Use difficultyLevel to change an exact difficulty grade");
-                }
-            }
-        }
-        return new QuestionEdits(existing, states);
+        return existing;
     }
 
     private record QuestionEdits(Map<UUID, Question> existing, Map<UUID, QuestionRepository.ImportState> states) { }
+
+    private record QuizLink(UUID questionId, UUID quizId) { }
+
+    private Set<QuizLink> readQuizLinks(Set<UUID> questions, boolean lock) {
+        Set<QuizLink> links = new HashSet<>();
+        for (var ids : idBatches(questions)) {
+            var rows = lock ? questionRepository.lockImportQuizLinks(ids) : questionRepository.readImportQuizLinks(ids);
+            for (var row : rows) links.add(new QuizLink(UUID.fromString(row.getQuestionId()), UUID.fromString(row.getQuizId())));
+        }
+        return links;
+    }
+
+    private Map<UUID, QuizRepository.ImportScope> readQuizScope(Quiz target, Set<QuizLink> links, boolean lock) {
+        var quizIds = links.stream().map(QuizLink::quizId).collect(Collectors.toSet());
+        if (target != null) quizIds.add(target.getId());
+
+        Map<UUID, QuizRepository.ImportScope> scope = new HashMap<>();
+        // Acquire the target and all known linked quiz rows in the same primary-key order.
+        for (var ids : idBatches(quizIds)) {
+            var rows = lock ? quizRepository.lockImportScope(ids) : quizRepository.readImportScope(ids);
+            for (var row : rows) scope.put(UUID.fromString(row.getQuizId()), row);
+        }
+        if (scope.size() != quizIds.size()) {
+            throw new ConcurrencyFailureException("Quiz scope changed during import");
+        }
+        if (lock && target != null) {
+            var current = scope.get(target.getId());
+            if (current.getDeleted() || !Objects.equals(current.getVersion(), target.getVersion())) {
+                throw new ConcurrencyFailureException("Target quiz changed during import");
+            }
+        }
+        return scope;
+    }
 
     private void attachQuestions(Quiz quiz, QuizImportDto dto, UpsertStrategy strategy, User actor, QuestionEdits edits) {
         if (dto.questions() == null) {
@@ -534,7 +600,7 @@ public class QuizImportServiceImpl implements QuizImportService {
 
     private Map<UUID, QuestionRepository.ImportState> readQuestionStates(Set<UUID> ids, boolean lock) {
         Map<UUID, QuestionRepository.ImportState> states = new HashMap<>();
-        for (var keys : questionKeys(ids)) {
+        for (var keys : idBatches(ids)) {
             var rows = lock ? questionRepository.lockImportState(keys) : questionRepository.readImportState(keys);
             for (var row : rows) states.put(UUID.fromString(row.getQuestionId()), row);
         }
@@ -542,17 +608,16 @@ public class QuizImportServiceImpl implements QuizImportService {
         return states;
     }
 
-    private void validateQuestionOwners(Map<UUID, QuestionRepository.ImportState> states, User actor, boolean lock) {
+    private void validateQuestionOwners(Map<UUID, QuestionRepository.ImportState> states, Set<QuizLink> links,
+                                        Map<UUID, QuizRepository.ImportScope> quizzes, User actor) {
         if (accessPolicy.hasAny(actor, PermissionName.QUIZ_MODERATE, PermissionName.QUESTION_ADMIN)) return;
         String actorId = actor.getId().toString();
         Set<UUID> attached = new HashSet<>();
-        for (var keys : questionKeys(states.keySet())) {
-            // The write path holds the question rows. Lock current links and owners as well.
-            var owners = lock ? questionRepository.lockImportQuizOwners(keys) : questionRepository.readImportQuizOwners(keys);
-            for (var owner : owners) {
-                if (!actorId.equals(owner.getQuizOwner())) throw questionOutsideImportScope();
-                attached.add(UUID.fromString(owner.getQuestionId()));
-            }
+        for (var link : links) {
+            var quiz = quizzes.get(link.quizId());
+            if (quiz.getDeleted()) continue;
+            if (!actorId.equals(quiz.getOwnerId())) throw questionOutsideImportScope();
+            attached.add(link.questionId());
         }
         for (var entry : states.entrySet()) {
             if (!attached.contains(entry.getKey()) && !actorId.equals(entry.getValue().getConfirmedOwner())) {
@@ -565,11 +630,11 @@ public class QuizImportServiceImpl implements QuizImportService {
         return new ForbiddenException("An imported question is outside the caller's authoring scope");
     }
 
-    private static List<List<byte[]>> questionKeys(Set<UUID> ids) {
+    private static List<List<byte[]>> idBatches(Set<UUID> ids) {
         var sorted = ids.stream().sorted(java.util.Comparator.comparing(UUID::toString)).toList();
         List<List<byte[]>> batches = new ArrayList<>();
-        for (int start = 0; start < sorted.size(); start += QUESTION_LOCK_BATCH_SIZE) {
-            batches.add(sorted.subList(start, Math.min(start + QUESTION_LOCK_BATCH_SIZE, sorted.size())).stream()
+        for (int start = 0; start < sorted.size(); start += IMPORT_LOCK_BATCH_SIZE) {
+            batches.add(sorted.subList(start, Math.min(start + IMPORT_LOCK_BATCH_SIZE, sorted.size())).stream()
                     .map(id -> ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
                             .putLong(id.getLeastSignificantBits()).array()).toList());
         }

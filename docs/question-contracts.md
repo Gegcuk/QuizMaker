@@ -73,8 +73,11 @@ original question and recorded grade when its legacy authoring fields match
 exactly one incoming question and one saved question. If a recorded grade
 cannot be matched uniquely, use the saved IDs with `UPSERT_BY_ID` and review
 the legacy categories in the file. Import dry runs apply the same checks.
-The write path checks current rows under locks and rolls back the entire quiz
-on failure.
+The write path locks the target and known linked quizzes in primary-key order
+before locking the questions. It rechecks their current links and authoring
+scope, rolling back the quiz on failure. A concurrent change can return
+`ImportConflict` for the affected quiz. Reload it before retrying. Database
+failures use fixed messages in the import summary.
 
 ## Bulk question updates (#90)
 

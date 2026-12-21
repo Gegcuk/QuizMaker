@@ -1577,6 +1577,8 @@ public class QuizController {
                     + "cannot replace an exact grade of 1 or 5. An update by content hash retains a question with "
                     + "an exact grade only when its legacy content can be matched uniquely. "
                     + "These checks apply both to dry runs and to writes. "
+                    + "If a write loses a concurrent update, the affected quiz reports ImportConflict. "
+                    + "Reload the quiz before retrying it. Technical failures use a safe per-quiz message. "
                     + "Imported attachment.assetId and nested media.assetId values are new selection requests: "
                     + "images must be ready, available in the library, and owned by the caller unless the caller has "
                     + "MEDIA_ADMIN, ARTICLE_ADMIN, or SYSTEM_ADMIN. These checks also apply to dry runs. "

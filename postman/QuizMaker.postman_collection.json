@@ -55985,6 +55985,14 @@
                   "    pm.expect(schemas.DifficultyLevelView.properties.provenance.enum).to.have.members([\"RECORDED\", \"LEGACY_ENUM\"]);",
                   "    pm.expect(spec.paths[\"/api/v1/quizzes/{quizId}/publications/{revisionId}/structure\"].get.responses)",
                   "        .to.have.property(\"404\");",
+                  "});",
+                  "pm.test(\"Quiz imports document safe per-item conflict results\", () => {",
+                  "    const spec = pm.response.json();",
+                  "    const responses = spec.paths[\"/api/v1/quizzes/import\"].post.responses;",
+                  "    pm.expect(responses[\"200\"].content[\"*/*\"].schema.$ref).to.eql(\"#/components/schemas/ImportSummaryDto\");",
+                  "    const fields = spec.components.schemas.ImportErrorDto.properties;",
+                  "    pm.expect(fields.code.example).to.eql(\"ImportConflict\");",
+                  "    pm.expect(fields.message.description).to.include(\"Technical failures use fixed messages\");",
                   "});"
                 ]
               }
@@ -56001,7 +56009,7 @@
             "method": "GET",
             "header": [],
             "url": "{{baseUrl}}/v3/api-docs/quizzes",
-            "description": "OpenAPI: quizzes / publishQuizRevision and readAuthorQuizRevisionStructure."
+            "description": "OpenAPI: quizzes / publishQuizRevision, readAuthorQuizRevisionStructure and importQuizzes."
           },
           "response": []
         },

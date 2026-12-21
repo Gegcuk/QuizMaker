@@ -67,10 +67,9 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
             WHERE q.id IN (:ids) AND q.is_deleted=FALSE ORDER BY q.id
             """;
 
-    String IMPORT_QUIZ_OWNERS = """
-            SELECT BIN_TO_UUID(m.question_id) AS questionId, BIN_TO_UUID(q.creator_id) AS quizOwner
-            FROM quiz_questions m JOIN quizzes q ON q.quiz_id=m.quiz_id
-            WHERE m.question_id IN (:ids) AND q.is_deleted=FALSE ORDER BY m.question_id, m.quiz_id
+    String IMPORT_QUIZ_LINKS = """
+            SELECT BIN_TO_UUID(m.question_id) AS questionId, BIN_TO_UUID(m.quiz_id) AS quizId
+            FROM quiz_questions m WHERE m.question_id IN (:ids) ORDER BY m.question_id, m.quiz_id
             """;
 
     @Query(value = IMPORT_STATE, nativeQuery = true)
@@ -79,11 +78,11 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
     @Query(value = IMPORT_STATE + " FOR UPDATE", nativeQuery = true)
     List<ImportState> lockImportState(@Param("ids") List<byte[]> ids);
 
-    @Query(value = IMPORT_QUIZ_OWNERS, nativeQuery = true)
-    List<ImportQuizOwner> readImportQuizOwners(@Param("ids") List<byte[]> ids);
+    @Query(value = IMPORT_QUIZ_LINKS, nativeQuery = true)
+    List<ImportQuizLink> readImportQuizLinks(@Param("ids") List<byte[]> ids);
 
-    @Query(value = IMPORT_QUIZ_OWNERS + " FOR SHARE", nativeQuery = true)
-    List<ImportQuizOwner> lockImportQuizOwners(@Param("ids") List<byte[]> ids);
+    @Query(value = IMPORT_QUIZ_LINKS + " FOR SHARE", nativeQuery = true)
+    List<ImportQuizLink> lockImportQuizLinks(@Param("ids") List<byte[]> ids);
 
     String HASH_IMPORT_QUESTIONS = """
             SELECT BIN_TO_UUID(q.id) AS questionId, q.type AS questionType, q.difficulty, q.difficulty_grade AS grade,
@@ -118,9 +117,9 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
         String getConfirmedOwner();
     }
 
-    interface ImportQuizOwner {
+    interface ImportQuizLink {
         String getQuestionId();
-        String getQuizOwner();
+        String getQuizId();
     }
 
     interface HashImportQuestion {
