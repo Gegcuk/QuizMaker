@@ -9,6 +9,7 @@ import uk.gegc.quizmaker.features.question.api.dto.CreateQuestionRequest;
 import uk.gegc.quizmaker.features.question.api.dto.QuestionDto;
 import uk.gegc.quizmaker.features.question.api.dto.UpdateQuestionRequest;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
 import uk.gegc.quizmaker.features.tag.domain.model.Tag;
 
@@ -60,7 +61,7 @@ public class QuestionMapper {
     public static Question toEntity(CreateQuestionRequest req, List<Quiz> quizzes, List<Tag> tags) {
         Question question = new Question();
         question.setType(req.getType());
-        question.setDifficulty(req.getDifficulty());
+        question.setDifficulty(req.getDifficulty() == null ? Difficulty.MEDIUM : req.getDifficulty());
         question.setQuestionText(req.getQuestionText());
         question.setContent(req.getContent().toString());
         question.setHint(req.getHint());
@@ -79,8 +80,8 @@ public class QuestionMapper {
         if (req.getType() != null) {
             question.setType(req.getType());
         }
-        if (req.getDifficulty() != null) {
-            question.setDifficulty(req.getDifficulty());
+        if (req.getDifficultyLevel() == null) {
+            question.applyLegacyDifficulty(req.getDifficulty());
         }
         if (req.getQuestionText() != null) {
             question.setQuestionText(req.getQuestionText());

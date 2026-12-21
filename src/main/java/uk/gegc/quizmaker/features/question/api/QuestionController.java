@@ -118,11 +118,17 @@ public class QuestionController {
 
     @Operation(
             summary = "Get question by ID",
-            description = "Retrieve a single question by its UUID",
+            description = """
+                    Retrieve a single question by its UUID. An active, confirmed source owner can read their own
+                    detached question. Associated quiz ownership, public visibility and moderation rules still apply.
+                    Authorized authors receive the versioned difficulty and its provenance.
+                    """,
             tags = {"Questions"}
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Question returned"),
+            @ApiResponse(responseCode = "403", description = "The question is outside the caller's read scope",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "404", description = "Question not found",
                     content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     })
@@ -137,12 +143,17 @@ public class QuestionController {
 
     @Operation(
             summary = "Update a question",
-            description = "Modify an existing question. Requires QUESTION_UPDATE permission and ownership of associated quizzes. Existing retained images survive ordinary library removal; newly selected images must be available and authorized.",
+            description = """
+                    Modify an existing question. QUESTION_UPDATE is required. The caller must own the associated quizzes or have moderation authority.
+                    Exact difficulty on a detached question requires confirmed source ownership or moderation authority.
+                    Omit difficulty and difficultyLevel to preserve the saved grade. Exact numeric grades use difficulty-scale/v1.
+                    Existing retained images survive ordinary library removal; newly selected images must be available and authorized.
+                    """,
             tags = {"Questions"}
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Question updated"),
-            @ApiResponse(responseCode = "409", description = "Image changed while preparing its exact version; question remains unchanged",
+            @ApiResponse(responseCode = "409", description = "Image changed during preparation or a legacy difficulty edit would replace grade 1 or 5. The question remains unchanged.",
                     content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
             @ApiResponse(responseCode = "503", description = "Saved image storage unavailable; question remains unchanged",
                     content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),

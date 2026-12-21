@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.quiz.api.dto;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.media.Schema;
+import uk.gegc.quizmaker.features.question.api.dto.DifficultyLevelView;
 import uk.gegc.quizmaker.features.quiz.application.QuizSectionAuthoring.AuthorRevision;
 
 import java.util.List;
@@ -16,7 +17,11 @@ public record AuthorQuizRevisionStructure(UUID quizId, UUID revisionId, int revi
         return new AuthorQuizRevisionStructure(revision.quizId(), structure.revisionId(), revision.revisionSchemaVersion(),
                 structure.sections().stream().map(section -> new Section(section.id(), section.authoredPosition(), section.implicit(),
                         section.title(), section.instructions(), section.itemIds().stream()
-                        .map(id -> new Item(id, revision.questionRevisions().get(id))).toList(),
+                                .map(id -> {
+                                    var question = revision.questionRevisions().get(id);
+                                    return new Item(id, question.revisionId(),
+                                            DifficultyLevelView.from(question.difficulty(), question.difficultyLevel()));
+                                }).toList(),
                         casesBySection.getOrDefault(section.id(), List.of()).stream().map(block -> {
                             var passage = revision.passages().get(block.id());
                             return new Case(block.id(), block.authoredPosition(), block.atomic(), block.itemIds(),
@@ -31,8 +36,8 @@ public record AuthorQuizRevisionStructure(UUID quizId, UUID revisionId, int revi
         @Override public String toString() { return "AuthorQuizSection[redacted]"; }
     }
 
-    @Schema(name = "AuthorQuizSectionItem", requiredProperties = {"itemId", "questionRevisionId"})
-    public record Item(UUID itemId, UUID questionRevisionId) { }
+    @Schema(name = "AuthorQuizSectionItem", requiredProperties = {"itemId", "questionRevisionId", "difficultyLevel"})
+    public record Item(UUID itemId, UUID questionRevisionId, DifficultyLevelView difficultyLevel) { }
 
     @Schema(name = "AuthorQuizCase", requiredProperties = {"caseId", "position", "atomic", "itemIds", "textVersion", "text"})
     public record Case(UUID caseId, @Schema(minimum = "0") int position, boolean atomic, List<UUID> itemIds,

@@ -122,7 +122,7 @@ public class QuizRubricAuthoringImpl implements QuizRubricAuthoring {
                     option.sourceKey(), option.authoredPosition())).toList();
             revisions.insertRubricQuestion(new QuestionRevision(newRevisionId, source.questionId(), source.schemaVersion(),
                     source.type(), source.difficulty(), source.questionText(), source.content(), source.hint(),
-                    source.explanation(), source.attachmentUrl(), source.attachmentAssetId(), at, options));
+                    source.explanation(), source.attachmentUrl(), source.attachmentAssetId(), at, options, source.difficultyLevel()));
             Published publication = new Published(UUID.randomUUID(), newRevisionId, draft, at);
             rubrics.insertPublication(quizId, questionId, command.commandId(), actor, publication);
             return publication;

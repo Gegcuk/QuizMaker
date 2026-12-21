@@ -99,6 +99,7 @@ computer's localhost.
 | `54 Sectioned attempt start` | Issue #1079 starts a prepared sectioned revision through v2, recovers the same clock and explicitly delivers the first Grammar item |
 | `56 Completion-only activity` | Issue #1063 publishes and previews a reflection, rejects an unissued notice, and completes one required question without retaining the response |
 | `57 Assigned completion activity` | Issue #1072 publishes the rostered assignment, verifies scoped preview and start, and reopens one completed reflection |
+| `61 Versioned question difficulty` | Issue #1067 checks exact grades, legacy author edits, publication replay and protected revision history |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1921,3 +1922,37 @@ submission, then restarts with new assigned starts paused and verifies the origi
 and saved completion. It restores the previous application and removes the owned catalog,
 grant and private fixture files. Repeat with a fresh directory. Use `contract` for OpenAPI
 capture or `cleanup` with the original directory after an interruption.
+
+## Versioned question difficulty (#1067)
+
+Run **61 Versioned question difficulty** against the verified JDK 17 JAR and
+the idle dedicated localhost stack. Use Newman 6.2.1 from the executable path
+or the existing npm offline cache.
+
+```bash
+run_dir=$(mktemp -d /private/tmp/quizmaker-1067-postman-XXXXXX)
+python3 -B postman/fixtures/question_difficulty.py run "$run_dir"
+```
+
+The helper verifies the mounted JAR, captures live API discovery and the
+questions, quizzes and auth OpenAPI groups, and prepares two synthetic
+authors, private quizzes and disposable import files in its own catalog. The folder creates
+two questions at grades 5 and 1, edits the first prompt using the existing
+legacy category, and checks that a different legacy category, a fractional
+grade and a foreign author cannot replace the grade. It publishes the quiz,
+records grade 2 on the first question and publishes again. The first command
+replays with its original acknowledgement, and the author can read both
+revisions in their saved order. The second author cannot read the history.
+
+The owner can reload a detached question by ID. A second author receives
+403. The same file reports a legacy category conflict in dry-run and write
+modes. The second author cannot import a question outside their authoring
+scope. Repeating the original import by content hash preserves the precise
+grade and question ID.
+
+The helper checks the committed rows and reads both revisions and the
+imported question again after an application restart. It restores the original
+localhost application and removes the disposable catalog, grant, import files
+and private settings. Use a fresh
+directory for each run. Use `contract` to capture OpenAPI only, or `cleanup`
+with the original directory after an interruption.

@@ -59,4 +59,79 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
             """)
     List<Question> fetchQuizzes(@Param("ids") List<UUID> ids);
 
+    String IMPORT_STATE = """
+            SELECT BIN_TO_UUID(q.id) AS questionId, q.difficulty, q.difficulty_scale_version AS scaleVersion,
+                   q.difficulty_grade AS grade, BIN_TO_UUID(a.owner_id) AS confirmedOwner
+            FROM questions q
+            LEFT JOIN question_source_authorities a ON a.question_id=q.id AND a.owner_id=q.source_owner_id
+            WHERE q.id IN (:ids) AND q.is_deleted=FALSE ORDER BY q.id
+            """;
+
+    String IMPORT_QUIZ_LINKS = """
+            SELECT BIN_TO_UUID(m.question_id) AS questionId, BIN_TO_UUID(m.quiz_id) AS quizId
+            FROM quiz_questions m WHERE m.question_id IN (:ids) ORDER BY m.question_id, m.quiz_id
+            """;
+
+    @Query(value = IMPORT_STATE, nativeQuery = true)
+    List<ImportState> readImportState(@Param("ids") List<byte[]> ids);
+
+    @Query(value = IMPORT_STATE + " FOR UPDATE", nativeQuery = true)
+    List<ImportState> lockImportState(@Param("ids") List<byte[]> ids);
+
+    @Query(value = IMPORT_QUIZ_LINKS, nativeQuery = true)
+    List<ImportQuizLink> readImportQuizLinks(@Param("ids") List<byte[]> ids);
+
+    @Query(value = IMPORT_QUIZ_LINKS + " FOR SHARE", nativeQuery = true)
+    List<ImportQuizLink> lockImportQuizLinks(@Param("ids") List<byte[]> ids);
+
+    String HASH_IMPORT_QUESTIONS = """
+            SELECT BIN_TO_UUID(q.id) AS questionId, q.type AS questionType, q.difficulty, q.difficulty_grade AS grade,
+                   q.question AS prompt, q.content, q.hint, q.explanation, q.attachment_url AS attachmentUrl,
+                   BIN_TO_UUID(q.attachment_asset_id) AS attachmentAssetId
+            FROM quiz_questions m JOIN questions q ON m.question_id=q.id
+            WHERE m.quiz_id=UUID_TO_BIN(:quizId) AND q.is_deleted=FALSE ORDER BY q.id
+            """;
+
+    @Query(value = HASH_IMPORT_QUESTIONS, nativeQuery = true)
+    List<HashImportQuestion> readHashImportQuestions(@Param("quizId") String quizId);
+
+    @Query(value = HASH_IMPORT_QUESTIONS + " FOR SHARE", nativeQuery = true)
+    List<HashImportQuestion> lockHashImportQuestions(@Param("quizId") String quizId);
+
+    @Query(value = """
+            SELECT COUNT(*) FROM questions q JOIN question_source_authorities a
+              ON a.question_id=q.id AND a.owner_id=q.source_owner_id
+            WHERE q.id=UUID_TO_BIN(:questionId) AND a.owner_id=UUID_TO_BIN(:actorId) AND q.is_deleted=FALSE
+              AND NOT EXISTS (
+                  SELECT 1 FROM quiz_questions m JOIN quizzes z ON z.quiz_id=m.quiz_id
+                  WHERE m.question_id=q.id AND z.is_deleted=FALSE
+              )
+            """, nativeQuery = true)
+    long countConfirmedDetachedOwner(@Param("questionId") String questionId, @Param("actorId") String actorId);
+
+    interface ImportState {
+        String getQuestionId();
+        String getDifficulty();
+        String getScaleVersion();
+        Integer getGrade();
+        String getConfirmedOwner();
+    }
+
+    interface ImportQuizLink {
+        String getQuestionId();
+        String getQuizId();
+    }
+
+    interface HashImportQuestion {
+        String getQuestionId();
+        String getQuestionType();
+        String getDifficulty();
+        Integer getGrade();
+        String getPrompt();
+        String getContent();
+        String getHint();
+        String getExplanation();
+        String getAttachmentUrl();
+        String getAttachmentAssetId();
+    }
 }

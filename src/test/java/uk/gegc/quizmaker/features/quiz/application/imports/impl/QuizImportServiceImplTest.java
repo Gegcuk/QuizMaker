@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.quiz.application.imports.impl;
 
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -104,6 +105,8 @@ class QuizImportServiceImplTest extends BaseUnitTest {
     AccessPolicy accessPolicy;
     @Mock
     PlatformTransactionManager transactionManager;
+    @Mock
+    EntityManager entityManager;
     @Mock
     QuizHashCalculator quizHashCalculator;
     @Mock

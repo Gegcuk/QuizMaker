@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.quiz.domain.model.revision;
 
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 
 import java.time.Instant;
@@ -13,12 +14,21 @@ import java.util.UUID;
 public record QuestionRevision(
         UUID id, UUID questionId, int schemaVersion, QuestionType type, Difficulty difficulty,
         String questionText, String content, String hint, String explanation,
-        String attachmentUrl, UUID attachmentAssetId, Instant createdAt, List<Option> options
+        String attachmentUrl, UUID attachmentAssetId, Instant createdAt, List<Option> options,
+        DifficultyLevel difficultyLevel
 ) {
     public static final int ROUTING_CHOICE_FORMAT = 2;
 
+    public QuestionRevision(UUID id, UUID questionId, int schemaVersion, QuestionType type, Difficulty difficulty,
+                            String questionText, String content, String hint, String explanation, String attachmentUrl,
+                            UUID attachmentAssetId, Instant createdAt, List<Option> options) {
+        this(id, questionId, schemaVersion, type, difficulty, questionText, content, hint, explanation,
+                attachmentUrl, attachmentAssetId, createdAt, options, null);
+    }
+
     public QuestionRevision {
         RevisionValues.require(id != null && questionId != null && type != null && difficulty != null);
+        RevisionValues.require(difficultyLevel == null || difficultyLevel.legacyProjection() == difficulty);
         if (schemaVersion == ROUTING_CHOICE_FORMAT) {
             RevisionValues.require(type == QuestionType.MCQ_SINGLE && hint == null && explanation == null
                     && attachmentUrl == null && attachmentAssetId == null);

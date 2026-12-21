@@ -66,6 +66,25 @@ public interface QuizRepository extends JpaRepository<Quiz, UUID>, JpaSpecificat
             """)
     Optional<Quiz> findByIdWithTagsAndQuestions(@Param("id") UUID id);
 
+    String IMPORT_SCOPE = """
+            SELECT BIN_TO_UUID(quiz_id) AS quizId, BIN_TO_UUID(creator_id) AS ownerId,
+                   is_deleted AS deleted, version
+            FROM quizzes FORCE INDEX (PRIMARY) WHERE quiz_id IN (:ids) ORDER BY quiz_id
+            """;
+
+    @Query(value = IMPORT_SCOPE, nativeQuery = true)
+    List<ImportScope> readImportScope(@Param("ids") List<byte[]> ids);
+
+    @Query(value = IMPORT_SCOPE + " FOR UPDATE", nativeQuery = true)
+    List<ImportScope> lockImportScope(@Param("ids") List<byte[]> ids);
+
+    interface ImportScope {
+        String getQuizId();
+        String getOwnerId();
+        boolean getDeleted();
+        Integer getVersion();
+    }
+
     @Query("""
               SELECT q
               FROM Quiz q

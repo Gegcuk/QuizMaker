@@ -13,6 +13,8 @@ import uk.gegc.quizmaker.BaseIntegrationTest;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
+import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuestionImportDto;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuizImportDto;
@@ -961,6 +963,149 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
                 .param("strategy", strategy)
                 .param("dryRun", String.valueOf(dryRun))
                 .with(user(user.getUsername())));
+    }
+
+    @Test
+    void legacyImportPreservesExactDifficultyAndRollsBackAConflictingCategory() throws Exception {
+        User author = createUserWithPermission("difficulty_" + UUID.randomUUID().toString().substring(0, 12));
+        Quiz quiz = createQuiz(author, "Difficulty import");
+        var source = new uk.gegc.quizmaker.features.question.domain.model.Question();
+        source.setType(QuestionType.TRUE_FALSE);
+        source.recordDifficulty(new uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel("difficulty-scale/v1", 5));
+        source.setQuestionText("Original difficulty question");
+        source.setContent("{\"answer\":true}");
+        source.establishSourceOwner(author.getId());
+        quiz.getQuestions().add(source);
+        var id = quizRepository.saveAndFlush(quiz).getQuestions().iterator().next().getId();
+        var answer = objectMapper.readTree("{\"answer\":false}");
+
+        var edit = new QuestionImportDto(id, QuestionType.TRUE_FALSE, Difficulty.HARD,
+                "Edited within the same category", answer, null, null, null);
+        performImport(author, buildQuiz(quiz.getId(), "Difficulty import", List.of(edit)), "UPSERT_BY_ID", false)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.updated").value(1));
+        var rejected = new QuestionImportDto(id, QuestionType.TRUE_FALSE, Difficulty.MEDIUM,
+                "Conflicting import edit", answer, null, null, null);
+        for (boolean dryRun : List.of(true, false)) {
+            performImport(author, buildQuiz(quiz.getId(), "Title must roll back", List.of(rejected)), "UPSERT_BY_ID", dryRun)
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.failed").value(1))
+                    .andExpect(jsonPath("$.errors[0].message").value("Use difficultyLevel to change an exact difficulty grade"));
+        }
+
+        var saved = quizRepository.findByIdWithTagsAndQuestions(quiz.getId()).orElseThrow();
+        assertThat(saved.getTitle()).isEqualTo("Difficulty import");
+        assertThat(saved.getQuestions()).singleElement().satisfies(question -> {
+            assertThat(question.getId()).isEqualTo(id);
+            assertThat(question.getQuestionText()).isEqualTo("Edited within the same category");
+            assertThat(question.recordedDifficulty().grade()).isEqualTo(5);
+        });
+    }
+
+    @Test
+    void importByIdRejectsQuestionsOutsideTheAuthorsScopeInBothModes() throws Exception {
+        User owner = createUserWithPermission("scope_owner_" + UUID.randomUUID().toString().substring(0, 12));
+        User importer = createUserWithPermission("scope_importer_" + UUID.randomUUID().toString().substring(0, 12));
+        Quiz source = createQuiz(owner, "Original owner's quiz");
+        Quiz target = createQuiz(importer, "Importer's own quiz");
+        var owned = saveImportQuestion(target, importer, 1, "The importer's existing question");
+        var foreign = saveImportQuestion(source, owner, 4, "The owner's existing question");
+        var input = List.of(
+                importQuestion(owned.getId(), Difficulty.EASY, "An independent permitted edit"),
+                importQuestion(foreign.getId(), Difficulty.EASY, "An edit outside the authoring scope"));
+        for (boolean dryRun : List.of(true, false)) {
+            for (UUID quizId : List.of(target.getId(), UUID.randomUUID())) {
+                performImport(importer, buildQuiz(quizId, "Rejected import", input), "UPSERT_BY_ID", dryRun)
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.failed").value(1))
+                        .andExpect(jsonPath("$.errors[0].message").value("An imported question is outside the caller's authoring scope"));
+            }
+        }
+        assertThat(quizRepository.findByCreatorId(importer.getId())).extracting(Quiz::getId).containsExactly(target.getId());
+        var saved = quizRepository.findByIdWithTagsAndQuestions(target.getId()).orElseThrow();
+        assertThat(saved.getTitle()).isEqualTo("Importer's own quiz");
+        assertQuestion(saved, owned.getId(), 1, "The importer's existing question");
+        assertQuestion(quizRepository.findByIdWithTagsAndQuestions(source.getId()).orElseThrow(),
+                foreign.getId(), 4, "The owner's existing question");
+    }
+
+    @Test
+    void importByContentHashRetainsUnambiguousExactQuestions() throws Exception {
+        User author = createUserWithPermission("hash_owner_" + UUID.randomUUID().toString().substring(0, 12));
+        var input = List.of(importQuestion(null, Difficulty.HARD, "A hard synthetic statement"),
+                importQuestion(null, Difficulty.EASY, "An easy synthetic statement"));
+        var dto = buildQuiz(null, "Precise hash import", input);
+        var quiz = importInitialHashQuiz(author, dto);
+        var hard = recordImportedGrade(quiz, "A hard synthetic statement", 5);
+        var easy = recordImportedGrade(quiz, "An easy synthetic statement", 1);
+
+        performImport(author, dto, "UPSERT_BY_CONTENT_HASH", true)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.failed").value(0));
+        performImport(author, dto, "UPSERT_BY_CONTENT_HASH", false)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.updated").value(1));
+
+        var saved = quizRepository.findByIdWithTagsAndQuestions(quiz.getId()).orElseThrow();
+        assertThat(saved.getQuestions()).hasSize(2);
+        assertQuestion(saved, hard.getId(), 5, "A hard synthetic statement");
+        assertQuestion(saved, easy.getId(), 1, "An easy synthetic statement");
+    }
+
+    @Test
+    void importByContentHashRejectsAmbiguousExactQuestionsInBothModes() throws Exception {
+        User author = createUserWithPermission("hash_duplicates_" + UUID.randomUUID().toString().substring(0, 12));
+        var duplicate = importQuestion(null, Difficulty.HARD, "The same synthetic statement");
+        var dto = buildQuiz(null, "Duplicate hash import", List.of(duplicate, duplicate));
+        var quiz = importInitialHashQuiz(author, dto);
+        var originals = quiz.getQuestions().stream().toList();
+        assertThat(originals).hasSize(2);
+        originals.get(0).recordDifficulty(new DifficultyLevel(DifficultyLevel.V1, 5));
+        originals.get(1).recordDifficulty(new DifficultyLevel(DifficultyLevel.V1, 4));
+        quizRepository.saveAndFlush(quiz);
+
+        for (boolean dryRun : List.of(true, false)) {
+            performImport(author, dto, "UPSERT_BY_CONTENT_HASH", dryRun)
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.failed").value(1))
+                    .andExpect(jsonPath("$.errors[0].message").value(org.hamcrest.Matchers.containsString("match a question with an exact difficulty uniquely")));
+        }
+
+        var saved = quizRepository.findByIdWithTagsAndQuestions(quiz.getId()).orElseThrow();
+        assertThat(saved.getQuestions()).hasSize(2);
+        assertQuestion(saved, originals.get(0).getId(), 5, "The same synthetic statement");
+        assertQuestion(saved, originals.get(1).getId(), 4, "The same synthetic statement");
+    }
+
+    private Quiz importInitialHashQuiz(User author, QuizImportDto dto) throws Exception {
+        performImport(author, dto, "UPSERT_BY_CONTENT_HASH", false)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.created").value(1));
+        var id = quizRepository.findByCreatorId(author.getId()).get(0).getId();
+        return quizRepository.findByIdWithTagsAndQuestions(id).orElseThrow();
+    }
+
+    private Question recordImportedGrade(Quiz quiz, String prompt, int grade) {
+        var question = quiz.getQuestions().stream().filter(q -> q.getQuestionText().equals(prompt)).findFirst().orElseThrow();
+        question.recordDifficulty(new DifficultyLevel(DifficultyLevel.V1, grade));
+        quizRepository.saveAndFlush(quiz);
+        return question;
+    }
+
+    private Question saveImportQuestion(Quiz quiz, User owner, int grade, String prompt) {
+        var question = new Question();
+        question.setType(QuestionType.TRUE_FALSE);
+        question.recordDifficulty(new DifficultyLevel(DifficultyLevel.V1, grade));
+        question.setQuestionText(prompt);
+        question.setContent("{\"answer\":true}");
+        question.establishSourceOwner(owner.getId());
+        quiz.getQuestions().add(question);
+        return quizRepository.saveAndFlush(quiz).getQuestions().iterator().next();
+    }
+
+    private QuestionImportDto importQuestion(UUID id, Difficulty difficulty, String prompt) throws Exception {
+        return new QuestionImportDto(id, QuestionType.TRUE_FALSE, difficulty,
+                prompt, objectMapper.readTree("{\"answer\":true}"), null, null, null);
+    }
+
+    private static void assertQuestion(Quiz quiz, UUID id, int grade, String prompt) {
+        assertThat(quiz.getQuestions().stream().filter(q -> q.getId().equals(id))).singleElement().satisfies(question -> {
+            assertThat(question.getQuestionText()).isEqualTo(prompt);
+            assertThat(question.recordedDifficulty().grade()).isEqualTo(grade);
+        });
     }
 
     @Test

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.stereotype.Component;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.media.application.RetainedImageService.ImageReference;
 import uk.gegc.quizmaker.features.media.config.MediaStorageProperties;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
@@ -81,12 +82,18 @@ public class PublicationContent {
             for (String key : keys) options.add(new QuestionRevision.Option(UUID.randomUUID(), key, options.size()));
             var snapshot = new QuestionRevision(questionId, question.id(), 1, question.type(), question.difficulty(),
                     question.text(), content.toString(), question.hint(), question.explanation(), attachment,
-                    question.attachmentAssetId(), now, options);
+                    question.attachmentAssetId(), now, options, question.difficultyLevel() == null
+                            ? DifficultyLevel.fromLegacy(question.difficulty()) : question.difficultyLevel());
             items.add(new QuizRevision.Item(UUID.randomUUID(), items.size(), snapshot));
             var item = contents.addObject().put("sourceId", question.id().toString()).put("type", question.type().name())
                     .put("difficulty", question.difficulty().name()).put("text", question.text())
                     .put("hint", question.hint()).put("explanation", question.explanation()).put("attachmentUrl", attachment)
                     .put("attachmentAssetId", question.attachmentAssetId() == null ? null : question.attachmentAssetId().toString());
+            // Retain the current publication when a legacy draft has no material change.
+            if (question.difficultyLevel() != null) {
+                item.put("difficultyScaleVersion", snapshot.difficultyLevel().scaleVersion())
+                        .put("difficultyGrade", snapshot.difficultyLevel().grade());
+            }
             item.set("content", content); item.set("optionKeys", JSON.valueToTree(keys));
             var imageNodes = item.putArray("images");
             retained.values().stream().sorted(Comparator.comparing(r -> r.assetId().toString())).forEach(r -> {

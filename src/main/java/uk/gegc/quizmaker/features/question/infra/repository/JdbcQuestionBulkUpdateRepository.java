@@ -3,8 +3,10 @@ package uk.gegc.quizmaker.features.question.infra.repository;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionBulkUpdateRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
@@ -46,14 +48,16 @@ public class JdbcQuestionBulkUpdateRepository implements QuestionBulkUpdateRepos
     @Override
     public Optional<Question> question(UUID questionId, boolean lock) {
         return safely(() -> sql.query("""
-                SELECT BIN_TO_UUID(a.owner_id) owner_id, q.difficulty FROM questions q
+                SELECT BIN_TO_UUID(a.owner_id) owner_id, q.difficulty, q.difficulty_scale_version, q.difficulty_grade FROM questions q
                 LEFT JOIN question_source_authorities a ON a.question_id=q.id AND a.owner_id=q.source_owner_id
                 WHERE q.id=UUID_TO_BIN(:question) AND q.is_deleted=FALSE
                 """ + (lock ? " FOR UPDATE" : ""), question(questionId), (rs, row) -> {
             String owner = rs.getString("owner_id");
             try {
-                return new Question(owner == null ? null : UUID.fromString(owner),
-                        Difficulty.valueOf(rs.getString("difficulty")));
+                var difficulty = Difficulty.valueOf(rs.getString("difficulty"));
+                return new Question(owner == null ? null : UUID.fromString(owner), difficulty,
+                        DifficultyLevel.stored(difficulty, rs.getString("difficulty_scale_version"),
+                                rs.getObject("difficulty_grade", Integer.class)));
             } catch (IllegalArgumentException failure) {
                 throw new DataRetrievalFailureException("Question metadata is unavailable");
             }
@@ -80,11 +84,14 @@ public class JdbcQuestionBulkUpdateRepository implements QuestionBulkUpdateRepos
     }
 
     @Override
-    public void updateMetadata(UUID questionId, Difficulty difficulty) {
+    public void updateMetadata(UUID questionId, Difficulty difficulty, DifficultyLevel level) {
         safely(() -> sql.update("""
-                UPDATE questions SET difficulty=:difficulty, updated_at=CURRENT_TIMESTAMP
+                UPDATE questions SET difficulty=:difficulty, difficulty_scale_version=:scale,
+                    difficulty_grade=:grade, updated_at=CURRENT_TIMESTAMP
                 WHERE id=UUID_TO_BIN(:question)
-                """, Map.of("question", PrivateSqlText.of(questionId.toString()), "difficulty", difficulty.name())));
+                """, new MapSqlParameterSource("question", PrivateSqlText.of(questionId.toString()))
+                .addValue("difficulty", difficulty.name()).addValue("scale", level == null ? null : level.scaleVersion())
+                .addValue("grade", level == null ? null : level.grade())));
     }
 
     private static Map<String, ?> question(UUID questionId) {

@@ -1151,10 +1151,14 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     @Test
     void assignedScenarioPublishesStartsAndFinishesThroughLearnerHttp() throws Exception {
-        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var teacher = author("QUIZ_UPDATE", "QUESTION_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
         var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
         var outsider = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
         var draft = draft(teacher, 3, QuestionType.TRUE_FALSE);
+        var openingQuestion = draft.questions().get(0);
+        var openingPrompt = "The opening statement keeps its historical difficulty.";
+        body(request(teacher, patch("/api/v1/questions/{id}", openingQuestion),
+                addDifficulty(difficultyQuestion(openingPrompt), 5)), 200);
         var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
         var scenario = scenarioCommand(flat);
         var publication = body(request(teacher, post(SCENARIOS, draft.id()), scenario), 200);
@@ -1237,6 +1241,21 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(body(command(anna, startPath, key, startBody), 200))
                 .isEqualTo(((ObjectNode) start).deepCopy().put("replayed", true));
         assertThat(body(request(anna, get(path), null), 200).path("quizRevisionId").asText()).isEqualTo(revision.toString());
+
+        body(request(teacher, patch("/api/v1/questions/{id}", openingQuestion),
+                addDifficulty(difficultyQuestion(openingPrompt), 2)), 200);
+        var newFlat = publishBody(teacher, draft.id(), UUID.randomUUID(), 1, draft.questions());
+        var newStructure = body(request(teacher, get(STRUCTURE, draft.id(), uuid(newFlat, "quizRevisionId")), null), 200);
+        assertThat(newStructure.at("/sections/0/items/0/difficultyLevel/grade").asInt()).isEqualTo(2);
+        var originalGrade = fresh(() -> sql.queryForObject("""
+                SELECT q.difficulty_grade
+                FROM attempt_branch_path p JOIN attempt_form_item i ON i.form_id=p.form_id
+                JOIN quiz_revision_items r ON r.quiz_revision_id=i.quiz_revision_id AND r.id=i.source_item_id
+                JOIN question_revisions q ON q.id=r.question_revision_id
+                WHERE p.attempt_id=UUID_TO_BIN(?) AND i.id=UUID_TO_BIN(?)
+                """, Integer.class, attempt.toString(), first));
+        assertThat(originalGrade).isEqualTo(5);
+        assertThat(body(request(anna, get(path), null), 200).toString()).doesNotContain("difficultyLevel");
 
         sql.update("UPDATE fixture_scenario_assignment SET current_access=FALSE WHERE assignment_id=UUID_TO_BIN(?)",
                 assignment.toString());
@@ -3579,6 +3598,162 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var ownerControl = draft(owner, 1);
         assertAcknowledgement(publishBody(owner, ownerControl.id(), key, 0, ownerControl.questions()),
                 ownerControl.id(), 1, ownerControl.questions());
+    }
+
+    @Test
+    void versionedDifficultyAuthoringValidatesNumericInputAndPreservesLegacyEdits() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var outsider = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var quiz = draft(teacher, 0);
+        var created = new ArrayList<UUID>();
+        for (int grade = 1; grade <= 5; grade++) {
+            var create = difficultyQuestion("Synthetic difficulty " + grade);
+            create.putArray("quizIds").add(quiz.id().toString());
+            addDifficulty(create, grade);
+            created.add(uuid(body(request(teacher, post("/api/v1/questions"), create), 201), "questionId"));
+        }
+        var defaultDraft = difficultyQuestion("Default difficulty");
+        defaultDraft.putArray("quizIds").add(quiz.id().toString());
+        UUID defaultQuestion = uuid(body(request(teacher, post("/api/v1/questions"), defaultDraft), 201), "questionId");
+        assertDifficulty(readQuestion(teacher, defaultQuestion), 3, "Medium", "RECORDED");
+        var labels = List.of("Very Easy", "Easy", "Medium", "Hard", "Very Hard");
+        for (int grade = 1; grade <= 5; grade++) {
+            var saved = readQuestion(teacher, created.get(grade - 1));
+            assertDifficulty(saved, grade, labels.get(grade - 1), "RECORDED");
+            assertThat(saved.path("difficulty").asText()).isEqualTo(
+                    List.of("EASY", "EASY", "MEDIUM", "HARD", "HARD").get(grade - 1));
+        }
+
+        for (int grade : List.of(1, 5)) {
+            var question = created.get(grade - 1);
+            var echo = difficultyQuestion("Edited through the old form").put("difficulty", grade == 1 ? "EASY" : "HARD");
+            assertDifficulty(body(request(teacher, patch("/api/v1/questions/{id}", question), echo), 200),
+                    grade, labels.get(grade - 1), "RECORDED");
+            var conflict = difficultyQuestion("This edit must roll back").put("difficulty", "MEDIUM");
+            expect(request(teacher, patch("/api/v1/questions/{id}", question), conflict), 409);
+            assertThat(readQuestion(teacher, question).path("questionText").asText()).isEqualTo("Edited through the old form");
+
+            var bulk = json.createObjectNode().put("difficulty", "MEDIUM");
+            bulk.putArray("questionIds").add(question.toString());
+            var response = body(request(teacher, patch("/api/v1/questions/bulk-update"), bulk), 200);
+            assertThat(response.at("/items/0/outcome").asText()).isEqualTo("CONFLICT");
+        }
+
+        var harder = created.get(4);
+        for (String value : List.of("0", "6", "4.5", "\"5\"", "null", "1e0")) {
+            var invalid = addDifficulty(difficultyQuestion("Invalid numeric difficulty"), 5).toString()
+                    .replace("\"grade\":5", "\"grade\":" + value);
+            expect(request(teacher, patch("/api/v1/questions/{id}", harder)
+                    .contentType("application/json").content(invalid), null), 400);
+        }
+        var unknown = addDifficulty(difficultyQuestion("Unknown scale"), 5);
+        ((ObjectNode) unknown.path("difficultyLevel")).put("scaleVersion", "difficulty-scale/v2");
+        expect(request(teacher, patch("/api/v1/questions/{id}", harder), unknown), 400);
+        expect(request(teacher, patch("/api/v1/questions/{id}", harder),
+                addDifficulty(difficultyQuestion("Two different grades").put("difficulty", "EASY"), 5)), 400);
+        expect(request(teacher, patch("/api/v1/questions/{id}", harder),
+                difficultyQuestion("Null is not omission").putNull("difficultyLevel")), 400);
+        expect(request(outsider, patch("/api/v1/questions/{id}", harder),
+                addDifficulty(difficultyQuestion("Wrong owner"), 2)), 403);
+        assertDifficulty(readQuestion(teacher, harder), 5, "Very Hard", "RECORDED");
+        var page = body(request(teacher, get("/api/v1/questions").param("quizId", quiz.id().toString()), null), 200);
+        assertThat(page.path("content").findValues("difficultyLevel")).hasSize(6);
+
+        var detached = uuid(body(request(teacher, post("/api/v1/questions"),
+                addDifficulty(difficultyQuestion("A question outside any quiz"), 1)), 201), "questionId");
+        assertDifficulty(readQuestion(teacher, detached), 1, "Very Easy", "RECORDED");
+        expect(request(outsider, get("/api/v1/questions/{id}", detached), null), 403);
+        var change = addDifficulty(difficultyQuestion("Edit by the confirmed question owner"), 4);
+        expect(request(outsider, patch("/api/v1/questions/{id}", detached), change), 403);
+        assertDifficulty(body(request(teacher, patch("/api/v1/questions/{id}", detached), change), 200),
+                4, "Hard", "RECORDED");
+        assertDifficulty(readQuestion(teacher, detached), 4, "Hard", "RECORDED");
+
+        UUID unconfirmed = UUID.randomUUID();
+        sql.update("""
+                INSERT INTO questions (id, type, difficulty, question, content, source_owner_id)
+                VALUES (UUID_TO_BIN(?), 'TRUE_FALSE', 'HARD', 'Legacy question without authority evidence',
+                        '{"answer":true}', UUID_TO_BIN(?))
+                """, unconfirmed.toString(), teacher.id().toString());
+        expect(request(teacher, get("/api/v1/questions/{id}", unconfirmed), null), 403);
+    }
+
+    @Test
+    void versionedDifficultyPublicationUsesExactSnapshotsAndRollsBackReachedWrites() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "QUESTION_UPDATE");
+        var outsider = author("QUIZ_UPDATE");
+        var quiz = draft(teacher, 2);
+        var question = quiz.questions().get(0);
+        var prompt = "A demanding question with fixed content";
+        body(request(teacher, patch("/api/v1/questions/{id}", question),
+                addDifficulty(difficultyQuestion(prompt), 5)), 200);
+        var first = publishBody(teacher, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var firstId = uuid(first, "quizRevisionId");
+        var firstState = state(quiz.id());
+        var questionPath = "/sections/0/items/0/difficultyLevel";
+        assertThat(body(request(teacher, get(STRUCTURE, quiz.id(), firstId), null), 200).at(questionPath + "/grade")
+                .asInt()).isEqualTo(5);
+
+        body(request(teacher, patch("/api/v1/questions/{id}", question),
+                addDifficulty(difficultyQuestion(prompt), 4)), 200);
+        var replacement = UUID.randomUUID();
+        faults.mode = FaultMode.ROLLBACK;
+        problem(publish(teacher, quiz.id(), replacement, 1, quiz.questions()), 503, "PERSISTENCE_UNAVAILABLE");
+        assertThat(faults.reached).isTrue();
+        assertThat(state(quiz.id())).isEqualTo(firstState);
+        assertThat(rubricQuestionRevisions(question)).isOne();
+
+        faults.mode = null;
+        var second = publishBody(teacher, quiz.id(), replacement, 1, quiz.questions());
+        assertThat(second.path("publicationVersion").asInt()).isEqualTo(2);
+        assertThat(uuid(second, "quizRevisionId")).isNotEqualTo(firstId);
+        var secondId = uuid(second, "quizRevisionId");
+        assertThat(publishBody(teacher, quiz.id(), replacement, 1, quiz.questions())).isEqualTo(second);
+        assertThat(rubricQuestionRevisions(question)).isEqualTo(2);
+        body(request(teacher, patch("/api/v1/questions/{id}", question),
+                addDifficulty(difficultyQuestion(prompt), 2)), 200);
+        var third = publishBody(teacher, quiz.id(), UUID.randomUUID(), 2, quiz.questions());
+        var thirdId = uuid(third, "quizRevisionId");
+
+        var extra = draft(teacher, 10);
+        var extraPublication = publishBody(teacher, extra.id(), UUID.randomUUID(), 0, extra.questions());
+        faults.layoutReads = new ArrayList<>();
+        assertThat(body(request(teacher, get(STRUCTURE, quiz.id(), firstId), null), 200).at(questionPath + "/grade")
+                .asInt()).isEqualTo(5);
+        assertThat(body(request(teacher, get(STRUCTURE, extra.id(), uuid(extraPublication, "quizRevisionId")), null), 200)
+                .at("/sections/0/items").size()).isEqualTo(10);
+        assertThat(faults.layoutReads).hasSize(2);
+        assertThat(faults.layoutReads.get(0).statements()).isEqualTo(faults.layoutReads.get(1).statements());
+        assertThat(faults.layoutReads.get(1).bytes()).isLessThan(6_000);
+        faults.layoutReads = null;
+        assertThat(body(request(teacher, get(STRUCTURE, quiz.id(), secondId), null), 200).at(questionPath + "/grade")
+                .asInt()).isEqualTo(4);
+        assertThat(body(request(teacher, get(STRUCTURE, quiz.id(), thirdId), null), 200).at(questionPath + "/grade")
+                .asInt()).isEqualTo(2);
+        structureProblem(request(outsider, get(STRUCTURE, quiz.id(), firstId), null), 404, "UNAVAILABLE");
+    }
+
+    private ObjectNode difficultyQuestion(String prompt) {
+        var body = json.createObjectNode().put("type", "TRUE_FALSE").put("questionText", prompt);
+        body.set("content", contract(QuestionContracts.View.AUTHOR));
+        return body;
+    }
+
+    private static ObjectNode addDifficulty(ObjectNode body, int grade) {
+        body.putObject("difficultyLevel").put("scaleVersion", "difficulty-scale/v1").put("grade", grade);
+        return body;
+    }
+
+    private JsonNode readQuestion(Persona caller, UUID question) throws Exception {
+        return body(request(caller, get("/api/v1/questions/{id}", question), null), 200);
+    }
+
+    private static void assertDifficulty(JsonNode saved, int grade, String label, String provenance) {
+        var level = saved.path("difficultyLevel");
+        assertThat(level.path("scaleVersion").asText()).isEqualTo("difficulty-scale/v1");
+        assertThat(level.path("grade").asInt()).isEqualTo(grade);
+        assertThat(level.path("label").asText()).isEqualTo(label);
+        assertThat(level.path("provenance").asText()).isEqualTo(provenance);
     }
 
     @Test

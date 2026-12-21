@@ -30,6 +30,10 @@ public class QuestionDto {
     @Schema(description = "Difficulty level", example = "MEDIUM")
     private Difficulty difficulty;
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @Schema(description = "Exact or projected difficulty metadata for authorized authors.")
+    private DifficultyLevelView difficultyLevel;
+
     @Schema(description = "Question text", example = "Select the correct option:")
     private String questionText;
 

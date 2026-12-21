@@ -34,8 +34,9 @@ final class ScenarioReplayFingerprint {
     }
 
     private static void write(QuizRevision revision, DataOutputStream out) throws IOException {
-        // Version of this encoding, independent of revision and graph schema versions.
-        out.writeInt(1);
+        // Graphs published before exact difficulty retain their original encoding.
+        boolean versionedDifficulty = revision.items().stream().anyMatch(item -> item.question().difficultyLevel() != null);
+        out.writeInt(versionedDifficulty ? 2 : 1);
         id(out, revision.id());
         id(out, revision.quizId());
         id(out, revision.ownerId());
@@ -50,7 +51,7 @@ final class ScenarioReplayFingerprint {
             out.writeInt(item.authoredPosition());
             var question = item.question();
             id(out, question.id());
-            if (questions.add(question.id())) question(out, question);
+            if (questions.add(question.id())) question(out, question, versionedDifficulty);
         }
 
         var graph = revision.scenarioGraph();
@@ -75,11 +76,16 @@ final class ScenarioReplayFingerprint {
         }
     }
 
-    private static void question(DataOutputStream out, QuestionRevision question) throws IOException {
+    private static void question(DataOutputStream out, QuestionRevision question, boolean versionedDifficulty) throws IOException {
         id(out, question.questionId());
         out.writeInt(question.schemaVersion());
         text(out, question.type().name());
         text(out, question.difficulty().name());
+        if (versionedDifficulty) {
+            var level = question.difficultyLevel();
+            text(out, level == null ? null : level.scaleVersion());
+            out.writeInt(level == null ? 0 : level.grade());
+        }
         text(out, question.questionText());
         text(out, question.content());
         text(out, question.hint());

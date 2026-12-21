@@ -135,6 +135,51 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Versioned question difficulty (#1067)
+
+With JDK 17, the offline test environment, and disposable MySQL, run:
+
+```bash
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#versionedDifficulty*+assignedScenarioPublishesStartsAndFinishesThroughLearnerHttp,QuestionSourceMigrationMySqlIntegrationTest#difficultyMigration*,QuizImportControllerIntegrationTest#legacyImportPreservesExactDifficultyAndRollsBackAConflictingCategory,QuestionContractsOpenApiTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1067-verify-RUN
+```
+
+The authoring cases exercise exact numbers and the existing three-value form.
+They verify both extreme-grade round trips, a conflict that preserves the
+question, strict integer input, the default, and access with an otherwise
+authorized foreign user. The migration case starts from V204 data and compares
+legacy provenance with recorded metadata. The publication cases use real
+HTTP commands and MySQL to detect a 5-to-4 edit within `HARD`, count saved
+snapshots after a reached failure, and replay the same publication command.
+The author structure read measures statement and byte counts for two different
+publication sizes. The assigned attempt retains the original grade after the
+revised quiz is published. The legacy import case verifies that an unrelated
+edit preserves the grade and that both a dry run and a write reject a
+conflicting category. The same authoring suite reads a detached question
+through confirmed source ownership and denies an otherwise authorized author
+and a legacy row without authority evidence.
+
+The import regressions in `QuizImportControllerIntegrationTest` check that
+`UPSERT_BY_ID` denies a foreign question when importing into either a
+new or an existing quiz. Fresh reads check the title, question text, grades,
+and links after rejection. Repeating the same file by content hash preserves
+grades 5 and 1 with their original question IDs. Two identical questions with
+recorded grades 5 and 4 produce a per-quiz error in both modes and both
+recorded rows survive. `QuizImportReferenceCacheIntegrationTest` exercises
+multiple committed quiz imports and the bounded question lookup and write
+budgets.
+
+The concurrent MVC checks in `QuizImportReferenceCacheIntegrationTest` hold
+the first import after acquiring its question lock and observe the second
+import waiting for a quiz row in MySQL. An independent import commits while
+the first remains open. Both overlapping imports then commit and a fresh
+read checks the shared question ID and grade 5. A separate case inserts a
+new link after the scope read and verifies `ImportConflict` and the original
+quiz contents. The database-error case injects a classified conflict at the
+locking statement and checks the fixed per-quiz response. The 3- and
+50-question fixtures both use two membership reads per affected quiz.
+
 ## Assigned scenario start (#1075)
 
 Run the assigned scenario HTTP and compatibility tests with JDK 17, disposable

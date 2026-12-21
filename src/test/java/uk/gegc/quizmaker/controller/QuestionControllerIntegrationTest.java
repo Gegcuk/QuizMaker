@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import org.springframework.security.core.GrantedAuthority;
@@ -377,8 +378,8 @@ public class QuestionControllerIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
-    @DisplayName("POST /api/v1/questions missing difficulty returns 400 BAD_REQUEST")
-    void createQuestion_missingDifficulty_returns400() throws Exception {
+    @DisplayName("POST /api/v1/questions without difficulty records grade 3")
+    void createQuestion_missingDifficulty_recordsGradeThree() throws Exception {
         String missingDifficulty = """
                 {
                   "type":"TRUE_FALSE",
@@ -387,20 +388,15 @@ public class QuestionControllerIntegrationTest extends BaseIntegrationTest {
                 }
                 """;
 
-        mockMvc.perform(post("/api/v1/questions")
+        var response = mockMvc.perform(post("/api/v1/questions")
                         .with(user(adminUserDetails))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(missingDifficulty))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.type").value("https://quizzence.com/docs/errors/validation-failed"))
-                .andExpect(jsonPath("$.title").value("Validation Failed"))
-                .andExpect(jsonPath("$.fieldErrors", hasItem(
-                        allOf(
-                                hasEntry("field", "difficulty"),
-                                hasEntry(equalTo("message"), containsString("Difficulty must not be null"))
-                        )
-                )))
-                .andExpect(jsonPath("$.timestamp").exists());
+                .andExpect(status().isCreated()).andReturn().getResponse();
+        var id = UUID.fromString(objectMapper.readTree(response.getContentAsString()).path("questionId").asText());
+        var question = questionRepository.findById(id).orElseThrow();
+        assertThat(question.getDifficulty()).isEqualTo(Difficulty.MEDIUM);
+        assertThat(question.recordedDifficulty().grade()).isEqualTo(3);
     }
 
     @Test
