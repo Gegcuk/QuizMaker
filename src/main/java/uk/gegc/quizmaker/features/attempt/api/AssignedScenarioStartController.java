@@ -22,14 +22,9 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService.AssignmentCommand;
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService.Warning;
-import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
-import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
 
 import java.time.Instant;
 import java.util.UUID;
-
-import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.INVALID_INPUT;
-import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.require;
 
 @RestController
 @ConditionalOnProperty(name = "quizmaker.attempts.assigned-scenario-start-enabled", havingValue = "true")
@@ -87,21 +82,10 @@ public class AssignedScenarioStartController {
                                     """)))
             @Valid @RequestBody Request request) {
         var started = starts.startAssignedScenario(new AssignmentCommand(1,
-                new Reference(assignmentId, request.publicationId(), request.publicationNumber()), key(keys)));
+                new Reference(assignmentId, request.publicationId(), request.publicationNumber()), AssignmentStartKey.parse(keys)));
         var result = started.result();
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Acknowledgement(result.attemptId(),
                 result.formId(), result.quizRevisionId(), result.stateVersion(), started.deadline(), result.replayed(), result.warning()));
-    }
-
-    private static Key key(String[] keys) {
-        require(keys != null && keys.length == 1 && keys[0].length() == 36, INVALID_INPUT);
-        try {
-            var uuid = UUID.fromString(keys[0]);
-            require(uuid.toString().equalsIgnoreCase(keys[0]), INVALID_INPUT);
-            return Key.from(uuid.toString());
-        } catch (IllegalArgumentException invalid) {
-            throw new AttemptStartException(INVALID_INPUT);
-        }
     }
 
     @Schema(name = "AssignedScenarioStartRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)

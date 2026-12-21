@@ -57,6 +57,13 @@ public record FormalExamPolicy(long attemptLimit, long cooldownSeconds, String e
         return other != null && attemptLimit == other.attemptLimit && cooldownSeconds == other.cooldownSeconds;
     }
 
+    public boolean supportsD38() {
+        return attemptLimit == 1 && cooldownSeconds == 0 && release != null
+                && release.rule().triggers().equals(Set.of(ReleaseConfiguration.Trigger.SCHEDULED))
+                && release.rule().categories().equals(Set.of(ResultDisclosure.Category.TOTAL_SCORE,
+                        ResultDisclosure.Category.PASS_FAIL));
+    }
+
     public enum Source { POLICY, ASSIGNMENT }
 
     public record ReleaseBinding(UUID configurationId, long publicationVersion, Source source, ReleaseConfiguration rule) {

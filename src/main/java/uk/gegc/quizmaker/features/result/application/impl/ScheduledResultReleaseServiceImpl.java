@@ -46,22 +46,36 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         require(submission!=null && expectedResult!=null && configuration!=null,INVALID_INPUT);
         return transaction(write,()->{
             var source=releases.lockSource(submission);
-            require(source.resultId().equals(expectedResult),CORRUPT);
-            var rule=rule(source,configuration);
-            var existing=work.find(submission,true);
-            if(existing.isPresent()) {
-                var saved=existing.get();
-                require(saved.resultId().equals(expectedResult) && saved.configurationId().equals(configuration)
-                        && saved.configurationHash().equals(rule.hash()) && saved.dueAt().equals(rule.rule().schedule().instant()),CORRUPT);
-                return saved;
-            }
-            require(releases.find(expectedResult).isEmpty(),UNSUPPORTED);
-            var now=now(); require(!now.isBefore(source.createdAt()),CORRUPT);
-            var saved=new ScheduledRelease(submission,expectedResult,configuration,rule.hash(),UUID.randomUUID(),
-                    rule.rule().schedule().instant(),now,ScheduledRelease.State.PENDING,0,0,rule.rule().schedule().instant(),null);
-            work.insert(saved);
-            return saved;
+            return register(source, expectedResult, configuration, releases.formalConfiguration(source));
         });
+    }
+    @Override public ScheduledRelease registerFormalExam(UUID submission, UUID expectedResult) {
+        require(submission != null && expectedResult != null, INVALID_INPUT);
+        return transaction(write, () -> {
+            var source = releases.lockSource(submission);
+            var capture = releases.formalConfiguration(source);
+            var configuration = capture.orElseThrow(() -> new ResultReleaseException(UNSUPPORTED));
+            return register(source, expectedResult, configuration.id(), capture);
+        });
+    }
+    private ScheduledRelease register(Source source, UUID expectedResult, UUID configuration,
+            Optional<ResultReleaseRepository.FormalConfiguration> capture) {
+        var submission = source.submissionId();
+        require(source.resultId().equals(expectedResult), CORRUPT);
+        var rule=rule(source,configuration,capture);
+        var existing=work.find(submission,true);
+        if(existing.isPresent()) {
+            var saved=existing.get();
+            require(saved.resultId().equals(expectedResult) && saved.configurationId().equals(configuration)
+                    && saved.configurationHash().equals(rule.hash()) && saved.dueAt().equals(rule.rule().schedule().instant()),CORRUPT);
+            return saved;
+        }
+        require(releases.find(expectedResult).isEmpty(),UNSUPPORTED);
+        var now=now(); require(!now.isBefore(source.createdAt()),CORRUPT);
+        var saved=new ScheduledRelease(submission,expectedResult,configuration,rule.hash(),UUID.randomUUID(),
+                rule.rule().schedule().instant(),now,ScheduledRelease.State.PENDING,0,0,rule.rule().schedule().instant(),null);
+        work.insert(saved);
+        return saved;
     }
     @Override public Result execute(UUID submission) {
         require(submission!=null,INVALID_INPUT);
@@ -89,7 +103,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         // Another worker may have advanced the hint. Charge a reached retry to its actual locked version.
         attempted.set(saved);
         require(saved.resultId().equals(source.resultId()),CORRUPT);
-        var publication=rule(source,saved.configurationId());
+        var publication=rule(source,saved.configurationId(),releases.formalConfiguration(source));
         require(saved.configurationHash().equals(publication.hash())
                 && saved.dueAt().equals(publication.rule().schedule().instant()),CORRUPT);
         var existing=releases.find(saved.resultId());
@@ -132,17 +146,27 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
                 && !release.releasedAt().isBefore(saved.dueAt()) && !release.releasedAt().isBefore(saved.registeredAt()),CORRUPT);
         return new Result(Outcome.REPLAYED,release,null);
     }
-    private ReleaseConfigurationService.Publication rule(Source source, UUID configuration) {
+    private ReleaseConfigurationService.Publication rule(Source source, UUID configuration,
+            Optional<ResultReleaseRepository.FormalConfiguration> assignment) {
+        assignment.ifPresent(binding -> require(binding.id().equals(configuration), UNSUPPORTED));
         var captured=configurations.readBound(source.ownerId(),source.quizId(),source.binding().quizRevisionId(),configuration);
         var rule=captured.rule();
         // Manual/scheduled composition has its own real-writer conformance gate (#633).
         require(rule.family()==ResultDisclosure.Family.FORMAL_ASSESSMENT
                 && rule.triggers().equals(Set.of(ReleaseConfiguration.Trigger.SCHEDULED)),UNSUPPORTED);
+        assignment.ifPresent(binding -> require(binding.version() == captured.publicationVersion()
+                && !rule.schedule().instant().isBefore(binding.closesAt()), CORRUPT));
         return captured;
     }
     @Override public Batch runBatch(int limit, Cursor after) {
+        return runBatch(limit, after, false);
+    }
+    @Override public Batch runFormalExamBatch(int limit, Cursor after) {
+        return runBatch(limit, after, true);
+    }
+    private Batch runBatch(int limit, Cursor after, boolean formalOnly) {
         require(limit>0 && limit<=100 && (after==null || after.nextAt()!=null && after.submissionId()!=null),INVALID_INPUT);
-        var page=transaction(read,()->work.due(now(),limit,after));
+        var page=transaction(read,()->formalOnly ? work.dueFormalExams(now(),limit,after) : work.due(now(),limit,after));
         int released=0,deferred=0,review=0;
         for(var candidate:page) {
             try {

@@ -137,6 +137,8 @@ uk/gegc/quizmaker/features/attempt/api/DraftCommandActivationTest.java
 uk/gegc/quizmaker/features/attempt/api/DraftCommandActivationTest$*.java
 uk/gegc/quizmaker/features/attempt/api/DraftCommandOpenApiTest.java
 uk/gegc/quizmaker/features/attempt/api/DraftCommandOpenApiTest$*.java
+uk/gegc/quizmaker/features/attempt/api/FormalExamStartActivationTest.java
+uk/gegc/quizmaker/features/attempt/api/FormalExamStartActivationTest$*.java
 uk/gegc/quizmaker/features/attempt/api/NavigationActivationTest.java
 uk/gegc/quizmaker/features/attempt/api/NavigationActivationTest$*.java
 uk/gegc/quizmaker/features/attempt/api/NavigationOpenApiTest.java

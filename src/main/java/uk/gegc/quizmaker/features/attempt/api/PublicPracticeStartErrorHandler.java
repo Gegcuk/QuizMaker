@@ -22,7 +22,7 @@ import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 import java.util.Objects;
 
 @RestControllerAdvice(assignableTypes = {PublicPracticeStartController.class, AssignedScenarioStartController.class,
-        CompletionActivityStartController.class, AssignedCompletionActivityController.class})
+        FormalExamStartController.class, CompletionActivityStartController.class, AssignedCompletionActivityController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class PublicPracticeStartErrorHandler {
     @ExceptionHandler(AttemptStartException.class)
@@ -63,6 +63,7 @@ public class PublicPracticeStartErrorHandler {
         String path = Objects.toString(request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE), request.getRequestURI());
         String message = "Practice attempt could not be started";
         if (path.contains("/attempts/assignments/")) message = "Assigned scenario could not be started";
+        if (path.endsWith("/formal")) message = "Formal exam could not be started";
         if (path.contains("/activities/")) message = "Completion activity request could not be processed";
         var detail = ProblemDetailBuilder.create(status, type, status.getReasonPhrase(), message, request);
         var response = ResponseEntity.status(status).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_PROBLEM_JSON);

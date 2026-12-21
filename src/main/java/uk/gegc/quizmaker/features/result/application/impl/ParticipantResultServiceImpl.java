@@ -127,7 +127,8 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
         var score = visible.result().score();
         return new ParticipantResultView(visible.release().version(), visible.release().releasedAt(),
                 visible.decisions().allows(Category.TOTAL_SCORE)
-                        ? new ParticipantResultView.Score(score.earned(), score.possible(), score.basisPoints()) : null, review, items);
+                        ? new ParticipantResultView.Score(score.earned(), score.possible(), score.basisPoints()) : null,
+                visible.decisions().allows(Category.PASS_FAIL) ? score.passed() : null, review, items);
     }
 
     private record Released(AutomaticResult result, ResultRelease release,

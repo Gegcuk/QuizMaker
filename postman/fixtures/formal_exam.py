@@ -1,0 +1,300 @@
+"""Use the verified JAR and the existing localhost stack for D38."""
+import base64
+import copy
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+import zipfile
+from urllib.error import HTTPError
+from urllib.request import Request
+
+from assigned_scenario import label
+from formal_assignment import CONFIG, FIXTURES, example, execute, local, switch_app
+
+
+PREFIX = 'quizmaker-668-postman-'
+LABEL = 'quizmaker.formal-exam-conformance-fixture'
+CATALOG = re.compile(r'quizmaker_668_[a-f0-9]{12}')
+FOLDER = '60 Formal exam D38'
+START = '/api/v2/attempts/assignments/{assignmentId}/formal'
+QUIZ_PUBLICATION = '/api/v1/quizzes/{quizId}/publications'
+RELEASE_CONFIGURATION = '/api/v1/quizzes/{quizId}/revisions/{revisionId}/release-configurations'
+ASSIGNMENT_PUBLICATION = '/api/v1/assignments/{assignmentId}/publish'
+
+
+def database(statement, catalog=None):
+    args = ['exec', '-i', local.MYSQL, 'sh', '-c',
+            'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --user=root --batch --skip-column-names "$@"', 'mysql']
+    if catalog:
+        local.require(CATALOG.fullmatch(catalog), 'Unexpected D38 catalog.')
+        args += ['--database', catalog]
+    return local.docker(*args, stdin=statement).splitlines()
+
+
+def prepare(root):
+    local.check_target()
+    local.require(label('com.docker.compose.project.config_files') == str(CONFIG) and not label(LABEL),
+                  'Another fixture owns the localhost application.')
+    jars = list((local.ROOT / 'target').glob('QuizMaker-*.jar'))
+    local.require(len(jars) == 1, 'Expected one verified backend JAR.')
+    jar = jars[0]
+    catalog = 'quizmaker_668_' + uuid.uuid4().hex[:12]
+    local.save_private(root / 'runtime.json', {'catalog': catalog})
+    classes = root / 'classes'
+    classes.mkdir()
+    with zipfile.ZipFile(jar) as archive:
+        for member in archive.namelist():
+            if member.startswith(('BOOT-INF/classes/', 'BOOT-INF/lib/')):
+                archive.extract(member, root)
+    java = subprocess.check_output(['/usr/libexec/java_home', '-v', '17'], text=True).strip()
+    execute([str(Path(java) / 'bin/javac'), '--release', '17', '-d', str(classes), '-cp',
+             f'{root}/BOOT-INF/classes:{root}/BOOT-INF/lib/*', str(FIXTURES / 'AssignedScenarioLocal.java'),
+             str(FIXTURES / 'FormalExamLocal.java')], root / 'compile.log')
+    database(f"CREATE DATABASE `{catalog}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci; "
+             f"GRANT ALL PRIVILEGES ON `{catalog}`.* TO 'quizmaker'@'%';")
+    flags = ('FORMAL_EXAM_FLOW', 'FORMAL_EXAM_START', 'FORMAL_EXAM_RESULTS', 'FLAT_DELIVERY', 'PARTICIPANT_VIEW',
+             'NAVIGATION_COMMANDS', 'RESPONSE_ACCEPTANCE', 'SUBMISSION')
+    overlay = root / 'overlay.json'
+    local.save_private(overlay, {'services': {'app': {
+        'labels': {LABEL: catalog},
+        'entrypoint': ['java', '-Dloader.path=/q668/', '-Dloader.main=FormalExamLocal',
+                       '-cp', '/app/app.jar', 'org.springframework.boot.loader.launch.PropertiesLauncher',
+                       '--spring.config.additional-location=file:/app/config/application-local.properties'],
+        'environment': {
+            **dict.fromkeys((f'QUIZMAKER_ATTEMPTS_{flag}_ENABLED' for flag in flags), 'true'),
+            'QUIZMAKER_ASSIGNMENTS_DRAFTS_ENABLED': 'true',
+            'QUIZMAKER_ASSIGNMENTS_PUBLICATION_ENABLED': 'true',
+            'QUIZMAKER_RESULTS_RELEASE_CONFIGURATION_ENABLED': 'true',
+            'QUIZMAKER_ATTEMPTS_FORMAL_EXAM_RESULT_BATCH_SIZE': '20',
+            'QUIZMAKER_ATTEMPTS_FORMAL_EXAM_RESULT_POLL_DELAY': 'PT0.5S',
+            'QUIZMAKER_ATTEMPT_EXPIRY_ENABLED': 'true',
+            'QUIZMAKER_ATTEMPT_EXPIRY_BATCH_SIZE': '20',
+            'QUIZMAKER_ATTEMPT_EXPIRY_POLL_DELAY': 'PT0.5S',
+            'QUIZMAKER_ATTEMPT_SELECTION_SEED_KEY_VERSION': '7',
+            'QUIZMAKER_ATTEMPT_SELECTION_SEED_KEY_BASE64': base64.b64encode(bytes(32)).decode(),
+            'SPRING_DATASOURCE_URL': f'jdbc:mysql://mysql:3306/{catalog}'
+            '?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC'},
+        'volumes': [f'{jar}:/app/app.jar:ro', f'{classes}:/q668:ro']}}})
+    switch_app(root, overlay)
+    with jar.open('rb') as artifact:
+        digest = hashlib.file_digest(artifact, 'sha256').hexdigest()
+    local.require(local.docker('exec', local.APP, 'sha256sum', '/app/app.jar').split()[0] == digest,
+                  'The localhost application JAR differs from the verified build.')
+    (root / 'jar.sha256').write_text(digest + '\n')
+    return catalog
+
+
+def contract(root):
+    specifications = {}
+    for name, route in {'discovery': '/api/v1/api-summary', 'auth': '/v3/api-docs/auth',
+                        'quizzes': '/v3/api-docs/quizzes', 'assignments': '/v3/api-docs/assignments',
+                        'attempts-v2': '/v3/api-docs/attempts-v2'}.items():
+        specifications[name] = local.api('GET', route)
+        local.save_private(root / (name + '.json'), specifications[name])
+    return specifications
+
+
+def command(path, body, token, key, expected=200):
+    request = Request(local.BASE_URL + path, method='POST', data=json.dumps(body).encode(), headers={
+        'Accept': 'application/json', 'Content-Type': 'application/json', 'Idempotency-Key': key,
+        'Authorization': f'Bearer {token}'})
+    try:
+        response = local.HTTP.open(request, timeout=30)
+    except HTTPError as rejected:
+        response = rejected
+    with response:
+        local.require(response.status == expected, f'Formal command returned HTTP {response.status}; expected {expected}.')
+        return json.load(response), response.headers
+
+
+def seed(root, catalog, specs):
+    local.sql = lambda statement: database(statement, catalog)
+    local.STATE_PATH = root / 'users.private.json'
+    personas, groups = local.load_definitions()
+    state = local.load_state(personas)
+    for persona in personas:
+        if persona['key'] in ('author_a', 'author_b', 'reader'):
+            local.seed_user(persona, state)
+    teacher, learner, outsider = (state['users'][name] for name in ('author_a', 'reader', 'author_b'))
+    for name, accounts, permissions in (
+            ('d38-teacher', (teacher,), ('QUIZ_UPDATE', 'ASSIGNMENT_CREATE', 'ASSIGNMENT_PUBLISH')),
+            ('d38-participant', (learner, outsider), ('ATTEMPT_CREATE', 'ATTEMPT_READ'))):
+        permissions_sql = ','.join(map(local.text_literal, permissions))
+        assignments_sql = ','.join(f'({local.identifier(account["id"])}, @role)' for account in accounts)
+        database(f"""
+            INSERT INTO roles(role_name,is_default) VALUES ({local.text_literal(name)},FALSE);
+            SET @role=LAST_INSERT_ID();
+            INSERT INTO role_permissions(role_id,permission_id)
+                SELECT @role,permission_id FROM permissions WHERE permission_name IN ({permissions_sql});
+            INSERT INTO user_roles(user_id,role_id) VALUES {assignments_sql};
+            """, catalog)
+
+    group = copy.deepcopy(next(value for value in groups if value['ownerPersona'] == 'author_a'))
+    template = next(question for question in group['questions'] if question['request']['type'] == 'TRUE_FALSE')
+    group['quiz']['title'] = 'D38 scheduled result ' + catalog.removeprefix('quizmaker_668_')
+    group['questions'] = []
+    for index in range(40):
+        question = copy.deepcopy(template)
+        question['key'] = f'formal-exam-{index}'
+        question['request'].update(questionText=f'Item {index + 1}. Water is made of hydrogen and oxygen.', content={'answer': True})
+        group['questions'].append(question)
+
+    assignment, roster, start_key = (str(uuid.uuid4()) for _ in range(3))
+    token = local.login(teacher)
+    try:
+        local.seed_set(group, state, token)
+        saved = state['sets'][group['key']]
+        quiz_id = saved['id']
+        quiz_paths = specs['quizzes']['paths']
+        flat = example(quiz_paths[QUIZ_PUBLICATION]['post'])
+        flat.update(commandId=str(uuid.uuid4()), questionOrder=list(saved['questions'].values()))
+        revision = local.api('POST', QUIZ_PUBLICATION.format(quizId=quiz_id), flat, token)['quizRevisionId']
+        keys = ','.join(map(local.identifier, (assignment, teacher['id'], revision, learner['id'], roster)))
+        database(f"""
+            CREATE TABLE fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
+                revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
+            INSERT INTO fixture_scenario_scope VALUES ({keys});
+            """, catalog)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        close = now + timedelta(seconds=45)
+        closes_at = close.isoformat().replace('+00:00', 'Z')
+        scheduled = example(quiz_paths[RELEASE_CONFIGURATION + '/preview']['post'])
+        scheduled['schedule'].update(localTime=close.replace(tzinfo=None).isoformat(), zoneId='UTC', offset='Z')
+        release_request = example(quiz_paths[RELEASE_CONFIGURATION]['post'])
+        release_request.update(commandId=str(uuid.uuid4()), expectedVersion=0, rule=scheduled)
+        release_id = local.api('POST', RELEASE_CONFIGURATION.format(quizId=quiz_id, revisionId=revision), release_request, token)['id']
+        assignment_paths = specs['assignments']['paths']
+        draft = example(assignment_paths['/api/v1/assignments/drafts']['post'], 'Formal exam')
+        draft.update(assignmentId=assignment, commandId=str(uuid.uuid4()))
+        definition = draft['configuration']
+        definition.update(quizRevisionId=revision, availability={'closesAt': closes_at})
+        definition['audience'].update(sourceVersionId=roster, memberIds=[learner['id']])
+        definition['policy']['formalExam'].update(examTimeZone='UTC', policyReleaseConfigurationId=release_id)
+        draft_version = local.api('POST', '/api/v1/assignments/drafts', draft, token, expected=201)['version']
+        publish = example(assignment_paths[ASSIGNMENT_PUBLICATION]['post'])
+        publish['expectedVersion'] = draft_version
+        published, _ = command(ASSIGNMENT_PUBLICATION.format(assignmentId=assignment), publish, token, str(uuid.uuid4()))
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+
+    launch = example(specs['attempts-v2']['paths'][START]['post'])
+    launch.update(publicationId=published['publicationId'], publicationNumber=published['publicationNumber'])
+    values = {'baseUrl': local.BASE_URL, 'd38Assignment': assignment, 'd38Revision': revision,
+              'd38StartKey': start_key, 'd38StartBody': json.dumps(launch), 'd38Deadline': closes_at}
+    for prefix, account in [('d38Learner', learner), ('d38Outsider', outsider)]:
+        values.update({prefix + field.capitalize(): account[field] for field in ('username', 'password')})
+    local.save_private(root / 'runner.private.json', {'name': 'Disposable D38 fixture', '_postman_variable_scope': 'environment',
+        'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()]})
+    return assignment, learner, launch, start_key, release_id
+
+
+def check(catalog, assignment, release_id):
+    aid = local.identifier(assignment)
+    configuration = local.identifier(release_id)
+    saved = database(f"""
+        SELECT LOWER(BIN_TO_UUID(b.attempt_id)), COUNT(s.id), COUNT(r.id), COUNT(p.id),
+            (SELECT COUNT(*) FROM attempt_accepted_response a WHERE a.attempt_id=b.attempt_id),
+            (SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id={aid} AND operation='START'),
+            SUM(j.configuration_id={configuration} AND j.work_state='RELEASED' AND p.released_at>=j.due_at)
+        FROM attempt_assignment_start_binding b
+        LEFT JOIN attempt_submission s ON s.attempt_id=b.attempt_id
+        LEFT JOIN attempt_automatic_result r ON r.submission_id=s.id
+        LEFT JOIN attempt_result_release p ON p.result_id=r.id
+        LEFT JOIN attempt_scheduled_release j ON j.submission_id=s.id
+        WHERE b.assignment_id={aid}
+        GROUP BY b.attempt_id;
+        """, catalog)
+    local.require(len(saved) == 1, 'Expected one committed learner attempt.')
+    attempt, *counts = saved[0].split('\t')
+    local.require(counts == ['1', '1', '1', '20', '1', '1'],
+                  'Expected one submission, grade, release and start receipt, and twenty responses.')
+    return str(uuid.UUID(attempt))
+
+
+def verify_restart(root, catalog, assignment, learner, launch, key, release_id):
+    attempt = check(catalog, assignment, release_id)
+    overlay = root / 'overlay.json'
+    paused = json.loads(overlay.read_text())
+    paused['services']['app']['environment']['QUIZMAKER_ATTEMPTS_FORMAL_EXAM_START_ENABLED'] = 'false'
+    local.save_private(overlay, paused)
+    switch_app(root, overlay)
+    token = local.login(learner)
+    try:
+        route = START.format(assignmentId=assignment)
+        recovered, _ = command(route, launch, token, key)
+        local.require(recovered['attemptId'] == attempt and recovered['replayed'] is True,
+                      'Paused start did not recover the original committed attempt.')
+        problem, headers = command(route, launch, token, str(uuid.uuid4()), expected=503)
+        local.require(problem.get('code') == 'TARGET_EXECUTION_TEMPORARILY_PAUSED' and headers.get('Retry-After') == '900',
+                      'Fresh start did not return the documented pause.')
+        result = local.api('GET', '/api/v2/attempts/' + attempt, token=token)['result']
+        local.require(result['totalScore'] == {'earned': 14, 'possible': 20, 'basisPoints': 7000} and result['passed'] is True,
+                      'Restart changed the released score.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    local.require(check(catalog, assignment, release_id) == attempt, 'Restart or replay changed the durable outcome.')
+    print('Verified one attempt, submission, grade, release, receipt and twenty responses after restart.')
+
+
+def cleanup(root):
+    state = root / 'runtime.json'
+    if not state.exists():
+        return
+    catalog = json.loads(state.read_text())['catalog']
+    local.require(CATALOG.fullmatch(catalog), 'Unexpected D38 catalog.')
+    owner = label(LABEL)
+    local.require(owner == catalog or not owner and label('com.docker.compose.project.config_files') == str(CONFIG),
+                  'Another fixture owns the stack. Keep this run for recovery.')
+    if owner == catalog:
+        switch_app(root)
+        local.require(not label(LABEL), 'The previous localhost application was not restored.')
+    schema = f"SELECT 1 FROM information_schema.schemata WHERE schema_name='{catalog}';"
+    grant = f"SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA='{catalog}' LIMIT 1;"
+    if database(grant):
+        database(f"REVOKE ALL PRIVILEGES ON `{catalog}`.* FROM 'quizmaker'@'%';")
+    if database(schema):
+        database(f"DROP DATABASE `{catalog}`;")
+    local.require(not database(schema) and not database(grant), 'The disposable catalog or its grant still exists.')
+    for name in ('runner.private.json', 'users.private.json', 'overlay.json', 'runtime.json'):
+        (root / name).unlink(missing_ok=True)
+    for name in ('classes', 'BOOT-INF'):
+        if (root / name).is_dir():
+            shutil.rmtree(root / name)
+    print('Restored the localhost application and removed the disposable catalog, grant and private fixtures.')
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ('contract', 'run', 'cleanup'):
+        raise SystemExit('Usage: formal_exam.py contract|run|cleanup /private/tmp/quizmaker-668-postman-...')
+    root = Path(sys.argv[2]).resolve()
+    local.require(root.parent == Path('/private/tmp') and root.name.startswith(PREFIX)
+                  and root.is_dir() and not root.stat().st_mode & 0o077, 'Use a private #668 scratch directory.')
+    with (CONFIG.parent / 'fixtures.lock').open('r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.argv[1] == 'cleanup':
+            cleanup(root)
+            return
+        local.require(not (root / 'runtime.json').exists(), 'Clean up the prior fixture first.')
+        try:
+            catalog = prepare(root)
+            specs = contract(root)
+            if sys.argv[1] == 'run':
+                args = seed(root, catalog, specs)
+                execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
+                         str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
+                         '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
+                         '--disable-unicode', '--reporter-cli-no-console'], root / 'postman.log')
+                verify_restart(root, catalog, *args)
+        finally:
+            cleanup(root)
+
+
+if __name__ == '__main__':
+    main()

@@ -5140,6 +5140,35 @@ and different counts of committed starts. The publication suite covers the
 separately written adjustment marker. Run the complete four-worker clean
 verification on the final source inputs.
 
+### Authenticated D38 reference exam (#668)
+
+Use JDK 17, the offline test environment and disposable MySQL. Start with the
+activation, selection and real HTTP checks.
+
+```sh
+./mvnw -o test '-Dtest=FormalExamStartActivationTest,RandomQuestionSelectionTest,QuizPublicationHttpMySqlIntegrationTest#formalD38*,AttemptStartMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-668-verify-RUN
+```
+
+The HTTP fixture publishes the formal assignment with committed contracts for
+its fixed bank of 40 items. The learner has attempt rights and a place in the
+roster. Verify the 20 selected occurrence IDs in authored order and the five
+family counts of 8, 4, 4, 2 and 2. Read one question at a time, deny next before
+answering, and deny return to a previously answered question. Exact start,
+advance and submit replays recover the original outcomes. A foreign learner
+with attempt permissions cannot start or read the same assignment attempt.
+
+Grade the submission through the real formal worker. Its scheduled record must
+reference the original release configuration after a newer one is published.
+At one microsecond before the saved instant the result is absent. At the saved
+instant the worker commits the release and the learner sees 14/20 and a pass.
+Expire a second learner at the same boundary and verify a real 0/20 with an
+explicit false pass flag. Both results omit per-item evidence and review. The
+existing last-allowance, replay, caller rollback and independent-entrant tests
+exercise the admission transaction, while the scheduled release suite covers
+the underlying worker's failure and restart behavior.
+
 ### Assignment participant capacity (#1065)
 
 Run the scoped author, upgrade and canonical-start checks on disposable MySQL

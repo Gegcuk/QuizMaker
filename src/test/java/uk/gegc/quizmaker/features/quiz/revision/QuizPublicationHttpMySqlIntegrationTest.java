@@ -81,11 +81,19 @@ import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 import uk.gegc.quizmaker.shared.security.MembershipResolver;
 
 import java.sql.SQLException;
+import uk.gegc.quizmaker.features.attempt.application.SelectionSeedSource;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection.SeedRequest;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection.SelectionContext;
+import uk.gegc.quizmaker.features.attempt.infra.selection.HmacSelectionSeedSource;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+
 import java.time.Clock;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
@@ -125,6 +133,12 @@ import static uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenA
 @TestPropertySource(properties = {"spring.flyway.enabled=true", "spring.jpa.hibernate.ddl-auto=validate",
         "stripe.price-small=", "stripe.price-medium=", "stripe.price-large=",
         "quizmaker.assignments.drafts-enabled=true", "quizmaker.assignments.publication-enabled=true",
+        "quizmaker.results.release-configuration-enabled=true",
+        "quizmaker.attempts.formal-exam-flow-enabled=true", "quizmaker.attempts.formal-exam-start-enabled=true",
+        "quizmaker.attempts.formal-exam-results-enabled=true", "quizmaker.attempts.formal-exam-result-batch-size=10",
+        "quizmaker.attempts.formal-exam-result-poll-delay=PT24H", "quizmaker.attempt-expiry.enabled=true",
+        "quizmaker.attempt-expiry.batch-size=10", "quizmaker.attempt-expiry.poll-delay=PT24H",
+        "quizmaker.attempts.flat-delivery-enabled=true", "quizmaker.attempts.navigation-commands-enabled=true",
         "quizmaker.attempts.scenario-inspection-enabled=true",
         "quizmaker.attempts.assigned-scenario-start-enabled=true", "quizmaker.attempts.branch-participant-enabled=true",
         "quizmaker.attempts.participant-view-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true",
@@ -143,6 +157,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String SCENARIOS = PUBLICATIONS + "/scenarios";
     private static final String SCENARIO_PREVIEW = SCENARIOS + "/{revisionId}/preview";
     private static final String RUBRICS = API + "/{quizId}/questions/{questionId}/rubrics";
+    private static final UUID D38_REVISION = new UUID(0, 900);
     private static final UUID SCENARIO_INSTALLATION = UUID.randomUUID();
     private static final String CATALOG = "publication_http_" + UUID.randomUUID().toString().replace("-", "");
     private static final String PORT = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -165,6 +180,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final PublicationClock CLOCK = new PublicationClock();
     @TestBean(name = "clock", methodName = "publicationClock")
     Clock applicationClock;
+    @TestBean(name = "hmacSelectionSeedSource", methodName = "d38FixtureSeed")
+    SelectionSeedSource seedSource;
     private TransactionTemplate tx;
 
     @DynamicPropertySource
@@ -4283,16 +4300,266 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 row.getLong("bytes_sent")), connection);
     }
 
+    @Test
+    void formalD38ThroughHttpKeepsOneAttemptAndReleasesOnlyScoreAndPassAtTheCapturedInstant() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var outsider = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var roster = new ArrayList<Persona>(List.of(learner));
+        for (int i = 1; i < 10; i++) roster.add(persona("ATTEMPT_CREATE", "ATTEMPT_READ"));
+        var bank = java.util.stream.IntStream.range(0, 40).mapToObj(i ->
+                i < 16 ? QuestionType.MCQ_SINGLE : i < 24 ? QuestionType.MCQ_MULTI
+                        : i < 32 ? QuestionType.TRUE_FALSE : i < 36 ? QuestionType.FILL_GAP : QuestionType.ORDERING).toList();
+        var draft = draft(teacher, bank);
+        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var revision = installGoldenExamBank(teacher, draft.id(), uuid(flat, "quizRevisionId"));
+        var close = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(900);
+        var configurationPath = API + "/" + draft.id() + "/revisions/" + revision + "/release-configurations";
+        var schedule = formalSchedule(close);
+        var release = body(request(teacher, post(configurationPath), schedule), 200);
+        var alternative = formalSchedule(close.plusSeconds(3600)).put("expectedVersion", 1);
+        var laterRelease = body(request(teacher, post(configurationPath), alternative), 200);
+        var assignment = UUID.randomUUID();
+        var audience = UUID.randomUUID();
+        for (var member : roster) allowScenarioAssignment(assignment, teacher.id(), member.id(), audience, revision);
+        var configuration = assignedScenarioDraft(assignment, revision, audience, learner.id(), close);
+        var definition = (ObjectNode) configuration.path("configuration");
+        definition.put("contentSchemaVersion", 1);
+        definition.putObject("policy").put("schemaVersion", 1).put("presetId", "FORMAL_EXAM").put("presetVersion", 1)
+                .putObject("formalExam").put("attemptLimit", 1).put("cooldownSeconds", 0).put("examTimeZone", "UTC")
+                .put("policyReleaseConfigurationId", release.path("id").asText());
+        var members = ((ObjectNode) definition.path("audience")).putArray("memberIds");
+        roster.forEach(member -> members.add(member.id().toString()));
+        var saved = body(request(teacher, post("/api/v1/assignments/drafts"), configuration), 201);
+        var publication = body(command(teacher, "/api/v1/assignments/" + assignment + "/publish", UUID.randomUUID(),
+                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
+        var launch = json.createObjectNode().put("publicationId", publication.path("publicationId").asText())
+                .put("publicationNumber", publication.path("publicationNumber").asInt());
+        var standardPath = "/api/v2/attempts/assignments/" + assignment;
+        var startPath = standardPath + "/formal";
+        var key = UUID.randomUUID();
+        expect(command(null, startPath, key, launch), 401);
+        expect(command(outsider, startPath, key, launch), 404);
+        expect(command(learner, standardPath, key, launch), 404);
+        expect(command(learner, startPath, key, launch.deepCopy().put("timerDuration", 0)), 400);
+        expect(command(learner, startPath, key, launch.deepCopy().put("publicationNumber", 1.5)), 400);
+
+        var spec = body(request(null, get("/v3/api-docs/attempts-v2"), null), 200);
+        var startSpec = spec.at("/paths/~1api~1v2~1attempts~1assignments~1{assignmentId}~1formal/post");
+        assertThat(startSpec.path("operationId").asText()).isEqualTo("startFormalExamAttempt");
+        assertThat(startSpec.toString()).contains("FormalExamStartRequest", "FormalExamStartAcknowledgement", "application/problem+json");
+        assertThat(spec.at("/components/schemas/ParticipantResultView/properties/passed/type").asText()).isEqualTo("boolean");
+        assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString()).contains("attempts-v2");
+
+        var started = command(learner, startPath, key, launch);
+        assertThat(started.getResponse().getStatus()).as("Formal start outcome: %s",
+                json.readTree(started.getResponse().getContentAsString()).path("code").asText()).isEqualTo(200);
+        var start = body(started, 200);
+        var attempt = uuid(start, "attemptId");
+        var path = "/api/v2/attempts/" + attempt;
+        assertThat(uuid(start, "quizRevisionId")).isEqualTo(revision);
+        var formId = uuid(start, "formId");
+        var selected = fresh(() -> sql.queryForList("""
+                SELECT BIN_TO_UUID(source_item_id) FROM attempt_form_item
+                WHERE form_id=UUID_TO_BIN(?) ORDER BY position
+                """, String.class, formId.toString()));
+        assertThat(selected).containsExactlyElementsOf(java.util.stream.IntStream.of(1000, 1004, 1005, 1009, 1011,
+                1013, 1014, 1015, 1017, 1018, 1020, 1023, 1024, 1025, 1027, 1028, 1032, 1034, 1036, 1039)
+                .mapToObj(i -> new UUID(0, i).toString()).toList());
+        assertThat(body(command(learner, startPath, key, launch), 200)).isEqualTo(((ObjectNode) start).deepCopy().put("replayed", true));
+        expect(command(learner, startPath, UUID.randomUUID(), launch), 409);
+        expect(request(outsider, get(path), null), 404);
+        assertThat(fresh(() -> sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_assignment_start_binding WHERE assignment_id=UUID_TO_BIN(?)
+                """, Integer.class, assignment.toString()))).isOne();
+        var peer = roster.get(1);
+        var peerStart = body(command(peer, startPath, UUID.randomUUID(), launch), 200);
+        var peerAttempt = uuid(peerStart, "attemptId");
+        var view = body(request(learner, get(path), null), 200);
+        assertThat(view.toString()).contains(close.toString());
+        assertThat(view.has("result")).isFalse();
+
+        String first = null;
+        var delivered = new java.util.EnumMap<QuestionType, Integer>(QuestionType.class);
+        for (int position = 0; position < 20; position++) {
+            var form = body(request(learner, get(path + "/form"), null), 200);
+            assertThat(form.path("items")).hasSize(1);
+            var item = form.path("items").get(0);
+            String itemId = item.path("id").asText();
+            long navigationVersion = form.at("/navigation/version").asLong();
+            long stateVersion = form.path("stateVersion").asLong();
+            var next = json.createObjectNode().put("expectedStateVersion", stateVersion)
+                    .put("expectedNavigationVersion", navigationVersion);
+            if (position == 0) {
+                first = itemId;
+                expect(command(learner, path + "/navigation/next", UUID.randomUUID(), next), 409);
+                assertThat(body(request(learner, get(path + "/form"), null), 200)).isEqualTo(form);
+            }
+            if (position == 1) {
+                var back = next.deepCopy().put("formItemId", first);
+                assertThat(body(command(learner, path + "/navigation", UUID.randomUUID(), back), 404)
+                        .path("code").asText()).isEqualTo("NAVIGATION_NOT_FOUND");
+                assertThat(body(request(learner, get(path + "/form"), null), 200)).isEqualTo(form);
+            }
+            var type = QuestionType.valueOf(item.path("type").asText());
+            delivered.merge(type, 1, Integer::sum);
+            var answer = json.createObjectNode().put("formItemId", itemId).put("expectedStateVersion", stateVersion);
+            answer.set("response", formalAnswer(type, item.path("content"), position < 14));
+            var accepted = body(command(learner, path + "/responses", UUID.randomUUID(), answer), 200);
+            assertThat(accepted.has("feedback")).isFalse();
+            if (position < 19) {
+                next.put("expectedStateVersion", accepted.path("stateVersion").asLong());
+                UUID move = UUID.randomUUID();
+                var advanced = body(command(learner, path + "/navigation/next", move, next), 200);
+                if (position == 0) {
+                    assertThat(body(command(learner, path + "/navigation/next", move, next), 200))
+                            .isEqualTo(((ObjectNode) advanced).deepCopy().put("replayed", true));
+                    assertThat(body(request(learner, get(path + "/form"), null), 200).at("/items/0/id").asText())
+                            .isEqualTo(advanced.path("formItemId").asText());
+                }
+            }
+        }
+        assertThat(delivered).containsExactlyInAnyOrderEntriesOf(Map.of(QuestionType.MCQ_SINGLE, 8,
+                QuestionType.MCQ_MULTI, 4, QuestionType.TRUE_FALSE, 4, QuestionType.FILL_GAP, 2, QuestionType.ORDERING, 2));
+        var finalView = body(request(learner, get(path), null), 200);
+        var submissionBody = json.createObjectNode().put("expectedStateVersion", finalView.path("stateVersion").asLong())
+                .put("completionConfirmed", true);
+        var submitKey = UUID.randomUUID();
+        var submitted = body(command(learner, path + "/submit", submitKey, submissionBody), 200);
+        var submission = uuid(submitted, "submissionId");
+        assertThat(uuid(body(command(learner, path + "/submit", submitKey, submissionBody), 200), "submissionId"))
+                .isEqualTo(submission);
+
+        var results = beans.getBean(uk.gegc.quizmaker.features.result.application.FormalExamResultWork.class);
+        var worker = beans.getBean(uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.class);
+        results.prepareBatch(100, null);
+        var resultId = fresh(() -> sql.queryForObject("""
+                SELECT BIN_TO_UUID(id) FROM attempt_automatic_result WHERE submission_id=UUID_TO_BIN(?)
+                """, (row, index) -> UUID.fromString(row.getString(1)), submission.toString()));
+        assertThatThrownBy(() -> worker.register(submission, resultId, uuid(laterRelease, "id")))
+                .isInstanceOfSatisfying(uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.Reason.UNSUPPORTED));
+        var registered = fresh(() -> sql.queryForObject("""
+                SELECT LOWER(BIN_TO_UUID(configuration_id)) FROM attempt_scheduled_release WHERE submission_id=UUID_TO_BIN(?)
+                """, String.class, submission.toString()));
+        assertThat(registered).isEqualTo(release.path("id").asText());
+        var expiry = beans.getBean(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.class);
+        try {
+            CLOCK.at(close.minus(1, ChronoUnit.MICROS));
+            assertThat(expiry.expire(peerAttempt).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.NOT_DUE);
+            assertThat(worker.runFormalExamBatch(100, null).released()).isZero();
+            assertThat(body(request(learner, get(path), null), 200).has("result")).isFalse();
+            CLOCK.at(close);
+            assertThat(expiry.expire(peerAttempt).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.EXPIRED);
+            assertThat(expiry.expire(attempt).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.ALREADY_TERMINAL);
+            results.prepareBatch(100, null);
+            assertThat(worker.runFormalExamBatch(100, null).released()).isEqualTo(2);
+            assertThat(worker.execute(submission).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.Outcome.REPLAYED);
+            var visible = body(request(learner, get(path), null), 200).path("result");
+            assertThat(visible.at("/totalScore/earned").asLong()).isEqualTo(14);
+            assertThat(visible.at("/totalScore/possible").asLong()).isEqualTo(20);
+            assertThat(visible.at("/totalScore/basisPoints").asInt()).isEqualTo(7000);
+            assertThat(visible.path("passed").booleanValue()).isTrue();
+            assertThat(visible.fieldNames()).toIterable().containsExactlyInAnyOrder("releaseVersion", "releasedAt", "totalScore", "passed");
+            var expired = body(request(peer, get("/api/v2/attempts/" + peerAttempt), null), 200).path("result");
+            assertThat(expired.at("/totalScore/earned").asLong()).isZero();
+            assertThat(expired.at("/totalScore/possible").asLong()).isEqualTo(20);
+            assertThat(expired.path("passed").isBoolean()).isTrue();
+            assertThat(expired.path("passed").booleanValue()).isFalse();
+            expect(request(outsider, get(path), null), 404);
+            expect(request(learner, get(path + "/answer-key"), null), 409);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    private UUID installGoldenExamBank(Persona teacher, UUID quiz, UUID previous) {
+        // Use stable occurrence identities from the reviewed D38 selection vector. The ordinary
+        // author APIs supplied the immutable questions. #1066 still publishes the actual assignment.
+        var revisions = beans.getBean(QuizRevisionRepository.class);
+        return fresh(() -> {
+            var base = revisions.findById(teacher.id(), previous).orElseThrow();
+            var items = base.items().stream().map(item ->
+                    new QuizRevision.Item(new UUID(0, 1000 + item.authoredPosition()), item.authoredPosition(), item.question())).toList();
+            revisions.insert(new QuizRevision(D38_REVISION, quiz, teacher.id(), 1, "D38 fixed exam bank", base.description(),
+                    base.createdAt(), items));
+            var fixture = new QuizPublication.Revision(D38_REVISION, quiz, teacher.id(), 1, "9".repeat(64), base.createdAt());
+            publications.insert(fixture, List.of());
+            publications.pointTo(quiz, new QuizPublication.Current(2, fixture));
+            return D38_REVISION;
+        });
+    }
+
+    private ObjectNode formalAnswer(QuestionType type, JsonNode content, boolean correct) {
+        var answer = json.createObjectNode().put("type", type.name());
+        switch (type) {
+            case TRUE_FALSE -> answer.put("answer", correct);
+            case MCQ_SINGLE -> {
+                String label = correct ? "Paris" : "London";
+                answer.put("selectedOptionId", optionWithText(content.path("options"), label));
+            }
+            case MCQ_MULTI -> {
+                var options = answer.putArray("selectedOptionIds");
+                if (correct) options.add(optionWithText(content.path("options"), "Java"))
+                        .add(optionWithText(content.path("options"), "Python"));
+                else options.add(optionWithText(content.path("options"), "HTML"));
+            }
+            case FILL_GAP -> answer.putArray("answers").addObject().put("gapId", 1)
+                    .put("answer", correct ? "Paris" : "London");
+            case ORDERING -> {
+                var options = answer.putArray("orderedItemIds");
+                var first = optionWithText(content.path("items"), "First step");
+                var second = optionWithText(content.path("items"), "Second step");
+                if (correct) options.add(first).add(second);
+                else options.add(second).add(first);
+            }
+            default -> throw new AssertionError("Unexpected item in the formal exam fixture");
+        }
+        return answer;
+    }
+
+    private static String optionWithText(JsonNode options, String label) {
+        for (var option : options) if (label.equals(option.path("text").asText())) return option.path("id").asText();
+        throw new AssertionError("The saved fixture option was not delivered");
+    }
+
+    static SelectionSeedSource d38FixtureSeed() {
+        var fixtureKey = java.util.Base64.getEncoder().encodeToString(java.util.HexFormat.of().parseHex(
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"));
+        var source = new HmacSelectionSeedSource("7", fixtureKey);
+        return request -> source.derive(D38_REVISION.equals(request.quizRevisionId())
+                ? new SeedRequest(request.version(), request.quizRevisionId(), request.revisionSchemaVersion(),
+                        request.configuration(), new SelectionContext(1, new UUID(0, 6))) : request);
+    }
+
+    private ObjectNode formalSchedule(Instant due) {
+        var command = json.createObjectNode().put("commandId", UUID.randomUUID().toString()).put("expectedVersion", 0);
+        var rule = command.putObject("rule").put("version", 1);
+        rule.putArray("triggers").add("SCHEDULED");
+        rule.putObject("schedule").put("zoneId", "UTC")
+                .put("localTime", LocalDateTime.ofInstant(due, ZoneOffset.UTC).toString());
+        return command;
+    }
+
     private Draft draft(Persona author, int size) throws Exception {
         return draft(author, size, QuestionType.TRUE_FALSE);
     }
 
     private Draft draft(Persona author, int size, QuestionType type) throws Exception {
+        return draft(author, java.util.Collections.nCopies(size, type));
+    }
+
+    private Draft draft(Persona author, List<QuestionType> types) throws Exception {
         var quiz = json.createObjectNode().put("title", "Biology " + UUID.randomUUID())
                 .put("visibility", "PRIVATE").put("estimatedTime", 5).put("timerDuration", 5);
         UUID id = uuid(body(request(author, post(API), quiz), 201), "quizId");
         List<UUID> questions = new ArrayList<>();
-        for (int i = 0; i < size; i++) {
+        for (int i = 0; i < types.size(); i++) {
+            var type = types.get(i);
             var question = json.createObjectNode().put("type", type.name()).put("difficulty", "EASY")
                     .put("questionText", ("Synthetic question " + i + " ").repeat(39));
             question.set("content", QuestionContracts.example(type, QuestionContracts.View.AUTHOR));

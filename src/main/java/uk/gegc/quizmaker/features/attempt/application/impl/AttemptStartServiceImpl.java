@@ -70,6 +70,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             QuestionType.MCQ_MULTI, QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
 
     private enum StartChannel { INTERNAL, PUBLIC_OPEN, PUBLIC_PAUSED }
+    private enum AssignmentChannel { INTERNAL, SCENARIO, FORMAL_OPEN, FORMAL_PAUSED }
     private final TransactionTemplate read;
     private final AttemptAllowanceService allowance;
     private final UngradedActivityRepository activities;
@@ -152,14 +153,18 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     }
 
     @Override public Result startAssignment(AssignmentCommand command) {
-        return startAssignment(command, false).result();
+        return startAssignment(command, AssignmentChannel.INTERNAL).result();
     }
 
     @Override public AssignedScenarioStart startAssignedScenario(AssignmentCommand command) {
-        return startAssignment(command, true);
+        return startAssignment(command, AssignmentChannel.SCENARIO);
     }
 
-    private AssignedScenarioStart startAssignment(AssignmentCommand command, boolean scenarioOnly) {
+    @Override public Result startFormalExam(AssignmentCommand command, boolean newStartsEnabled) {
+        return startAssignment(command, newStartsEnabled ? AssignmentChannel.FORMAL_OPEN : AssignmentChannel.FORMAL_PAUSED).result();
+    }
+
+    private AssignedScenarioStart startAssignment(AssignmentCommand command, AssignmentChannel channel) {
         long started = System.nanoTime();
         try {
             AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
@@ -183,7 +188,14 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 var definition = context.assignment().definition();
                 require(definition.policy().completionActivityPublicationId() == null, ACCESS_DENIED);
                 boolean scenario = definition.policy().scenario() != null;
-                require(!scenarioOnly || scenario, ACCESS_DENIED);
+                require(channel != AssignmentChannel.SCENARIO || scenario, ACCESS_DENIED);
+                if (channel == AssignmentChannel.FORMAL_OPEN || channel == AssignmentChannel.FORMAL_PAUSED) {
+                    require(FormalExamPolicy.REFERENCE.equals(definition.policy().preset()), ACCESS_DENIED);
+                    var exam = definition.policy().formalExam();
+                    require(exam != null && exam.supportsD38()
+                            && !exam.release().rule().schedule().instant().isBefore(definition.availability().closesAt()),
+                            UNSUPPORTED_CAPABILITY);
+                }
                 var source = scenario ? sources.lockPublishedScenario(definition.quizRevisionId())
                         : sources.lockPublishedRevision(definition.quizRevisionId());
                 RetakeEligibility.Scope allowanceScope = null;
@@ -198,7 +210,10 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 // and unlimited assignments do not participate in the assignment-wide lock.
                 service.lockCapacityForStart(context);
                 return new AssignmentInput(context, source, allowanceScope);
-            }, (authorized, commandId) -> createAssignment(command, subject, service, authorized, commandId),
+            }, (authorized, commandId) -> {
+                require(channel != AssignmentChannel.FORMAL_PAUSED, STARTS_PAUSED);
+                return createAssignment(command, subject, service, authorized, commandId);
+            },
                     (authorized, receipt) -> authorized.replayWarning =
                             service.replayCapacityWarning(authorized.context, receipt.acknowledgement().attemptId()));
             var stored = result.receipt();

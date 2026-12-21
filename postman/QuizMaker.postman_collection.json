@@ -54788,6 +54788,1104 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "60 Formal exam D38",
+      "description": "Issue #668. Use the isolated D38 fixture with the live attempts-v2 operations startFormalExamAttempt, readParticipantAttempt, readAttemptForm, deliverNextAttemptItem, acceptAttemptResponse and submitAttempt. Verify the captured deadline, exact replay, one-at-a-time delivery and scheduled release. The fixture runner restores the local application and drops only its disposable catalog.",
+      "item": [
+        {
+          "name": "Discover the attempts-v2 group",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/api-summary",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "api-summary"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The live API summary links to attempts-v2', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().groups.some(function (group) {",
+                  "        return group.group === 'attempts-v2' && group.specUrl === '/v3/api-docs/attempts-v2';",
+                  "    })).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Read the formal start and released-result contracts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v3/api-docs/attempts-v2",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v3",
+                "api-docs",
+                "attempts-v2"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The live contract defines one typed formal start and pass/fail disclosure', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const operation = spec.paths['/api/v2/attempts/assignments/{assignmentId}/formal'].post;",
+                  "    pm.expect(operation.operationId).to.equal('startFormalExamAttempt');",
+                  "    pm.expect(operation.parameters.some(function (parameter) {",
+                  "        return parameter.name === 'Idempotency-Key' && parameter.required && parameter.schema.format === 'uuid';",
+                  "    })).to.equal(true);",
+                  "    pm.expect(spec.components.schemas.FormalExamStartRequest.required)",
+                  "        .to.have.members(['publicationId', 'publicationNumber']);",
+                  "    pm.expect(operation.responses['200'].content['application/json'].schema.$ref)",
+                  "        .to.equal('#/components/schemas/FormalExamStartAcknowledgement');",
+                  "    pm.expect(operation.responses['404'].content['application/problem+json']).to.be.an('object');",
+                  "    pm.expect(operation.responses['503'].headers).to.have.property('Retry-After');",
+                  "    pm.expect(spec.components.schemas.ParticipantResultView.properties.passed.type).to.equal('boolean');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Sign in as the learner",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{d38LearnerUsername}}\",\"password\":\"{{d38LearnerPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic learner has a session', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().accessToken).to.be.a('string').and.not.be.empty;",
+                  "});",
+                  "if (pm.response.code === 200) pm.variables.set('d38LearnerToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Sign in as the outsider",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{d38OutsiderUsername}}\",\"password\":\"{{d38OutsiderPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic outsider has a session', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().accessToken).to.be.a('string').and.not.be.empty;",
+                  "});",
+                  "if (pm.response.code === 200) pm.variables.set('d38OutsiderToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Deny an outsider with attempt permissions",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38OutsiderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "assignments",
+                "{{d38Assignment}}",
+                "formal"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The formal assignment is unavailable to the outsider', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json()).not.to.have.property('attemptId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Start the exact formal publication",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38StartKey}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "assignments",
+                "{{d38Assignment}}",
+                "formal"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The rostered learner starts one saved form', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const start = pm.response.json();",
+                  "    pm.expect(start.attemptId).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(start.formId).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(start.quizRevisionId.toLowerCase()).to.equal(pm.environment.get('d38Revision').toLowerCase());",
+                  "    pm.expect(start.replayed).to.equal(false);",
+                  "});",
+                  "if (pm.response.code === 200) {",
+                  "    const start = pm.response.json();",
+                  "    pm.variables.set('d38Attempt', start.attemptId);",
+                  "    pm.variables.set('d38Form', start.formId);",
+                  "    pm.variables.set('d38Index', 0);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Replay the original start",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38StartKey}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "assignments",
+                "{{d38Assignment}}",
+                "formal"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The original key and body recover the same attempt and form', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const start = pm.response.json();",
+                  "    pm.expect(start.attemptId).to.equal(pm.variables.get('d38Attempt'));",
+                  "    pm.expect(start.formId).to.equal(pm.variables.get('d38Form'));",
+                  "    pm.expect(start.replayed).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Read the effective deadline",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The learner sees a timed attempt and its captured assignment bound', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const view = pm.response.json();",
+                  "    pm.expect(view.timing).to.equal('TIMED');",
+                  "    pm.expect(Date.parse(view.timingDetails.effectiveDeadline)).to.equal(Date.parse(pm.environment.get('d38Deadline')));",
+                  "    pm.expect(view).not.to.have.property('result');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Read only the current question",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/form",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}",
+                "form"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The saved form returns one current question at the expected position', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const form = pm.response.json();",
+                  "    pm.expect(form.formId).to.equal(pm.variables.get('d38Form'));",
+                  "    pm.expect(form.items).to.have.lengthOf(1);",
+                  "    pm.expect(form.items[0].position).to.equal(Number(pm.variables.get('d38Index')));",
+                  "    pm.expect(form.items[0].type).to.equal('TRUE_FALSE');",
+                  "    pm.expect(form.items[0].content).not.to.have.property('answer');",
+                  "    if (pm.variables.get('d38ExpectedItem')) {",
+                  "        pm.expect(form.items[0].id).to.equal(pm.variables.get('d38ExpectedItem'));",
+                  "    }",
+                  "    pm.variables.set('d38ExpectedItem', form.items[0].id);",
+                  "    pm.variables.set('d38Navigation', form.navigation.version);",
+                  "    pm.variables.set('d38State', form.stateVersion);",
+                  "});",
+                  "if (Number(pm.variables.get('d38Index')) > 0) pm.execution.setNextRequest('Accept the current answer');"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Deny next before the first answer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/navigation/next",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}",
+                "navigation",
+                "next"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedStateVersion\":{{d38State}},\"expectedNavigationVersion\":{{d38Navigation}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Unanswered navigation returns a conflict', function () {",
+                  "    pm.response.to.have.status(409);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Accept the current answer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38Command}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('d38Command', JSON.stringify({",
+                  "    formItemId: pm.variables.get('d38ExpectedItem'),",
+                  "    expectedStateVersion: Number(pm.variables.get('d38State')),",
+                  "    response: { type: 'TRUE_FALSE', answer: Number(pm.variables.get('d38Index')) < 14 }",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The server accepts the current answer without disclosing feedback', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const acknowledgement = pm.response.json();",
+                  "    pm.expect(acknowledgement.acceptedResponseId).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(acknowledgement).not.to.have.property('feedback');",
+                  "    pm.variables.set('d38State', acknowledgement.stateVersion);",
+                  "});",
+                  "if (Number(pm.variables.get('d38Index')) === 19) pm.execution.setNextRequest('Submit once and keep the result hidden');"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Advance to the next permitted question",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/navigation/next",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}",
+                "navigation",
+                "next"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedStateVersion\":{{d38State}},\"expectedNavigationVersion\":{{d38Navigation}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Answering permits exactly the next stop', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const moved = pm.response.json();",
+                  "    pm.expect(moved.formItemId).not.to.equal(pm.variables.get('d38ExpectedItem'));",
+                  "    pm.expect(moved.navigation.version).to.equal(Number(pm.variables.get('d38Navigation')) + 1);",
+                  "    pm.variables.set('d38ExpectedItem', moved.formItemId);",
+                  "    pm.variables.set('d38Index', Number(pm.variables.get('d38Index')) + 1);",
+                  "});",
+                  "if (pm.response.code === 200) pm.execution.setNextRequest('Read only the current question');"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Submit once and keep the result hidden",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}/submit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}",
+                "submit"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"expectedStateVersion\":{{d38State}},\"completionConfirmed\":true}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Submission commits while the exam is still open', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const submitted = pm.response.json();",
+                  "    pm.expect(submitted.execution).to.equal('SUBMITTED');",
+                  "    pm.expect(submitted.submissionId).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(Date.now()).to.be.below(Date.parse(pm.environment.get('d38Deadline')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Read the pending result before the scheduled instant",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The completed exam has no result before scheduled release', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(Date.now()).to.be.below(Date.parse(pm.environment.get('d38Deadline')));",
+                  "    const view = pm.response.json();",
+                  "    pm.expect(view.execution).to.equal('SUBMITTED');",
+                  "    pm.expect(view).not.to.have.property('result');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Read the released score and pass flag",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(function () {}, 750);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200 && !pm.response.json().result",
+                  "        && Date.now() < Date.parse(pm.environment.get('d38Deadline')) + 20000) {",
+                  "    pm.execution.setNextRequest('Read the released score and pass flag');",
+                  "} else {",
+                  "    pm.test('Only the scored outcome appears after the saved release instant', function () {",
+                  "        pm.response.to.have.status(200);",
+                  "        const result = pm.response.json().result;",
+                  "        pm.expect(result).to.be.an('object');",
+                  "        pm.expect(result.totalScore).to.deep.equal({earned: 14, possible: 20, basisPoints: 7000});",
+                  "        pm.expect(result.passed).to.equal(true);",
+                  "        pm.expect(Date.parse(result.releasedAt)).to.be.at.least(Date.parse(pm.environment.get('d38Deadline')));",
+                  "        pm.expect(Object.keys(result)).to.have.members(['releaseVersion', 'releasedAt', 'totalScore', 'passed']);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Keep the released result private from the outsider",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38OutsiderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{d38Attempt}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{d38Attempt}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The released result remains invisible to the outsider', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.json()).not.to.have.property('result');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Sign out the outsider",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38OutsiderToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/logout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "logout"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The outsider session was revoked', function () { pm.response.to.have.status(204); });",
+                  "pm.variables.unset('d38OutsiderToken');"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Sign out the learner",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/logout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "logout"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The learner session was revoked', function () { pm.response.to.have.status(204); });",
+                  "pm.variables.unset('d38LearnerToken');",
+                  "",
+                  "['Attempt', 'Form', 'ExpectedItem', 'Index', 'NextDenied', 'Navigation', 'State', 'Command'].forEach(function (key) {",
+                  "    pm.variables.unset('d38' + key);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
     }
   ]
 }
