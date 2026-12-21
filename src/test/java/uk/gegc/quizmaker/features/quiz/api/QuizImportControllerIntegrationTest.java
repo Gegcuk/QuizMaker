@@ -964,6 +964,38 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
+    void legacyImportPreservesExactDifficultyAndRollsBackAConflictingCategory() throws Exception {
+        User author = createUserWithPermission("difficulty_" + UUID.randomUUID().toString().substring(0, 12));
+        Quiz quiz = createQuiz(author, "Difficulty import");
+        var source = new uk.gegc.quizmaker.features.question.domain.model.Question();
+        source.setType(QuestionType.TRUE_FALSE);
+        source.recordDifficulty(new uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel("difficulty-scale/v1", 5));
+        source.setQuestionText("Original difficulty question");
+        source.setContent("{\"answer\":true}");
+        source.establishSourceOwner(author.getId());
+        quiz.getQuestions().add(source);
+        var id = quizRepository.saveAndFlush(quiz).getQuestions().iterator().next().getId();
+        var answer = objectMapper.readTree("{\"answer\":false}");
+
+        var edit = new QuestionImportDto(id, QuestionType.TRUE_FALSE, Difficulty.HARD,
+                "Edited within the same category", answer, null, null, null);
+        performImport(author, buildQuiz(quiz.getId(), "Difficulty import", List.of(edit)), "UPSERT_BY_ID", false)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.updated").value(1));
+        var rejected = new QuestionImportDto(id, QuestionType.TRUE_FALSE, Difficulty.MEDIUM,
+                "Conflicting import edit", answer, null, null, null);
+        performImport(author, buildQuiz(quiz.getId(), "Title must roll back", List.of(rejected)), "UPSERT_BY_ID", false)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.failed").value(1));
+
+        var saved = quizRepository.findByIdWithTagsAndQuestions(quiz.getId()).orElseThrow();
+        assertThat(saved.getTitle()).isEqualTo("Difficulty import");
+        assertThat(saved.getQuestions()).singleElement().satisfies(question -> {
+            assertThat(question.getId()).isEqualTo(id);
+            assertThat(question.getQuestionText()).isEqualTo("Edited within the same category");
+            assertThat(question.recordedDifficulty().grade()).isEqualTo(5);
+        });
+    }
+
+    @Test
     void importedQuestionRecordsResolvedAuthorAndUpsertDoesNotReattributeLegacySource() throws Exception {
         User author = createUserWithPermission("source_import_" + UUID.randomUUID());
         var question = new QuestionImportDto(null, QuestionType.TRUE_FALSE, Difficulty.EASY, "Imported source question",

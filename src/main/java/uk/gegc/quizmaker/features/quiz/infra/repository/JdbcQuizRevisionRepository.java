@@ -18,6 +18,9 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
+import uk.gegc.quizmaker.features.question.infra.mapping.JdbcDifficultyLevel;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.AuthorQuestion;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
@@ -61,18 +64,26 @@ import static uk.gegc.quizmaker.features.quiz.infra.repository.JdbcScenarioGraph
 public class JdbcQuizRevisionRepository implements QuizRevisionRepository, LearningPublicationItems, ScenarioExecutionSource {
     // SQL parameter batching only; this does not limit the size of a published quiz.
     static final int SQL_BATCH = 500;
-    private static final String INSERT_QUESTION = """
+    private static final String INSERT_LEGACY_QUESTION = """
             INSERT INTO question_revisions
             (id, question_id, schema_version, question_type, difficulty, question_text, content,
              hint, explanation, attachment_url, attachment_asset_id, created_at)
             VALUES (:id, :questionId, :version, :type, :difficulty, :text, :content,
                     :hint, :explanation, :url, :assetId, :created)
             """;
+    private static final String INSERT_QUESTION = """
+            INSERT INTO question_revisions
+            (id, question_id, schema_version, question_type, difficulty, difficulty_scale_version, difficulty_grade, question_text, content,
+             hint, explanation, attachment_url, attachment_asset_id, created_at)
+            VALUES (:id, :questionId, :version, :type, :difficulty, :difficultyScale, :difficultyGrade, :text, :content,
+                    :hint, :explanation, :url, :assetId, :created)
+            """;
     // Leave room for JDBC escaping and large question payloads in the wire packet.
     private static final long SCENARIO_QUESTION_BATCH_BYTES = 1024L * 1024;
     private static final String SCENARIO_QUESTION_ROW = """
             JSON_ARRAY(HEX(:id%1$d), HEX(:questionId%1$d), :version%1$d, :type%1$d, :difficulty%1$d,
-                :text%1$d, :content%1$d, :hint%1$d, :explanation%1$d, :url%1$d, HEX(:assetId%1$d), :created%1$d)
+                :text%1$d, :content%1$d, :hint%1$d, :explanation%1$d, :url%1$d, HEX(:assetId%1$d), :created%1$d,
+                :difficultyScale%1$d, :difficultyGrade%1$d)
             """;
     private static final String INSERT_SCENARIO_ITEM = """
             INSERT INTO quiz_revision_items
@@ -159,7 +170,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         if (revision.schemaVersion() == 3) {
             insertOptions(insertSharedCaseQuestions(additions));
         } else {
-            batch(INSERT_QUESTION, additions.stream().map(this::questionParameters).toList());
+            batch(questionInsert(additions), additions.stream().map(this::questionParameters).toList());
             insertOptions(additions);
         }
         insertRoot(revision);
@@ -171,7 +182,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         var inserted = new ArrayList<QuestionRevision>();
         for (int start = 0; start < ordered.size(); start += SQL_BATCH) {
             var batch = ordered.subList(start, Math.min(ordered.size(), start + SQL_BATCH));
-            inserted.addAll(JdbcImmutableRevisionRows.insert(jdbc, INSERT_QUESTION, batch, this::questionParameters,
+            inserted.addAll(JdbcImmutableRevisionRows.insert(jdbc, questionInsert(batch), batch, this::questionParameters,
                     duplicates -> {
                         var saved = readQuestions(duplicates.stream().map(QuestionRevision::id).toList(), true);
                         for (var question : duplicates) {
@@ -182,6 +193,11 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
                     }));
         }
         return inserted;
+    }
+
+    private static String questionInsert(List<QuestionRevision> questions) {
+        return questions.stream().anyMatch(question -> question.difficultyLevel() != null)
+                ? INSERT_QUESTION : INSERT_LEGACY_QUESTION;
     }
 
     private static Map<UUID, QuestionRevision> questions(QuizRevision revision) {
@@ -294,9 +310,26 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
             });
             var candidates = part.stream().filter(question -> !visible.contains(question.id())).toList();
             insertScenarioQuestionBatches(revisionId, candidates, inserted);
+            verifyScenarioDifficulty(part);
         }
         pendingEvidence.addAll(inserted);
         return new ScenarioQuestionWrites(inserted, pendingEvidence);
+    }
+
+    private void verifyScenarioDifficulty(List<QuestionRevision> candidates) {
+        var versioned = candidates.stream().filter(question -> question.difficultyLevel() != null)
+                .collect(java.util.stream.Collectors.toMap(QuestionRevision::id, question -> question));
+        if (versioned.isEmpty()) return;
+        var checked = jdbc.query("""
+                SELECT id,difficulty,difficulty_scale_version,difficulty_grade FROM question_revisions
+                WHERE id IN (:ids) ORDER BY id FOR SHARE
+                """, Map.of("ids", binaryIds(List.copyOf(versioned.keySet()))), (row, index) -> {
+            var question = versioned.get(uuid(row, "id"));
+            var level = DifficultyLevel.stored(Difficulty.valueOf(row.getString("difficulty")),
+                    row.getString("difficulty_scale_version"), row.getObject("difficulty_grade", Integer.class));
+            return question.difficultyLevel().equals(level);
+        });
+        requireIdentical(checked.size() == versioned.size() && checked.stream().allMatch(Boolean::booleanValue));
     }
 
     private void insertScenarioQuestionBatches(UUID revisionId, List<QuestionRevision> candidates, Set<UUID> inserted) {
@@ -319,7 +352,9 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     }
 
     private List<UUID> insertScenarioQuestionBatch(UUID revisionId, List<QuestionRevision> candidates) {
-        var statement = new StringJoiner(", ", "CALL scenario_insert_questions(:scenario, JSON_ARRAY(", "))");
+        var routine = candidates.stream().anyMatch(question -> question.difficultyLevel() != null)
+                ? "scenario_insert_questions_with_difficulty" : "scenario_insert_questions";
+        var statement = new StringJoiner(", ", "CALL " + routine + "(:scenario, JSON_ARRAY(", "))");
         var parameters = new MapSqlParameterSource("scenario", bytes(revisionId));
         // Keep the normal bindings for timestamps and private text. MySQL packages
         // the rows and reports which inserts it actually made in this transaction.
@@ -450,12 +485,27 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
             var root = roots.get(0);
             if (root.version() < 1 || root.version() > 3)
                 throw new RevisionIntegrityException(RevisionIntegrityException.Reason.UNSUPPORTED_VERSION);
-            Map<UUID, UUID> questions = new LinkedHashMap<>();
+            Map<UUID, AuthorQuestion> questions = new LinkedHashMap<>();
             jdbc.query("""
-                    SELECT id, question_revision_id FROM quiz_revision_items
-                    WHERE quiz_revision_id=:revision ORDER BY authored_position
+                    SELECT i.id, i.question_revision_id,
+                           CASE
+                             WHEN q.difficulty_scale_version IS NULL AND q.difficulty_grade IS NULL
+                               THEN CASE q.difficulty WHEN 'EASY' THEN -2 WHEN 'MEDIUM' THEN -3 WHEN 'HARD' THEN -4 END
+                             WHEN CAST(q.difficulty_scale_version AS BINARY) = CAST('difficulty-scale/v1' AS BINARY)
+                               THEN q.difficulty_grade
+                           END AS grade
+                    FROM quiz_revision_items i JOIN question_revisions q ON q.id=i.question_revision_id
+                    WHERE i.quiz_revision_id=:revision ORDER BY i.authored_position
                     """, parameters, row -> {
-                questions.put(uuid(row, "id"), uuid(row, "question_revision_id"));
+                try {
+                    // A negative grade denotes a legacy projection; a positive grade was recorded with the v1 scale.
+                    int grade = row.getInt("grade");
+                    var level = new DifficultyLevel(DifficultyLevel.V1, Math.abs(grade));
+                    questions.put(uuid(row, "id"), new AuthorQuestion(uuid(row, "question_revision_id"),
+                            level.legacyProjection(), grade > 0 ? level : null));
+                } catch (IllegalArgumentException invalid) {
+                    throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
+                }
             });
             var sectionRows = root.version() == 1 ? List.<RevisionSection>of()
                     : sections.read(Map.of(revisionId, root.sections()), false).get(revisionId);
@@ -810,7 +860,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     @Transactional(propagation = Propagation.MANDATORY)
     public void insertRubricQuestion(QuestionRevision revision) {
         try {
-            jdbc.update(INSERT_QUESTION, questionParameters(revision));
+            jdbc.update(questionInsert(List.of(revision)), questionParameters(revision));
             insertOptions(List.of(revision));
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
@@ -852,10 +902,12 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
 
     private QuestionRevision question(ResultSet rs) throws SQLException {
         try {
+            var difficulty = Difficulty.valueOf(rs.getString("difficulty"));
             return new QuestionRevision(uuid(rs, "id"), uuid(rs, "question_id"), rs.getInt("schema_version"),
-                    QuestionType.valueOf(rs.getString("question_type")), Difficulty.valueOf(rs.getString("difficulty")),
+                    QuestionType.valueOf(rs.getString("question_type")), difficulty,
                     rs.getString("question_text"), rs.getString("content"), rs.getString("hint"), rs.getString("explanation"),
-                    rs.getString("attachment_url"), uuid(rs, "attachment_asset_id"), rs.getTimestamp("created_at").toInstant(), List.of());
+                    rs.getString("attachment_url"), uuid(rs, "attachment_asset_id"), rs.getTimestamp("created_at").toInstant(), List.of(),
+                    JdbcDifficultyLevel.read(rs, difficulty));
         } catch (IllegalArgumentException exception) {
             throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
         }
@@ -864,13 +916,15 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     private static QuestionRevision withOptions(QuestionRevision question, List<QuestionRevision.Option> options) {
         return new QuestionRevision(question.id(), question.questionId(), question.schemaVersion(), question.type(),
                 question.difficulty(), question.questionText(), question.content(), question.hint(), question.explanation(),
-                question.attachmentUrl(), question.attachmentAssetId(), question.createdAt(), options);
+                question.attachmentUrl(), question.attachmentAssetId(), question.createdAt(), options, question.difficultyLevel());
     }
 
     private MapSqlParameterSource questionParameters(QuestionRevision question) {
         return new MapSqlParameterSource().addValue("id", bytes(question.id()))
                 .addValue("questionId", bytes(question.questionId())).addValue("version", question.schemaVersion())
                 .addValue("type", question.type().name()).addValue("difficulty", question.difficulty().name())
+                .addValue("difficultyScale", question.difficultyLevel() == null ? null : question.difficultyLevel().scaleVersion())
+                .addValue("difficultyGrade", question.difficultyLevel() == null ? null : question.difficultyLevel().grade())
                 .addValue("text", PrivateSqlText.of(question.questionText()))
                 .addValue("content", PrivateSqlText.of(question.content()))
                 .addValue("hint", PrivateSqlText.of(question.hint()))

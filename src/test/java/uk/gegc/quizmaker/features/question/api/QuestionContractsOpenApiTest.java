@@ -257,6 +257,29 @@ class QuestionContractsOpenApiTest {
 
     @Test
     @WithMockUser
+    void questionDifficultyUsesAnOptionalTypedFieldWithoutChangingTheLegacyEnum() throws Exception {
+        for (String url : List.of("/v3/api-docs/questions", "/v3/api-docs")) {
+            var response = mvc.perform(get(url)).andExpect(status().isOk()).andReturn().getResponse();
+            var spec = json.readTree(response.getContentAsString());
+            var schemas = spec.at("/components/schemas");
+            for (String name : List.of("CreateQuestionRequest", "UpdateQuestionRequest")) {
+                var request = schemas.path(name);
+                assertThat(request.path("required").toString()).doesNotContain("\"difficultyLevel\"");
+                assertThat(request.path("properties").path("difficultyLevel").toString()).contains("DifficultyLevelInput");
+                assertThat(request.at("/properties/difficulty/enum").toString()).contains("EASY", "MEDIUM", "HARD");
+            }
+            var input = schemas.path("DifficultyLevelInput");
+            assertThat(input.at("/properties/grade/type").asText()).isEqualTo("integer");
+            assertThat(input.at("/properties/grade/minimum").asInt()).isOne();
+            assertThat(input.at("/properties/grade/maximum").asInt()).isEqualTo(5);
+            assertThat(input.at("/properties/scaleVersion/enum/0").asText()).isEqualTo("difficulty-scale/v1");
+            var update = spec.path("paths").path("/api/v1/questions/{id}").path("patch");
+            assertThat(update.at("/responses/409/content/application~1problem+json/schema/$ref").asText()).endsWith("/ProblemDetail");
+        }
+    }
+
+    @Test
+    @WithMockUser
     void questionCopyOperationsPublishTypedContractsInQuestionsAndFullOnly() throws Exception {
         for (String url : new String[]{"/v3/api-docs/questions", "/v3/api-docs"}) {
             var spec = json.readTree(mvc.perform(get(url)).andExpect(status().isOk())

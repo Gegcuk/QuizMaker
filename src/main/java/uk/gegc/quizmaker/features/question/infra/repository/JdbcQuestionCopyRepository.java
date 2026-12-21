@@ -102,15 +102,17 @@ public class JdbcQuestionCopyRepository implements QuestionCopyRepository {
             // Record an authoring snapshot, never a published item or executable contract.
             requireOne(sql.update("""
                     INSERT INTO question_revisions (id, question_id, schema_version, question_type, difficulty,
-                        question_text, content, hint, explanation, attachment_url, attachment_asset_id, created_at)
-                    SELECT UUID_TO_BIN(:revision), id, 1, type, difficulty, question, content, hint, explanation,
+                        difficulty_scale_version, difficulty_grade, question_text, content, hint, explanation, attachment_url, attachment_asset_id, created_at)
+                    SELECT UUID_TO_BIN(:revision), id, 1, type, difficulty, difficulty_scale_version, difficulty_grade,
+                           question, content, hint, explanation,
                            attachment_url, attachment_asset_id, :at
                     FROM questions WHERE id=UUID_TO_BIN(:question) AND is_deleted=FALSE
                     """, parameters));
             requireOne(sql.update("""
-                    INSERT INTO questions (id, type, difficulty, question, content, hint, explanation,
+                    INSERT INTO questions (id, type, difficulty, difficulty_scale_version, difficulty_grade, question, content, hint, explanation,
                         attachment_asset_id, source_owner_id, created_at, updated_at, is_deleted)
-                    SELECT UUID_TO_BIN(:copy), type, difficulty, question, content, hint, explanation,
+                    SELECT UUID_TO_BIN(:copy), type, difficulty, difficulty_scale_version, difficulty_grade,
+                           question, content, hint, explanation,
                            attachment_asset_id, UUID_TO_BIN(:owner), :at, :at, FALSE
                     FROM questions WHERE id=UUID_TO_BIN(:question) AND is_deleted=FALSE
                     """, parameters));

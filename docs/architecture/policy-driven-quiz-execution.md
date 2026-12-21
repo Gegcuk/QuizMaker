@@ -7254,6 +7254,40 @@ Adaptive selection must remain distinct from branching:
 
 ---
 
+## Versioned question difficulty (#1067)
+
+Authors can send `difficultyLevel` with `scaleVersion: "difficulty-scale/v1"`
+and an integer `grade` from 1 through 5 on question creation and update. The
+labels in order are Very Easy, Easy, Medium, Hard, and Very Hard. A create
+without either difficulty field records 3. An update without either field
+retains the stored value. Explicit null, a fractional grade, an unsupported
+version, or disagreeing numeric and legacy fields is a bad request.
+
+The legacy `difficulty` field shows `EASY` for 1–2, `MEDIUM` for 3, and
+`HARD` for 4–5. Repeating that category on an edit preserves the exact grade.
+If a legacy edit would change the category of a grade 1 or 5 question,
+the single-question API returns 409 and the bulk API returns `CONFLICT` for
+that item. An import update reports a per-quiz failure and rolls back the quiz
+and questions together. A numeric request can change either extreme explicitly.
+Existing import and generation input formats still accept the original enum.
+Copying a question internally preserves its recorded grade.
+
+Authorized question detail and list reads include the exact value, label,
+and provenance. The author structure read under
+`GET /api/v1/quizzes/{quizId}/publications/{revisionId}/structure` reads the
+saved grade for that revision. A historical `HARD` without numeric evidence
+appears as 4 with `LEGACY_ENUM`, whereas a recorded 4 has `RECORDED` provenance.
+For example, changing a draft from 5 to 2 leaves the earlier published revision
+at 5. Publishing without a material draft change can reuse the current
+publication. Difficulty is separate from scoring, taxonomy, and attempt policy.
+
+Apply V205 before starting the new application. Upgrade all question writers
+before sending numeric edits. The previous binary understands the three-value
+projection and cannot safely perform every write once exact grades exist.
+After numeric writes begin, retain the additive migration and use a forward fix
+or pause authoring during recovery. Existing immutable revisions require no
+backfill.
+
 ## Branching Scenarios
 
 A branching revision contains an immutable directed graph.

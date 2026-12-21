@@ -44,6 +44,25 @@ question contract.
 - Media asset IDs use canonical 36-character UUID text, accepting either hex case.
   Shortened forms accepted by Java's UUID parser do not satisfy the published format.
 
+## Question difficulty (#1067)
+
+For an exact grade, send `"difficultyLevel": {"scaleVersion":"difficulty-scale/v1","grade":5}`
+in the question create or patch body. The five grades are Very Easy (1), Easy
+(2), Medium (3), Hard (4), and Very Hard (5). Omission defaults to 3 on create
+and preserves the saved grade on patch. If the request includes both
+`difficulty` and `difficultyLevel`, the old category must match the numeric
+projection.
+
+An exact difficulty edit on a detached question requires confirmed source
+ownership or the existing moderation authority.
+
+An author can read the grade on the draft and in the saved revision structure.
+Editing the draft only affects future publications. A historical enum is
+reported with `LEGACY_ENUM` provenance, using 2, 3, or 4. An exact grade
+recorded in the revision has `RECORDED` provenance. See
+[versioned question difficulty](architecture/policy-driven-quiz-execution.md#versioned-question-difficulty-1067)
+for the legacy edit and rollout rules.
+
 ## Bulk question updates (#90)
 
 `PATCH /api/v1/questions/bulk-update` is an authenticated online authoring
@@ -61,11 +80,11 @@ Missing, deleted, and inaccessible questions share `NOT_FOUND`.
 A valid request returns `200` with one result per question in input order.
 Each item commits separately. A bad request or a nonexistent tag detected before
 processing produces `400` without writes. A tag lost during processing produces
-`TAGS_UNAVAILABLE` for the affected item. `CONFLICT` is retryable, and
-`UNAVAILABLE` can also indicate an uncertain commit. Read current state before
-retrying an uncertain write if concurrent edits could supersede the original
-change. Reapplying existing tags does not duplicate them. Reapplying an already
-satisfied change returns `UNCHANGED`.
+`TAGS_UNAVAILABLE` for the affected item. A legacy category change on grade 1
+or 5 returns `CONFLICT` and requires an exact grade in the single-question patch.
+`UNAVAILABLE` can indicate an uncertain commit. Read current state before retrying
+when concurrent edits could supersede the original change. Reapplying existing tags
+does not duplicate them. Reapplying an already satisfied change returns `UNCHANGED`.
 
 ## Authorized question copies (#91)
 

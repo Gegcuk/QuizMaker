@@ -63,7 +63,8 @@ public class QuizSectionAuthoringController {
             {"quizId":"55555555-5555-4555-8555-555555555555","revisionId":"11111111-1111-4111-8111-111111111111",
              "revisionSchemaVersion":3,"sections":[{"sectionId":"66666666-6666-4666-8666-666666666666","position":0,
              "implicit":false,"title":"Reading","items":[{"itemId":"77777777-7777-4777-8777-777777777777",
-             "questionRevisionId":"33333333-3333-4333-8333-333333333333"}],"cases":[{
+             "questionRevisionId":"33333333-3333-4333-8333-333333333333",
+             "difficultyLevel":{"scaleVersion":"difficulty-scale/v1","grade":5,"label":"Very Hard","provenance":"RECORDED"}}],"cases":[{
              "caseId":"88888888-8888-4888-8888-888888888888","position":0,"atomic":true,
              "itemIds":["77777777-7777-4777-8777-777777777777"],"textVersion":1,"text":"The compass points north."}]}]}
             """;
@@ -112,7 +113,7 @@ public class QuizSectionAuthoringController {
     @Operation(operationId = "readAuthorQuizRevisionStructure", summary = "Read the authored structure of one exact quiz revision",
             description = """
                     An active quiz owner needs QUIZ_UPDATE. QUIZ_MODERATE or QUIZ_ADMIN retains existing quiz publication read
-                    authority. Returns saved author sections and case passages in order, without answer keys or source document
+                    authority. Returns saved author sections, question difficulty and case passages in order, without answer keys or source document
                     details. A published flat revision has a single implicit section. An older case without a saved passage is
                     unavailable. Online, read-only, unpaginated and Cache-Control: no-store. Does not authorize attempt delivery.
                     """)

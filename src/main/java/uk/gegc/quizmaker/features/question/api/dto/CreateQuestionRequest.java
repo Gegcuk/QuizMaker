@@ -2,12 +2,15 @@ package uk.gegc.quizmaker.features.question.api.dto;
 
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
-import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -25,7 +28,6 @@ import java.util.UUID;
 )
 @Getter
 @Setter
-@AllArgsConstructor
 @NoArgsConstructor
 public class CreateQuestionRequest implements QuestionContentRequest {
 
@@ -33,9 +35,16 @@ public class CreateQuestionRequest implements QuestionContentRequest {
     @NotNull(message = "Type must not be null")
     private QuestionType type;
 
-    @Schema(description = "Difficulty level", requiredMode = Schema.RequiredMode.REQUIRED, example = "EASY")
-    @NotNull(message = "Difficulty must not be null")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonSetter(nulls = Nulls.FAIL)
+    @Schema(description = "Legacy difficulty. When supplied with difficultyLevel, both must agree. If both are omitted, the grade is 3.", example = "EASY")
     private Difficulty difficulty;
+
+    @Valid
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonSetter(nulls = Nulls.FAIL)
+    @Schema(description = "Exact numeric question difficulty.", example = "{\"scaleVersion\":\"difficulty-scale/v1\",\"grade\":5}")
+    private DifficultyLevelInput difficultyLevel;
 
     @Schema(
             description = "Question text",
@@ -104,6 +113,21 @@ public class CreateQuestionRequest implements QuestionContentRequest {
             example = "[\"3fa85f64-5717-4562-b3fc-2c963f66afb7\"]"
     )
     private List<UUID> tagIds = new ArrayList<>();
+
+    public CreateQuestionRequest(QuestionType type, Difficulty difficulty, String questionText, JsonNode content,
+                                 String hint, String explanation, String attachmentUrl, UUID attachmentAssetId,
+                                 List<UUID> quizIds, List<UUID> tagIds) {
+        this.type = type;
+        this.difficulty = difficulty;
+        this.questionText = questionText;
+        this.content = content;
+        this.hint = hint;
+        this.explanation = explanation;
+        this.attachmentUrl = attachmentUrl;
+        this.attachmentAssetId = attachmentAssetId;
+        this.quizIds = quizIds;
+        this.tagIds = tagIds;
+    }
     /** Optional wire metadata; absence is the legacy v1 contract. */
     @com.fasterxml.jackson.annotation.JsonSetter("contractVersion")
     public void acceptContractVersion(com.fasterxml.jackson.databind.JsonNode version) {

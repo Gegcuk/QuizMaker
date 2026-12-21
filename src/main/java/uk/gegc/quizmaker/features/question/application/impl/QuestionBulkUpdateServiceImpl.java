@@ -14,6 +14,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 import uk.gegc.quizmaker.features.question.application.QuestionBulkUpdateService;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionBulkUpdateRepository;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Actor;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
@@ -117,10 +118,14 @@ public class QuestionBulkUpdateServiceImpl implements QuestionBulkUpdateService 
         if (question == null || !mayEdit(actor, owners, question.confirmedOwner())) return Outcome.NOT_FOUND;
         if (!questions.tagsExist(tagIds, true)) return Outcome.TAGS_UNAVAILABLE;
 
+        var level = question.difficultyLevel();
+        if (level != null && level.conflictsWithLegacyEdit(difficulty)) return Outcome.CONFLICT;
         var effectiveDifficulty = difficulty == null ? question.difficulty() : difficulty;
+        boolean difficultyChanged = effectiveDifficulty != question.difficulty();
         int added = questions.addMissingTags(questionId, tagIds);
-        if (added == 0 && effectiveDifficulty == question.difficulty()) return Outcome.UNCHANGED;
-        questions.updateMetadata(questionId, effectiveDifficulty);
+        if (added == 0 && !difficultyChanged) return Outcome.UNCHANGED;
+        questions.updateMetadata(questionId, effectiveDifficulty,
+                difficultyChanged && level != null ? DifficultyLevel.fromLegacy(effectiveDifficulty) : level);
         return Outcome.UPDATED;
     }
 

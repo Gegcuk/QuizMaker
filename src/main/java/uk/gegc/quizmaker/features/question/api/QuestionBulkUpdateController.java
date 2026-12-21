@@ -91,7 +91,7 @@ public class QuestionBulkUpdateController {
             @NotNull @Size(min = 1, max = MAX_QUESTIONS)
             @ArraySchema(minItems = 1, maxItems = MAX_QUESTIONS, uniqueItems = true)
             List<@NotNull UUID> questionIds,
-            @Schema(description = "New difficulty. Absent or null leaves difficulty unchanged.")
+            @Schema(description = "Legacy difficulty. Absent, null or the current category preserves the exact grade. A different category conflicts for grade 1 or 5.")
             Difficulty difficulty,
             @Size(min = 1, max = MAX_TAGS)
             @ArraySchema(minItems = 1, maxItems = MAX_TAGS, uniqueItems = true,

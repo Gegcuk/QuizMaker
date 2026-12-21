@@ -55889,6 +55889,1094 @@
           }
         }
       ]
+    },
+    {
+      "name": "61 Versioned question difficulty",
+      "item": [
+        {
+          "name": "Discover the relevant API groups",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Question, publication and authentication contracts are discoverable\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const groups = pm.response.json().groups;",
+                  "    [\"questions\", \"quizzes\", \"auth\"].forEach(group => {",
+                  "        pm.expect(groups.find(entry => entry.group === group).specUrl).to.eql(\"/v3/api-docs/\" + group);",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/api-summary",
+            "description": "Live API discovery for questions, quizzes and auth."
+          },
+          "response": []
+        },
+        {
+          "name": "Read the exact grade authoring contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Question authoring exposes the optional typed v1 grade\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const schemas = spec.components.schemas;",
+                  "    pm.expect(schemas.DifficultyLevelInput.properties.grade).to.include({type: \"integer\", minimum: 1, maximum: 5});",
+                  "    pm.expect(schemas.DifficultyLevelInput.properties.scaleVersion.enum).to.eql([\"difficulty-scale/v1\"]);",
+                  "    [\"CreateQuestionRequest\", \"UpdateQuestionRequest\"].forEach(name => {",
+                  "        pm.expect(schemas[name].properties.difficultyLevel.$ref).to.eql(\"#/components/schemas/DifficultyLevelInput\");",
+                  "        pm.expect(schemas[name].required || []).to.not.include(\"difficultyLevel\");",
+                  "    });",
+                  "    pm.expect(schemas.QuestionDto.properties.difficultyLevel.$ref).to.eql(\"#/components/schemas/DifficultyLevelView\");",
+                  "    pm.expect(spec.paths[\"/api/v1/questions/{id}\"].patch.responses).to.have.property(\"409\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/questions",
+            "description": "OpenAPI: questions / createQuestion, updateQuestion and getQuestion."
+          },
+          "response": []
+        },
+        {
+          "name": "Read the publication contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"The author structure declares recorded and projected grades\", () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const spec = pm.response.json();",
+                  "    const schemas = spec.components.schemas;",
+                  "    const section = schemas.AuthorQuizRevisionStructure.properties.sections.items.$ref.split(\"/\").pop();",
+                  "    const item = schemas[section].properties.items.items.$ref.split(\"/\").pop();",
+                  "    pm.expect(schemas[item].properties.difficultyLevel.$ref).to.eql(\"#/components/schemas/DifficultyLevelView\");",
+                  "    pm.expect(schemas.DifficultyLevelView.properties.provenance.enum).to.have.members([\"RECORDED\", \"LEGACY_ENUM\"]);",
+                  "    pm.expect(spec.paths[\"/api/v1/quizzes/{quizId}/publications/{revisionId}/structure\"].get.responses)",
+                  "        .to.have.property(\"404\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v3/api-docs/quizzes",
+            "description": "OpenAPI: quizzes / publishQuizRevision and readAuthorQuizRevisionStructure."
+          },
+          "response": []
+        },
+        {
+          "name": "Read the true-or-false author schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"The author answer is a required boolean\", () => {",
+                  "    const schema = pm.response.json().contracts.author;",
+                  "    pm.expect(schema.required).to.include(\"answer\");",
+                  "    pm.expect(schema.properties.answer.type).to.eql(\"boolean\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/schemas/TRUE_FALSE",
+            "description": "OpenAPI: questions / getSchema."
+          },
+          "response": []
+        },
+        {
+          "name": "Sign in the quiz owner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test(\"An access token was issued\", () => pm.expect(typeof token === \"string\" && token.length > 0).to.be.true);",
+                  "pm.variables.set(\"q1067AuthorToken\", token);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "OpenAPI: auth / login.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q1067AuthorUsername}}\",\n  \"password\": \"{{q1067AuthorPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Sign in the other author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test(\"An access token was issued\", () => pm.expect(typeof token === \"string\" && token.length > 0).to.be.true);",
+                  "pm.variables.set(\"q1067PeerToken\", token);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "OpenAPI: auth / login.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q1067PeerUsername}}\",\n  \"password\": \"{{q1067PeerPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Create question 1 with grade 5",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 201\", () => pm.response.to.have.status(201));",
+                  "",
+                  "const ids = Object.values(pm.response.json());",
+                  "pm.test(\"The creation acknowledgement contains one question UUID\", () => {",
+                  "    pm.expect(ids).to.have.lengthOf(1);",
+                  "    pm.expect(ids[0]).to.match(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);",
+                  "});",
+                  "pm.variables.set(\"q1067FirstQuestion\", ids[0]);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions",
+            "description": "OpenAPI: questions / createQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"The Earth orbits the Sun.\",\n  \"content\": {\n    \"answer\": true\n  },\n  \"difficultyLevel\": {\n    \"scaleVersion\": \"difficulty-scale/v1\",\n    \"grade\": 5\n  },\n  \"quizIds\": [\n    \"{{q1067Quiz}}\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Create question 2 with grade 1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 201\", () => pm.response.to.have.status(201));",
+                  "",
+                  "const ids = Object.values(pm.response.json());",
+                  "pm.test(\"The creation acknowledgement contains one question UUID\", () => {",
+                  "    pm.expect(ids).to.have.lengthOf(1);",
+                  "    pm.expect(ids[0]).to.match(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);",
+                  "});",
+                  "pm.variables.set(\"q1067SecondQuestion\", ids[0]);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions",
+            "description": "OpenAPI: questions / createQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"Pure water freezes at zero degrees Celsius at standard pressure.\",\n  \"content\": {\n    \"answer\": true\n  },\n  \"difficultyLevel\": {\n    \"scaleVersion\": \"difficulty-scale/v1\",\n    \"grade\": 1\n  },\n  \"quizIds\": [\n    \"{{q1067Quiz}}\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read the author draft at grade 5",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const draft = pm.response.json();",
+                  "pm.test(\"The author receives the recorded v1 grade and a legacy category\", () => {",
+                  "    pm.expect(draft.id).to.eql(pm.variables.get(\"q1067FirstQuestion\"));",
+                  "    pm.expect(draft.difficultyLevel).to.deep.include({",
+                  "        scaleVersion: \"difficulty-scale/v1\", grade: 5, label: \"Very Hard\", provenance: \"RECORDED\"",
+                  "    });",
+                  "    pm.expect([\"EASY\", \"MEDIUM\", \"HARD\"]).to.include(draft.difficulty);",
+                  "});",
+                  "pm.variables.set(\"q1067LegacyCategory\", draft.difficulty);",
+                  "pm.variables.set(\"q1067DifferentCategory\", draft.difficulty === \"MEDIUM\" ? \"EASY\" : \"MEDIUM\");"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067FirstQuestion}}",
+            "description": "OpenAPI: questions / getQuestion."
+          },
+          "response": []
+        },
+        {
+          "name": "Edit the prompt and echo the legacy category",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"The prompt changed and grade 5 survived the legacy edit\", () => {",
+                  "    const draft = pm.response.json();",
+                  "    pm.expect(draft.questionText).to.eql(\"The Earth completes one orbit around the Sun each year.\");",
+                  "    pm.expect(draft.difficulty).to.eql(pm.variables.get(\"q1067LegacyCategory\"));",
+                  "    pm.expect(draft.difficultyLevel).to.include({grade: 5, provenance: \"RECORDED\"});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067FirstQuestion}}",
+            "description": "OpenAPI: questions / updateQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"The Earth completes one orbit around the Sun each year.\",\n  \"content\": {\n    \"answer\": true\n  },\n  \"difficulty\": \"{{q1067LegacyCategory}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a different legacy category for grade 5",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 409\", () => pm.response.to.have.status(409));",
+                  "",
+                  "pm.test(\"The error uses ProblemDetail\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.eql(409);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067FirstQuestion}}",
+            "description": "OpenAPI: questions / updateQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"The Earth completes one orbit around the Sun each year.\",\n  \"content\": {\n    \"answer\": true\n  },\n  \"difficulty\": \"{{q1067DifferentCategory}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a fractional grade",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 400\", () => pm.response.to.have.status(400));",
+                  "",
+                  "pm.test(\"The error uses ProblemDetail\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.eql(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067FirstQuestion}}",
+            "description": "OpenAPI: questions / updateQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"The Earth completes one orbit around the Sun each year.\",\n  \"content\": {\n    \"answer\": true\n  },\n  \"difficultyLevel\": {\n    \"scaleVersion\": \"difficulty-scale/v1\",\n    \"grade\": 4.5\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Deny an exact grade edit by the other author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 403\", () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067PeerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067FirstQuestion}}",
+            "description": "OpenAPI: questions / updateQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"The Earth completes one orbit around the Sun each year.\",\n  \"content\": {\n    \"answer\": true\n  },\n  \"difficultyLevel\": {\n    \"scaleVersion\": \"difficulty-scale/v1\",\n    \"grade\": 2\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Publish the grade 5 and grade 1 revision",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"q1067FirstBody\", JSON.stringify({",
+                  "    commandId: pm.variables.replaceIn(\"{{$guid}}\"),",
+                  "    expectedPublicationVersion: 0,",
+                  "    questionOrder: [pm.variables.get(\"q1067FirstQuestion\"), pm.variables.get(\"q1067SecondQuestion\")]",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const receipt = pm.response.json();",
+                  "pm.test(\"The publication acknowledges version 1 with two question revisions\", () => {",
+                  "    pm.expect(receipt.quizId).to.eql(pm.environment.get(\"q1067Quiz\"));",
+                  "    pm.expect(receipt.publicationVersion).to.eql(1);",
+                  "    pm.expect(receipt.quizRevisionId).to.be.a(\"string\");",
+                  "    pm.expect(receipt.questionRevisionIds).to.have.lengthOf(2);",
+                  "});",
+                  "pm.variables.set(\"q1067FirstReceipt\", JSON.stringify(receipt));",
+                  "pm.variables.set(\"q1067FirstRevision\", receipt.quizRevisionId);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1067Quiz}}/publications",
+            "description": "OpenAPI: quizzes / publishQuizRevision.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1067FirstBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Record grade 2 on the first question",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"The author explicitly recorded grade 2\", () => {",
+                  "    pm.expect(pm.response.json().difficultyLevel).to.include({",
+                  "        scaleVersion: \"difficulty-scale/v1\", grade: 2, provenance: \"RECORDED\"",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/questions/{{q1067FirstQuestion}}",
+            "description": "OpenAPI: questions / updateQuestion.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"TRUE_FALSE\",\n  \"questionText\": \"The Earth completes one orbit around the Sun each year.\",\n  \"content\": {\n    \"answer\": true\n  },\n  \"difficultyLevel\": {\n    \"scaleVersion\": \"difficulty-scale/v1\",\n    \"grade\": 2\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Publish the new grade 2 and grade 1 revision",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"q1067SecondBody\", JSON.stringify({",
+                  "    commandId: pm.variables.replaceIn(\"{{$guid}}\"),",
+                  "    expectedPublicationVersion: JSON.parse(pm.variables.get(\"q1067FirstReceipt\")).publicationVersion,",
+                  "    questionOrder: [pm.variables.get(\"q1067FirstQuestion\"), pm.variables.get(\"q1067SecondQuestion\")]",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const receipt = pm.response.json();",
+                  "pm.test(\"The publication acknowledges version 2 with two question revisions\", () => {",
+                  "    pm.expect(receipt.quizId).to.eql(pm.environment.get(\"q1067Quiz\"));",
+                  "    pm.expect(receipt.publicationVersion).to.eql(2);",
+                  "    pm.expect(receipt.quizRevisionId).to.be.a(\"string\");",
+                  "    pm.expect(receipt.questionRevisionIds).to.have.lengthOf(2);",
+                  "});",
+                  "pm.variables.set(\"q1067SecondReceipt\", JSON.stringify(receipt));",
+                  "pm.variables.set(\"q1067SecondRevision\", receipt.quizRevisionId);",
+                  "pm.test(\"The changed grade has a new quiz and question revision\", () => {",
+                  "    const first = JSON.parse(pm.variables.get(\"q1067FirstReceipt\"));",
+                  "    pm.expect(receipt.quizRevisionId).not.to.eql(first.quizRevisionId);",
+                  "    pm.expect(receipt.questionRevisionIds[0]).not.to.eql(first.questionRevisionIds[0]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1067Quiz}}/publications",
+            "description": "OpenAPI: quizzes / publishQuizRevision.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1067SecondBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Replay the first publication command byte for byte",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"Exact replay returns the original acknowledgement after a later publication\", () => {",
+                  "    pm.expect(pm.response.json()).to.deep.eql(JSON.parse(pm.variables.get(\"q1067FirstReceipt\")));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1067Quiz}}/publications",
+            "description": "OpenAPI: quizzes / publishQuizRevision.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1067FirstBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read the first saved publication",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"The saved author revision contains the exact grades in the authored order\", () => {",
+                  "    const receipt = JSON.parse(pm.variables.get(\"q1067FirstReceipt\"));",
+                  "    const revision = pm.response.json();",
+                  "    pm.expect(revision.quizId).to.eql(receipt.quizId);",
+                  "    pm.expect(revision.revisionId).to.eql(receipt.quizRevisionId);",
+                  "    pm.expect(revision.sections).to.have.lengthOf(1);",
+                  "    pm.expect(revision.sections[0].implicit).to.be.true;",
+                  "    const items = revision.sections[0].items;",
+                  "    pm.expect(items.map(item => item.questionRevisionId)).to.eql(receipt.questionRevisionIds);",
+                  "    pm.expect(items.map(item => item.difficultyLevel.grade)).to.eql([5, 1]);",
+                  "    items.forEach(item => pm.expect(item.difficultyLevel).to.include({",
+                  "        scaleVersion: \"difficulty-scale/v1\", provenance: \"RECORDED\"",
+                  "    }));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1067Quiz}}/publications/{{q1067FirstRevision}}/structure",
+            "description": "OpenAPI: quizzes / readAuthorQuizRevisionStructure."
+          },
+          "response": []
+        },
+        {
+          "name": "Read the second saved publication",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"The saved author revision contains the exact grades in the authored order\", () => {",
+                  "    const receipt = JSON.parse(pm.variables.get(\"q1067SecondReceipt\"));",
+                  "    const revision = pm.response.json();",
+                  "    pm.expect(revision.quizId).to.eql(receipt.quizId);",
+                  "    pm.expect(revision.revisionId).to.eql(receipt.quizRevisionId);",
+                  "    pm.expect(revision.sections).to.have.lengthOf(1);",
+                  "    pm.expect(revision.sections[0].implicit).to.be.true;",
+                  "    const items = revision.sections[0].items;",
+                  "    pm.expect(items.map(item => item.questionRevisionId)).to.eql(receipt.questionRevisionIds);",
+                  "    pm.expect(items.map(item => item.difficultyLevel.grade)).to.eql([2, 1]);",
+                  "    items.forEach(item => pm.expect(item.difficultyLevel).to.include({",
+                  "        scaleVersion: \"difficulty-scale/v1\", provenance: \"RECORDED\"",
+                  "    }));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1067Quiz}}/publications/{{q1067SecondRevision}}/structure",
+            "description": "OpenAPI: quizzes / readAuthorQuizRevisionStructure."
+          },
+          "response": []
+        },
+        {
+          "name": "Deny the other author access to the saved revision",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 404\", () => pm.response.to.have.status(404));",
+                  "",
+                  "pm.test(\"The error uses ProblemDetail\", () => {",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.eql(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067PeerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1067Quiz}}/publications/{{q1067FirstRevision}}/structure",
+            "description": "OpenAPI: quizzes / readAuthorQuizRevisionStructure."
+          },
+          "response": []
+        },
+        {
+          "name": "Sign out the other author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 204\", () => pm.response.to.have.status(204));",
+                  "pm.variables.unset(\"q1067PeerToken\");"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067PeerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "OpenAPI: auth / logout."
+          },
+          "response": []
+        },
+        {
+          "name": "Sign out the quiz owner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 204\", () => pm.response.to.have.status(204));",
+                  "",
+                  "[",
+                  "    \"AuthorToken\", \"FirstQuestion\", \"SecondQuestion\", \"LegacyCategory\", \"DifferentCategory\",",
+                  "    \"FirstBody\", \"SecondBody\", \"FirstReceipt\", \"SecondReceipt\", \"FirstRevision\", \"SecondRevision\"",
+                  "].forEach(key => pm.variables.unset(\"q1067\" + key));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1067AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "OpenAPI: auth / logout."
+          },
+          "response": []
+        }
+      ],
+      "description": "Issue #1067. Run with the disposable local question difficulty fixture. Checks the questions, quizzes and auth contracts for exact authoring, legacy compatibility and immutable publication history."
     }
   ]
 }

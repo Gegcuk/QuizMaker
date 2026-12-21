@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.quiz.application;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.Snapshot;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent.Source;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionSection;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.AuthorQuestion;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionStructure;
 
 import java.util.HashSet;
@@ -77,7 +78,7 @@ public interface QuizSectionAuthoring {
     record Published(UUID quizId, UUID revisionId, int revisionSchemaVersion) { }
 
     record AuthorRevision(UUID quizId, int revisionSchemaVersion, RevisionStructure structure,
-                          Map<UUID, UUID> questionRevisions, Map<UUID, Snapshot> passages) {
+                          Map<UUID, AuthorQuestion> questionRevisions, Map<UUID, Snapshot> passages) {
         public AuthorRevision {
             questionRevisions = Map.copyOf(questionRevisions);
             passages = Map.copyOf(passages);

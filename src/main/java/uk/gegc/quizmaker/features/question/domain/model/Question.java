@@ -40,6 +40,31 @@ public class Question {
     @Column(name = "difficulty", nullable = false, length = 20)
     private Difficulty difficulty;
 
+    @Setter(lombok.AccessLevel.NONE)
+    @Column(name = "difficulty_scale_version", length = 32)
+    private String difficultyScaleVersion;
+
+    @Setter(lombok.AccessLevel.NONE)
+    @JdbcTypeCode(SqlTypes.TINYINT)
+    @Column(name = "difficulty_grade", columnDefinition = "TINYINT UNSIGNED")
+    private Integer difficultyGrade;
+
+    public DifficultyLevel recordedDifficulty() {
+        return DifficultyLevel.stored(difficulty, difficultyScaleVersion, difficultyGrade);
+    }
+
+    public void recordDifficulty(DifficultyLevel level) {
+        difficulty = level.legacyProjection();
+        difficultyScaleVersion = level.scaleVersion();
+        difficultyGrade = level.grade();
+    }
+
+    public void applyLegacyDifficulty(Difficulty requested) {
+        if (requested == null || requested == difficulty) return;
+        if (recordedDifficulty() == null) difficulty = requested;
+        else recordDifficulty(DifficultyLevel.fromLegacy(requested));
+    }
+
     @Column(name = "question", nullable = false, length = 1000)
     private String questionText;
 

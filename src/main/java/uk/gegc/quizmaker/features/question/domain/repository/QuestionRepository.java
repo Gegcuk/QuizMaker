@@ -59,4 +59,16 @@ public interface QuestionRepository extends JpaRepository<Question, UUID> {
             """)
     List<Question> fetchQuizzes(@Param("ids") List<UUID> ids);
 
+    @Query(value = """
+            SELECT BIN_TO_UUID(id) AS questionId, difficulty, difficulty_scale_version AS scaleVersion, difficulty_grade AS grade
+            FROM questions WHERE id IN (:ids) AND is_deleted=FALSE ORDER BY id FOR UPDATE
+            """, nativeQuery = true)
+    List<LockedDifficulty> lockDifficulty(@Param("ids") List<byte[]> ids);
+
+    interface LockedDifficulty {
+        String getQuestionId();
+        String getDifficulty();
+        String getScaleVersion();
+        Integer getGrade();
+    }
 }

@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.quiz.domain.model.revision;
 
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import java.time.Instant;
 import java.util.*;
@@ -59,6 +60,13 @@ public final class QuizPublication {
     }
     public record Draft(UUID id, UUID ownerId, String title, String description, String visibility, int estimatedMinutes) { }
     public record Question(UUID id, QuestionType type, Difficulty difficulty, String text, String content,
-                           String hint, String explanation, String attachmentUrl, UUID attachmentAssetId) { }
+                           String hint, String explanation, String attachmentUrl, UUID attachmentAssetId,
+                           DifficultyLevel difficultyLevel) {
+        public Question(UUID id, QuestionType type, Difficulty difficulty, String text, String content, String hint,
+                        String explanation, String attachmentUrl, UUID attachmentAssetId) {
+            this(id, type, difficulty, text, content, hint, explanation, attachmentUrl, attachmentAssetId, null);
+        }
+    }
+    public record AuthorQuestion(UUID revisionId, Difficulty difficulty, DifficultyLevel difficultyLevel) { }
     public record Materialized(String hash, QuizRevision revision, List<Image> images) { }
 }

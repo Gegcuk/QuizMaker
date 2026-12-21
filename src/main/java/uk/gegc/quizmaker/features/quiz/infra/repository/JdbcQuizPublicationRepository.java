@@ -10,6 +10,7 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
@@ -104,13 +105,18 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
             var part = members.subList(start, Math.min(start + 500, members.size())).stream().map(id ->
                     java.nio.ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array()).toList();
             result.addAll(sql.query("""
-                    SELECT BIN_TO_UUID(id) id, type, difficulty, question, content, hint, explanation,
+                    SELECT BIN_TO_UUID(id) id, type, difficulty, difficulty_scale_version, difficulty_grade,
+                           question, content, hint, explanation,
                            attachment_url, BIN_TO_UUID(attachment_asset_id) attachment_asset_id
                     FROM questions WHERE id IN (:ids) AND is_deleted=FALSE ORDER BY id FOR UPDATE
-                    """, Map.of("ids", part), (rs, row) -> new Question(uuid(rs, "id"),
-                    QuestionType.valueOf(rs.getString("type")), Difficulty.valueOf(rs.getString("difficulty")),
-                    rs.getString("question"), rs.getString("content"), rs.getString("hint"),
-                    rs.getString("explanation"), rs.getString("attachment_url"), uuid(rs, "attachment_asset_id"))));
+                    """, Map.of("ids", part), (rs, row) -> {
+                var difficulty = Difficulty.valueOf(rs.getString("difficulty"));
+                return new Question(uuid(rs, "id"), QuestionType.valueOf(rs.getString("type")), difficulty,
+                        rs.getString("question"), rs.getString("content"), rs.getString("hint"),
+                        rs.getString("explanation"), rs.getString("attachment_url"), uuid(rs, "attachment_asset_id"),
+                        DifficultyLevel.stored(difficulty, rs.getString("difficulty_scale_version"),
+                                rs.getObject("difficulty_grade", Integer.class)));
+            }));
         }
         return result;
     }

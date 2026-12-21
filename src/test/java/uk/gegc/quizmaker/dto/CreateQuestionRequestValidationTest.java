@@ -102,13 +102,12 @@ public class CreateQuestionRequestValidationTest {
     }
 
     @Test
-    void difficultyIsNull_thanValidationFails() {
+    void difficultyCanBeOmitted() {
         CreateQuestionRequest request = new CreateQuestionRequest();
         request.setDifficulty(null);
         Set<ConstraintViolation<CreateQuestionRequest>> violations = validator.validateProperty(request, "difficulty");
 
-        assertThat(violations).isNotEmpty();
-        assertThat(violations.iterator().next().getMessage()).isEqualTo("Difficulty must not be null");
+        assertThat(violations).isEmpty();
     }
 
     @Test

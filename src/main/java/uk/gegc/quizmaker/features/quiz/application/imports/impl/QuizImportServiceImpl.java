@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.quiz.application.imports.impl;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import uk.gegc.quizmaker.features.media.application.RetainedImageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -16,6 +17,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.question.infra.mapping.QuestionImportMapper;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.ImportErrorDto;
@@ -50,6 +53,7 @@ import uk.gegc.quizmaker.shared.exception.ValidationException;
 import uk.gegc.quizmaker.shared.security.AccessPolicy;
 
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -57,6 +61,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -69,6 +74,7 @@ public class QuizImportServiceImpl implements QuizImportService {
 
     private static final String DEFAULT_CATEGORY_DESCRIPTION = "Category created by import";
     private static final int QUESTION_UPDATE_BATCH_SIZE = 20;
+    private static final int QUESTION_LOCK_BATCH_SIZE = 500;
 
     private final ImportParserFactory parserFactory;
     private final QuizImportValidationService validationService;
@@ -252,11 +258,14 @@ public class QuizImportServiceImpl implements QuizImportService {
                 return ImportOutcome.UPDATED;
             }
 
+            // Match publication's quiz-before-question order and take scalar locks before Hibernate has pending writes.
+            entityManager.lock(quiz, LockModeType.PESSIMISTIC_WRITE);
+            var questionEdits = lockQuestionEdits(quiz, dto.questions());
             enableBatchingForQuestionUpdates(quiz, dto.questions());
             applyUpdateFields(quiz, dto, category, tags);
             applyUpdateRules(quiz, hasModerationPermissions);
             updateHashes(quiz);
-            attachQuestions(quiz, dto, UpsertStrategy.UPSERT_BY_ID, actor);
+            attachQuestions(quiz, dto, UpsertStrategy.UPSERT_BY_ID, actor, questionEdits);
 
             quizRepository.save(quiz);
             return ImportOutcome.UPDATED;
@@ -396,35 +405,44 @@ public class QuizImportServiceImpl implements QuizImportService {
     }
 
     private void attachQuestions(Quiz quiz, QuizImportDto dto, UpsertStrategy strategy, User actor) {
+        var edits = strategy == UpsertStrategy.UPSERT_BY_ID
+                ? lockQuestionEdits(quiz, dto.questions()) : new QuestionEdits(Map.of(), Map.of());
+        attachQuestions(quiz, dto, strategy, actor, edits);
+    }
+
+    private QuestionEdits lockQuestionEdits(Quiz quiz, List<QuestionImportDto> questions) {
+        if (questions == null || questions.isEmpty()) return new QuestionEdits(Map.of(), Map.of());
+        var requested = questions.stream().map(QuestionImportDto::id).filter(Objects::nonNull).collect(Collectors.toSet());
+        Map<UUID, Question> existing = new HashMap<>();
+        // Existing quiz loads already fetched its questions.
+        for (var question : quiz.getQuestions()) {
+            if (requested.remove(question.getId())) existing.put(question.getId(), question);
+        }
+        if (!requested.isEmpty()) {
+            for (var question : questionRepository.findAllById(requested)) {
+                existing.put(question.getId(), question);
+            }
+        }
+        return new QuestionEdits(existing, lockDifficulty(existing.keySet()));
+    }
+
+    private record QuestionEdits(Map<UUID, Question> existing, Map<UUID, QuestionRepository.LockedDifficulty> locked) { }
+
+    private void attachQuestions(Quiz quiz, QuizImportDto dto, UpsertStrategy strategy, User actor, QuestionEdits edits) {
         if (dto.questions() == null) {
             return;
         }
         Set<Question> mapped = new HashSet<>();
-        Map<UUID, Question> existingById = new HashMap<>();
-        if (strategy == UpsertStrategy.UPSERT_BY_ID) {
-            List<UUID> ids = dto.questions().stream()
-                    .map(QuestionImportDto::id)
-                    .filter(id -> id != null)
-                    .distinct()
-                    .toList();
-            if (!ids.isEmpty()) {
-                existingById = questionRepository.findAllById(ids).stream()
-                        .collect(Collectors.toMap(Question::getId, q -> q));
-            }
-        }
-
         for (QuestionImportDto questionDto : dto.questions()) {
             if (questionDto == null) {
                 continue;
             }
             Question mappedQuestion = questionImportMapper.toEntity(questionDto, strategy);
-            if (strategy == UpsertStrategy.UPSERT_BY_ID && questionDto.id() != null) {
-                Question existing = existingById.get(questionDto.id());
-                if (existing != null) {
-                    applyQuestionUpdate(existing, mappedQuestion);
-                    mapped.add(existing);
-                    continue;
-                }
+            Question existing = questionDto.id() == null ? null : edits.existing().get(questionDto.id());
+            if (existing != null) {
+                applyQuestionUpdate(existing, mappedQuestion, edits.locked().get(existing.getId()));
+                mapped.add(existing);
+                continue;
             }
             mappedQuestion.establishSourceOwner(actor.getId());
             mapped.add(mappedQuestion);
@@ -434,9 +452,32 @@ public class QuizImportServiceImpl implements QuizImportService {
         quiz.getQuestions().addAll(mapped);
     }
 
-    private void applyQuestionUpdate(Question target, Question source) {
+    private Map<UUID, QuestionRepository.LockedDifficulty> lockDifficulty(Set<UUID> ids) {
+        var sorted = ids.stream().sorted(java.util.Comparator.comparing(UUID::toString)).toList();
+        Map<UUID, QuestionRepository.LockedDifficulty> locked = new HashMap<>();
+        for (int start = 0; start < sorted.size(); start += QUESTION_LOCK_BATCH_SIZE) {
+            var keys = sorted.subList(start, Math.min(start + QUESTION_LOCK_BATCH_SIZE, sorted.size())).stream()
+                    .map(id -> ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
+                            .putLong(id.getLeastSignificantBits()).array()).toList();
+            for (var row : questionRepository.lockDifficulty(keys)) {
+                locked.put(UUID.fromString(row.getQuestionId()), row);
+            }
+        }
+        if (locked.size() != ids.size()) throw new ValidationException("An imported question changed before the update");
+        return locked;
+    }
+
+    private void applyQuestionUpdate(Question target, Question source, QuestionRepository.LockedDifficulty locked) {
+        var current = Difficulty.valueOf(locked.getDifficulty());
+        var level = DifficultyLevel.stored(current, locked.getScaleVersion(), locked.getGrade());
+        if (level != null && level.conflictsWithLegacyEdit(source.getDifficulty())) {
+            throw new ValidationException("Use difficultyLevel to change an exact difficulty grade");
+        }
+        // The managed entity may predate this lock. Use the current persisted metadata.
+        if (level == null) target.setDifficulty(current);
+        else target.recordDifficulty(level);
+        target.applyLegacyDifficulty(source.getDifficulty());
         target.setType(source.getType());
-        target.setDifficulty(source.getDifficulty());
         target.setQuestionText(source.getQuestionText());
         target.setContent(source.getContent());
         target.setHint(source.getHint());

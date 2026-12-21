@@ -13,13 +13,19 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 import uk.gegc.quizmaker.features.question.api.dto.CreateQuestionRequest;
+import uk.gegc.quizmaker.features.question.api.dto.DifficultyLevelInput;
+import uk.gegc.quizmaker.features.question.api.dto.DifficultyLevelView;
 import uk.gegc.quizmaker.features.question.api.dto.QuestionDto;
 import uk.gegc.quizmaker.features.question.api.dto.UpdateQuestionRequest;
 import uk.gegc.quizmaker.features.question.application.QuestionService;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
@@ -28,6 +34,7 @@ import uk.gegc.quizmaker.features.question.infra.mapping.QuestionMediaResolver;
 import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizStatus;
 import uk.gegc.quizmaker.features.quiz.domain.model.Visibility;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRepository;
 import uk.gegc.quizmaker.features.tag.domain.model.Tag;
 import uk.gegc.quizmaker.features.tag.domain.repository.TagRepository;
@@ -57,6 +64,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class QuestionServiceImpl implements QuestionService {
     private final QuestionRepository questionRepository;
+    private final QuestionSourceScopeRepository sourceScope;
     private final QuizRepository quizRepository;
     private final TagRepository tagRepository;
     private final QuestionHandlerFactory handlerFactory;
@@ -81,6 +89,7 @@ public class QuestionServiceImpl implements QuestionService {
     @Override
     @Transactional(propagation = Propagation.SUPPORTS)
     public UUID createQuestion(String username, CreateQuestionRequest request) {
+        var level = requestedDifficulty(request.getDifficulty(), request.getDifficultyLevel());
         var desired = imageIds(request.getAttachmentAssetId(), sanitizeMediaForStorage(request.getContent()));
         if (!desired.isEmpty()) {
             writeTransaction().executeWithoutResult(s -> {
@@ -90,10 +99,10 @@ public class QuestionServiceImpl implements QuestionService {
             });
             prepareImages(null, desired, Set.of(), username);
         }
-        return writeTransaction().execute(s -> createQuestionInTransaction(username, request));
+        return writeTransaction().execute(s -> createQuestionInTransaction(username, request, level));
     }
 
-    private UUID createQuestionInTransaction(String username, CreateQuestionRequest questionDto) {
+    private UUID createQuestionInTransaction(String username, CreateQuestionRequest questionDto, DifficultyLevel level) {
         User user = userRepository.findByUsername(username)
                 .or(() -> userRepository.findByEmail(username))
                 .orElseThrow(() -> new ResourceNotFoundException("User " + username + " not found"));
@@ -118,6 +127,8 @@ public class QuestionServiceImpl implements QuestionService {
         List<Tag> tags = loadTagsByIds(questionDto.getTagIds());
 
         Question question = QuestionMapper.toEntity(questionDto, quizzes, tags);
+        if (level != null) question.recordDifficulty(level);
+        else if (questionDto.getDifficulty() == null) question.recordDifficulty(DifficultyLevel.fromLegacy(Difficulty.MEDIUM));
         question.establishSourceOwner(user.getId());
         if (sanitizedContent != null) {
             question.setContent(sanitizedContent.toString());
@@ -189,10 +200,13 @@ public class QuestionServiceImpl implements QuestionService {
             questionRepository.fetchQuizzes(ids);
         }
         var questions = retrievedPage.getContent();
-        var copiedIds = visibleCopyIds(user, questions);
+        var authorIds = authoringMetadataIds(user, questions);
+        var copiedIds = visibleCopyIds(authorIds);
+        var canReadLevel = Set.copyOf(authorIds);
         var media = questionMediaResolver.resolveQuestions(questions);
         return retrievedPage.map(question -> {
             QuestionDto dto = QuestionMapper.toDto(question);
+            if (canReadLevel.contains(question.getId())) addDifficultyLevel(dto, question);
             if (copiedIds.contains(question.getId())) dto.setCopied(true);
             dto.setAttachment(question.getAttachmentAssetId() == null ? null : media.get(question.getAttachmentAssetId()));
             if (dto.getAttachment() == null && question.getAttachmentUrl() != null) {
@@ -256,12 +270,14 @@ public class QuestionServiceImpl implements QuestionService {
     @Override
     @Transactional(propagation = Propagation.SUPPORTS)
     public QuestionDto updateQuestion(String username, UUID questionId, UpdateQuestionRequest request) {
+        var level = requestedDifficulty(request.getDifficulty(), request.getDifficultyLevel());
         var preparation = writeTransaction().execute(s -> {
             var question = questionRepository.findById(questionId)
                     .orElseThrow(() -> new ResourceNotFoundException("Question " + questionId + " not found"));
             var actor = author(username);
             authorizeQuizzes(actor, question.getQuizId());
             if (request.getQuizIds() != null) authorizeQuizzes(actor, loadQuizzesByIds(request.getQuizIds()));
+            checkDifficultyEdit(actor, question, request.getDifficulty(), level);
             handlerFactory.validateStoredContent(request.getType(), request.getContent());
             var previous = imageIds(question.getAttachmentAssetId(), storedContent(question));
             UUID attachment = Boolean.TRUE.equals(request.getClearAttachment()) ? null
@@ -271,10 +287,11 @@ public class QuestionServiceImpl implements QuestionService {
         });
         if (!preparation.desired().isEmpty())
             prepareImages(questionId, preparation.desired(), preparation.previous(), username);
-        return writeTransaction().execute(s -> updateQuestionInTransaction(username, questionId, request));
+        return writeTransaction().execute(s -> updateQuestionInTransaction(username, questionId, request, level));
     }
 
-    private QuestionDto updateQuestionInTransaction(String username, UUID questionId, UpdateQuestionRequest request) {
+    private QuestionDto updateQuestionInTransaction(String username, UUID questionId, UpdateQuestionRequest request,
+                                                     DifficultyLevel level) {
         User user = userRepository.findByUsername(username)
                 .or(() -> userRepository.findByEmail(username))
                 .orElseThrow(() -> new ResourceNotFoundException("User " + username + " not found"));
@@ -323,7 +340,9 @@ public class QuestionServiceImpl implements QuestionService {
                 ? null
                 : loadTagsByIds(request.getTagIds());
 
+        checkDifficultyEdit(user, question, request.getDifficulty(), level);
         QuestionMapper.updateEntity(question, request, quizzes, tags);
+        if (level != null) question.recordDifficulty(level);
         if (sanitizedContent != null) {
             question.setContent(sanitizedContent.toString());
         }
@@ -332,6 +351,34 @@ public class QuestionServiceImpl implements QuestionService {
         Question updatedQuestion = questionRepository.saveAndFlush(question);
 
         return authoringDetail(user, updatedQuestion);
+    }
+
+    private static DifficultyLevel requestedDifficulty(Difficulty legacy, DifficultyLevelInput input) {
+        if (input == null) return null;
+        if (input.grade() == null) throw new ValidationException("Difficulty grade is required");
+        DifficultyLevel level;
+        try {
+            level = new DifficultyLevel(input.scaleVersion(), input.grade());
+        } catch (IllegalArgumentException invalid) {
+            throw new ValidationException("Unsupported difficulty scale or grade");
+        }
+        if (legacy != null && level.legacyProjection() != legacy) {
+            throw new ValidationException("Difficulty and difficultyLevel must agree");
+        }
+        return level;
+    }
+
+    private void checkDifficultyEdit(User actor, Question question, Difficulty legacy, DifficultyLevel level) {
+        var recorded = question.recordedDifficulty();
+        if ((level != null || recorded != null) && question.getQuizId().isEmpty()
+                && !appPermissionEvaluator.hasPermission(actor, PermissionName.QUIZ_MODERATE)
+                && !appPermissionEvaluator.hasPermission(actor, PermissionName.QUESTION_ADMIN)
+                && sourceScope.lockSources(List.of(question.getId())).stream().noneMatch(source -> source.ownedBy(actor.getId()))) {
+            throw new ForbiddenException("Not allowed to modify difficulty for this question");
+        }
+        if (level == null && recorded != null && recorded.conflictsWithLegacyEdit(legacy)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Use difficultyLevel to change an exact difficulty grade");
+        }
     }
 
     @Override
@@ -418,24 +465,33 @@ public class QuestionServiceImpl implements QuestionService {
 
     private QuestionDto authoringDetail(User user, Question question) {
         var dto = QuestionMapper.toDto(question);
-        if (visibleCopyIds(user, List.of(question)).contains(question.getId())) dto.setCopied(true);
+        var authorIds = authoringMetadataIds(user, List.of(question));
+        if (authorIds.contains(question.getId())) addDifficultyLevel(dto, question);
+        if (visibleCopyIds(authorIds).contains(question.getId())) dto.setCopied(true);
         return enrichQuestionDtoWithMedia(dto, question);
     }
 
-    private Set<UUID> visibleCopyIds(User user, List<Question> questions) {
+    private static void addDifficultyLevel(QuestionDto dto, Question question) {
+        dto.setDifficultyLevel(DifficultyLevelView.from(question.getDifficulty(), question.recordedDifficulty()));
+    }
+
+    private List<UUID> authoringMetadataIds(User user, List<Question> questions) {
         if (questions.isEmpty() || user == null || user.getId() == null) {
-            return Set.of();
+            return List.of();
         }
         UUID callerId = user.getId();
         boolean canUpdate = appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_UPDATE);
         boolean canEditOtherQuizzes = canUpdate && (appPermissionEvaluator.hasPermission(user, PermissionName.QUIZ_MODERATE)
                 || appPermissionEvaluator.hasPermission(user, PermissionName.QUESTION_ADMIN));
-        var visibleIds = questions.stream()
+        return questions.stream()
                 .filter(question -> callerId.equals(question.getSourceOwnerId()) || canEditOtherQuizzes
                         || (canUpdate && !question.getQuizId().isEmpty() && question.getQuizId().stream().allMatch(quiz ->
                                 quiz.getCreator() != null && callerId.equals(quiz.getCreator().getId()))))
                 .map(Question::getId)
                 .toList();
+    }
+
+    private Set<UUID> visibleCopyIds(List<UUID> visibleIds) {
         return visibleIds.isEmpty() ? Set.of() : questionRepository.findCopiedQuestionIds(visibleIds);
     }
 

@@ -2,8 +2,12 @@ package uk.gegc.quizmaker.features.question.api.dto;
 
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -28,9 +32,16 @@ public class UpdateQuestionRequest implements QuestionContentRequest {
     @NotNull(message = "Type must not be null")
     private QuestionType type;
 
-    @Schema(description = "Difficulty level", requiredMode = Schema.RequiredMode.REQUIRED, example = "HARD")
-    @NotNull(message = "Difficulty must not be null")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonSetter(nulls = Nulls.FAIL)
+    @Schema(description = "Legacy difficulty. Repeating the displayed value preserves the exact grade. Changing the legacy category for grade 1 or 5 requires difficultyLevel.", example = "HARD")
     private Difficulty difficulty;
+
+    @Valid
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonSetter(nulls = Nulls.FAIL)
+    @Schema(description = "Exact numeric difficulty. Omit both difficulty fields to keep the saved grade.", example = "{\"scaleVersion\":\"difficulty-scale/v1\",\"grade\":2}")
+    private DifficultyLevelInput difficultyLevel;
 
     @Schema(
             description = "Question text",

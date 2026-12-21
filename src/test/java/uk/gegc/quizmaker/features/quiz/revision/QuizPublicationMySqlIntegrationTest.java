@@ -320,6 +320,14 @@ class QuizPublicationMySqlIntegrationTest {
         // The Live migration fixtures explicitly rewind this schema version and replay its migrations.
         properties.add("spring.flyway.target", () -> "176");
     }
+
+    @BeforeAll
+    static void installQuestionDifficultyStorage(@Autowired DataSource source) {
+        // Use the current question mapping while preserving the older Live migration history for rewind and replay.
+        org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_question_difficulty_fixture")
+                .baselineOnMigrate(true).baselineVersion("204").target("205").load().migrate();
+    }
+
     @AfterAll static void dropDatabase() { if (schemaCreated) admin.execute("DROP DATABASE " + SCHEMA); }
 
     @TestConfiguration(proxyBeanMethods = false)
