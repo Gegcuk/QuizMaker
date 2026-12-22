@@ -42,9 +42,10 @@ def ownership():
     return local.docker('inspect', '--format', '{{index .Config.Labels "' + LABEL + '"}}', local.APP)
 
 
-def switch_app(root, overlay=None):
+def switch_app(root, overlay=None, *, force_recreate=False):
     args = COMPOSE + ([] if overlay is None else ['-f', str(overlay)])
-    execute(args + ['up', '-d', '--no-deps', '--no-build', '--wait', '--wait-timeout', '180', 'app'],
+    recreate = ['--force-recreate'] if force_recreate else []
+    execute(args + ['up', '-d', '--no-deps', '--no-build', '--wait', '--wait-timeout', '180', *recreate, 'app'],
             root / ('start.log' if overlay else 'restore.log'))
     execute(COMPOSE + ['restart', 'gateway'], root / 'gateway.log')
     for _ in range(35):

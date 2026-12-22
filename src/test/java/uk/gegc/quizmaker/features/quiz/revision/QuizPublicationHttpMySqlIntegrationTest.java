@@ -1637,21 +1637,111 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 """, Integer.class, assignment.toString());
     }
 
+    @Test
+    void assignedScenarioDefaultsToOptionalAnswersAndRejectsFirstStartAtClose() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var lateLearner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var assignment = publishAssignedScenario(teacher, 3, null, false, learner, lateLearner);
+        var terminal = reachAssignedScenarioTerminal(assignment, learner);
+        var unconfirmed = json.createObjectNode().put("expectedStateVersion", terminal.accepted().path("stateVersion").asLong())
+                .put("completionConfirmed", false);
+        assertThat(body(command(learner, terminal.submitPath(), UUID.randomUUID(), unconfirmed), 422).path("code").asText())
+                .isEqualTo("SUBMISSION_CONFIRMATION_REQUIRED");
+        assertThat(fresh(() -> sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?)
+                """, Integer.class, terminal.attempt().toString()))).isZero();
+
+        var key = UUID.randomUUID();
+        var confirmed = unconfirmed.deepCopy().put("completionConfirmed", true);
+        var submitted = body(command(learner, terminal.submitPath(), key, confirmed), 200);
+        assertThat(body(command(learner, terminal.submitPath(), key, confirmed), 200))
+                .isEqualTo(((ObjectNode) submitted).deepCopy().put("replayed", true));
+        var submission = uuid(submitted, "submissionId");
+        var result = beans.getBean(AutomaticResultService.class).finalizeSubmission(submission);
+        assertThat(result.score().earned()).isOne();
+        assertThat(result.score().possible()).isEqualTo(2);
+        assertThat(result.items()).extracting(item -> item.formItemId().toString())
+                .containsExactly(terminal.firstItem(), terminal.secondItem());
+
+        try {
+            for (var at : List.of(terminal.deadline(), terminal.deadline().plus(1, ChronoUnit.MICROS))) {
+                CLOCK.at(at);
+                var firstStart = body(command(lateLearner, assignment.path(), UUID.randomUUID(), assignment.startBody()), 409);
+                assertThat(firstStart.path("code").asText()).isEqualTo("START_ENTRY_CLOSED");
+            }
+            assertThat(assignedCount(assignment.id())).isOne();
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id=UUID_TO_BIN(?)
+                    AND user_id=UUID_TO_BIN(?) AND operation='START'
+                    """, Integer.class, assignment.id().toString(), lateLearner.id().toString()))).isZero();
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @ParameterizedTest(name = "assigned scenario terminal race, submit locks first = {0}")
+    @ValueSource(booleans = {true, false})
+    void assignedScenarioSubmitAndExpiryCommitOneTerminalOutcome(boolean submitFirst) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var assignment = publishAssignedScenario(teacher, 3, null, false, learner);
+        var terminal = reachAssignedScenarioTerminal(assignment, learner);
+        var submission = raceSubmitAndExpiry(learner, terminal.attempt(), terminal.accepted(), terminal.deadline(), submitFirst);
+        assertTerminal(terminal.attempt(), submission, terminal.accepted(), terminal.firstItem(),
+                1, submitFirst, terminal.deadline());
+    }
+
+    private record TerminalScenario(UUID attempt, JsonNode accepted, String firstItem, String secondItem, Instant deadline) {
+        String submitPath() { return "/api/v2/attempts/" + attempt + "/submit"; }
+    }
+
+    private TerminalScenario reachAssignedScenarioTerminal(AssignedScenarioFixture assignment, Persona learner) throws Exception {
+        var started = body(command(learner, assignment.path(), UUID.randomUUID(), assignment.startBody()), 200);
+        var attempt = uuid(started, "attemptId");
+        var path = "/api/v2/attempts/" + attempt;
+        var opening = body(request(learner, get(path), null), 200);
+        String firstItem = opening.at("/branchProgress/currentFormItemId").asText();
+        var accepted = body(command(learner, path + "/responses", UUID.randomUUID(),
+                scenarioResponse(firstItem, started.path("stateVersion").asLong())), 200);
+        var advance = json.createObjectNode().put("expectedFormVersion", 1)
+                .put("expectedStateVersion", accepted.path("stateVersion").asLong());
+        var next = body(command(learner, path + "/branch-progress/next", UUID.randomUUID(), advance), 200);
+        assertThat(next.path("outcome").asText()).isEqualTo("APPENDED");
+        String secondItem = uuid(next, "formItemId").toString();
+        var terminal = body(command(learner, path + "/branch-progress/next", UUID.randomUUID(),
+                advance.put("expectedFormVersion", next.path("formVersion").asLong())), 200);
+        assertThat(terminal.path("outcome").asText()).isEqualTo("TERMINAL_READY");
+        return new TerminalScenario(attempt, accepted, firstItem, secondItem, Instant.parse(started.path("deadline").asText()));
+    }
+
     private AssignedScenarioFixture publishAssignedScenario(Persona teacher, int questions, UUID organization,
             Persona... learners) throws Exception {
+        return publishAssignedScenario(teacher, questions, organization, true, learners);
+    }
+
+    private AssignedScenarioFixture publishAssignedScenario(Persona teacher, int questions, UUID organization,
+            boolean requireAllAnswers, Persona... learners) throws Exception {
         var draft = draft(teacher, questions, QuestionType.TRUE_FALSE);
         var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
         var scenario = scenarioCommand(flat);
         var published = body(request(teacher, post(SCENARIOS, draft.id()), scenario), 200);
-        return assignScenario(teacher, uuid(published, "revisionId"), uuid(scenario, "entryNodeId"), organization, learners);
+        return assignScenario(teacher, uuid(published, "revisionId"), uuid(scenario, "entryNodeId"),
+                organization, requireAllAnswers, learners);
     }
 
     private AssignedScenarioFixture assignScenario(Persona teacher, UUID revision, UUID entry, UUID organization,
             Persona... learners) throws Exception {
+        return assignScenario(teacher, revision, entry, organization, true, learners);
+    }
+
+    private AssignedScenarioFixture assignScenario(Persona teacher, UUID revision, UUID entry, UUID organization,
+            boolean requireAllAnswers, Persona... learners) throws Exception {
         var assignment = UUID.randomUUID();
         var roster = UUID.randomUUID();
         var deadline = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(3_600);
         var draftRequest = assignedScenarioDraft(assignment, revision, roster, learners[0].id(), deadline);
+        if (!requireAllAnswers) ((ObjectNode) draftRequest.at("/configuration/policy/scenario")).remove("requireAllAnswers");
         var configuration = (ObjectNode) draftRequest.path("configuration");
         if (organization != null) {
             configuration.putObject("scope").put("kind", "ORGANIZATION").put("organizationId", organization.toString());
@@ -2067,6 +2157,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(grade.score().possible()).isEqualTo(3);
         assertThat(grade.items()).extracting(item -> item.formItemId().toString()).containsExactlyElementsOf(scoredItems);
         assertThat(finalizer.finalizeSubmission(submission)).isEqualTo(grade);
+        assertThat(body(request(anna, get(attemptPath), null), 200).has("result")).isFalse();
+        var pendingReview = body(request(anna, get(attemptPath + "/review"), null), 409);
+        assertThat(pendingReview.toString()).doesNotContain(nodeIds.get(3), nodeIds.get(6), "selectedOptionIds");
         sql.update("""
                 DELETE e FROM attempt_branch_edge e JOIN attempt_branch_decision d USING(form_id,decision_id)
                 JOIN attempt_branch_path p ON p.form_id=d.form_id
@@ -2403,20 +2496,145 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private void assertAssignedScenarioPath(Persona teacher, UUID revision, Persona learner, List<String> expected, JsonNode steps)
             throws Exception {
         var assignment = assignScenario(teacher, revision, UUID.fromString(expected.get(0)), null, learner);
+        assertAssignedScenarioPath(assignment, learner, expected, steps, null, List.of());
+    }
+
+    @ParameterizedTest(name = "assigned scenario conformance, reverse choice display = {0}")
+    @ValueSource(booleans = {false, true})
+    void scenarioConformanceMatchesPreviewAcrossCombinedRuleAndPriorityBoundaries(boolean reverseChoiceOrder) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var draft = draft(teacher, List.of(QuestionType.MCQ_MULTI, QuestionType.TRUE_FALSE,
+                QuestionType.TRUE_FALSE, QuestionType.TRUE_FALSE));
+        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var question = flat.at("/questionRevisionIds/0").asText();
+        var options = fresh(() -> sql.queryForList("""
+                SELECT LOWER(BIN_TO_UUID(id)) FROM question_option_revisions
+                WHERE question_revision_id=UUID_TO_BIN(?) ORDER BY authored_position
+                """, String.class, question));
+        assertThat(options).hasSize(3);
+
+        var ids = java.util.stream.IntStream.range(0, 9).mapToObj(i -> UUID.randomUUID().toString()).toList();
+        String programming = UUID.randomUUID().toString();
+        String design = UUID.randomUUID().toString();
+        var choiceOrder = reverseChoiceOrder ? List.of(design, programming) : List.of(programming, design);
+        var graph = scenarioCommandHeader(flat, ids.get(0));
+        var nodes = graph.putArray("nodes");
+        for (int index = 0; index < 5; index++) {
+            var node = nodes.addObject().put("id", ids.get(index)).put("type", "ITEM");
+            if (index == 1) {
+                var choices = node.putObject("routingChoice").put("prompt", "Choose a study track").putArray("options");
+                for (var option : choiceOrder) {
+                    choices.addObject().put("id", option).put("text", option.equals(programming) ? "Programming" : "Design");
+                }
+            } else {
+                node.put("questionRevisionId", question);
+            }
+        }
+        for (int index = 5; index < 8; index++) {
+            nodes.addObject().put("id", ids.get(index)).put("type", "ITEM")
+                    .set("questionRevisionId", flat.path("questionRevisionIds").get(index - 4));
+        }
+        nodes.addObject().put("id", ids.get(8)).put("type", "TERMINAL");
+        var edges = graph.putArray("edges");
+        scenarioEdge(edges, ids, 0, 1);
+        scenarioCondition(scenarioEdge(edges, ids, 1, 2), 1, scenarioSelection(ids.get(1), "IS", programming));
+        scenarioEdge(edges, ids, 1, 3);
+        scenarioEdge(edges, ids, 2, 3);
+        scenarioEdge(edges, ids, 3, 4);
+        var advanced = json.createObjectNode().put("type", "GROUP").put("operator", "ALL");
+        advanced.putArray("predicates")
+                .add(scenarioSelection(ids.get(1), "IS", programming))
+                .add(scenarioSelection(ids.get(4), "ALL", options.get(0), options.get(1)))
+                .add(scenarioPoints("GTE", 3));
+        scenarioCondition(scenarioEdge(edges, ids, 4, 5), 1, advanced);
+        var guided = json.createObjectNode().put("type", "GROUP").put("operator", "ANY");
+        guided.putArray("predicates").add(scenarioPoints("GTE", 3)).add(scenarioSelection(ids.get(1), "IS", design));
+        scenarioCondition(scenarioEdge(edges, ids, 4, 6), 2, guided);
+        scenarioEdge(edges, ids, 4, 7);
+        for (int index = 5; index < 8; index++) scenarioEdge(edges, ids, index, 8);
+        var revision = uuid(body(request(teacher, post(SCENARIOS, draft.id()), graph), 200), "revisionId");
+
+        var correct = json.createObjectNode().put("type", "MCQ_MULTI");
+        correct.putArray("selectedOptionIds").add(options.get(0)).add(options.get(1));
+        var reordered = correct.deepCopy();
+        reordered.putArray("selectedOptionIds").add(options.get(1)).add(options.get(0));
+        var incomplete = correct.deepCopy();
+        incomplete.putArray("selectedOptionIds").add(options.get(0));
+        record Route(String label, String choice, JsonNode practice, JsonNode preparation, JsonNode fork, int nextItem) {}
+        var routes = List.of(
+                new Route("Three points and both selections win the overlapping rule", programming, correct, incomplete, correct, 5),
+                new Route("Reversed selection order keeps the same route", programming, correct, incomplete, reordered, 5),
+                new Route("Two points take the default despite matching selections", programming, incomplete, incomplete, correct, 7),
+                new Route("A missing selection takes the alternative at three points", programming, correct, correct, incomplete, 6),
+                new Route("An equal-credit choice takes another route at three points", design, correct, correct, correct, 6),
+                new Route("The design choice alone satisfies the any group", design, correct, incomplete, correct, 6));
+        record StudyRun(Persona learner, JsonNode steps, List<String> path, String previewedQuestion) {}
+        var runs = new ArrayList<StudyRun>();
+        for (var route : routes) {
+            var preview = json.createObjectNode();
+            var steps = preview.putArray("steps");
+            steps.addObject().put("nodeId", ids.get(0)).set("response", correct);
+            var choice = scenarioPreview(teacher, draft.id(), revision, preview).at("/currentItem/content/options");
+            assertThat(choice).extracting(option -> option.path("id").asText()).containsExactlyElementsOf(choiceOrder);
+            steps.addObject().put("nodeId", ids.get(1)).set("response", singleAnswer(route.choice()));
+            if (route.choice().equals(programming)) {
+                steps.addObject().put("nodeId", ids.get(2)).set("response", route.practice());
+            }
+            steps.addObject().put("nodeId", ids.get(3)).set("response", route.preparation());
+            steps.addObject().put("nodeId", ids.get(4)).set("response", route.fork());
+            var current = scenarioPreview(teacher, draft.id(), revision, preview).path("currentItem");
+            assertThat(current.path("nodeId").asText()).as(route.label()).isEqualTo(ids.get(route.nextItem()));
+            assertThat(current.path("questionText").asText()).isNotBlank();
+            addTrueAnswer(steps, ids.get(route.nextItem()));
+            var expected = new ArrayList<String>();
+            steps.forEach(step -> expected.add(step.path("nodeId").asText()));
+            expected.add(ids.get(8));
+            var finished = scenarioPreview(teacher, draft.id(), revision, preview);
+            assertThat(finished.path("terminal").asBoolean()).as(route.label()).isTrue();
+            var previewPath = new ArrayList<String>();
+            finished.path("path").forEach(node -> previewPath.add(node.asText()));
+            assertThat(previewPath).as(route.label()).containsExactlyElementsOf(expected);
+            runs.add(new StudyRun(persona("ATTEMPT_CREATE", "ATTEMPT_READ"), steps, previewPath,
+                    current.path("questionText").asText()));
+        }
+        assertThat(fresh(() -> sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_branch_path WHERE quiz_revision_id=UUID_TO_BIN(?)
+                """, Long.class, revision.toString()))).isZero();
+        var roster = runs.stream().map(StudyRun::learner).toArray(Persona[]::new);
+        var assignment = assignScenario(teacher, revision, UUID.fromString(ids.get(0)), null, roster);
+        for (var run : runs) {
+            assertAssignedScenarioPath(assignment, run.learner(), run.path(), run.steps(), run.previewedQuestion(), choiceOrder);
+        }
+    }
+
+    private void assertAssignedScenarioPath(AssignedScenarioFixture assignment, Persona learner, List<String> expected,
+            JsonNode steps, String previewedQuestion, List<String> choiceOrder) throws Exception {
         var started = body(command(learner, assignment.path(), UUID.randomUUID(), assignment.startBody()), 200);
+        assertThat(uuid(started, "quizRevisionId")).isEqualTo(assignment.revision());
         var attempt = uuid(started, "attemptId");
         var path = "/api/v2/attempts/" + attempt;
         long stateVersion = started.path("stateVersion").asLong();
         for (int i = 0; i < steps.size(); i++) {
             var view = body(request(learner, get(path), null), 200);
+            assertThat(view.path("items")).hasSize(i + 1);
+            if (!choiceOrder.isEmpty() && i == 1) {
+                assertThat(view.path("items").get(i).at("/content/options")).extracting(option -> option.path("id").asText())
+                        .containsExactlyElementsOf(choiceOrder);
+            }
+            if (previewedQuestion != null && i + 1 == steps.size()) {
+                assertThat(view.path("items").get(i).path("questionText").asText()).isEqualTo(previewedQuestion);
+            }
             var response = json.createObjectNode().put("formItemId", view.at("/branchProgress/currentFormItemId").asText())
                     .put("expectedStateVersion", stateVersion);
             response.set("response", steps.get(i).path("response"));
             stateVersion = body(command(learner, path + "/responses", UUID.randomUUID(), response), 200)
                     .path("stateVersion").asLong();
             var next = json.createObjectNode().put("expectedFormVersion", i + 1).put("expectedStateVersion", stateVersion);
-            assertThat(body(command(learner, path + "/branch-progress/next", UUID.randomUUID(), next), 200)
-                    .path("outcome").asText()).isEqualTo(i + 1 == steps.size() ? "TERMINAL_READY" : "APPENDED");
+            var advancePath = path + "/branch-progress/next";
+            var key = UUID.randomUUID();
+            var advanced = body(command(learner, advancePath, key, next), 200);
+            assertThat(advanced.path("outcome").asText()).isEqualTo(i + 1 == steps.size() ? "TERMINAL_READY" : "APPENDED");
+            if (previewedQuestion != null) assertThat(body(command(learner, advancePath, key, next), 200)).isEqualTo(advanced);
         }
         var targets = fresh(() -> sql.queryForList("""
                 SELECT LOWER(BIN_TO_UUID(d.target_node_id)) FROM attempt_branch_decision d
@@ -4737,6 +4955,19 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var answer = json.createObjectNode().put("formItemId", item).put("expectedStateVersion", form.path("stateVersion").asLong());
         answer.set("response", formalAnswer(QuestionType.TRUE_FALSE, form.at("/items/0/content"), true));
         var accepted = body(command(learner, path + "/responses", UUID.randomUUID(), answer), 200);
+        var submission = raceSubmitAndExpiry(learner, attempt, accepted, exam.close(), submitFirst);
+        assertTerminal(attempt, submission, accepted, item, 19, submitFirst, exam.close());
+        try {
+            CLOCK.at(exam.close());
+            beans.getBean(FormalExamResultWork.class).prepareBatch(100, null);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    private UUID raceSubmitAndExpiry(Persona learner, UUID attempt, JsonNode accepted, Instant deadline,
+            boolean submitFirst) throws Exception {
+        var path = "/api/v2/attempts/" + attempt;
         var version = accepted.path("stateVersion").asLong();
         var submitBody = json.createObjectNode().put("expectedStateVersion", version).put("completionConfirmed", true);
         var submitKey = UUID.randomUUID();
@@ -4752,13 +4983,12 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var threads = Executors.newFixedThreadPool(2);
         try {
             UUID submission;
-            Instant onTime = exam.close().minus(1, ChronoUnit.MICROS);
             if (submitFirst) {
-                CLOCK.at(onTime);
+                CLOCK.at(deadline.minus(1, ChronoUnit.MICROS));
                 var submitting = threads.submit(() -> withLifecycleCheckpoint(holdLifecycle,
                         () -> command(learner, path + "/submit", submitKey, submitBody)));
                 assertThat(reached.await(12, TimeUnit.SECONDS)).isTrue();
-                CLOCK.at(exam.close());
+                CLOCK.at(deadline);
                 assertThat(threads.submit(() -> expiry.expire(attempt)).get(10, TimeUnit.SECONDS).outcome())
                         .isEqualTo(AttemptExpiryService.Outcome.BUSY);
                 release.countDown();
@@ -4768,7 +4998,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 assertThat(body(command(learner, path + "/submit", submitKey, submitBody), 200))
                         .isEqualTo(((ObjectNode) submitted).deepCopy().put("replayed", true));
             } else {
-                CLOCK.at(exam.close());
+                CLOCK.at(deadline);
                 var expiring = threads.submit(() -> withLifecycleCheckpoint(holdLifecycle, () -> expiry.expire(attempt)));
                 assertThat(reached.await(12, TimeUnit.SECONDS)).isTrue();
                 var submitting = threads.submit(() -> command(learner, path + "/submit", submitKey, submitBody));
@@ -4788,8 +5018,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 assertThat(expiry.expire(attempt)).isEqualTo(new AttemptExpiryService.Result(
                         AttemptExpiryService.Outcome.REPLAYED, expired.acknowledgement()));
             }
-            assertFormalTerminal(attempt, submission, accepted, item, submitFirst, exam.close());
-            beans.getBean(FormalExamResultWork.class).prepareBatch(100, null);
+            return submission;
         } finally {
             release.countDown();
             threads.shutdownNow();
@@ -4838,7 +5067,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         finally { faults.assignedActivityLifecycleCheckpoint.remove(); }
     }
 
-    private void assertFormalTerminal(UUID attempt, UUID submission, JsonNode accepted, String item,
+    private void assertTerminal(UUID attempt, UUID submission, JsonNode accepted, String item, int unanswered,
             boolean voluntary, Instant terminalAt) {
         fresh(() -> {
             var id = attempt.toString();
@@ -4854,7 +5083,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     row.getString(5), row.getString(6), row.getLong(7), row.getLong(8),
                     row.getObject(9, LocalDateTime.class).toInstant(ZoneOffset.UTC),
                     row.getObject(10, LocalDateTime.class).toInstant(ZoneOffset.UTC), row.getString(11)), id))
-                    .containsExactly(List.of(submission.toString(), voluntary ? "VOLUNTARY" : "EXPIRY", 1, 19,
+                    .containsExactly(List.of(submission.toString(), voluntary ? "VOLUNTARY" : "EXPIRY", 1, unanswered,
                             "SUBMITTED", "COMPLETE", version, version, terminalAt, terminalAt, submission.toString()));
             assertThat(sql.query("""
                     SELECT BIN_TO_UUID(id), BIN_TO_UUID(form_item_id) FROM attempt_accepted_response WHERE attempt_id=UUID_TO_BIN(?)

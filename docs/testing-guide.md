@@ -2532,9 +2532,40 @@ The read records SQL counts for different committed prefix lengths. OpenAPI chec
 named progress and command schemas in the full and grouped specs and the authentication boundary.
 Run the full four-worker verification on the final inputs before publishing the issue branch.
 
-The local Postman stack cannot admit scenario attempts through its supported fixtures and HTTP
-operations. This issue uses the HTTP/MySQL integration boundary. A repeatable local end-to-end
-scenario becomes applicable when #670 provides supported scenario admission and conformance.
+The trusted admission tests cover retained media and the separately released practice
+result. For the public author and assigned learner path, use the #670 checks below.
+
+## Assigned branching conformance (#670)
+
+Run the focused suites on JDK 17 with the offline environment and disposable MySQL.
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#scenario*+assignedScenario*+pausesFreshAssignedScenario*,BranchingAttemptMySqlIntegrationTest,ScenarioGraphValidatorTest,ParticipantAttemptViewActivationTest,ParticipantAttemptViewOpenApiContractTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-670-verify-RUN
+```
+
+| Checks | Evidence |
+| --- | --- |
+| BRANCHING-01/02 | With require-all enabled, only delivered omissions block submission. The default allows a delivered omission after explicit confirmation, grades the form 1/2 and replays the original receipt. At the deadline, the worker sees BUSY when submit holds the lifecycle row. When expiry holds it first, MySQL reports the waiting submit, which then returns 409. Fresh reads assert one submission, one finalization intent and only the winning receipt. |
+| BRANCHING-03/04 | Graph validation rejects invalid or ambiguous routes. HTTP publication, assignment and start pin one revision under current scope. A stale publication denies a new start and the authorized original start receipt remains replayable. A second rostered learner's first start at and after the close returns `START_ENTRY_CLOSED` with no binding or receipt. |
+| BRANCHING-05/06 | Six routes run with each of the two opposite displayed orders for the equal-credit single choice. Preview and the participant view verify the displayed order. Compare the full preview path, including the terminal, with the committed node sequence. Reuse the request and key for every advance replay. |
+| BRANCHING-07 | Current protected teacher authority is independent of graph access. Revocation denies the next history page. Reached audit failure commits neither a new audit fact nor its delivery. An assigned learner receives no result or review before release. The retained practice control uses the real release writer and checks only delivered scored items in review. |
+| BRANCHING-08 | Reached write faults and lost acknowledgement exercise both durable outcomes. A fresh observer checks decision, edge, append, trace and receipt; an independent learner on the same revision can advance while the first writer still holds its transaction. The default-off check leaves fixed-form practice available. |
+
+Use the [assigned scenario Postman fixture](../postman/README.md#assigned-scenario-start-protected-inspection-and-conformance-1075-1077-670)
+twice with fresh scratch directories and the verified JAR. The fixture also admits
+a synthetic historical graph through the real internal writer for the unsupported-media
+case. Verify the same 422 code twice and unchanged participant fields apart from
+the reported server clock. Check the original persisted delivery, decision and
+accepted answer from MySQL. The fixture also recreates the app after an active
+attempt commits `APPENDED`. Replay the original key and body against the new
+container, verify the saved form, then answer and submit on that same attempt.
+The saved Newman report redacts UUIDs before writing request and assertion output.
+
+The positive review control uses retained practice. Public result release for
+assigned scenarios remains an activation gate. See the
+[activation conditions](architecture/policy-driven-quiz-execution.md#assigned-branching-conformance-670).
 
 ## Durable branching execution (#574)
 
@@ -2547,7 +2578,7 @@ Run the evaluator and append contract first, followed by the real MySQL suite.
 
 The MySQL suite owns a disposable catalog on `TEST_MYSQL_PORT`. It publishes immutable graphs
 and exercises subject/policy binding, canonical answer acceptance, append, submit, expiry and
-grading. It checks both score outcomes, skip at a fork, exact retry and restart, a hidden item,
+grading. It checks both score outcomes, skip at a fork, exact retry through a fresh service bean, a hidden item,
 lost permission, terminal readiness, require-all and deadline contention. Faults injected after
 decision, edge and cursor writes test rollback. Lost commit acknowledgements, overlapping
 commands and two forms sharing one revision exercise independent transactions. Legacy opaque

@@ -7604,6 +7604,46 @@ graph grant with an organization scope must match the history organization.
 Unavailable evidence returns a bounded error. A failed audit denies disclosure.
 The inspection does not evaluate grading or routing or change the attempt.
 
+### Assigned branching conformance (#670)
+
+Check a single sealed revision through author preview, rostered start, participant
+advance and protected inspection. At the combined fork, an earlier Programming
+choice, both required selections and three points win over the lower-priority
+rule. Two points with both selections take the default. At three points a missing
+selection changes the route. The six routes run under both authored display
+orders for the single choice, and the same option ID follows the same branch.
+The acceptance tests compare each full preview path with separately committed
+learner decisions on its captured publication.
+
+The assigned scenario may omit require-all. In that case, a learner at the
+terminal can explicitly confirm leaving a delivered question unanswered. A
+two-item form with one correct response grades 1/2. At the assignment close,
+new starts are denied. Concurrent submit and expiry serialize on the lifecycle
+row and retain exactly one terminal cause and receipt.
+
+The assigned scenario contract supports submission and immutable grading evidence.
+Its start does not register scheduled result work, and immediate practice release
+does not accept an assignment-bound result. The learner's completed review
+remains pending in this flow. Public readiness requires an approved and verified
+release path for this assignment type and production authority for the exact
+roster and inspection scopes. The retained internal practice fixture verifies
+release and delivered-only review through its own release boundary. Track the
+assigned-scenario release implementation as a separate delivery under
+[#487](https://github.com/Gegcuk/QuizMaker/issues/487).
+
+For a rehearsal, start with the assigned-scenario switch absent and confirm
+ordinary fixed-form practice remains available. Enable the assigned and
+participant switches in the disposable installation, run the trace from preview
+to submission, and compare receipts and durable path counts. Recreate the
+application after an advance, replay that exact command and continue the same
+attempt. Pause new starts
+by disabling the participant branch switch while leaving the assigned start
+handler available for exact replay. Expect a fresh command to return
+`503 TARGET_EXECUTION_TEMPORARILY_PAUSED` with `Retry-After: 900`.
+Confirm that protected inspection and the committed attempt still agree after
+the restart. Existing active branch commands need their participant switches to
+stay available during normal service.
+
 ### Executable graph publication validation (#573)
 
 New format-4 publications validate the complete graph under the existing per-revision key before

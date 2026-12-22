@@ -22,6 +22,7 @@ LABEL = 'quizmaker.assigned-scenario-fixture'
 PREFIX = 'quizmaker-1075-postman-'
 CATALOG = re.compile(r'quizmaker_1075_[a-f0-9]{12}')
 FOLDER = '55 Assigned scenario start'
+REPORT_UUID = re.compile(r'(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b')
 
 
 def database(statement, catalog=None):
@@ -159,7 +160,7 @@ def seed(root, catalog, spec):
     deadline = (datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)).isoformat().replace('+00:00', 'Z')
     start_key = str(uuid.uuid4())
     values = {'baseUrl': local.BASE_URL, 'q1075Assignment': assignment, 'q1075Revision': revision, 'q1075Quiz': quiz,
-              'q1075DnsNode': dns, 'q1075RouterNode': router,
+              'q1075EntryNode': first, 'q1075DnsNode': dns, 'q1075RouterNode': router,
               'q1075StartKey': start_key,
               'q1075Roster': roster, 'q1075Member': learner['id'], 'q1075Deadline': deadline}
     for prefix, account in [('q1075Teacher', author), ('q1075Learner', learner), ('q1075Outsider', outsider)]:
@@ -167,21 +168,112 @@ def seed(root, catalog, spec):
     local.save_private(root / 'runner.private.json', {
         'name': 'Disposable assigned scenario fixture', '_postman_variable_scope': 'environment',
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()]})
-    return assignment, author, learner, start_key, deadline
+    return assignment, author, learner, start_key, deadline, revision
+
+
+def post_command(path, body, token, key=None):
+    request = Request(local.BASE_URL + path, method='POST',
+                      headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+                               'Idempotency-Key': key or str(uuid.uuid4())}, data=json.dumps(body).encode())
+    with local.HTTP.open(request, timeout=30) as response:
+        local.require(response.status == 200, 'Expected an acknowledged fixture command.')
+        return json.load(response)
+
+
+def prepare_answered_attempt(catalog, specs, teacher, learner, revision, deadline):
+    assignment, roster = str(uuid.uuid4()), str(uuid.uuid4())
+    keys = ','.join(map(local.identifier, (assignment, teacher['id'], revision, learner['id'], roster)))
+    database(f'INSERT INTO fixture_scenario_scope VALUES ({keys});', catalog)
+    assignments = specs['assignments']['paths']
+    attempts = specs['attempts-v2']['paths']
+    draft = example(assignments['/api/v1/assignments/drafts']['post'], 'Assigned scenario')
+    draft.update(assignmentId=assignment, commandId=str(uuid.uuid4()))
+    draft['configuration'].update(quizRevisionId=revision)
+    draft['configuration']['audience'].update(sourceVersionId=roster, memberIds=[learner['id']])
+    draft['configuration']['availability'] = {'closesAt': deadline}
+    teacher_token = local.login(teacher)
+    try:
+        saved = local.api('POST', '/api/v1/assignments/drafts', draft, teacher_token, 201)
+        publish = example(assignments['/api/v1/assignments/{assignmentId}/publish']['post'])
+        publication = post_command(f'/api/v1/assignments/{assignment}/publish',
+                                   {**publish, 'expectedVersion': saved['version']}, teacher_token)
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=teacher_token, expected=204)
+
+    learner_token = local.login(learner)
+    try:
+        reference = example(attempts['/api/v2/attempts/assignments/{assignmentId}']['post'])
+        reference.update(publicationId=publication['publicationId'], publicationNumber=publication['publicationNumber'])
+        attempt = post_command(f'/api/v2/attempts/assignments/{assignment}', reference, learner_token)
+        path = '/api/v2/attempts/' + attempt['attemptId']
+        view = local.api('GET', path, token=learner_token)
+        answer = example(attempts['/api/v2/attempts/{attemptId}/responses']['post'])
+        answer.update(formItemId=view['branchProgress']['currentFormItemId'], expectedStateVersion=attempt['stateVersion'],
+                      response={'type': 'TRUE_FALSE', 'answer': True})
+        receipt = post_command(path + '/responses', answer, learner_token)
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=learner_token, expected=204)
+
+    command = example(attempts['/api/v2/attempts/{attemptId}/branch-progress/next']['post'])
+    command.update(expectedFormVersion=view['branchProgress']['formVersion'], expectedStateVersion=receipt['stateVersion'])
+    return assignment, attempt['attemptId'], command
+
+
+def prepare_retained_media(root, catalog, specs, teacher, learner, source, deadline):
+    revision = str(uuid.uuid4())
+    overlay = root / 'overlay.json'
+    configuration = json.loads(overlay.read_text())
+    environment = configuration['services']['app']['environment']
+    local.require(label(LABEL) == catalog, 'The disposable fixture must own the localhost app.')
+    settings = {'QUIZMAKER_FIXTURE_RETAINED_SCENARIO_ENABLED': 'true',
+                'QUIZMAKER_FIXTURE_RETAINED_SCENARIO_SOURCE': source,
+                'QUIZMAKER_FIXTURE_RETAINED_SCENARIO_REVISION': revision}
+    environment.update(settings)
+    local.save_private(overlay, configuration)
+    switch_app(root, overlay)
+    for key in settings:
+        del environment[key]
+    local.save_private(overlay, configuration)
+
+    _, attempt, command = prepare_answered_attempt(catalog, specs, teacher, learner, revision, deadline)
+    runner = root / 'runner.private.json'
+    data = json.loads(runner.read_text())
+    values = {'q670RetainedAttempt': attempt, 'q670RetainedKey': str(uuid.uuid4()),
+              'q670RetainedAdvance': json.dumps(command)}
+    data['values'].extend({'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items())
+    local.save_private(runner, data)
+    return attempt
+
+
+def check_retained_media(catalog, attempt):
+    attempt_id = local.identifier(attempt)
+    rows = database(f"""
+        SELECT p.form_version,
+               (SELECT COUNT(*) FROM attempt_form_item i WHERE i.form_id=p.form_id),
+               (SELECT COUNT(*) FROM attempt_branch_decision d WHERE d.form_id=p.form_id),
+               (SELECT COUNT(*) FROM attempt_accepted_response r WHERE r.attempt_id=p.attempt_id)
+        FROM attempt_branch_path p WHERE p.attempt_id={attempt_id};
+        """, catalog)
+    local.require(rows == ['1\t1\t1\t1'], 'The unsupported transition must retain just the entry decision, item and answer.')
+    print('The unsupported-media retry left the original form version, delivery, decision and accepted answer intact.')
 
 
 def check(catalog, assignment):
     assignment_id = local.identifier(assignment)
     rows = database(f"""
         SELECT COUNT(*), COUNT(scenario_participant_id), COUNT(path.form_id), COUNT(sub.id),
-               (SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id={assignment_id} AND operation='START')
+               (SELECT COUNT(*) FROM attempt_command_receipt WHERE context_id={assignment_id} AND operation='START'),
+               (SELECT COUNT(*) FROM attempt_form_item window_item WHERE window_item.form_id=path.form_id),
+               (SELECT COUNT(*) FROM attempt_branch_decision decision WHERE decision.form_id=path.form_id)
         FROM attempt_assignment_start_binding b
         JOIN attempt_branch_path path ON path.attempt_id=b.attempt_id
         LEFT JOIN attempt_submission sub ON sub.attempt_id=b.attempt_id
-        WHERE b.assignment_id={assignment_id};
+        WHERE b.assignment_id={assignment_id}
+        GROUP BY path.form_id;
         """, catalog)
-    local.require(rows == ['1\t1\t1\t1\t1'], 'Expected one assigned attempt, branch path, submission and start receipt.')
-    print('Observed one durable assigned attempt, branch path, submission and start receipt.')
+    local.require(rows == ['1\t1\t1\t1\t1\t2\t3'],
+                  'Expected one start and submission, two delivered items and three branch decisions.')
+    print('Observed one durable start and submission, two delivered items and three branch decisions.')
 
 
 def read_inspection(teacher, attempt):
@@ -190,6 +282,60 @@ def read_inspection(teacher, attempt):
         return local.api('GET', f'/api/v2/attempts/{attempt}/branch-history', token=token)
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+
+
+def verify_active_restart(root, catalog, specs, teacher, learner, revision, deadline):
+    assignment, attempt, original = prepare_answered_attempt(catalog, specs, teacher, learner, revision, deadline)
+    path = '/api/v2/attempts/' + attempt
+    advance_path = path + '/branch-progress/next'
+    key = str(uuid.uuid4())
+    token = local.login(learner)
+    try:
+        appended = post_command(advance_path, original, token, key)
+        local.require(appended['outcome'] == 'APPENDED' and appended['formVersion'] == 2,
+                      'Expected a committed append before restarting.')
+        before = local.api('GET', path, token=token)
+        local.require(before['execution'] == 'IN_PROGRESS' and before['branchProgress']['currentFormItemId'] == appended['formItemId'],
+                      'Expected the appended item on the active attempt.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+
+    local.require(label(LABEL) == catalog, 'The disposable fixture must own the localhost app.')
+    previous_container = local.docker('inspect', '--format', '{{.Id}}', local.APP)
+    switch_app(root, root / 'overlay.json', force_recreate=True)
+    local.require(label(LABEL) == catalog and local.docker('inspect', '--format', '{{.Id}}', local.APP) != previous_container,
+                  'Expected a new application container on the same disposable catalog.')
+
+    token = local.login(learner)
+    try:
+        replay = post_command(advance_path, original, token, key)
+        local.require(replay == appended, 'The exact advance replay must recover the original acknowledgement.')
+        resumed = local.api('GET', path, token=token)
+        local.require(resumed['branchProgress'] == before['branchProgress'] and resumed['items'] == before['items']
+                      and resumed['stateVersion'] == before['stateVersion'] and resumed['execution'] == 'IN_PROGRESS',
+                      'Expected the same active form and delivered order after restart.')
+        answer = {'formItemId': replay['formItemId'], 'expectedStateVersion': resumed['stateVersion'],
+                  'response': {'type': 'TRUE_FALSE', 'answer': True}}
+        accepted = post_command(path + '/responses', answer, token)
+        next_step = {'expectedFormVersion': replay['formVersion'], 'expectedStateVersion': accepted['stateVersion']}
+        terminal = post_command(advance_path, next_step, token)
+        local.require(terminal['outcome'] == 'TERMINAL_READY', 'The recovered attempt must reach its terminal.')
+        submitted = post_command(path + '/submit', {'expectedStateVersion': accepted['stateVersion'],
+                                                     'completionConfirmed': True}, token)
+        local.require(submitted['execution'] == 'SUBMITTED', 'Expected the recovered attempt to complete.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    check(catalog, assignment)
+    print('Recreated the application after APPENDED; the original advance replayed and the same attempt continued to submission.')
+
+
+def run_collection(root):
+    command = ['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
+               str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
+               '--environment', str(root / 'runner.private.json'), '--ignore-redirects', '--reporter-cli-no-console']
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=240)
+    (root / 'postman.log').write_text(REPORT_UUID.sub('[redacted-id]', result.stdout))
+    result.check_returncode()
 
 
 def verify_restart(root, catalog, assignment, teacher, learner, key, deadline):
@@ -294,12 +440,12 @@ def main():
             catalog = prepare(root)
             specs = contract(root)
             if sys.argv[1] == 'run':
-                assignment, teacher, learner, key, deadline = seed(root, catalog, specs['quizzes'])
-                execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
-                         str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
-                         '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
-                         '--reporter-cli-no-console'], root / 'postman.log')
+                assignment, teacher, learner, key, deadline, revision = seed(root, catalog, specs['quizzes'])
+                retained = prepare_retained_media(root, catalog, specs, teacher, learner, revision, deadline)
+                run_collection(root)
                 check(catalog, assignment)
+                check_retained_media(catalog, retained)
+                verify_active_restart(root, catalog, specs, teacher, learner, revision, deadline)
                 verify_restart(root, catalog, assignment, teacher, learner, key, deadline)
         finally:
             cleanup(root)

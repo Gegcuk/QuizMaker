@@ -8,6 +8,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptDetailsDto;
 import uk.gegc.quizmaker.features.attempt.application.AttemptService;
+import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantAttemptViewService;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionService;
 import uk.gegc.quizmaker.features.attempt.application.impl.ParticipantAttemptViewServiceImpl;
@@ -18,6 +19,20 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ParticipantAttemptViewActivationTest {
+    @Test void assignedScenarioStartDefaultsOffIndependentlyOfFixedFormPractice() {
+        var runner = new ApplicationContextRunner()
+                .withUserConfiguration(AssignedScenarioStartController.class, PublicPracticeStartController.class)
+                .withBean(AttemptStartService.class, () -> mock(AttemptStartService.class))
+                .withPropertyValues("quizmaker.attempts.practice-flow-enabled=true",
+                        "quizmaker.attempts.practice-start-enabled=true",
+                        "quizmaker.attempts.branch-participant-enabled=true");
+        runner.run(context -> assertThat(context).hasNotFailed()
+                .hasSingleBean(PublicPracticeStartController.class).doesNotHaveBean(AssignedScenarioStartController.class));
+        runner.withPropertyValues("quizmaker.attempts.assigned-scenario-start-enabled=true")
+                .run(context -> assertThat(context).hasNotFailed()
+                        .hasSingleBean(PublicPracticeStartController.class).hasSingleBean(AssignedScenarioStartController.class));
+    }
+
     @Test void scenarioInspectionRequiresItsOwnExplicitSwitch() {
         var runner = new ApplicationContextRunner().withUserConfiguration(ScenarioInspectionController.class)
                 .withBean(ScenarioInspectionService.class, () -> mock(ScenarioInspectionService.class));
