@@ -85,22 +85,29 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         // A bounded hint only identifies the attempt being made. All authority is re-read under locks.
         var hint=transaction(read,()->work.find(submission,false).orElseThrow(()->new ResultReleaseException(NOT_FOUND)));
         var attempted=new AtomicReference<>(hint);
-        Result result;
-        try { result=transaction(write,()->executeLocked(submission,attempted)); }
+        Execution execution;
+        try { execution=transaction(write,()->executeLocked(submission,attempted)); }
         catch(ResultReleaseException failure) {
             // A failed commit is uncertain. Reconcile actual release + work before scheduling a retry.
-            result=transaction(write,()->recover(attempted.get(),failure.reason()));
+            execution=new Execution(transaction(write,()->recover(attempted.get(),failure.reason())));
         }
+        var result=execution.result();
         count(result.outcome().name().toLowerCase(Locale.ROOT));
         if(result.outcome()==Outcome.RELEASED) {
             ResultNotificationMetrics.written(metrics, ReleaseConfiguration.Trigger.SCHEDULED);
             try { metrics.summary("quizmaker.result.scheduled.release_lag_ms","version","1")
-                    .record(Duration.between(hint.dueAt(),result.release().releasedAt()).toMillis()); }
+                    .record(Duration.between(execution.effectiveDueAt(),result.release().releasedAt()).toMillis()); }
             catch(RuntimeException ignored) { /* Only acknowledged committed transitions contribute lag. */ }
         }
         return result;
     }
-    private Result executeLocked(UUID submission, AtomicReference<ScheduledRelease> attempted) {
+    private record Execution(Result result, Instant effectiveDueAt) {
+        private Execution(Result result) {
+            this(result, null);
+        }
+    }
+
+    private Execution executeLocked(UUID submission, AtomicReference<ScheduledRelease> attempted) {
         var source=releases.lockSource(submission); // Same intent/lifecycle order as grading and immediate release.
         var saved=work.find(submission,true).orElseThrow(()->new ResultReleaseException(NOT_FOUND));
         // Another worker may have advanced the hint. Charge a reached retry to its actual locked version.
@@ -111,18 +118,20 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         require(saved.configurationHash().equals(publication.hash())
                 && saved.dueAt().equals(publication.rule().schedule().instant()),CORRUPT);
         var existing=releases.find(saved.resultId());
-        if(saved.state()==ScheduledRelease.State.RELEASED) return replay(saved,existing);
+        if(saved.state()==ScheduledRelease.State.RELEASED) return new Execution(replay(saved,existing));
         require(existing.isEmpty(),CORRUPT);
-        if(saved.state()==ScheduledRelease.State.REVIEW) return new Result(Outcome.REVIEW,null,saved.lastFailure());
+        if(saved.state()==ScheduledRelease.State.REVIEW) return new Execution(new Result(Outcome.REVIEW,null,saved.lastFailure()));
         var at=now();
         if (formal.isPresent() && at.isBefore(formal.get().releaseFloor())) {
             var deferred = saved.deferUntil(formal.get().releaseFloor());
             if (deferred != saved) work.update(saved, deferred);
-            return new Result(Outcome.NOT_DUE,null,null);
+            return new Execution(new Result(Outcome.NOT_DUE,null,null));
         }
+        var effectiveDueAt = formal.map(ResultReleaseRepository.FormalConfiguration::releaseFloor)
+                .filter(floor -> floor.isAfter(saved.dueAt())).orElse(saved.dueAt());
         // A registering host may be ahead. Never persist a release that exact replay would reject.
-        if(at.isBefore(saved.dueAt()) || at.isBefore(saved.nextAt()) || at.isBefore(saved.registeredAt()))
-            return new Result(Outcome.NOT_DUE,null,null);
+        if(at.isBefore(effectiveDueAt) || at.isBefore(saved.nextAt()) || at.isBefore(saved.registeredAt()))
+            return new Execution(new Result(Outcome.NOT_DUE,null,null));
         require(!at.isBefore(source.createdAt()),CORRUPT);
         var release=new ResultRelease(saved.eventId(),1,saved.resultId(),at);
         var b=source.binding();
@@ -132,7 +141,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         releases.insert(release);
         work.update(saved,saved.released());
         events.insertFormal(release, ReleaseConfiguration.Trigger.SCHEDULED);
-        return new Result(Outcome.RELEASED,release,null);
+        return new Execution(new Result(Outcome.RELEASED,release,null), effectiveDueAt);
     }
     private Result recover(ScheduledRelease attempted, ResultReleaseException.Reason reason) {
         // Failure bookkeeping never takes an intent/lifecycle lock or repeats the business command.

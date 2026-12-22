@@ -5147,8 +5147,20 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     .noneMatch(item -> item.submissionId().equals(submission));
             assertThat(worker.execute(submission).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.NOT_DUE);
             assertThat(fresh(() -> work.find(submission, false)).orElseThrow()).isEqualTo(first);
+            var lag = metrics.summary("quizmaker.result.scheduled.release_lag_ms", "version", "1");
+            var previousCount = lag.count();
+            var previousTotal = lag.totalAmount();
             CLOCK.at(newClose);
-            assertThat(worker.execute(submission).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+            var published = worker.execute(submission);
+            assertThat(published.outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+            assertThat(published.release().releasedAt()).isEqualTo(newClose);
+            assertThat(lag.count()).isEqualTo(previousCount + 1);
+            assertThat(lag.totalAmount()).isEqualTo(previousTotal);
+            assertThat(fresh(() -> work.find(submission, false)).orElseThrow().dueAt()).isEqualTo(due);
+            var replayed = worker.execute(submission);
+            assertThat(replayed.outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.REPLAYED);
+            assertThat(replayed.release()).isEqualTo(published.release());
+            assertThat(lag.count()).isEqualTo(previousCount + 1);
         } finally {
             CLOCK.at(null);
         }
@@ -5256,6 +5268,73 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     SELECT COUNT(*) FROM formal_exam_deadline_commands WHERE assignment_id=UUID_TO_BIN(?)
                     """, Long.class, exam.assignment().toString()))).isOne();
             registerFormalResult(submitted);
+        } finally {
+            proceed.countDown();
+            threads.shutdownNow();
+            CLOCK.at(null);
+        }
+    }
+
+    @ParameterizedTest(name = "formal exam answer waits for extension, rollback = {0}")
+    @ValueSource(booleans = {false, true})
+    void formalExamAnswerWaitsForTheExtensionDecision(boolean rollback) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var close = exam.close();
+        var extensionPath = "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions";
+        var extensionKey = UUID.randomUUID();
+        var extensionInput = examExtension(exam);
+        var answerKey = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var blocker = new AtomicLong();
+        var threads = Executors.newFixedThreadPool(2);
+        try {
+            CLOCK.at(close.minusSeconds(900));
+            var attempt = startFormal(learner, exam);
+            assertThat(fresh(() -> expiryIndexDeadline(attempt))).isEqualTo(close);
+            var attemptPath = "/api/v2/attempts/" + attempt;
+            var answerPath = attemptPath + "/responses";
+            var form = body(request(learner, get(attemptPath + "/form"), null), 200);
+            var item = form.at("/items/0/id").asText();
+            var answer = scenarioResponse(item, form.path("stateVersion").asLong());
+            var extendedAttemptDeadline = close.plusSeconds(900);
+            doAnswer(invocation -> {
+                assertThat(adjustmentCount(exam)).isOne();
+                assertThat(expiryIndexDeadline(attempt)).isEqualTo(extendedAttemptDeadline);
+                blocker.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reached.countDown();
+                assertThat(proceed.await(20, TimeUnit.SECONDS)).isTrue();
+                if (rollback) throw new ExecutionAuditException(ExecutionAuditException.Reason.UNAVAILABLE);
+                return invocation.callRealMethod();
+            }).when(executionAudit).record(argThat(fact -> fact != null && extensionKey.equals(fact.correlationId())));
+
+            var extending = threads.submit(() -> command(teacher, extensionPath, extensionKey, extensionInput));
+            assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+            CLOCK.at(close.plusSeconds(1));
+            var answering = threads.submit(() -> command(learner, answerPath, answerKey, answer));
+            awaitDeadlineWaiters(blocker.get(), "assignments", 1);
+            proceed.countDown();
+
+            expect(extending.get(12, TimeUnit.SECONDS), rollback ? 503 : 200);
+            var first = body(answering.get(12, TimeUnit.SECONDS), rollback ? 409 : 200);
+            var replay = body(command(learner, answerPath, answerKey, answer), rollback ? 409 : 200);
+            var acceptedIds = fresh(() -> sql.query("""
+                    SELECT BIN_TO_UUID(id) FROM attempt_accepted_response
+                    WHERE attempt_id=UUID_TO_BIN(?)
+                    """, (row, n) -> UUID.fromString(row.getString(1)), attempt.toString()));
+            if (rollback) {
+                assertThat(first.path("code").asText()).isEqualTo("RESPONSE_INACTIVE");
+                assertThat(replay.path("code")).isEqualTo(first.path("code"));
+                assertThat(acceptedIds).isEmpty();
+                assertNoDeadlineWrites(exam, attempt);
+            } else {
+                assertThat(first.path("replayed").booleanValue()).isFalse();
+                assertThat(replay).isEqualTo(((ObjectNode) first).deepCopy().put("replayed", true));
+                assertThat(acceptedIds).containsExactly(uuid(first, "acceptedResponseId"));
+                assertThat(fresh(() -> expiryIndexDeadline(attempt))).isEqualTo(extendedAttemptDeadline);
+            }
         } finally {
             proceed.countDown();
             threads.shutdownNow();
