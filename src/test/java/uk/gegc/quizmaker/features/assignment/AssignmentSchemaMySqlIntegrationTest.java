@@ -10,6 +10,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentDeadlineRepository;
 
 import java.sql.Timestamp;
 import java.util.*;
@@ -227,6 +228,72 @@ class AssignmentSchemaMySqlIntegrationTest {
     private static void fixtureSubject(JdbcTemplate jdbc, String attempt) {
         jdbc.update("INSERT INTO attempt_participant_subject VALUES(UUID_TO_BIN(?),1,'AUTHENTICATED_USER',UUID_TO_BIN(?))",
                 attempt, MEMBER.toString());
+    }
+
+    @Test
+    void deadlineOutcomeUpgradeKeepsExistingReceiptsAndAcceptsThePriorWriter() {
+        String catalog = SCHEMA + "_deadlines";
+        admin.execute("CREATE DATABASE " + catalog + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        try {
+            var legacy = new DriverManagerDataSource(source.getUrl().replace(SCHEMA, catalog),
+                    source.getUsername(), source.getPassword());
+            var flyway = Flyway.configure().dataSource(legacy).locations("classpath:db/migration");
+            flyway.target("210").load().migrate();
+            var jdbc = new JdbcTemplate(legacy);
+            var parameters = new NamedParameterJdbcTemplate(legacy);
+            jdbc.update("""
+                    INSERT INTO users(user_id,username,email,password)
+                    VALUES(UUID_TO_BIN(?),'deadline-fixture','fixture@example.invalid','not-a-login')
+                    """, OWNER.toString());
+            jdbc.update("""
+                    INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,
+                        estimated_time_min,is_repetition_enabled,is_timer_enabled)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'Deadline fixture','PRIVATE','EASY','DRAFT',5,false,false)
+                    """, LEGACY_QUIZ.toString(), OWNER.toString(), "00000000-0000-0000-0000-000000000001");
+            jdbc.update("""
+                    INSERT INTO quiz_revisions(id,quiz_id,owner_id,schema_version,title,created_at)
+                    VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,'Deadline revision',?)
+                    """, CONTENT.toString(), LEGACY_QUIZ.toString(), OWNER.toString(), Timestamp.from(TIME));
+            var assignment = UUID.randomUUID();
+            jdbc.update("INSERT INTO assignments VALUES(UUID_TO_BIN(?),?)", assignment.toString(), Timestamp.from(TIME));
+            var publication = versionRow("assignment_versions", assignment.toString());
+            publication.put("preset_id", "FORMAL_EXAM");
+            publication.put("audience_kind", "ROSTER");
+            publication.put("formal_exam", """
+                    {"attemptLimit":1,"cooldownSeconds":0,"examTimeZone":"UTC","release":{
+                    "configurationId":"00000000-0000-0000-0000-000000000001","publicationVersion":1,"source":"POLICY",
+                    "rule":{"version":1,"family":"FORMAL_ASSESSMENT","triggers":["MANUAL"]}}}
+                    """);
+            insert(parameters, "assignment_versions", publication);
+            var first = insertPriorDeadlineReceipt(jdbc, assignment, publication.get("id"), 2);
+
+            var upgrade = flyway.target("211").load();
+            assertThat(upgrade.migrate().migrationsExecuted).isOne();
+            var store = new JdbcAssignmentDeadlineRepository(parameters);
+            var replay = store.receipt(assignment, OWNER, first).orElseThrow();
+            assertThat(replay.command().includeActiveAttempts()).isTrue();
+            assertThat(replay.result().version()).isEqualTo(3);
+            assertThat(replay.result().examClosesAt()).isEqualTo(TIME.plusSeconds(5400));
+            assertThat(replay.result().activeAttemptOutcomes()).isNull();
+            var second = insertPriorDeadlineReceipt(jdbc, assignment, publication.get("id"), 3);
+            assertThat(store.receipt(assignment, OWNER, second).orElseThrow().result().activeAttemptOutcomes()).isNull();
+            assertThat(upgrade.migrate().migrationsExecuted).isZero();
+        } finally {
+            admin.execute("DROP DATABASE " + catalog);
+        }
+    }
+
+    private static UUID insertPriorDeadlineReceipt(JdbcTemplate jdbc, UUID assignment, Object publication, int expectedVersion) {
+        var command = UUID.randomUUID();
+        var previous = Timestamp.from(TIME.plusSeconds(3600));
+        var extended = Timestamp.from(TIME.plusSeconds(5400));
+        assertThat(jdbc.update("""
+                INSERT INTO formal_exam_deadline_commands (id,assignment_id,publication_id,actor_id,command_id,
+                    expected_version,include_active,reason,recorded_at,previous_limit,requested_limit,exam_close,earliest_release)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?,TRUE,'Old writer',?,?,?,?,?)
+                """, UUID.randomUUID().toString(), assignment.toString(), publication, OWNER.toString(), command.toString(),
+                expectedVersion, Timestamp.from(TIME.plusSeconds(60)), previous, extended, extended, extended)).isOne();
+        return command;
     }
 
     @ParameterizedTest @ValueSource(strings = {"assignment_drafts", "assignment_versions"})

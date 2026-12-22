@@ -61216,6 +61216,600 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "65 Formal exam deadline extensions",
+      "description": "assignments / extendFormalExamDeadline, extendFormalExamAttemptTime. Use the disposable formal exam fixture.",
+      "item": [
+        {
+          "name": "Login teacher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Login succeeded', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) pm.variables.set('q1068TeacherToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{d38TeacherUsername}}\", \"password\": \"{{d38TeacherPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Login learner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Login succeeded', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) pm.variables.set('q1068LearnerToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{d38LearnerUsername}}\", \"password\": \"{{d38LearnerPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Login outsider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Login succeeded', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) pm.variables.set('q1068OutsiderToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{d38OutsiderUsername}}\", \"password\": \"{{d38OutsiderPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Start exact published exam",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Learner started the published revision', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().quizRevisionId).to.equal(pm.environment.get('d38Revision'));",
+                  "});",
+                  "if (pm.response.code === 200) pm.variables.set('q1068Attempt', pm.response.json().attemptId);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068LearnerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38StartKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal",
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read original effective deadline",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Original close limits the attempt', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().timingDetails.effectiveDeadline).to.equal(pm.environment.get('d38Deadline'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068LearnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1068Attempt}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Deny otherwise permitted foreign teacher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Foreign assignment is hidden', () => {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068OutsiderToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1068ExamKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/deadline-extensions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1068ExamBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Extend exam and explicitly include active attempts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('New close also advances the result release floor', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    const expected = JSON.parse(pm.environment.get('q1068ExamBody')).expectedVersion;",
+                  "    pm.expect(result.version).to.equal(expected + 1);",
+                  "    pm.expect(result.examClosesAt).to.equal(pm.environment.get('q1068NewClose'));",
+                  "    pm.expect(result.earliestReleaseAt).to.equal(result.examClosesAt);",
+                  "    pm.expect(result.activeAttemptOutcomes).to.deep.equal({ extended: 1, unchanged: 0, pendingExpiry: 0 });",
+                  "});",
+                  "if (pm.response.code === 200) pm.variables.set('q1068ExamAck', JSON.stringify(pm.response.json()));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1068ExamKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/deadline-extensions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1068ExamBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Replay the same exam extension",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Exact replay returns the original decision', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get('q1068ExamAck')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1068ExamKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/deadline-extensions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1068ExamBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject changed reason under the same key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const changed = JSON.parse(pm.environment.get('q1068ExamBody'));",
+                  "changed.reason = 'A different audited reason';",
+                  "pm.variables.set('q1068ChangedBody', JSON.stringify(changed));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Changed input conflicts', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1068ExamKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/deadline-extensions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1068ChangedBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read revised attempt deadline",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Existing attempt sees the new close and no result', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const view = pm.response.json();",
+                  "    pm.expect(view.timingDetails.effectiveDeadline).to.equal(pm.environment.get('q1068NewClose'));",
+                  "    pm.expect(view.result == null).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068LearnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1068Attempt}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Extend personal time under the exam cap",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Personal extension is capped by the exam close', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const result = pm.response.json();",
+                  "    pm.expect(result.attemptDeadline).to.equal(pm.environment.get('q1068NewClose'));",
+                  "    pm.expect(result.examClosesAt).to.equal(result.attemptDeadline);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q1068PersonalKey}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/attempts/{{q1068Attempt}}/time-extensions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1068PersonalBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Logout teacher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Session closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1068TeacherToken');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068TeacherToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Logout learner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Session closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1068LearnerToken');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068LearnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Logout outsider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Session closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1068OutsiderToken');",
+                  "for (const name of ['q1068Attempt', 'q1068ExamAck', 'q1068ChangedBody']) pm.variables.unset(name);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1068OutsiderToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

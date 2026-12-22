@@ -2056,3 +2056,23 @@ The fixture restores the original app and verifies removal of its catalog, grant
 and private settings. After an interruption, run `cleanup` with the original run
 directory. This verifies the author-only stage. Shared audience access and public
 activation require the separate stage 2 evidence.
+
+## Formal exam deadline extensions (#1068)
+
+Run **65 Formal exam deadline extensions** with the verified JDK 17 JAR and the
+idle localhost stack.
+
+```sh
+run_dir=$(mktemp -d /private/tmp/quizmaker-668-postman-1068-XXXXXX)
+python3 -B postman/fixtures/formal_exam.py deadlines "$run_dir"
+```
+
+The fixture reads live discovery and the `assignments` and `attempts-v2` groups.
+The scenario starts a published exam, checks the initial deadline, rejects a
+foreign teacher and applies the authorized extension. It replays the original
+command and rejects changed input under the same key. The participant sees the
+adjusted deadline. The inclusive command reports one extended attempt and zero
+unchanged or pending-expiry attempts. An individual extension keeps the exam cap. The fixture
+checks the durable decisions and audit rows, restores the prior app and removes
+its isolated catalog and private settings. Use a fresh directory for each run.
+For interrupted runs, use `formal_exam.py cleanup` with the original directory.

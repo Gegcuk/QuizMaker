@@ -51,7 +51,10 @@ public final class AssignmentEligibility {
         @Override public String toString() { return "AssignmentEligibilityFacts[redacted]"; }
     }
 
-    public record Context(int version, Snapshot assignment, AttemptSubject subject, Facts facts) {
+    public record Context(int version, Snapshot assignment, AttemptSubject subject, Facts facts, Instant closesAt) {
+        public Context(int version, Snapshot assignment, AttemptSubject subject, Facts facts) {
+            this(version, assignment, subject, facts, assignment == null ? null : assignment.definition().availability().closesAt());
+        }
         @Override public String toString() { return "AssignmentEligibilityContext[redacted]"; }
     }
 
@@ -104,7 +107,7 @@ public final class AssignmentEligibility {
         if (now == null) return denied(Reason.CLOCK_UNAVAILABLE);
         var window = assignment.definition().availability();
         if (window.opensAt() != null && now.isBefore(window.opensAt())) return denied(Reason.NOT_OPEN);
-        if (window.closesAt() != null && !now.isBefore(window.closesAt())) return denied(Reason.CLOSED);
+        if (context.closesAt() != null && !now.isBefore(context.closesAt())) return denied(Reason.CLOSED);
         return new Decision(VERSION, Outcome.ALLOW, Reason.ALLOWED,
                 new Reference(assignment.assignmentId(), assignment.id(), assignment.version()));
     }

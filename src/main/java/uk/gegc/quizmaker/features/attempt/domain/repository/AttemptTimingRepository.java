@@ -8,4 +8,5 @@ import uk.gegc.quizmaker.features.attempt.domain.model.timing.AttemptTiming;
 public interface AttemptTimingRepository {
     void insert(AttemptTiming timing);
     Optional<AttemptTiming> read(UUID attemptId);
+    Optional<AttemptTiming> adjusted(AttemptTiming checkpoint);
 }

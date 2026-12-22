@@ -52,7 +52,24 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentAdministrationAuthority;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentManagementAuthority;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAdministration.AccessEntry;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.Head;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
+import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
+import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
+import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptExpiryRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptTimingRepository;
+import uk.gegc.quizmaker.features.result.application.AutomaticResultService;
+import uk.gegc.quizmaker.features.result.application.FormalExamResultWork;
+import uk.gegc.quizmaker.features.result.application.ManualResultReleaseContext;
+import uk.gegc.quizmaker.features.result.application.ManualResultReleaseService;
+import uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService;
+import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
+import uk.gegc.quizmaker.features.result.domain.model.release.ManualRelease;
+import uk.gegc.quizmaker.features.result.domain.repository.ScheduledReleaseRepository;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentParticipantAuthority;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentSourceVerifier;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.ScopeKind;
@@ -96,6 +113,7 @@ import java.time.Clock;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -119,6 +137,9 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -138,6 +159,7 @@ import static uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenA
 @TestPropertySource(properties = {"spring.flyway.enabled=true", "spring.jpa.hibernate.ddl-auto=validate",
         "stripe.price-small=", "stripe.price-medium=", "stripe.price-large=",
         "quizmaker.assignments.drafts-enabled=true", "quizmaker.assignments.publication-enabled=true",
+        "quizmaker.assignments.deadline-extensions-enabled=true",
         "quizmaker.results.release-configuration-enabled=true",
         "quizmaker.attempts.formal-exam-flow-enabled=true", "quizmaker.attempts.formal-exam-start-enabled=true",
         "quizmaker.attempts.formal-exam-results-enabled=true", "quizmaker.attempts.formal-exam-result-batch-size=10",
@@ -181,6 +203,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
     @Autowired MeterRegistry metrics;
     @Autowired AutowireCapableBeanFactory beans;
     @MockitoSpyBean AssignedScenarioParticipantFlow scenarioFlow;
+    @MockitoSpyBean ExecutionAuditService executionAudit;
+    @MockitoBean ManualResultReleaseContext manualReleaseAuthority;
     @MockitoBean(name = "noOpMembershipResolver") MembershipResolver memberships;
     private static final PublicationClock CLOCK = new PublicationClock();
     @TestBean(name = "clock", methodName = "publicationClock")
@@ -4873,6 +4897,612 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     @Test
+    void formalDeadlineExtensionKeepsOriginalTimingAndDefersAlreadyQueuedResults() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var boris = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var early = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var late = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var outsider = persona("ASSIGNMENT_EXTEND_DEADLINE");
+        var exam = publishFormalExam(teacher, List.of(anna, boris, early, late), 0);
+        var close = exam.close();
+        var newClose = close.plusSeconds(1800);
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        var worker = beans.getBean(ScheduledResultReleaseService.class);
+        var route = "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions";
+        try {
+            CLOCK.at(close.minusSeconds(3000));
+            var earlyAttempt = startFormal(early, exam);
+            CLOCK.at(close.minusSeconds(900));
+            var earlyOutcome = expiry.expire(earlyAttempt);
+            assertThat(earlyOutcome.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            var submission = earlyOutcome.acknowledgement().resultId();
+            beans.getBean(FormalExamResultWork.class).prepareBatch(100, null);
+            var annaAttempt = startFormal(anna, exam);
+            var borisAttempt = startFormal(boris, exam);
+
+            CLOCK.at(close.minusSeconds(300));
+            var defaultCommand = json.createObjectNode().put("expectedVersion", exam.version())
+                    .put("newClosesAt", close.plusSeconds(1200).toString()).put("reason", "Network interruption");
+            expect(command(null, route, UUID.randomUUID(), defaultCommand), 401);
+            expect(command(outsider, route, UUID.randomUUID(), defaultCommand), 404);
+            expect(command(teacher, route, UUID.randomUUID(), defaultCommand.deepCopy()
+                    .put("expectedVersion", exam.version() + 0.5)), 400);
+            var firstKey = UUID.randomUUID();
+            var reached = new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(invocation -> {
+                assertThat(sql.queryForObject("""
+                        SELECT COUNT(*) FROM formal_exam_deadline_commands WHERE command_id=UUID_TO_BIN(?)
+                        """, Long.class, firstKey.toString())).isOne();
+                reached.set(true);
+                throw new ExecutionAuditException(ExecutionAuditException.Reason.UNAVAILABLE);
+            }).when(executionAudit).record(argThat(fact -> fact != null && firstKey.equals(fact.correlationId())));
+            expect(command(teacher, route, firstKey, defaultCommand), 503);
+            assertThat(reached).isTrue();
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM formal_exam_deadline_commands WHERE command_id=UUID_TO_BIN(?)
+                    """, Long.class, firstKey.toString()))).isZero();
+            doCallRealMethod().when(executionAudit).record(argThat(fact -> fact != null && firstKey.equals(fact.correlationId())));
+            var first = body(command(teacher, route, firstKey, defaultCommand), 200);
+            assertThat(attemptDeadline(anna, annaAttempt)).isEqualTo(close);
+            var key = UUID.randomUUID();
+            var include = defaultCommand.deepCopy().put("expectedVersion", first.path("version").asLong())
+                    .put("newClosesAt", newClose.toString()).put("includeActiveAttempts", true);
+            var changed = body(command(teacher, route, key, include), 200);
+            assertThat(changed.path("examClosesAt").asText()).isEqualTo(newClose.toString());
+            assertThat(body(command(teacher, route, key, include), 200)).isEqualTo(changed);
+            expect(command(teacher, route, key, include.deepCopy().put("reason", "Different reason")), 409);
+            expect(command(teacher, route, UUID.randomUUID(), include), 409);
+            assertThat(attemptDeadline(anna, annaAttempt)).isEqualTo(close.plusSeconds(900));
+            assertThat(attemptDeadline(boris, borisAttempt)).isEqualTo(close.plusSeconds(900));
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT effective_deadline FROM attempt_timing WHERE attempt_id=UUID_TO_BIN(?)
+                    """, LocalDateTime.class, annaAttempt.toString())).toInstant(ZoneOffset.UTC)).isEqualTo(close);
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM formal_exam_attempt_deadlines d JOIN formal_exam_deadline_commands c ON c.id=d.decision_id
+                    WHERE c.assignment_id=UUID_TO_BIN(?)
+                    """, Long.class, exam.assignment().toString()))).isEqualTo(2);
+
+            CLOCK.at(close.plusSeconds(600));
+            assertThat(expiry.expire(annaAttempt).outcome()).isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
+            assertThat(worker.execute(submission).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.NOT_DUE);
+            assertThat(body(request(early, get("/api/v2/attempts/" + earlyAttempt), null), 200).has("result")).isFalse();
+            assertThat(attemptDeadline(late, startFormal(late, exam))).isEqualTo(newClose);
+            CLOCK.at(close.plusSeconds(900));
+            assertThat(expiry.expire(annaAttempt).outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            assertThat(expiry.expire(annaAttempt).outcome()).isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
+
+            CLOCK.at(newClose);
+            expect(command(teacher, route, UUID.randomUUID(), include.deepCopy()
+                    .put("expectedVersion", changed.path("version").asLong()).put("newClosesAt", newClose.plusSeconds(60).toString())), 422);
+            assertThat(body(command(teacher, route, key, include), 200)).isEqualTo(changed);
+            assertThat(worker.execute(submission).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+            assertThat(body(request(early, get("/api/v2/attempts/" + earlyAttempt), null), 200).path("result").has("totalScore")).isTrue();
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM execution_audit_fact
+                    WHERE resource_id=UUID_TO_BIN(?) AND operation='EXTEND_ASSIGNMENT_DEADLINE'
+                    """, Long.class, exam.assignment().toString()))).isEqualTo(2);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @Test
+    void formalPersonalDeadlineExtensionHasSeparateAuthorityAndKeepsTheExamCap() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ATTEMPT_EXTEND_TIME");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var boris = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(anna, boris), 3600);
+        var close = exam.close();
+        try {
+            CLOCK.at(close.minusSeconds(2400));
+            var attempt = startFormal(anna, exam);
+            var peer = startFormal(boris, exam);
+            var root = "/api/v1/assignments/" + exam.assignment();
+            var individual = json.createObjectNode().put("expectedVersion", exam.version()).put("reason", "Interrupted workstation")
+                    .put("newPersonalDeadline", close.plusSeconds(1200).toString());
+            expect(command(teacher, root + "/deadline-extensions", UUID.randomUUID(), json.createObjectNode()
+                    .put("expectedVersion", exam.version()).put("newClosesAt", close.plusSeconds(1200).toString())
+                    .put("reason", "Classroom closure")), 403);
+            var changed = body(command(teacher, root + "/attempts/" + attempt + "/time-extensions",
+                    UUID.randomUUID(), individual), 200);
+            assertThat(changed.path("attemptDeadline").asText()).isEqualTo(close.toString());
+            assertThat(changed.path("earliestReleaseAt").asText()).isEqualTo(close.plusSeconds(3600).toString());
+            assertThat(attemptDeadline(anna, attempt)).isEqualTo(close);
+            assertThat(attemptDeadline(boris, peer)).isEqualTo(close.minusSeconds(600));
+            CLOCK.at(close.minusSeconds(600));
+            var expiry = beans.getBean(AttemptExpiryService.class);
+            var terminal = expiry.expire(peer);
+            assertThat(terminal.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            expect(command(teacher, root + "/attempts/" + peer + "/time-extensions", UUID.randomUUID(),
+                    individual.deepCopy().put("expectedVersion", changed.path("version").asLong())), 422);
+            assertThat(expiry.expire(peer).acknowledgement()).isEqualTo(terminal.acknowledgement());
+
+            var spec = body(request(null, get("/v3/api-docs/assignments"), null), 200);
+            for (var operationPath : List.of("/api/v1/assignments/{assignmentId}/deadline-extensions",
+                    "/api/v1/assignments/{assignmentId}/attempts/{attemptId}/time-extensions")) {
+                var operation = spec.path("paths").path(operationPath).path("post");
+                var request = operation.at("/requestBody/content/application~1json");
+                assertThat(matchesFormSchema(spec, request.path("schema"), request.path("examples").elements().next().path("value"), 0))
+                        .isTrue();
+                assertThat(operation.at("/responses/422/content/application~1problem+json/schema/$ref").asText())
+                        .endsWith("/ProblemDetail");
+            }
+            assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString()).contains("/v3/api-docs/assignments");
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    private UUID startFormal(Persona learner, FormalExam exam) throws Exception {
+        return uuid(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 200), "attemptId");
+    }
+
+    @Test
+    void formalDeadlineExtensionRejectsIncompleteTimingAndReconcilesElapsedAttemptsOnRetry() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var boris = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var dina = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(anna, boris, dina), 0);
+        var close = exam.close();
+        var input = examExtension(exam);
+        var route = "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions";
+        var key = UUID.randomUUID();
+        var timing = beans.getBean(AttemptTimingRepository.class);
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        try {
+            CLOCK.at(close.minusSeconds(2100));
+            var expired = startFormal(boris, exam);
+            CLOCK.at(close.minusSeconds(1950));
+            var unchanged = startFormal(dina, exam);
+            CLOCK.at(close.minusSeconds(900));
+            var open = startFormal(anna, exam);
+            var original = fresh(() -> timing.read(expired).orElseThrow());
+
+            CLOCK.at(close.minusSeconds(300));
+            assertThat(sql.update("DELETE FROM attempt_timing WHERE attempt_id=UUID_TO_BIN(?)", expired.toString())).isOne();
+            expect(command(teacher, route, key, input), 503);
+            assertNoDeadlineWrites(exam, open);
+            fresh(() -> { timing.insert(original); return null; });
+            assertThat(sql.update("""
+                    UPDATE attempt_timing SET duration_seconds=duration_seconds+1 WHERE attempt_id=UUID_TO_BIN(?)
+                    """, expired.toString())).isOne();
+            expect(command(teacher, route, key, input), 503);
+            assertNoDeadlineWrites(exam, open);
+            assertThat(sql.update("""
+                    UPDATE attempt_timing SET duration_seconds=duration_seconds-1 WHERE attempt_id=UUID_TO_BIN(?)
+                    """, expired.toString())).isOne();
+            assertThat(sql.update("DELETE FROM attempt_expiry_work WHERE attempt_id=UUID_TO_BIN(?)", expired.toString())).isOne();
+
+            var reached = new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(invocation -> {
+                assertThat(adjustmentCount(exam)).isEqualTo(2);
+                assertThat(expiryIndexDeadline(expired)).isEqualTo(original.effectiveDeadline());
+                assertThat(expiryIndexDeadline(open)).isEqualTo(close.plusSeconds(900));
+                reached.set(true);
+                throw new ExecutionAuditException(ExecutionAuditException.Reason.UNAVAILABLE);
+            }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+            expect(command(teacher, route, key, input), 503);
+            assertThat(reached).isTrue();
+            assertNoDeadlineWrites(exam, open);
+            assertThat(fresh(() -> expiryIndexDeadline(expired))).isNull();
+            doCallRealMethod().when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+
+            var committed = body(command(teacher, route, key, input), 200);
+            assertThat(committed.path("activeAttemptOutcomes")).isEqualTo(json.readTree("""
+                    {"extended":1,"unchanged":1,"pendingExpiry":1}
+                    """));
+            assertThat(attemptDeadline(anna, open)).isEqualTo(close.plusSeconds(900));
+            assertThat(attemptDeadline(dina, unchanged)).isEqualTo(close.minusSeconds(150));
+            assertThat(fresh(() -> expiryIndexDeadline(expired))).isEqualTo(original.effectiveDeadline());
+            assertThat(fresh(() -> sql.queryForObject("SELECT COUNT(*) FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?)",
+                    Long.class, expired.toString()))).isZero();
+
+            var queue = beans.getBean(AttemptExpiryRepository.class);
+            var after = new AttemptExpiryService.Cursor(original.effectiveDeadline().minus(1, ChronoUnit.MICROS),
+                    new UUID(0, 0));
+            assertThat(fresh(() -> queue.due(original.effectiveDeadline(), 100, after)))
+                    .contains(new AttemptExpiryService.Cursor(original.effectiveDeadline(), expired));
+            var done = expiry.expire(expired);
+            assertThat(done.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT submitted_at FROM attempt_submission WHERE id=UUID_TO_BIN(?) AND completion_cause='EXPIRY'
+                    """, LocalDateTime.class, done.acknowledgement().resultId().toString())).toInstant(ZoneOffset.UTC))
+                    .isEqualTo(original.effectiveDeadline());
+            assertThat(body(command(teacher, route, key, input), 200)).isEqualTo(committed);
+            registerFormalResult(done.acknowledgement().resultId());
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @Test
+    void formalDeadlineExtensionPersistsTheNewWakeUpTimeOnFirstRegistration() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 600);
+        var close = exam.close();
+        var due = close.plusSeconds(600);
+        var newClose = close.plusSeconds(1800);
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        var worker = beans.getBean(ScheduledResultReleaseService.class);
+        var work = beans.getBean(ScheduledReleaseRepository.class);
+        try {
+            CLOCK.at(close.minusSeconds(3000));
+            var attempt = startFormal(learner, exam);
+            CLOCK.at(close.minusSeconds(900));
+            var expired = expiry.expire(attempt);
+            assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            var submission = expired.acknowledgement().resultId();
+            expect(command(teacher, "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions",
+                    UUID.randomUUID(), examExtension(exam)), 200);
+            var first = registerFormalResult(submission);
+            assertThat(first.dueAt()).isEqualTo(due);
+            assertThat(first.nextAt()).isEqualTo(newClose);
+            assertThat(fresh(() -> work.find(submission, false)).orElseThrow()).isEqualTo(first);
+            assertThat(worker.registerFormalExam(submission, first.resultId())).isEqualTo(first);
+            CLOCK.at(due);
+            assertThat(fresh(() -> work.dueFormalExams(due, 100, null)))
+                    .noneMatch(item -> item.submissionId().equals(submission));
+            assertThat(worker.execute(submission).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.NOT_DUE);
+            assertThat(fresh(() -> work.find(submission, false)).orElseThrow()).isEqualTo(first);
+            var lag = metrics.summary("quizmaker.result.scheduled.release_lag_ms", "version", "1");
+            var previousCount = lag.count();
+            var previousTotal = lag.totalAmount();
+            CLOCK.at(newClose);
+            var published = worker.execute(submission);
+            assertThat(published.outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+            assertThat(published.release().releasedAt()).isEqualTo(newClose);
+            assertThat(lag.count()).isEqualTo(previousCount + 1);
+            assertThat(lag.totalAmount()).isEqualTo(previousTotal);
+            assertThat(fresh(() -> work.find(submission, false)).orElseThrow().dueAt()).isEqualTo(due);
+            var replayed = worker.execute(submission);
+            assertThat(replayed.outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.REPLAYED);
+            assertThat(replayed.release()).isEqualTo(published.release());
+            assertThat(lag.count()).isEqualTo(previousCount + 1);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    private ObjectNode examExtension(FormalExam exam) {
+        return json.createObjectNode().put("expectedVersion", exam.version()).put("reason", "Network interruption")
+                .put("includeActiveAttempts", true).put("newClosesAt", exam.close().plusSeconds(1800).toString());
+    }
+
+    private long adjustmentCount(FormalExam exam) {
+        return sql.queryForObject("""
+                SELECT COUNT(*) FROM formal_exam_attempt_deadlines d JOIN formal_exam_deadline_commands c ON c.id=d.decision_id
+                WHERE c.assignment_id=UUID_TO_BIN(?)
+                """, Long.class, exam.assignment().toString());
+    }
+
+    private Instant expiryIndexDeadline(UUID attempt) {
+        return sql.query("""
+                SELECT effective_deadline FROM attempt_expiry_work WHERE attempt_id=UUID_TO_BIN(?)
+                """, (row, n) -> row.getObject(1, LocalDateTime.class).toInstant(ZoneOffset.UTC), attempt.toString())
+                .stream().findFirst().orElse(null);
+    }
+
+    private void assertNoDeadlineWrites(FormalExam exam, UUID open) {
+        fresh(() -> {
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM formal_exam_deadline_commands WHERE assignment_id=UUID_TO_BIN(?)",
+                    Long.class, exam.assignment().toString())).isZero();
+            assertThat(adjustmentCount(exam)).isZero();
+            assertThat(expiryIndexDeadline(open)).isEqualTo(exam.close());
+            assertThat(sql.queryForObject("SELECT row_version FROM assignment_publication_heads WHERE assignment_id=UUID_TO_BIN(?)",
+                    Long.class, exam.assignment().toString())).isEqualTo(exam.version());
+            return null;
+        });
+    }
+
+    @Test
+    void formalDeadlineExtensionOrdersSameExamStartSubmitReleaseAndCompetingCommands() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var early = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var entrant = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(anna, early, entrant), 0);
+        var close = exam.close();
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        var worker = beans.getBean(ScheduledResultReleaseService.class);
+        var works = beans.getBean(ScheduledReleaseRepository.class);
+        var route = "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions";
+        var input = examExtension(exam);
+        var key = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var blocker = new AtomicLong();
+        var threads = Executors.newFixedThreadPool(6);
+        doAnswer(invocation -> {
+            blocker.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+            reached.countDown();
+            assertThat(proceed.await(20, TimeUnit.SECONDS)).isTrue();
+            return invocation.callRealMethod();
+        }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+        try {
+            CLOCK.at(close.minusSeconds(3000));
+            var earlyAttempt = startFormal(early, exam);
+            CLOCK.at(close.minusSeconds(900));
+            var expired = expiry.expire(earlyAttempt);
+            assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            var earlySubmission = expired.acknowledgement().resultId();
+            var earlyResult = beans.getBean(AutomaticResultService.class).finalizeSubmission(earlySubmission);
+            assertThat(worker.registerFormalExam(earlySubmission, earlyResult.id()).nextAt()).isEqualTo(close);
+            var annaAttempt = startFormal(anna, exam);
+            var path = "/api/v2/attempts/" + annaAttempt;
+            var form = body(request(anna, get(path + "/form"), null), 200);
+            var answer = scenarioResponse(form.at("/items/0/id").asText(), form.path("stateVersion").asLong());
+            var acknowledged = body(command(anna, path + "/responses", UUID.randomUUID(), answer), 200);
+            var submit = json.createObjectNode().put("expectedStateVersion", acknowledged.path("stateVersion").asLong())
+                    .put("completionConfirmed", true);
+
+            var extending = threads.submit(() -> command(teacher, route, key, input));
+            assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+            CLOCK.at(close.plusSeconds(1));
+            var replay = threads.submit(() -> command(teacher, route, key, input));
+            var conflict = threads.submit(() -> command(teacher, route, UUID.randomUUID(), input));
+            var starting = threads.submit(() -> startFormal(entrant, exam));
+            var submitting = threads.submit(() -> command(anna, path + "/submit", UUID.randomUUID(), submit));
+            var releasing = threads.submit(() -> worker.execute(earlySubmission));
+            awaitDeadlineWaiters(blocker.get(), "assignment_publication_heads", 3);
+            awaitDeadlineWaiters(blocker.get(), "assignments", 2);
+
+            proceed.countDown();
+            var committed = body(extending.get(12, TimeUnit.SECONDS), 200);
+            assertThat(body(replay.get(12, TimeUnit.SECONDS), 200)).isEqualTo(committed);
+            expect(conflict.get(12, TimeUnit.SECONDS), 409);
+            var entrantAttempt = starting.get(12, TimeUnit.SECONDS);
+            var submitted = uuid(body(submitting.get(12, TimeUnit.SECONDS), 200), "submissionId");
+            assertThat(releasing.get(12, TimeUnit.SECONDS).outcome())
+                    .isEqualTo(ScheduledResultReleaseService.Outcome.NOT_DUE);
+
+            assertThat(attemptDeadline(entrant, entrantAttempt)).isEqualTo(close.plusSeconds(1800));
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_submission WHERE id=UUID_TO_BIN(?) AND attempt_id=UUID_TO_BIN(?)
+                    """, Long.class, submitted.toString(), annaAttempt.toString()))).isOne();
+            assertThat(releasedAttemptIds(earlyAttempt, annaAttempt)).isEmpty();
+            assertThat(fresh(() -> works.find(earlySubmission, false)).orElseThrow().nextAt()).isEqualTo(close.plusSeconds(1800));
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM formal_exam_deadline_commands WHERE assignment_id=UUID_TO_BIN(?)
+                    """, Long.class, exam.assignment().toString()))).isOne();
+            registerFormalResult(submitted);
+        } finally {
+            proceed.countDown();
+            threads.shutdownNow();
+            CLOCK.at(null);
+        }
+    }
+
+    @ParameterizedTest(name = "formal exam answer waits for extension, rollback = {0}")
+    @ValueSource(booleans = {false, true})
+    void formalExamAnswerWaitsForTheExtensionDecision(boolean rollback) throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var close = exam.close();
+        var extensionPath = "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions";
+        var extensionKey = UUID.randomUUID();
+        var extensionInput = examExtension(exam);
+        var answerKey = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var blocker = new AtomicLong();
+        var threads = Executors.newFixedThreadPool(2);
+        try {
+            CLOCK.at(close.minusSeconds(900));
+            var attempt = startFormal(learner, exam);
+            assertThat(fresh(() -> expiryIndexDeadline(attempt))).isEqualTo(close);
+            var attemptPath = "/api/v2/attempts/" + attempt;
+            var answerPath = attemptPath + "/responses";
+            var form = body(request(learner, get(attemptPath + "/form"), null), 200);
+            var item = form.at("/items/0/id").asText();
+            var answer = scenarioResponse(item, form.path("stateVersion").asLong());
+            var extendedAttemptDeadline = close.plusSeconds(900);
+            doAnswer(invocation -> {
+                assertThat(adjustmentCount(exam)).isOne();
+                assertThat(expiryIndexDeadline(attempt)).isEqualTo(extendedAttemptDeadline);
+                blocker.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reached.countDown();
+                assertThat(proceed.await(20, TimeUnit.SECONDS)).isTrue();
+                if (rollback) throw new ExecutionAuditException(ExecutionAuditException.Reason.UNAVAILABLE);
+                return invocation.callRealMethod();
+            }).when(executionAudit).record(argThat(fact -> fact != null && extensionKey.equals(fact.correlationId())));
+
+            var extending = threads.submit(() -> command(teacher, extensionPath, extensionKey, extensionInput));
+            assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+            CLOCK.at(close.plusSeconds(1));
+            var answering = threads.submit(() -> command(learner, answerPath, answerKey, answer));
+            awaitDeadlineWaiters(blocker.get(), "assignments", 1);
+            proceed.countDown();
+
+            expect(extending.get(12, TimeUnit.SECONDS), rollback ? 503 : 200);
+            var first = body(answering.get(12, TimeUnit.SECONDS), rollback ? 409 : 200);
+            var replay = body(command(learner, answerPath, answerKey, answer), rollback ? 409 : 200);
+            var acceptedIds = fresh(() -> sql.query("""
+                    SELECT BIN_TO_UUID(id) FROM attempt_accepted_response
+                    WHERE attempt_id=UUID_TO_BIN(?)
+                    """, (row, n) -> UUID.fromString(row.getString(1)), attempt.toString()));
+            if (rollback) {
+                assertThat(first.path("code").asText()).isEqualTo("RESPONSE_INACTIVE");
+                assertThat(replay.path("code")).isEqualTo(first.path("code"));
+                assertThat(acceptedIds).isEmpty();
+                assertNoDeadlineWrites(exam, attempt);
+            } else {
+                assertThat(first.path("replayed").booleanValue()).isFalse();
+                assertThat(replay).isEqualTo(((ObjectNode) first).deepCopy().put("replayed", true));
+                assertThat(acceptedIds).containsExactly(uuid(first, "acceptedResponseId"));
+                assertThat(fresh(() -> expiryIndexDeadline(attempt))).isEqualTo(extendedAttemptDeadline);
+            }
+        } finally {
+            proceed.countDown();
+            threads.shutdownNow();
+            CLOCK.at(null);
+        }
+    }
+
+    private void awaitDeadlineWaiters(long blocker, String table, int waiters) {
+        org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                SELECT COUNT(DISTINCT w.REQUESTING_THREAD_ID) FROM performance_schema.data_lock_waits w
+                JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID
+                WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME=? AND t.PROCESSLIST_ID=?
+                """, Integer.class, table, blocker) >= waiters);
+    }
+
+    private ScheduledRelease registerFormalResult(UUID submission) {
+        var result = beans.getBean(AutomaticResultService.class).finalizeSubmission(submission);
+        return beans.getBean(ScheduledResultReleaseService.class).registerFormalExam(submission, result.id());
+    }
+
+    @Test
+    void formalDeadlineExtensionSerializesStaleExpiryAndAllowsAnIndependentStart() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var boris = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(anna), 0);
+        var independent = publishFormalExam(teacher, List.of(boris), exam.revision(), exam.close(), exam.release());
+        var close = exam.close();
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        var key = UUID.randomUUID();
+        var route = "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions";
+        var input = json.createObjectNode().put("expectedVersion", exam.version()).put("reason", "Network interruption")
+                .put("includeActiveAttempts", true).put("newClosesAt", close.plusSeconds(1800).toString());
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var holder = new AtomicLong();
+        var threads = Executors.newFixedThreadPool(3);
+        doAnswer(invocation -> {
+            holder.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+            reached.countDown();
+            assertThat(proceed.await(16, TimeUnit.SECONDS)).isTrue();
+            return invocation.callRealMethod();
+        }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+        try {
+            CLOCK.at(close.minusSeconds(900));
+            var annaAttempt = startFormal(anna, exam);
+            var extending = threads.submit(() -> command(teacher, route, key, input));
+            assertThat(reached.await(10, TimeUnit.SECONDS)).isTrue();
+            var borisAttempt = threads.submit(() -> startFormal(boris, independent)).get(10, TimeUnit.SECONDS);
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_assignment_start_binding
+                    WHERE attempt_id=UUID_TO_BIN(?) AND assignment_id=UUID_TO_BIN(?)
+                    """, Long.class, borisAttempt.toString(), independent.assignment().toString()))).isOne();
+
+            CLOCK.at(close);
+            var expiring = threads.submit(() -> expiry.expire(annaAttempt));
+            org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                    JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID
+                    WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='assignments' AND t.PROCESSLIST_ID=?
+                    """, Integer.class, holder.get()) > 0);
+            proceed.countDown();
+            expect(extending.get(12, TimeUnit.SECONDS), 200);
+            assertThat(expiring.get(12, TimeUnit.SECONDS).outcome()).isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
+            assertThat(attemptDeadline(anna, annaAttempt)).isEqualTo(close.plusSeconds(900));
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?)
+                    """, Long.class, annaAttempt.toString()))).isZero();
+        } finally {
+            proceed.countDown();
+            threads.shutdownNow();
+            CLOCK.at(null);
+        }
+    }
+
+    private Instant attemptDeadline(Persona learner, UUID attempt) throws Exception {
+        return Instant.parse(body(request(learner, get("/api/v2/attempts/" + attempt), null), 200)
+                .at("/timingDetails/effectiveDeadline").asText());
+    }
+
+    @Test
+    void formalDeadlineExtensionRequiresAnAuthorizedManualReleaseAfterTheNewClose() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_EXTEND_DEADLINE");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var organization = UUID.randomUUID();
+        enrollScenarioOrganization(teacher.id(), organization);
+        enrollScenarioOrganization(learner.id(), organization);
+        when(memberships.isMemberOfOrganization(teacher.id(), organization))
+                .thenAnswer(call -> scenarioOrganizationMember(sql, teacher.id(), organization));
+        var draft = draft(teacher, 40);
+        var revision = uuid(publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions()), "quizRevisionId");
+        var manualRule = json.readTree("""
+                {"expectedVersion":0,"rule":{"version":1,"triggers":["MANUAL"]}}
+                """).deepCopy();
+        ((ObjectNode) manualRule).put("commandId", UUID.randomUUID().toString());
+        var configuration = uuid(body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
+                + "/release-configurations"), manualRule), 200), "id");
+        var close = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(900);
+        var exam = publishFormalExam(teacher, List.of(learner), revision, close, configuration, organization);
+        var publication = uuid(exam.launch(), "publicationId");
+        var scoped = new ManualRelease.Assignment(exam.assignment(), publication, organization, revision);
+        when(manualReleaseAuthority.lockGrant(teacher.id(), scoped)).thenReturn(java.util.Optional.of(SCENARIO_INSTALLATION));
+        when(manualReleaseAuthority.capturedRule(scoped)).thenReturn(java.util.Optional.of(
+                new ManualResultReleaseContext.CapturedRule(configuration, close.plusSeconds(7200))));
+        // The automatic question-binding integration is limited to public D38. Prepare the
+        // exact bank through the real binding writer for the internal manual-release scenario.
+        fresh(() -> {
+            var captured = beans.getBean(QuizRevisionRepository.class).findById(teacher.id(), revision).orElseThrow();
+            var bindings = captured.items().stream().map(item ->
+                    uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts.binding(item.question()))
+                    .distinct().toList();
+            beans.getBean(uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService.class)
+                    .bindPublication(teacher.id(), revision, bindings);
+            return null;
+        });
+
+        try {
+            CLOCK.at(close.minusSeconds(3000));
+            setActor(learner);
+            // Public D38 admits scheduled exams. Exercise the manual rule through the internal start.
+            var start = beans.getBean(AttemptStartService.class).startAssignment(new AttemptStartService.AssignmentCommand(
+                    1, new Reference(exam.assignment(), publication, exam.launch().path("publicationNumber").asInt()),
+                    CommandReceipt.Key.from(UUID.randomUUID().toString())));
+            SecurityContextHolder.clearContext();
+            CLOCK.at(close.minusSeconds(900));
+            var expired = beans.getBean(AttemptExpiryService.class).expire(start.attemptId());
+            assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            var submission = expired.acknowledgement().resultId();
+            var result = beans.getBean(AutomaticResultService.class).finalizeSubmission(submission);
+            var newClose = close.plusSeconds(1800);
+            expect(command(teacher, "/api/v1/assignments/" + exam.assignment() + "/deadline-extensions", UUID.randomUUID(),
+                    json.createObjectNode().put("expectedVersion", exam.version()).put("newClosesAt", newClose.toString())
+                    .put("reason", "Network interruption")), 200);
+
+            var manual = beans.getBean(ManualResultReleaseService.class);
+            var publish = new ManualResultReleaseService.Command(submission, result.id(), UUID.randomUUID());
+            CLOCK.at(newClose.minus(1, ChronoUnit.MICROS));
+            setActor(teacher);
+            assertThatThrownBy(() -> manual.release(publish)).isInstanceOfSatisfying(ResultReleaseException.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(ResultReleaseException.Reason.NOT_READY));
+            SecurityContextHolder.clearContext();
+            CLOCK.at(newClose);
+            var path = "/api/v2/attempts/" + start.attemptId();
+            assertThat(body(request(learner, get(path), null), 200).has("result")).isFalse();
+            setActor(teacher);
+            var released = manual.release(publish);
+            assertThat(released.release().releasedAt()).isEqualTo(newClose);
+            assertThat(manual.release(publish).replayed()).isTrue();
+            SecurityContextHolder.clearContext();
+            assertThat(body(request(learner, get(path), null), 200).path("result").has("totalScore")).isTrue();
+        } finally {
+            SecurityContextHolder.clearContext();
+            CLOCK.at(null);
+        }
+    }
+
+    private void setActor(Persona actor) {
+        var username = sql.queryForObject("SELECT username FROM users WHERE user_id=UUID_TO_BIN(?)",
+                String.class, actor.id().toString());
+        var principal = beans.getBean(org.springframework.security.core.userdetails.UserDetailsService.class)
+                .loadUserByUsername(username);
+        SecurityContextHolder.getContext().setAuthentication(
+                UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.getAuthorities()));
+    }
+
+    @Test
     void formalD38RequiresReadAccessBeforeConsumingTheOnlyStartAndPreservesAuthorizedReplay() throws Exception {
         var learner = persona("ATTEMPT_CREATE");
         var exam = publishFormalExam(List.of(learner));
@@ -5137,21 +5767,33 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     private FormalExam publishFormalExam(List<Persona> roster) throws Exception {
         var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        return publishFormalExam(teacher, roster, 0);
+    }
+
+    private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, long releaseDelay) throws Exception {
         var draft = draft(teacher, 40);
         var revision = uuid(publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions()), "quizRevisionId");
         var close = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(900);
         var release = body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
-                + "/release-configurations"), formalSchedule(close)), 200);
+                + "/release-configurations"), formalSchedule(close.plusSeconds(releaseDelay))), 200);
         return publishFormalExam(teacher, roster, revision, close, uuid(release, "id"));
     }
 
     private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
             UUID release) throws Exception {
+        return publishFormalExam(teacher, roster, revision, close, release, null);
+    }
+
+    private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
+            UUID release, UUID organization) throws Exception {
         var assignment = UUID.randomUUID();
         var audience = UUID.randomUUID();
-        for (var member : roster) allowScenarioAssignment(assignment, teacher.id(), member.id(), audience, revision);
+        for (var member : roster) allowScenarioAssignment(assignment, teacher.id(), member.id(), audience, revision, organization);
         var configuration = assignedScenarioDraft(assignment, revision, audience, roster.get(0).id(), close);
         var definition = (ObjectNode) configuration.path("configuration");
+        if (organization != null) {
+            definition.putObject("scope").put("kind", "ORGANIZATION").put("organizationId", organization.toString());
+        }
         definition.put("contentSchemaVersion", 1);
         definition.putObject("policy").put("schemaVersion", 1).put("presetId", "FORMAL_EXAM").put("presetVersion", 1)
                 .putObject("formalExam").put("attemptLimit", 1).put("cooldownSeconds", 0).put("examTimeZone", "UTC")
@@ -5163,10 +5805,10 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
         var launch = json.createObjectNode().put("publicationId", publication.path("publicationId").asText())
                 .put("publicationNumber", publication.path("publicationNumber").asInt());
-        return new FormalExam(assignment, revision, close, launch);
+        return new FormalExam(assignment, revision, close, launch, publication.path("version").asLong(), release);
     }
 
-    private record FormalExam(UUID assignment, UUID revision, Instant close, ObjectNode launch) {
+    private record FormalExam(UUID assignment, UUID revision, Instant close, ObjectNode launch, long version, UUID release) {
         String startPath() { return "/api/v2/attempts/assignments/" + assignment + "/formal"; }
     }
 
@@ -5524,6 +6166,31 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Config {
+        @Bean AssignmentAdministrationAuthority deadlineAuthority(JdbcTemplate sql, QuizPracticeSourceRepository permissions) {
+            return new AssignmentAdministrationAuthority() {
+                @Override public boolean allows(Head head, UUID actor, PermissionName permission) {
+                    return head.ownerId().equals(actor) && permissions.lockPermissions(actor).contains(permission.name());
+                }
+
+                @Override public Set<UUID> lockEligibleUsers(Head head, Set<UUID> candidates) {
+                    return candidates.contains(head.ownerId()) && !sql.query("""
+                            SELECT 1 FROM fixture_scenario_assignment
+                            WHERE assignment_id=UUID_TO_BIN(?) AND teacher=UUID_TO_BIN(?)
+                              AND organization_id <=> UUID_TO_BIN(?) FOR SHARE
+                            """, (row, index) -> true, head.assignmentId().toString(), head.ownerId().toString(),
+                            Objects.toString(head.scope().organizationId(), null)).isEmpty() ? Set.of(head.ownerId()) : Set.of();
+                }
+
+                @Override public List<AccessEntry> independentGrants(Head head, UUID after, int limit) {
+                    return List.of();
+                }
+
+                @Override public AuditPolicy auditPolicy(Head head) {
+                    return new AuditPolicy(SCENARIO_INSTALLATION, 1, CLOCK.instant().plus(90, ChronoUnit.DAYS));
+                }
+            };
+        }
+
         @Bean AssignmentManagementAuthority scenarioAssignmentManagement(JdbcTemplate sql, QuizPracticeSourceRepository permissions) {
             return context -> permissions.lockPermissions(context.actorId()).contains(context.action().permission().name())
                     && !sql.query("""

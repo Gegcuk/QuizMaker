@@ -16,11 +16,17 @@ public record ScheduledRelease(UUID submissionId, UUID resultId, UUID configurat
                 && configurationHash != null && configurationHash.matches("[0-9a-f]{64}")
                 && dueAt != null && registeredAt != null && state != null && failures >= 0 && failures <= 4
                 && rowVersion >= failures && ((failures == 0) == (lastFailure == null)), CORRUPT);
-        require(state == State.PENDING ? failures == 0 && lastFailure == null && dueAt.equals(nextAt)
+        require(state == State.PENDING ? failures == 0 && lastFailure == null && nextAt != null && !nextAt.isBefore(dueAt)
                 : state == State.RETRY ? failures >= 1 && failures <= 3 && lastFailure != null
                     && nextAt != null && !nextAt.isBefore(dueAt)
                 : state == State.REVIEW ? failures >= 1 && lastFailure != null && nextAt == null
                 : nextAt == null, CORRUPT);
+    }
+    public ScheduledRelease deferUntil(Instant floor) {
+        require(state == State.PENDING || state == State.RETRY, CORRUPT);
+        if (!floor.isAfter(nextAt)) return this;
+        return new ScheduledRelease(submissionId, resultId, configurationId, configurationHash, eventId, dueAt,
+                registeredAt, state, failures, rowVersion + 1, floor, lastFailure);
     }
     /** Q60–Q62: three retries AFTER the initial failure; unknown commits are reconciled first. */
     public ScheduledRelease failed(ResultReleaseException.Reason reason, Instant at) {
@@ -30,6 +36,7 @@ public record ScheduledRelease(UUID submissionId, UUID resultId, UUID configurat
         boolean retry = temporary && count <= 3;
         Instant next = retry ? at.plus(Duration.ofMinutes(switch (count) { case 1 -> 1; case 2 -> 5; default -> 15; })) : null;
         if (next != null && next.isBefore(dueAt)) next = dueAt;
+        if (next != null && next.isBefore(nextAt)) next = nextAt;
         return new ScheduledRelease(submissionId, resultId, configurationId, configurationHash, eventId, dueAt,
                 registeredAt, retry ? State.RETRY : State.REVIEW, count, rowVersion + 1, next, reason);
     }

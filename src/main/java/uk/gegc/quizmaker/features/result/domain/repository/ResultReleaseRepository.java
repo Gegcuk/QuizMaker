@@ -24,7 +24,7 @@ public interface ResultReleaseRepository {
     Optional<ReleaseConfiguration> manualRule(UUID resultId);
     void insert(ResultRelease release);
 
-    record FormalConfiguration(UUID id, long version, Instant closesAt) { }
+    record FormalConfiguration(UUID id, long version, Instant closesAt, Instant releaseFloor) { }
 
     record Source(UUID submissionId, UUID resultId, Binding binding, UUID quizId, UUID ownerId,
                   UUID subjectId, Instant createdAt) {

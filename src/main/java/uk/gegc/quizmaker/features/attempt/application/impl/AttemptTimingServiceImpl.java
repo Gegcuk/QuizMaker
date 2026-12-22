@@ -46,7 +46,7 @@ public class AttemptTimingServiceImpl implements AttemptTimingService {
             var timing = saved.orElseThrow(() -> new AttemptTimingException(MISSING));
             require(timing.attemptId().equals(access.attemptId()) && timing.policySnapshotId().equals(snapshot.id())
                     && timing.policy().equals(policy) && timing.startedAt().equals(access.lifecycle().startedAt()), CORRUPT);
-            return timing;
+            return repository.adjusted(timing).orElse(timing);
         });
     }
     private <T> T execute(String operation, Supplier<T> work) {
