@@ -606,8 +606,13 @@ class LearningConformanceMySqlIntegrationTest {
     }
 
     @Test
-    void measuresSqlAcrossWholeNestedSessionRequests() throws Exception {
-        for (int size : List.of(1, 2, 10)) {
+    void wholeNestedSessionRequestsStayWithinSqlBudgets() throws Exception {
+        record SqlBudget(int questions, long start, long resume, long finalAnswer) { }
+        // Repeated MySQL baselines were 62/35/77, 80/43/94 and 224/107/230.
+        // Five statements of headroom still catch one extra query per item in the ten-item case.
+        for (var budget : List.of(new SqlBudget(1, 67, 40, 82), new SqlBudget(2, 85, 48, 99),
+                new SqlBudget(10, 229, 112, 235))) {
+            int size = budget.questions();
             var anna = persona("nested-sql", "QUIZ_UPDATE");
             var labels = java.util.stream.IntStream.range(0, size).mapToObj(i -> "Biology question " + i).toArray(String[]::new);
             var biology = publishedQuiz(anna, labels);
@@ -634,8 +639,10 @@ class LearningConformanceMySqlIntegrationTest {
                     "GOOD", true)).andReturn(), 200));
             long answered = statementCount() - before;
             assertThat(last.path("completed").asBoolean()).isTrue();
-            assertThat(List.of(started, read, answered)).allMatch(statements -> statements > size);
             System.out.printf("nested-http-sql items=%d start=%d resume=%d final-answer=%d%n", size, started, read, answered);
+            assertThat(started).as("start SQL statements for %d questions", size).isBetween(size + 1L, budget.start());
+            assertThat(read).as("resume SQL statements for %d questions", size).isBetween(size + 1L, budget.resume());
+            assertThat(answered).as("final answer SQL statements for %d questions", size).isBetween(size + 1L, budget.finalAnswer());
         }
     }
 

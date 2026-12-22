@@ -26,8 +26,9 @@ checks 503 on start, resume, exact start replay and response, then recovers the 
 and commits a single review.
 
 The material adapter measures selected rows and statements across one and two publications.
-The HTTP suite records MySQL statement counts for start, resume and final answer with one, two
-and ten questions. The measured operations include per-item cycle work and repeated reads.
+The HTTP suite caps MySQL statement counts for start, resume and final answer with one, two
+and ten questions. Each cap allows five statements above its measured baseline. These counts
+include per-item cycle work and repeated reads.
 The form suite also applies V206 over a retained V205 single-publication session, receipt, form
 and options and reads the exact records through the current repositories. The named source union
 and examples are checked in the Learning OpenAPI group.
