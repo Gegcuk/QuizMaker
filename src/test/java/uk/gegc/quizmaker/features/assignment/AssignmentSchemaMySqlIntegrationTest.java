@@ -10,6 +10,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentAttemptAdjustmentRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentDeadlineRepository;
 
 import java.sql.Timestamp;
@@ -231,7 +232,7 @@ class AssignmentSchemaMySqlIntegrationTest {
     }
 
     @Test
-    void deadlineOutcomeUpgradeKeepsExistingReceiptsAndAcceptsThePriorWriter() {
+    void formalCommandMigrationsKeepExistingReceiptsAndAcceptPriorWriters() {
         String catalog = SCHEMA + "_deadlines";
         admin.execute("CREATE DATABASE " + catalog + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
         try {
@@ -278,9 +279,45 @@ class AssignmentSchemaMySqlIntegrationTest {
             var second = insertPriorDeadlineReceipt(jdbc, assignment, publication.get("id"), 3);
             assertThat(store.receipt(assignment, OWNER, second).orElseThrow().result().activeAttemptOutcomes()).isNull();
             assertThat(upgrade.migrate().migrationsExecuted).isZero();
+
+            flyway.target("212").load().migrate();
+            var retained = insertPriorAdjustment(jdbc, assignment, publication.get("id"));
+            assertThat(flyway.target("213").load().migrate().migrationsExecuted).isOne();
+            var adjustments = new JdbcAssignmentAttemptAdjustmentRepository(jdbc);
+            var saved = adjustments.receipt(assignment, OWNER, retained).orElseThrow();
+            assertThat(saved.command().reason()).isEqualTo("Prior writer");
+            assertThat(saved.result().remainingAttempts()).isEqualTo(2);
+            var priorWriter = insertPriorAdjustment(jdbc, assignment, publication.get("id"));
+            assertThat(adjustments.receipt(assignment, OWNER, priorWriter)).isPresent();
+
+            var rollback = new TransactionTemplate(new DataSourceTransactionManager(legacy));
+            rollback.executeWithoutResult(status -> {
+                var provisional = insertPriorAdjustment(jdbc, assignment, publication.get("id"));
+                assertThat(adjustments.receipt(assignment, OWNER, provisional)).isPresent();
+                status.setRollbackOnly();
+            });
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM formal_attempt_adjustment_keys", Long.class))
+                    .isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM formal_attempt_adjustments", Long.class))
+                    .isEqualTo(2);
+            assertThatThrownBy(() -> jdbc.update("DELETE FROM formal_attempt_adjustment_keys WHERE command_id=UUID_TO_BIN(?)",
+                    retained.toString())).hasStackTraceContaining("Attempt adjustment command identity is immutable");
         } finally {
             admin.execute("DROP DATABASE " + catalog);
         }
+    }
+
+    private static UUID insertPriorAdjustment(JdbcTemplate jdbc, UUID assignment, Object publication) {
+        var command = UUID.randomUUID();
+        assertThat(jdbc.update("""
+                INSERT INTO formal_attempt_adjustments
+                    (id,assignment_id,publication_id,learner_id,actor_id,command_id,schema_version,expected_version,
+                     amount,reason,recorded_at,remaining_attempts)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),
+                       1,2,1,'Prior writer',?,2)
+                """, UUID.randomUUID().toString(), assignment.toString(), publication, MEMBER.toString(),
+                OWNER.toString(), command.toString(), Timestamp.from(TIME.plusSeconds(60)))).isOne();
+        return command;
     }
 
     private static UUID insertPriorDeadlineReceipt(JdbcTemplate jdbc, UUID assignment, Object publication, int expectedVersion) {

@@ -107,6 +107,40 @@ class RetakeEligibilityTest {
         assertThat(committed.execution()).isEqualTo(Execution.CANCELLED);
     }
 
+    @Test void formalGrantsAndUniqueRestorationsUseTheSameBalanceDuringCooldown() {
+        var fixture = new Fixture();
+        var scope = new Scope(SCOPE.subjectId(), ContextKind.ASSIGNMENT, SCOPE.contextId(), 1);
+        fixture.scope = scope;
+        fixture.factsScope = scope;
+        fixture.cooldown = Duration.ofHours(1);
+        var actor = UUID.randomUUID();
+        var grant = new Adjustment(1, UUID.randomUUID(), scope, actor, UUID.randomUUID(), 0, NOW, null, 2);
+        fixture.adjustments = List.of(grant);
+        assertThat(RetakeEligibility.assess(fixture.build(), NOW).remainingAttempts()).isEqualTo(5);
+
+        var a = new StartFact(1, UUID.randomUUID(), scope, Commit.COMMITTED, Execution.CANCELLED,
+                NOW.minusSeconds(600), NOW.minusSeconds(300), NO_RESULT);
+        var b = new StartFact(1, UUID.randomUUID(), scope, Commit.COMMITTED, Execution.COMPLETED,
+                NOW.minusSeconds(300), NOW, NO_RESULT);
+        fixture.starts = List.of(a, b);
+        var waiting = RetakeEligibility.assess(fixture.build(), NOW);
+        assertThat(waiting.remainingAttempts()).isEqualTo(3);
+        assertThat(waiting.decision().reason()).isEqualTo(Reason.COOLDOWN);
+        var restoration = new Adjustment(1, UUID.randomUUID(), scope, actor, UUID.randomUUID(), 1, NOW, a.id(), 0);
+        fixture.adjustments = List.of(grant, restoration);
+        var afterCooldown = RetakeEligibility.assess(fixture.build(), NOW.plusSeconds(3600));
+        assertThat(afterCooldown.remainingAttempts()).isEqualTo(4);
+        assertThat(afterCooldown.decision().reason()).isEqualTo(Reason.ALLOWED);
+
+        var duplicate = new Adjustment(1, UUID.randomUUID(), scope, actor, UUID.randomUUID(), 1, NOW, a.id(), 0);
+        fixture.adjustments = List.of(grant, restoration, duplicate);
+        denied(fixture, Reason.INCONSISTENT_FACTS);
+        fixture.adjustments = List.of(grant, restoration);
+        fixture.maximum = null;
+        assertThat(RetakeEligibility.assess(fixture.build(), NOW.plusSeconds(3600)).remainingAttempts()).isNull();
+        allowed(fixture, NOW.plusSeconds(3600));
+    }
+
     @Test void exhaustedLimitHasNoMisleadingPromiseOfFutureEligibility() {
         var fixture = new Fixture(); fixture.maximum = 1L; fixture.cooldown = Duration.ofHours(1);
         fixture.starts = List.of(terminal(Execution.COMPLETED, NOW));

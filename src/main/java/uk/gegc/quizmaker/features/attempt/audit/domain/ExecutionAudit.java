@@ -16,7 +16,8 @@ public final class ExecutionAudit {
         RESTRICT_MATERIAL(true), REVOKE_ASSIGNMENT(true), CANCEL_ASSIGNMENT(true),
         RESUME_ASSIGNMENT_CANCELLATION(true), CANCEL_ATTEMPT(true),
         CHANGE_ASSIGNMENT_ACCESS(true), TRANSFER_ASSIGNMENT(true),
-        EXTEND_ASSIGNMENT_DEADLINE(true), EXTEND_ATTEMPT_TIME(true);
+        EXTEND_ASSIGNMENT_DEADLINE(true), EXTEND_ATTEMPT_TIME(true),
+        GRANT_EXAM_ATTEMPTS(true), RESTORE_EXAM_ATTEMPT(true);
 
         private final boolean required;
 

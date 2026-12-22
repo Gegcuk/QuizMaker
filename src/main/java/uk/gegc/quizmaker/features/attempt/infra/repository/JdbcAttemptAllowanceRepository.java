@@ -232,7 +232,29 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                     ALLOWANCE_CONFLICT);
             return startFact(r, scope);
         });
-        return new Facts(1, scope, Knowledge.COMPLETE, starts, List.of());
+        var adjustments = sql.query("""
+                SELECT a.id,a.schema_version,a.actor_id,a.amount,a.restored_attempt_id,a.recorded_at
+                FROM formal_attempt_adjustment_keys k
+                LEFT JOIN formal_attempt_adjustments a ON a.id=k.id AND a.assignment_id=k.assignment_id
+                    AND a.learner_id=k.learner_id AND a.actor_id=k.actor_id AND a.command_id=k.command_id
+                WHERE k.assignment_id=:assignment AND k.learner_id=:user
+                UNION ALL
+                SELECT NULL,NULL,NULL,NULL,NULL,NULL
+                FROM formal_attempt_adjustments a
+                LEFT JOIN formal_attempt_adjustment_keys k ON k.id=a.id AND k.assignment_id=a.assignment_id
+                    AND k.learner_id=a.learner_id AND k.actor_id=a.actor_id AND k.command_id=a.command_id
+                WHERE a.assignment_id=:assignment AND a.learner_id=:user AND k.id IS NULL
+                """, args, (row, index) -> {
+            var key = row.getBytes("id");
+            require(key != null, ELIGIBILITY_UNAVAILABLE);
+            var id = uuid(key);
+            var restored = row.getBytes("restored_attempt_id");
+            var amount = row.getLong("amount");
+            return new Adjustment(row.getInt("schema_version"), id, scope, uuid(row.getBytes("actor_id")), id,
+                    restored == null ? 0 : amount, time(row, "recorded_at"),
+                    restored == null ? null : uuid(restored), restored == null ? amount : 0);
+        });
+        return new Facts(1, scope, Knowledge.COMPLETE, starts, adjustments);
     }
 
     @Override public Facts readScenarioAssignment(Scope scope, AttemptLimitPolicy policy) {

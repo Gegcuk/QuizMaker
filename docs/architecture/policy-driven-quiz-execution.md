@@ -6062,6 +6062,67 @@ versions cannot execute formal starts. Keep the migration and committed history
 and repair forward once starts have been recorded. A consumed attempt concerns
 one learner. #1065 owns occupied assignment places.
 
+### Formal exam attempt adjustments (#1071)
+
+Two online commands manage one learner's allowance in the `assignments` API.
+`POST /api/v1/assignments/{assignmentId}/extra-attempt-grants` lets a teacher
+with scoped `ASSIGNMENT_MANAGE_ATTEMPTS` grant a positive whole number, including
+one extra attempt before any start. `POST /api/v1/assignments/{assignmentId}/attempt-restorations`
+credits one specific committed start once. The authorized teacher or scoped platform
+operator with `ATTEMPT_RESTORE_PLATFORM_FAULT` attests to a verified incident and
+supplies its reference. The server checks the exact assignment, current eligible
+accounts, the published roster and the start's learner and original publication.
+
+New commands require confirmation, reason, current assignment version and a
+decision instant strictly before the effective close. Revocation also blocks new
+commands. An exact replay rechecks current authority and roster membership before
+returning the original balance receipt, even after closing or republication.
+Changed input with the same key conflicts. Commands record the decision in UTC.
+They never reactivate closed or terminal execution. Examination finality remains
+owned by #836.
+
+Both operations join supported `READ_COMMITTED` transactions. The assignment
+head and learner guard use the same lock order as #1070. The append-only V212
+adjustment doubles as the command receipt. It commits with the #698 audit fact
+and the V192 policy freeze marker before any new start can use the credit.
+The receipt retains the amount at commit. A start written by the current
+transaction remains provisional. Restoration rejects that start even though
+the caller can read its own binding. An independently committed binding is
+eligible when the other restoration conditions pass.
+
+V213 protects adjustment rows from ordinary deletion. Its trigger writes a
+second immutable record of the command identity in the same transaction,
+including when a V212 writer inserts a correction. The migration backfills
+the identities of existing V212 rows. A retained key with missing detail
+blocks replay even if the caller changes the learner. Fresh commands and starts
+compare the learner's two indexed row sets and reject incomplete evidence.
+The check uses scalar SQL with a fixed query count. Recovery reconciles both
+stores before serving the affected allowance. If an installation had already
+lost V212 records, reconcile its retained audit and backups before upgrading.
+The guard implements no independent deletion or retention schedule. Any later
+retirement of this formal evidence must preserve the #664 classification and
+coordinate allowance consumption and replay across both stores.
+
+For a finite limit, the balance is base plus grants plus unique restorations
+minus committed starts. Cooldown, active attempts, entry, capacity and result
+release remain independently enforced. The adjustment duration timer records
+bounded operation and outcome tags for applied commands, replays, rejections,
+unavailable decisions and rolled-back transactions. Applied and replayed
+outcomes are recorded at the transaction boundary.
+
+For example, Anna uses her only start before a verified platform fault. Restoring
+that exact start leaves one start available. A teacher can separately grant one
+additional opportunity without asserting a fault. Neither adjustment alters the
+original attempt or creates a seat. The command receipt exposes the balance but
+does not authorize a start.
+
+The operations default to disabled. Enable `quizmaker.assignments.attempt-adjustments-enabled`
+on an installation with assignment authoring enabled and a scoped administration
+authority that implements the dedicated permissions. No role receives these
+permissions by migration. Keep V212, V213 and their evidence on forward rollback. Once
+an adjustment exists, an older start writer would ignore the credit, so pause
+affected starts before rolling back to a binary without the V212 reader.
+
 ### Assignment capacity across publications (#1065)
 
 The author can omit capacity or set a limit from 1 to 10,000. The draft API
