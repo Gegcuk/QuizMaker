@@ -1,7 +1,9 @@
 package uk.gegc.quizmaker.features.learning.api;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -14,10 +16,13 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.converter.HttpMessageConverter;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import uk.gegc.quizmaker.features.learning.application.LearningStudyService;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSessionException;
 import uk.gegc.quizmaker.shared.exception.RateLimitExceededException;
@@ -97,6 +102,46 @@ class LearningSessionOpenApiTest {
         verifyNoInteractions(study);
     }
 
+    @Test void startRejectsAnUnknownSelectorWithOnlyLearningJsonConfiguration() throws Exception {
+        when(study.start(any())).thenThrow(new RateLimitExceededException("Command reached the service", 2));
+        var misspelled = START.replace("\"limit\":3",
+                "\"limit\":3,\"historySeletion\":{\"mode\":\"INCORRECT_ONLY\"}");
+        var learningMvc = learningMvcWithPermissiveBaseline();
+
+        learningMvc.perform(post(ROOT + "/sessions")
+                        .contentType("application/json").content(misspelled))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value(ErrorTypes.INVALID_ARGUMENT.toString()));
+        verifyNoInteractions(study);
+        learningMvc.perform(post(ROOT + "/sessions").contentType("application/json").content(START))
+                .andExpect(status().isTooManyRequests());
+    }
+
+    @Test void responseRejectsTrailingContentWithOnlyLearningJsonConfiguration() throws Exception {
+        when(study.respond(any())).thenThrow(new RateLimitExceededException("Command reached the service", 2));
+        var learningMvc = learningMvcWithPermissiveBaseline();
+        var path = ROOT + "/sessions/" + UUID.randomUUID() + "/responses";
+        for (String trailing : List.of(" {", " {}")) {
+            learningMvc.perform(post(path).contentType("application/json").content(RESPOND + trailing))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.type").value(ErrorTypes.INVALID_ARGUMENT.toString()));
+        }
+        verifyNoInteractions(study);
+        learningMvc.perform(post(path).contentType("application/json").content(RESPOND))
+                .andExpect(status().isTooManyRequests());
+    }
+
+    private MockMvc learningMvcWithPermissiveBaseline() {
+        var baseline = json.copy().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        var converters = new ArrayList<HttpMessageConverter<?>>();
+        converters.add(new MappingJackson2HttpMessageConverter(baseline));
+        new LearningResponseJsonConfig(json).extendMessageConverters(converters);
+        return MockMvcBuilders.standaloneSetup(new LearningSessionController(study, baseline))
+                .setControllerAdvice(new LearningSessionErrorHandler())
+                .setMessageConverters(converters.toArray(HttpMessageConverter<?>[]::new)).build();
+    }
+
     @Test @WithMockUser void startRejectsNumericModeBeforeService() throws Exception {
         for (String ordinal : List.of("0", "\"0\"")) {
             String start = START.replace("\"limit\":3", """
@@ -106,6 +151,30 @@ class LearningSessionOpenApiTest {
                     .andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
         }
         verifyNoInteractions(study);
+    }
+
+    @Test @WithMockUser void historySelectionRejectsAmbiguousInputsBeforeService() throws Exception {
+        for (String malformed : List.of("{\"mode\":0}", "{\"mode\":\"DUE\"}", "{}",
+                "{\"mode\":\"UNSEEN_ONLY\",\"mode\":\"INCORRECT_ONLY\"}",
+                "{\"mode\":\"UNSEEN_ONLY\",\"questionRevisionId\":\"unused\"}")) {
+            var request = START.replace("\"limit\":3", "\"limit\":3,\"historySelection\":" + malformed);
+            mvc.perform(post(ROOT + "/sessions").contentType("application/json").content(request))
+                    .andExpect(status().isBadRequest());
+        }
+        var both = START.replace("\"limit\":3", """
+                "limit":1,"historySelection":{"mode":"UNSEEN_ONLY"},
+                "selection":{"mode":"PRACTICE","questionRevisionId":"00000000-0000-4000-8000-000000000004"}
+                """);
+        mvc.perform(post(ROOT + "/sessions").contentType("application/json").content(both))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(study);
+    }
+
+    @Test void serializingAnOlderStartRequestOmitsTheNewSelector() throws Exception {
+        var existing = json.readValue(START, LearningSessionApi.StartRequest.class);
+        var olderStart = new LearningSessionApi.StartRequest(existing.commandId(), existing.source(),
+                existing.configuration(), existing.limit(), existing.selection());
+        assertThat(json.readTree(json.writeValueAsBytes(olderStart)).has("historySelection")).isFalse();
     }
 
     @Test @WithMockUser void responseRateDenialReturnsRetryAfter() throws Exception {
@@ -167,6 +236,15 @@ class LearningSessionOpenApiTest {
                 .containsExactly("ACTIVE", "COMPLETED", "SUPERSEDED");
         assertThat(json.convertValue(schemas.at("/LearningExplicitSelection/properties/mode/enum"), String[].class))
                 .containsExactly("EARLY", "PRACTICE");
+        assertThat(schemas.at("/StartLearningSessionRequest/properties/historySelection/$ref").asText())
+                .endsWith("/LearningHistorySelection");
+        assertThat(json.convertValue(schemas.at("/LearningHistorySelection/properties/mode/enum"), String[].class))
+                .containsExactly("INCORRECT_ONLY", "UNSEEN_ONLY");
+        for (String mode : List.of("Mistakes", "Unanswered")) {
+            var example = paths.path(ROOT + "/sessions").at("/post/requestBody/content/application~1json/examples/" + mode + "/value");
+            var start = json.treeToValue(example, LearningSessionApi.StartRequest.class);
+            assertThat(start.domain().historySelection().name()).isEqualTo(mode.equals("Mistakes") ? "INCORRECT_ONLY" : "UNSEEN_ONLY");
+        }
         var full = json.readTree(mvc.perform(get("/v3/api-docs")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         var matcher = new org.springframework.util.AntPathMatcher();

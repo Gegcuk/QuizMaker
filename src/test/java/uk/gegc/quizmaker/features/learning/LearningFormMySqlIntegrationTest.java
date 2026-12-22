@@ -77,6 +77,8 @@ class LearningFormMySqlIntegrationTest {
         legacyFixture(); retained = retained();
         Flyway.configure().dataSource(source).target("205").load().migrate();
         var prior = insertSinglePublicationForm();
+        Flyway.configure().dataSource(source).target("207").load().migrate();
+        insertOldPracticeStart(prior);
         Flyway.configure().dataSource(source).load().migrate();
         var named = new NamedParameterJdbcTemplate(sql);
         tx(TransactionDefinition.ISOLATION_READ_COMMITTED).executeWithoutResult(status -> {
@@ -85,9 +87,25 @@ class LearningFormMySqlIntegrationTest {
             assertThat(session.source()).isEqualTo(prior.source());
             assertThat(sessions.hasCreationReceipt(session)).isTrue();
             assertThat(new JdbcLearningFormRepository(named).find(session)).contains(prior);
+            var start = new uk.gegc.quizmaker.features.learning.infra.repository.JdbcLearningStudyRepository(sql)
+                    .start(session.id()).orElseThrow();
+            assertThat(start.mode()).isEqualTo(uk.gegc.quizmaker.features.learning.domain.model.LearningReview.Mode.PRACTICE);
+            assertThat(start.selectedQuestion()).isEqualTo(prior.items().get(0).questionRevisionId());
+            assertThat(start.historySelection()).isNull();
         });
+        sql.update("DELETE FROM learning_session_start");
+        // The old writer can still create a practice start after V208 has landed.
+        assertThat(insertOldPracticeStart(prior)).isOne();
+        sql.update("DELETE FROM learning_session_start");
         sql.update("DELETE FROM learning_form_option"); sql.update("DELETE FROM learning_form_item"); sql.update("DELETE FROM learning_form");
         sql.update("DELETE FROM learning_session_create_receipt"); sql.update("DELETE FROM learning_session");
+    }
+
+    private static int insertOldPracticeStart(LearningForm form) {
+        return sql.update("""
+                INSERT INTO learning_session_start(session_id,form_id,requested_size,shuffled,review_mode,selected_question_id)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),1,FALSE,'PRACTICE',UUID_TO_BIN(?))
+                """, form.sessionId().toString(), form.id().toString(), form.items().get(0).questionRevisionId().toString());
     }
 
     private static LearningForm insertSinglePublicationForm() {

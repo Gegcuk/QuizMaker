@@ -14,7 +14,7 @@ from formal_assignment import COMPOSE, CONFIG, example, execute, local, switch_a
 
 
 PREFIX = 'quizmaker-1083-postman-'
-CATALOG = re.compile(r'quizmaker_1083_[a-f0-9]{12}')
+CATALOG = re.compile(r'quizmaker_(1083|1084)_[a-f0-9]{12}')
 LABEL = 'quizmaker.nested-learning-fixture'
 FOLDER = '62 Nested Learning review'
 
@@ -40,7 +40,7 @@ def image():
     return local.docker('inspect', '--format', '{{.Image}}', local.APP)
 
 
-def prepare(root):
+def prepare(root, *, issue='1083', extra_environment=None):
     local.check_target()
     local.require(base_application(), 'Another fixture owns the localhost app.')
     previous = image()
@@ -50,7 +50,9 @@ def prepare(root):
     jars = list((local.ROOT / 'target').glob('QuizMaker-*.jar'))
     local.require(len(jars) == 1, 'Expected one verified backend JAR.')
     jar = jars[0]
-    catalog = 'quizmaker_1083_' + uuid.uuid4().hex[:12]
+    opt_in = {'1083': 'QUIZMAKER_LEARNING_NESTED_SESSIONS_ENABLED',
+              '1084': 'QUIZMAKER_LEARNING_HISTORY_SESSIONS_ENABLED'}[issue]
+    catalog = f'quizmaker_{issue}_' + uuid.uuid4().hex[:12]
     local.save_private(root / 'runtime.json', {'catalog': catalog, 'previousImage': previous})
     database(f"CREATE DATABASE `{catalog}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci; "
              f"GRANT ALL PRIVILEGES ON `{catalog}`.* TO 'quizmaker'@'%';")
@@ -60,7 +62,8 @@ def prepare(root):
         'environment': {
             'SPRING_DATASOURCE_URL': f'jdbc:mysql://mysql:3306/{catalog}'
                                     '?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC',
-            'QUIZMAKER_LEARNING_NESTED_SESSIONS_ENABLED': 'true',
+            opt_in: 'true',
+            **(extra_environment or {}),
         },
         'volumes': [f'{jar}:/app/app.jar:ro'],
     }}})
@@ -79,14 +82,17 @@ def read_contract(root):
         local.save_private(root / f'{name}.json', local.api('GET', path))
 
 
-def seed(root, catalog):
+def seed(root, catalog, *, issue='1083'):
     local.sql = lambda statement: database(statement, catalog)
     local.STATE_PATH = root / 'users.private.json'
     personas, groups = local.load_definitions()
     state = local.load_state(personas)
-    values = {'baseUrl': local.BASE_URL, 'q1083Run': catalog.rsplit('_', 1)[-1],
-              'q1083AnswerCommand': str(uuid.uuid4())}
-    for prefix, key in [('q1083Author', 'author_a'), ('q1083Peer', 'author_b')]:
+    namespace = f'q{issue}'
+    run_marker = catalog.rsplit('_', 1)[-1]
+    answer_command = str(uuid.uuid4())
+    values = {'baseUrl': local.BASE_URL, namespace + 'Run': run_marker,
+              namespace + 'AnswerCommand': answer_command}
+    for prefix, key in [(namespace + 'Author', 'author_a'), (namespace + 'Peer', 'author_b')]:
         local.seed_user(next(persona for persona in personas if persona['key'] == key), state)
         account = state['users'][key]
         values.update({prefix + field.capitalize(): account[field] for field in ('username', 'password')})
@@ -101,7 +107,7 @@ def seed(root, catalog):
         for suffix in ('Primary', 'Copy'):
             group = copy.deepcopy(template)
             group['key'] = 'nested-' + suffix
-            group['quiz']['title'] = 'Biology ' + suffix + ' ' + values['q1083Run']
+            group['quiz']['title'] = 'Biology ' + suffix + ' ' + run_marker
             item = copy.deepcopy(question)
             item['request'].update(questionText='Mitochondria have DNA', content={'answer': True})
             group['questions'] = [item]
@@ -110,16 +116,16 @@ def seed(root, catalog):
             publish = example(spec['paths'][route]['post'])
             publish.update(commandId=str(uuid.uuid4()), questionOrder=list(saved['questions'].values()))
             publication = local.api('POST', route.format(quizId=saved['id']), publish, token)
-            prefix = 'q1083' + suffix
+            prefix = namespace + suffix
             values.update({prefix + 'Quiz': saved['id'], prefix + 'Revision': publication['quizRevisionId'],
                            prefix + 'Question': publication['questionRevisionIds'][0]})
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     local.save_private(root / 'runner.private.json', {
-        'name': 'Disposable nested Learning fixture', '_postman_variable_scope': 'environment',
+        'name': f'Disposable Learning fixture #{issue}', '_postman_variable_scope': 'environment',
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()],
     })
-    return state['users']['author_a'], values['q1083AnswerCommand']
+    return state['users']['author_a'], answer_command
 
 
 def verify_restart(root, catalog, account, command):
@@ -174,13 +180,14 @@ def verify_restart(root, catalog, account, command):
     print('Observed one review, a released practice capture, and the original review receipt after restart.')
 
 
-def cleanup(root):
+def cleanup(root, *, issue='1083'):
     state = root / 'runtime.json'
     if not state.exists():
         return
     saved = json.loads(state.read_text())
     catalog = saved['catalog']
-    local.require(CATALOG.fullmatch(catalog), 'Unexpected nested Learning catalog.')
+    local.require(CATALOG.fullmatch(catalog) and catalog.startswith(f'quizmaker_{issue}_'),
+                  'Unexpected Learning fixture catalog.')
     if label(LABEL) == catalog:
         switch_app(root)
     local.require(base_application() and image() == saved['previousImage'],

@@ -27,6 +27,13 @@ modes, schedule transitions or public activation. Current source authority and r
 remain required; hidden correctness cannot be recovered through a mistake list. Ambiguous
 legacy history is explicitly unavailable rather than mapped onto current question revisions.
 
+For #1084 the owner subsequently selected option A. The existing online session command
+may use either history filter for an authorized single publication, including questions
+without enrollment and questions whose review is not due. These are practice sessions.
+An accepted answer records private session progress and counts as an answer for future
+unanswered selection. It neither enrolls an item nor advances FSRS or a custom plan.
+New history starts require a separate opt-in that defaults to disabled.
+
 <a id="learning-session-presentation"></a>
 ## First Learning enrollment and question order (#578) — DECIDED
 

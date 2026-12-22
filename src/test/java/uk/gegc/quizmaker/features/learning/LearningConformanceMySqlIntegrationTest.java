@@ -129,6 +129,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
         "quizmaker.learning.sessions-enabled=true",
         "quizmaker.learning.sets-enabled=true",
         "quizmaker.learning.nested-sessions-enabled=true",
+        "quizmaker.learning.history-sessions-enabled=true",
         "quizmaker.learning.custom-plans-enabled=true",
         "quizmaker.learning.custom-reviews-enabled=true",
         "quizmaker.learning.due.max-batch-size=20",
@@ -148,7 +149,8 @@ class LearningConformanceMySqlIntegrationTest {
             Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     /** Learning-owned rows in foreign-key deletion order; used for class-local cleanup only. */
     private static final List<String> LEARNING_TABLES = List.of("learning_enrollment_item", "learning_enrollment",
-            "learning_prepared_publication", "learning_session_response", "learning_session_start", "learning_cycle_session",
+            "learning_prepared_publication", "learning_history_result", "learning_history_mistake",
+            "learning_session_response", "learning_session_start", "learning_cycle_session",
             "learning_custom_change", "learning_custom_stage", "learning_custom_state",
             "learning_plan_command", "learning_plan_question_override", "learning_plan_quiz_default",
             "learning_plan_version", "learning_plan",
@@ -1084,6 +1086,390 @@ class LearningConformanceMySqlIntegrationTest {
         assertSameElements(textValues(formB.path("items"), "questionRevisionId"), strings(revisionB.questions()), "revision B session uses B questions");
         assertThat(textValues(formB.path("items"), "questionText").contains("Edited after publication A")).as("revision B shows the edited text").isTrue();
         assertThat(count("learning_review_event")).isEqualTo(2);
+    }
+
+    @Test
+    void historySessionMistakesRespectReleaseAndRetainTheAuthorizedFormAfterCorrection() throws Exception {
+        var anna = persona("mistake-session", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var bob = persona("foreign-history", "QUIZ_UPDATE", "ATTEMPT_READ");
+        var source = publishedQuiz(anna, "Wrong answer", "Correct answer", "Unanswered");
+        var attempt = historyAttempt(anna, source, List.of(false, true), false);
+        var original = historyStart(source, Mode.INCORRECT_ONLY, 3);
+        var before = learningChecksums();
+        assertProblem(perform(learningPost(anna, "/sessions", original)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+        assertThat(learningChecksums()).isEqualTo(before);
+
+        resultReleases.release(historySubmissionId(attempt));
+        var concurrent = whileLearnerIsLocked(anna, () -> learningPost(anna, "/sessions", original),
+                () -> learningPost(anna, "/sessions", original));
+        var view = json.readTree(body(concurrent.get(0), 200));
+        assertThat(json.readTree(body(concurrent.get(1), 200))).isEqualTo(view);
+        assertThat(count("learning_session_start")).isOne();
+        var session = UUID.fromString(view.path("sessionId").asText());
+        assertThat(view.path("mode").asText()).isEqualTo("PRACTICE");
+        assertThat(textValues(view.path("items"), "questionRevisionId"))
+                .containsExactly(source.questions().get(0).toString());
+        assertThat(count("learning_history_result")).isOne();
+        assertProblem(perform(resume(bob, session)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+
+        CLOCK.set(now.plusSeconds(1));
+        historyAttempt(anna, source, List.of(), true);
+        var afterOmission = request(anna, "/sessions", historyStart(source, Mode.INCORRECT_ONLY, 3));
+        assertThat(textValues(afterOmission.path("items"), "questionRevisionId"))
+                .containsExactly(source.questions().get(0).toString());
+        CLOCK.set(now.plusSeconds(2));
+        historyAttempt(anna, source, List.of(true), true);
+        assertThat(request(anna, "/sessions", historyStart(source, Mode.INCORRECT_ONLY, 3)).path("outcome").asText())
+                .isEqualTo("EMPTY_COMPLETE");
+        assertThat(request(anna, "/sessions", original)).isEqualTo(view);
+
+        var key = UUID.randomUUID();
+        var item = view.path("nextItemId").asText();
+        var response = respond(anna, session, key, 1, item, "GOOD", true);
+        var accepted = json.readTree(body(perform(response).andReturn(), 200));
+        assertThat(accepted.path("nextDueAt").isNull()).isTrue();
+        assertThat(accepted.path("completed").asBoolean()).isTrue();
+        assertThat(count("learning_session_response")).isOne();
+
+        // Removing live release evidence must block saved form access and an exact accepted replay.
+        var releaseId = sql.queryForObject("""
+                SELECT BIN_TO_UUID(p.id) FROM attempt_result_release p
+                JOIN attempt_automatic_result r ON r.id=p.result_id WHERE r.attempt_id=UUID_TO_BIN(?)
+                """, String.class, attempt.toString());
+        assertThat(sql.update("UPDATE attempt_trace_event SET reason_code='GRADED' WHERE event_id=UUID_TO_BIN(?)",
+                releaseId)).isOne();
+        try {
+            assertProblem(perform(resume(anna, session)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+            assertProblem(perform(learningPost(anna, "/sessions", original)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+            assertProblem(perform(response).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+        } finally {
+            sql.update("UPDATE attempt_trace_event SET reason_code='RELEASED' WHERE event_id=UUID_TO_BIN(?)", releaseId);
+        }
+        assertThat(json.readTree(body(perform(response).andReturn(), 200))).isEqualTo(accepted);
+        assertThat(count("learning_session_response")).isOne();
+        assertThat(count("learning_schedule_cycle")).isZero();
+    }
+
+    @Test
+    void historySessionUnansweredUsesActiveAnswersAndCommitsPracticeWithoutScheduling() throws Exception {
+        var anna = persona("unanswered-session", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var source = publishedQuiz(anna, "Accepted while active", "Never enrolled", "Scheduled for later");
+        var started = historyStartedAttempt(anna, source,
+                new ResolvedAttemptPolicy.TimingPolicy(ResolvedAttemptPolicy.TimingMode.NONE));
+        asPrincipal(anna, () -> {
+            var item = attemptDelivery.read(started.attemptId()).form().items().get(0);
+            return attemptResponses.accept(new ResponseAcceptanceService.Command(started.attemptId(), item.id(),
+                    started.stateVersion(), CommandReceipt.Key.from("active-unanswered-" + UUID.randomUUID()),
+                    item.type(), json.createObjectNode().put("answer", true)));
+        });
+        // Enrollment and delivery alone leave the third question eligible.
+        body(perform(enroll(anna, source, UUID.randomUUID(), List.of(source.questions().get(2)))).andReturn(), 200);
+        sql.update("UPDATE quizzes SET shuffle_learning_questions=TRUE WHERE quiz_id=UUID_TO_BIN(?)",
+                source.quizId().toString());
+        var original = historyStart(source, Mode.UNSEEN_ONLY, 2);
+        var view = request(anna, "/sessions", original);
+        assertThat(textValues(view.path("items"), "questionRevisionId"))
+                .containsExactly(source.questions().get(1).toString(), source.questions().get(2).toString());
+        var session = UUID.fromString(view.path("sessionId").asText());
+        var key = UUID.randomUUID();
+        var item = view.path("nextItemId").asText();
+        var response = respond(anna, session, key, 1, item, "GOOD", true);
+        var responses = whileLearnerIsLocked(anna, () -> respond(anna, session, key, 1, item, "GOOD", true),
+                () -> respond(anna, session, key, 1, item, "GOOD", true));
+        var accepted = json.readTree(body(responses.get(0), 200));
+        assertThat(json.readTree(body(responses.get(1), 200))).isEqualTo(accepted);
+        assertProblem(perform(respond(anna, session, key, 1, item, "GOOD", false)).andReturn(),
+                409, ErrorTypes.IDEMPOTENCY_CONFLICT);
+        var changed = original.deepCopy();
+        ((ObjectNode) changed.path("historySelection")).put("mode", Mode.INCORRECT_ONLY.name());
+        assertProblem(perform(learningPost(anna, "/sessions", changed)).andReturn(), 409, ErrorTypes.IDEMPOTENCY_CONFLICT);
+        assertThat(request(anna, "/sessions", original)).isEqualTo(view);
+        var resumed = json.readTree(body(perform(resume(anna, session)).andReturn(), 200));
+        assertThat(resumed.path("reviewedItems").asInt()).isOne();
+        assertThat(textValues(resumed.path("items"), "questionRevisionId"))
+                .containsExactlyElementsOf(textValues(view.path("items"), "questionRevisionId"));
+        var fresh = request(anna, "/sessions", historyStart(source, Mode.UNSEEN_ONLY, 2));
+        assertThat(textValues(fresh.path("items"), "questionRevisionId")).containsExactly(source.questions().get(2).toString());
+        var last = json.readTree(body(perform(respond(anna, session, UUID.randomUUID(), 2, accepted.path("nextItemId").asText(),
+                "GOOD", true)).andReturn(), 200));
+        assertThat(last.path("nextDueAt").isNull()).isTrue();
+        assertThat(last.path("completed").asBoolean()).isTrue();
+        assertThat(sql.queryForList("SELECT sequence FROM learning_fsrs_state", Long.class)).containsOnly(0L);
+        assertThat(count("learning_cycle_session")).isZero();
+        assertThat(count("learning_session_response")).isEqualTo(2);
+        assertThat(count("learning_review_event")).isZero();
+        assertThat(count("learning_enrollment")).isOne();
+        edit(anna, source.authored().get(0), "Revised after the session");
+        var revisionB = publish(anna, source.quizId(), 1, source.authored());
+        var nextEdition = request(anna, "/sessions", historyStart(revisionB, Mode.UNSEEN_ONLY, 3));
+        assertThat(textValues(nextEdition.path("items"), "questionRevisionId"))
+                .containsExactlyElementsOf(strings(revisionB.questions()));
+        assertThat(request(anna, "/sessions", original)).isEqualTo(view);
+    }
+
+    @Test
+    void historySessionOptInOnlyGatesFreshStarts() throws Exception {
+        var anna = persona("history-opt-in", "QUIZ_UPDATE");
+        var source = publishedQuiz(anna, "Unanswered");
+        var original = historyStart(source, Mode.UNSEEN_ONLY, 1);
+        var view = request(anna, "/sessions", original);
+        var disabled = new org.springframework.core.env.MapPropertySource("disable-history-test",
+                Map.of("quizmaker.learning.history-sessions-enabled", false));
+        environment.getPropertySources().addFirst(disabled);
+        try {
+            assertProblem(perform(learningPost(anna, "/sessions", historyStart(source, Mode.UNSEEN_ONLY, 1))).andReturn(),
+                    422, ErrorTypes.INVALID_ARGUMENT);
+            assertThat(request(anna, "/sessions", original)).isEqualTo(view);
+            var session = UUID.fromString(view.path("sessionId").asText());
+            assertThat(body(perform(resume(anna, session)).andReturn(), 200)).isNotEmpty();
+            body(perform(respond(anna, session, UUID.randomUUID(), 1, view.path("nextItemId").asText(), "GOOD", true))
+                    .andReturn(), 200);
+            assertThat(count("learning_session_start")).isOne();
+        } finally {
+            environment.getPropertySources().remove(disabled.getName());
+        }
+    }
+
+    @Test
+    void historySessionResumeUsesBoundedMetadataReadsAcrossMultipleAttempts() throws Exception {
+        var anna = persona("history-budget", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var source = publishedQuiz(anna, "First", "Second", "Third", "Fourth", "Fifth");
+        historyAttempt(anna, source, List.of(false, false, false, false, false), true);
+        var compact = request(anna, "/sessions", historyStart(source, Mode.INCORRECT_ONLY, 1));
+        CLOCK.set(now.plusSeconds(1));
+        historyAttempt(anna, source, List.of(false, false, false), true);
+        var larger = request(anna, "/sessions", historyStart(source, Mode.INCORRECT_ONLY, 5));
+        assertThat(larger.path("items").size()).isEqualTo(5);
+        assertThat(sql.queryForObject("SELECT COUNT(DISTINCT result_id) FROM learning_history_result", Integer.class))
+                .isEqualTo(2);
+        long before = statementCount();
+        body(perform(resume(anna, UUID.fromString(compact.path("sessionId").asText()))).andReturn(), 200);
+        long compactStatements = statementCount() - before;
+        before = statementCount();
+        body(perform(resume(anna, UUID.fromString(larger.path("sessionId").asText()))).andReturn(), 200);
+        long largerStatements = statementCount() - before;
+        assertThat(compactStatements).isPositive();
+        assertThat(largerStatements).isEqualTo(compactStatements);
+    }
+
+    @Test
+    void historySessionResponseFailureAfterProgressWriteRollsBackAndTheSameCommandSucceeds() throws Exception {
+        var anna = persona("history-rollback", "QUIZ_UPDATE");
+        var source = publishedQuiz(anna, "Unanswered");
+        var view = request(anna, "/sessions", historyStart(source, Mode.UNSEEN_ONLY, 1));
+        var session = UUID.fromString(view.path("sessionId").asText());
+        var key = UUID.randomUUID();
+        var response = respond(anna, session, key, 1, view.path("nextItemId").asText(), "GOOD", true);
+        var before = learningChecksums();
+        sql.execute("""
+                CREATE TRIGGER history_response_test_failure BEFORE INSERT ON learning_session_response
+                FOR EACH ROW
+                BEGIN
+                    SET @history_response_test_progress=(SELECT reviewed_items FROM learning_session_start WHERE session_id=NEW.session_id);
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test response write failure';
+                END
+                """);
+        try {
+            var owner = new TransactionTemplate(transactions);
+            owner.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+            owner.executeWithoutResult(status -> {
+                sql.execute("SET @history_response_test_progress=NULL");
+                try {
+                    assertProblem(perform(response).andReturn(), 503, null);
+                    assertThat(sql.queryForObject("SELECT @history_response_test_progress", Integer.class)).isOne();
+                    assertThat(status.isRollbackOnly()).isTrue();
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                } finally {
+                    sql.execute("SET @history_response_test_progress=NULL");
+                    status.setRollbackOnly();
+                }
+            });
+        } finally {
+            sql.execute("DROP TRIGGER history_response_test_failure");
+        }
+        assertThat(learningChecksums()).isEqualTo(before);
+        var receipt = json.readTree(body(perform(response).andReturn(), 200));
+        assertThat(receipt.path("completed").asBoolean()).isTrue();
+        assertThat(count("learning_session_response")).isOne();
+    }
+
+    @Test
+    void historySessionFailureAfterFormAndStartRollsBackWithTheCommandDebit() throws Exception {
+        var anna = persona("history-start-rollback", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var source = publishedQuiz(anna, "Wrong answer");
+        historyAttempt(anna, source, List.of(false), true);
+        var original = historyStart(source, Mode.INCORRECT_ONLY, 1);
+        var before = learningChecksums();
+        sql.execute("""
+                CREATE TRIGGER history_start_test_failure BEFORE INSERT ON learning_history_result
+                FOR EACH ROW
+                BEGIN
+                    SET @history_start_test_written=(SELECT COUNT(*) FROM learning_session_start WHERE form_id=NEW.form_id);
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test history evidence write failure';
+                END
+                """);
+        try {
+            var owner = new TransactionTemplate(transactions);
+            owner.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+            owner.executeWithoutResult(status -> {
+                sql.execute("SET @history_start_test_written=NULL");
+                try {
+                    assertProblem(perform(learningPost(anna, "/sessions", original)).andReturn(), 503, null);
+                    assertThat(sql.queryForObject("SELECT @history_start_test_written", Integer.class)).isOne();
+                    assertThat(status.isRollbackOnly()).isTrue();
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                } finally {
+                    sql.execute("SET @history_start_test_written=NULL");
+                    status.setRollbackOnly();
+                }
+            });
+        } finally {
+            sql.execute("DROP TRIGGER history_start_test_failure");
+        }
+        assertThat(learningChecksums()).isEqualTo(before);
+        assertThat(request(anna, "/sessions", original).path("items").size()).isOne();
+        assertThat(count("learning_history_result")).isOne();
+    }
+
+    @Test
+    void historySessionProtectsExcludedCorrectionsAndEmptySelections() throws Exception {
+        var anna = persona("protected-history", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var source = publishedQuiz(anna, "Corrected question", "Remaining mistake");
+        historyAttempt(anna, source, List.of(false, false), true);
+        CLOCK.set(now.plusSeconds(1));
+        var correction = historyAttempt(anna, source, List.of(true), true);
+        var request = historyStart(source, Mode.INCORRECT_ONLY, 1);
+        var form = request(anna, "/sessions", request);
+        var session = UUID.fromString(form.path("sessionId").asText());
+        assertThat(textValues(form.path("items"), "questionRevisionId"))
+                .containsExactly(source.questions().get(1).toString());
+        assertThat(count("learning_history_result")).isEqualTo(2);
+        var key = UUID.randomUUID();
+        var response = respond(anna, session, key, 1, form.path("nextItemId").asText(), "GOOD", true);
+        var before = learningChecksums();
+        var release = historyEvent(correction, true);
+        try {
+            changeHistoryEvent(release, "GRADED");
+            assertProblem(perform(learningPost(anna, "/sessions", historyStart(source, Mode.INCORRECT_ONLY, 1))).andReturn(),
+                    404, ErrorTypes.RESOURCE_NOT_FOUND);
+            assertProblem(perform(resume(anna, session)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+            assertProblem(perform(learningPost(anna, "/sessions", request)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+            assertProblem(perform(response).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+            assertThat(learningChecksums()).isEqualTo(before);
+        } finally {
+            changeHistoryEvent(release, "RELEASED");
+        }
+        assertThat(request(anna, "/sessions", request)).isEqualTo(form);
+        var accepted = body(perform(response).andReturn(), 200);
+        try {
+            changeHistoryEvent(release, "GRADED");
+            assertProblem(perform(response).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+        } finally {
+            changeHistoryEvent(release, "RELEASED");
+        }
+        assertSame(body(perform(response).andReturn(), 200), accepted, "restored correction permits the exact answer receipt");
+        assertThat(count("learning_session_response")).isOne();
+        // A V208 start has no complete proof count, even if its included mistake is still retained.
+        assertThat(sql.update("UPDATE learning_session_start SET history_result_count=NULL WHERE session_id=UUID_TO_BIN(?)",
+                session.toString())).isOne();
+        assertProblem(perform(resume(anna, session)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+
+        var allCorrect = publishedQuiz(anna, "Correct question");
+        var result = historyAttempt(anna, allCorrect, List.of(true), true);
+        var emptyRequest = historyStart(allCorrect, Mode.INCORRECT_ONLY, 1);
+        var empty = request(anna, "/sessions", emptyRequest);
+        var emptySession = UUID.fromString(empty.path("sessionId").asText());
+        assertThat(empty.path("outcome").asText()).isEqualTo("EMPTY_COMPLETE");
+        var emptyRelease = historyEvent(result, true);
+        try {
+            changeHistoryEvent(emptyRelease, "GRADED");
+            assertProblem(perform(resume(anna, emptySession)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+            assertProblem(perform(learningPost(anna, "/sessions", emptyRequest)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+        } finally {
+            changeHistoryEvent(emptyRelease, "RELEASED");
+        }
+        assertThat(request(anna, "/sessions", emptyRequest)).isEqualTo(empty);
+    }
+
+    @Test
+    void historySessionRejectsDamagedGradingEvidenceBeforeReadingOrReturningAnyReceipt() throws Exception {
+        var anna = persona("damaged-history", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var source = publishedQuiz(anna, "Wrong answer");
+        var attempt = historyAttempt(anna, source, List.of(false), true);
+        var request = historyStart(source, Mode.INCORRECT_ONLY, 1);
+        var form = request(anna, "/sessions", request);
+        var session = UUID.fromString(form.path("sessionId").asText());
+        var response = respond(anna, session, UUID.randomUUID(), 1, form.path("nextItemId").asText(), "GOOD", true);
+        var before = learningChecksums();
+        var created = historyEvent(attempt, false);
+        try {
+            changeHistoryEvent(created, "ACCEPTED");
+            assertProblem(perform(learningPost(anna, "/sessions", historyStart(source, Mode.INCORRECT_ONLY, 1))).andReturn(),
+                    500, null);
+            assertProblem(perform(resume(anna, session)).andReturn(), 500, null);
+            assertProblem(perform(learningPost(anna, "/sessions", request)).andReturn(), 500, null);
+            assertProblem(perform(response).andReturn(), 500, null);
+            assertThat(learningChecksums()).isEqualTo(before);
+        } finally {
+            changeHistoryEvent(created, "GRADED");
+        }
+        var accepted = body(perform(response).andReturn(), 200);
+        var after = learningChecksums();
+        try {
+            changeHistoryEvent(created, "ACCEPTED");
+            assertProblem(perform(response).andReturn(), 500, null);
+            assertThat(learningChecksums()).isEqualTo(after);
+        } finally {
+            changeHistoryEvent(created, "GRADED");
+        }
+        assertSame(body(perform(response).andReturn(), 200), accepted, "restored integrity permits the exact receipt");
+        assertThat(count("learning_session_response")).isOne();
+    }
+
+    private String historyEvent(UUID attempt, boolean release) {
+        return sql.queryForObject(release ? """
+                SELECT BIN_TO_UUID(p.id) FROM attempt_result_release p
+                JOIN attempt_automatic_result r ON r.id=p.result_id WHERE r.attempt_id=UUID_TO_BIN(?)
+                """ : "SELECT BIN_TO_UUID(id) FROM attempt_automatic_result WHERE attempt_id=UUID_TO_BIN(?)",
+                String.class, attempt.toString());
+    }
+
+    private void changeHistoryEvent(String event, String reason) {
+        assertThat(sql.update("UPDATE attempt_trace_event SET reason_code=? WHERE event_id=UUID_TO_BIN(?)",
+                reason, event)).isOne();
+    }
+
+    @Test
+    void historySessionRejectsAmbiguousStartJsonBeforeCommittingADueSessionOrDebit() throws Exception {
+        var anna = persona("ambiguous-history", "QUIZ_UPDATE");
+        var source = publishedQuiz(anna, "Due question");
+        body(perform(enroll(anna, source, UUID.randomUUID(), source.questions())).andReturn(), 200);
+        var history = historyStart(source, Mode.INCORRECT_ONLY, 1);
+        String original = history.toString();
+        String open = original.substring(0, original.length() - 1);
+        var explicitNull = history.deepCopy().putNull("historySelection");
+        var before = learningChecksums();
+        for (String malformed : List.of(
+                open + ",\"historySelection\":{\"mode\":\"UNSEEN_ONLY\"}}",
+                open + ",\"historySelection\":null}",
+                original + " {", original + " {}", explicitNull.toString())) {
+            assertProblem(perform(authorized(post(ROOT + "/sessions"), anna)
+                    .contentType("application/json").content(malformed)).andReturn(), 400, ErrorTypes.INVALID_ARGUMENT);
+            assertThat(learningChecksums()).isEqualTo(before);
+        }
+        history.remove("historySelection");
+        var due = request(anna, "/sessions", history);
+        assertThat(due.path("mode").asText()).isEqualTo("DUE");
+        assertThat(due.path("items").size()).isOne();
+        assertThat(count("learning_review_event")).isZero();
+    }
+
+    private ObjectNode historyStart(Source source, Mode mode, int limit) {
+        var start = command(UUID.randomUUID(), source).put("limit", limit);
+        start.putObject("historySelection").put("mode", mode.name());
+        return start;
     }
 
     @Test

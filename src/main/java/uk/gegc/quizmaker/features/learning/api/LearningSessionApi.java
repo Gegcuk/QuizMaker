@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.learning.api;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -34,7 +35,7 @@ public final class LearningSessionApi {
 
     static final class SessionSourceDeserializer extends JsonDeserializer<SessionSource> {
         @Override public SessionSource deserialize(JsonParser input, DeserializationContext context) throws IOException {
-            JsonNode source = input.getCodec().readTree(input);
+            JsonNode source = context.readTree(input);
             return switch (source.path("kind").asText()) {
                 case "QUIZ_REVISION" -> input.getCodec().treeToValue(source, SourceRef.class);
                 case "NESTED_SET" -> {
@@ -89,15 +90,25 @@ public final class LearningSessionApi {
     public record StartRequest(@NotNull UUID commandId,
                                @NotNull @Valid @JsonDeserialize(using = SessionSourceDeserializer.class) SessionSource source,
                                @NotNull @Valid Configuration configuration,
-                               @Positive @Schema(description = "Maximum due items to select, within the configured server bound. Use 1 with selection.") int limit,
-                               @Valid @Schema(description = "Omit for the existing due selection.") Selection selection) {
+                               @Positive @Schema(description = "Maximum due or history items within the configured bound. Use 1 with selection.") int limit,
+                               @Valid @Schema(description = "Single enrolled question. Mutually exclusive with historySelection.") Selection selection,
+                               @Valid @JsonInclude(JsonInclude.Include.NON_NULL)
+                               @Schema(description = "Optional selection from personal history for QUIZ_REVISION only. Omit both selections for due items.")
+                               HistorySelection historySelection) {
+        public StartRequest(UUID commandId, SessionSource source, Configuration configuration, int limit, Selection selection) {
+            this(commandId, source, configuration, limit, selection, null);
+        }
         LearningStudyService.Start domain() {
+            LearningSessionException.require(historySelection == null || selection == null && source instanceof SourceRef,
+                    LearningSessionException.Reason.INVALID_INPUT);
             var quiz = source instanceof SourceRef single ? single.domain() : null;
             var set = source instanceof SetSourceRef nested ? nested.checkedId() : null;
-            var mode = selection == null ? LearningReview.Mode.DUE : selection.mode().domain();
+            var mode = historySelection != null ? LearningReview.Mode.PRACTICE
+                    : selection == null ? LearningReview.Mode.DUE : selection.mode().domain();
             var question = selection == null ? null : selection.questionRevisionId();
             var publication = selection == null || selection.publication() == null ? null : selection.publication().domain();
-            return new LearningStudyService.Start(commandId, quiz, limit, mode, question, set, publication);
+            return new LearningStudyService.Start(commandId, quiz, limit, mode, question, set, publication,
+                    historySelection == null ? null : LearningHistorySelection.Mode.valueOf(historySelection.mode().name()));
         }
         @Override public String toString() { return "StartLearningSessionRequest[redacted]"; }
     }
@@ -123,6 +134,34 @@ public final class LearningSessionApi {
         }
 
         LearningReview.Mode domain() { return LearningReview.Mode.valueOf(name()); }
+    }
+
+    @Schema(name = "LearningHistorySelection", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
+            description = "Personal history for one exact publication. INCORRECT_ONLY uses released assessment mistakes. UNSEEN_ONLY excludes accepted assessment answers and saved Learning responses.")
+    @JsonDeserialize(using = HistorySelectionDeserializer.class)
+    public record HistorySelection(@NotNull HistorySelectionMode mode) { }
+
+    public enum HistorySelectionMode { INCORRECT_ONLY, UNSEEN_ONLY }
+
+    static final class HistorySelectionDeserializer extends JsonDeserializer<HistorySelection> {
+        @Override public HistorySelection getNullValue(DeserializationContext context) {
+            throw new LearningSessionException(LearningSessionException.Reason.INVALID_INPUT);
+        }
+
+        @Override public HistorySelection getAbsentValue(DeserializationContext context) { return null; }
+
+        @Override public HistorySelection deserialize(JsonParser input, DeserializationContext context) throws IOException {
+            LearningSessionException.require(input.isExpectedStartObjectToken() && input.nextToken() == JsonToken.FIELD_NAME
+                            && "mode".equals(input.currentName()) && input.nextToken() == JsonToken.VALUE_STRING,
+                    LearningSessionException.Reason.INVALID_INPUT);
+            var mode = switch (input.getText()) {
+                case "INCORRECT_ONLY" -> HistorySelectionMode.INCORRECT_ONLY;
+                case "UNSEEN_ONLY" -> HistorySelectionMode.UNSEEN_ONLY;
+                default -> throw new LearningSessionException(LearningSessionException.Reason.INVALID_INPUT);
+            };
+            LearningSessionException.require(input.nextToken() == JsonToken.END_OBJECT, LearningSessionException.Reason.INVALID_INPUT);
+            return new HistorySelection(mode);
+        }
     }
 
     @Schema(name = "RespondToLearningItemRequest", description = "Online answer and self-rating for the next saved item. Repeat the same command ID and input after response loss.")

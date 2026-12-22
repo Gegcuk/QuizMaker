@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.learning.application;
 
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningReview;
+import uk.gegc.quizmaker.features.learning.domain.model.LearningHistorySelection;
 import java.util.List;
 import java.util.UUID;
 
@@ -9,9 +10,9 @@ import java.util.UUID;
 public interface LearningStudyService {
     record Enroll(UUID commandId, Source source, List<UUID> questions) { }
     record Start(UUID commandId, Source source, int limit, LearningReview.Mode mode, UUID questionRevisionId,
-                 UUID setId, Source selectedPublication) {
+                 UUID setId, Source selectedPublication, LearningHistorySelection.Mode historySelection) {
         public Start(UUID commandId, Source source, int limit, LearningReview.Mode mode, UUID questionRevisionId) {
-            this(commandId, source, limit, mode, questionRevisionId, null, null);
+            this(commandId, source, limit, mode, questionRevisionId, null, null, null);
         }
 
         public Start(UUID commandId, Source source, int limit) {

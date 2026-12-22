@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning.domain.repository;
 
 import uk.gegc.quizmaker.features.learning.application.LearningStudyService.EnrolledItem;
+import uk.gegc.quizmaker.features.learning.domain.model.LearningHistorySelection;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningReview.Acknowledgement;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningReview.Mode;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSchedule.Expected;
@@ -11,7 +12,8 @@ import java.util.UUID;
 
 /** Public-command evidence; all operations require the owning transaction. */
 public interface LearningStudyRepository {
-    record Start(int limit, UUID formId, Mode mode, UUID selectedQuestion, int reviewedItems, boolean superseded) { }
+    record Start(int limit, UUID formId, Mode mode, UUID selectedQuestion, int reviewedItems, boolean superseded,
+                 LearningHistorySelection.Mode historySelection, Integer historySelectionVersion, Integer historyResultCount) { }
     record Enrollment(UUID revisionId, int count) { }
     record Capture(int position, UUID questionRevisionId, Expected captured, Long activeSequence, String strategy) { }
     record ResponseReceipt(String fingerprint, Acknowledgement acknowledgement) {
@@ -23,7 +25,9 @@ public interface LearningStudyRepository {
     boolean shuffleQuestions(UUID quizId);
     Optional<Start> start(UUID sessionId);
     Optional<Start> lockStart(UUID sessionId);
-    void recordStart(UUID sessionId, UUID formId, int limit, boolean shuffled, Mode mode, UUID selectedQuestion);
+    void recordStart(UUID sessionId, UUID formId, int limit, boolean shuffled, Mode mode, UUID selectedQuestion,
+                     LearningHistorySelection.Mode historySelection, Integer historyResultCount);
+    void recordHistoryResults(UUID formId, List<UUID> resultIds);
     Optional<Enrollment> enrollment(UUID learner, UUID command);
     List<EnrolledItem> enrolledItems(UUID learner, UUID command);
     void recordEnrollment(UUID learner, UUID command, UUID revision, List<EnrolledItem> items);

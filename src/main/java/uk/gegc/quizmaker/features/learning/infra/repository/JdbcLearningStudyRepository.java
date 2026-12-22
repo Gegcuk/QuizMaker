@@ -7,6 +7,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.learning.application.LearningStudyService.EnrolledItem;
 import uk.gegc.quizmaker.features.learning.application.LearningSessionCompletionVerifier;
+import uk.gegc.quizmaker.features.learning.domain.model.LearningHistorySelection;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningReview.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSchedule.Expected;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSchedule.Rating;
@@ -58,20 +59,34 @@ public class JdbcLearningStudyRepository implements LearningStudyRepository, Lea
     private Optional<Start> start(UUID sessionId, boolean lock) {
         return safe(() -> jdbc.query("""
                 SELECT requested_size, BIN_TO_UUID(form_id), review_mode, BIN_TO_UUID(selected_question_id),
-                       reviewed_items, superseded
+                       reviewed_items, superseded, history_selection, history_selection_version, history_result_count
                 FROM learning_session_start
                 WHERE session_id=UUID_TO_BIN(?)
                 """ + (lock ? " FOR UPDATE" : ""), (r,n) -> new Start(r.getInt(1), uuid(r.getString(2)),
-                        Mode.valueOf(r.getString(3)), uuid(r.getString(4)), r.getInt(5), r.getBoolean(6)), sessionId.toString())
+                        Mode.valueOf(r.getString(3)), uuid(r.getString(4)), r.getInt(5), r.getBoolean(6),
+                        r.getString(7) == null ? null : LearningHistorySelection.Mode.valueOf(r.getString(7)),
+                        r.getObject(8, Integer.class), r.getObject(9, Integer.class)), sessionId.toString())
                 .stream().findFirst());
     }
 
-    @Override public void recordStart(UUID sessionId, UUID formId, int limit, boolean shuffled, Mode mode, UUID selectedQuestion) {
+    @Override public void recordStart(UUID sessionId, UUID formId, int limit, boolean shuffled, Mode mode,
+                                     UUID selectedQuestion, LearningHistorySelection.Mode historySelection, Integer historyResultCount) {
         safe(() -> jdbc.update("""
-                INSERT INTO learning_session_start(session_id,form_id,requested_size,shuffled,review_mode,selected_question_id)
-                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),?,?,?,UUID_TO_BIN(?))
+                INSERT INTO learning_session_start(session_id,form_id,requested_size,shuffled,review_mode,selected_question_id,
+                                                   history_selection,history_selection_version,history_result_count)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),?,?,?,UUID_TO_BIN(?),?,?,?)
                 """, sessionId.toString(), formId.toString(), limit, shuffled, mode.name(),
-                selectedQuestion == null ? null : selectedQuestion.toString()));
+                selectedQuestion == null ? null : selectedQuestion.toString(),
+                historySelection == null ? null : historySelection.name(), historySelection == null ? null : 1, historyResultCount));
+    }
+
+    @Override public void recordHistoryResults(UUID formId, List<UUID> resultIds) {
+        if (resultIds.isEmpty()) return;
+        var rows = resultIds.stream().map(resultId -> new Object[]{formId.toString(), resultId.toString()}).toList();
+        safe(() -> jdbc.batchUpdate("""
+                INSERT INTO learning_history_result(form_id,result_id)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))
+                """, rows));
     }
 
     @Override public Optional<Enrollment> enrollment(UUID learner, UUID command) {

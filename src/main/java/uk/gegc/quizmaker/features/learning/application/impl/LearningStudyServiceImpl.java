@@ -50,6 +50,8 @@ public class LearningStudyServiceImpl implements LearningStudyService {
     private final LearningScheduleService schedules;
     private final List<LearningCycleService> mixedCycles;
     private final LearningDueSelectionService selection;
+    private final LearningHistorySelectionService history;
+    private final LearningHistoryAccess historyAccess;
     private final LearningDueSelectionConfig limits;
     private final LearningItemMaterial material;
     private final LearningSessionService sessions;
@@ -82,10 +84,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             require(command.questions().size() <= max, INVALID_INPUT);
             var questions = new ArrayList<>(command.questions());
             require(!questions.contains(null) && new HashSet<>(questions).size() == questions.size(), INVALID_INPUT);
-            if (!repository.prepared(source.quizRevisionId())) {
-                bindings.bind(source.quizId(), source.quizRevisionId());
-                repository.recordPreparation(source.quizRevisionId());
-            }
+            prepare(source);
             material.describe(learner, source, questions);
             var enrolled = new ArrayList<EnrolledItem>(questions.size());
             for (var question : questions) {
@@ -99,24 +98,40 @@ public class LearningStudyServiceImpl implements LearningStudyService {
     }
 
     @Override public LearningFormService.View start(Start command) {
-        return execute("start", () -> {
+        String operation = command == null || command.historySelection() == null ? "start"
+                : switch (command.historySelection()) {
+                    case INCORRECT_ONLY -> "start_history_mistakes";
+                    case UNSEEN_ONLY -> "start_history_unanswered";
+                };
+        return execute(operation, () -> {
             require(command != null && (command.source() == null) != (command.setId() == null) && command.commandId() != null
                     && command.limit() > 0 && command.mode() != null, INVALID_INPUT);
             boolean nested = command.setId() != null;
-            require(command.mode() == Mode.DUE ? command.questionRevisionId() == null && command.selectedPublication() == null
-                    : command.limit() == 1 && command.questionRevisionId() != null
-                      && nested == (command.selectedPublication() != null), INVALID_INPUT);
+            var historyMode = command.historySelection();
+            boolean explicit = historyMode == null && command.mode() != Mode.DUE;
+            if (explicit) {
+                require(command.limit() == 1 && command.questionRevisionId() != null
+                        && nested == (command.selectedPublication() != null), INVALID_INPUT);
+            } else {
+                require(command.questionRevisionId() == null && command.selectedPublication() == null, INVALID_INPUT);
+                require(historyMode == null || !nested && command.mode() == Mode.PRACTICE, INVALID_INPUT);
+            }
             if (nested) budget.lockForMutation(LearningActor.lock(users));
             boolean newStartsAllowed = !nested || environment.getProperty("quizmaker.learning.nested-sessions-enabled", Boolean.class, false)
                     && environment.getProperty("quizmaker.learning.sets-enabled", Boolean.class, false);
+            if (historyMode != null) {
+                newStartsAllowed = environment.getProperty("quizmaker.learning.history-sessions-enabled", Boolean.class, false);
+            }
             // Session creation already owns D33 admission. Capture and materialization belong to that same command.
             var creation = sessions.create(new LearningSessionService.Create(1, command.commandId(), command.source(),
                     FsrsManifest.approved(), command.setId(), newStartsAllowed));
             var session = creation.session();
             if (creation.replayed()) {
                 var saved = repository.start(session.id()).orElseThrow(() -> new LearningSessionException(CONFLICT));
+                authorizeHistory(session, saved);
                 require(saved.limit() == command.limit() && saved.mode() == command.mode()
-                        && Objects.equals(saved.selectedQuestion(), command.questionRevisionId()), CONFLICT);
+                        && Objects.equals(saved.selectedQuestion(), command.questionRevisionId())
+                        && saved.historySelection() == historyMode, CONFLICT);
                 var view = readForm(session.id(), saved);
                 if (nested && command.mode() != Mode.DUE) {
                     require(view.form().items().size() == 1, CORRUPT);
@@ -124,6 +139,8 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                 }
                 return new Observed<>(withProgress(view, saved.mode(), 0, false), "replayed");
             }
+            if (historyMode != null) return startFromHistory(session, command);
+
             List<Selected> reviewItems;
             List<LearningForm.Item> selected;
             if (nested) {
@@ -145,9 +162,45 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                         item.question(), item.expected(), session.id()));
             }
             repository.recordStart(session.id(), view.form().id(), command.limit(), shuffled,
-                    command.mode(), command.questionRevisionId());
+                    command.mode(), command.questionRevisionId(), null, null);
             return new Observed<>(withProgress(view, command.mode(), 0, false), items.isEmpty() ? "empty" : "started");
         });
+    }
+
+    private Observed<LearningFormService.View> startFromHistory(LearningSession session, Start command) {
+        var snapshot = history.selectForSession(new LearningHistorySelectionService.Select(1, session.source(),
+                command.historySelection(), command.limit(), null));
+        var selected = snapshot.selection();
+        switch (selected.availability()) {
+            case SOURCE_UNAVAILABLE -> throw new LearningSessionException(SOURCE_UNAVAILABLE);
+            case LEGACY_UNKNOWN, UNSUPPORTED -> throw new LearningSessionException(UNSUPPORTED_VERSION);
+            case COMPLETE -> { }
+        }
+        var questions = selected.items().stream().map(LearningHistorySelection.Item::questionRevisionId).toList();
+        if (!questions.isEmpty()) prepare(session.source());
+        var items = material.describe(session.learnerId(), session.source(), questions);
+        require(items.stream().map(LearningForm.Item::sourceItemId).toList()
+                .equals(selected.items().stream().map(LearningHistorySelection.Item::sourceItemId).toList()), CORRUPT);
+        var view = forms.materialize(new LearningFormService.Materialize(1, session.id(), items)).view();
+        Integer resultCount = selected.mode() == LearningHistorySelection.Mode.INCORRECT_ONLY ? snapshot.resultIds().size() : null;
+        repository.recordStart(session.id(), view.form().id(), command.limit(), false, Mode.PRACTICE, null,
+                selected.mode(), resultCount);
+        repository.recordHistoryResults(view.form().id(), snapshot.resultIds());
+        historyAccess.requireAccess(session, view.form().id(), selected.mode(), resultCount);
+        return new Observed<>(withProgress(view, Mode.PRACTICE, 0, false), items.isEmpty() ? "empty" : "started");
+    }
+
+    private void prepare(Source source) {
+        if (repository.prepared(source.quizRevisionId())) return;
+        bindings.bind(source.quizId(), source.quizRevisionId());
+        repository.recordPreparation(source.quizRevisionId());
+    }
+
+    private void authorizeHistory(LearningSession session, LearningStudyRepository.Start start) {
+        if (start.historySelection() == null) return;
+        require(session.setId() == null, CORRUPT);
+        require(Integer.valueOf(1).equals(start.historySelectionVersion()), UNSUPPORTED_VERSION);
+        historyAccess.requireAccess(session, start.formId(), start.historySelection(), start.historyResultCount());
     }
 
     private record Selected(Source source, UUID question, LearningSchedule.Expected expected) { }
@@ -187,9 +240,11 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             // Share it first so a multi-item read cannot invert completion/supersession locks.
             budget.lockForInspection(session.learnerId());
             var start = repository.start(session.id()).orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
+            authorizeHistory(session, start);
             var saved = readForm(session.id(), start);
             var view = withProgress(saved, start.mode(), start.reviewedItems(), start.superseded());
-            if (view.progress().status() == LearningReview.Status.ACTIVE && !reviewable(session, view.form(), start.reviewedItems())) {
+            if (start.historySelection() == null && view.progress().status() == LearningReview.Status.ACTIVE
+                    && !reviewable(session, view.form(), start.reviewedItems())) {
                 // The response that completed or superseded this session committed after the progress read above.
                 var current = repository.start(session.id()).orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
                 require(current.formId().equals(saved.form().id()), CORRUPT);
@@ -236,6 +291,10 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                 budget.lockForMutation(learner);
                 nestedForm = formRepository.find(session).orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
                 material.authorizeNested(session, nestedForm.items());
+            } else {
+                // Recheck the saved history before budget admission or returning an old acknowledgement.
+                authorizeHistory(session, repository.start(session.id())
+                        .orElseThrow(() -> new LearningSessionException(UNAVAILABLE)));
             }
             String fingerprint = fingerprint(command);
             budget.chargeIfNew(learner, () -> {
@@ -264,19 +323,21 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                     STALE_REVIEW);
             var item = form.items().get(position);
             String response = material.validateResponse(session, item, command.response());
-            var capture = repository.capture(session.id(), form.id(), position)
-                    .orElseThrow(() -> new LearningSessionException(STALE_REVIEW));
-            require(capture.questionRevisionId().equals(item.questionRevisionId()), CORRUPT);
-            verifyActive(capture);
             Instant nextDue = null;
-            if (start.mode() != Mode.PRACTICE) {
-                nextDue = rate(item.publicationOr(session.source()), capture, command, start.mode());
-                repository.supersedeOverlaps(session.id(), capture.captured());
+            if (start.historySelection() == null) {
+                var capture = repository.capture(session.id(), form.id(), position)
+                        .orElseThrow(() -> new LearningSessionException(STALE_REVIEW));
+                require(capture.questionRevisionId().equals(item.questionRevisionId()), CORRUPT);
+                verifyActive(capture);
+                if (start.mode() != Mode.PRACTICE) {
+                    nextDue = rate(item.publicationOr(session.source()), capture, command, start.mode());
+                    repository.supersedeOverlaps(session.id(), capture.captured());
+                }
             }
             var next = progress(form, position + 1, false);
             var result = new LearningReview.Acknowledgement(session.id(), command.commandId(), item.reference(), next, nextDue);
             repository.recordResponse(learner, form.id(), command.rating(), fingerprint, response, result);
-            if (next.completed()) release(session, form);
+            if (next.completed() && start.historySelection() == null) release(session, form);
             return new Observed<>(result, next.completed() ? "completed" : "accepted");
         });
     }

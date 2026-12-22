@@ -2006,3 +2006,24 @@ replacement cycle alongside the unchanged copy. The original app image is
 restored and the owned catalog, grant and private files are removed. Use
 `contract` to read the contracts alone, or `cleanup` with the original directory
 after an interruption.
+
+## Learning history practice (#1084)
+
+Run **63 Learning history practice** with the verified JDK 17 JAR, Newman 6.2.1
+and the idle dedicated localhost stack. Use a fresh directory for each run.
+
+```sh
+run_dir=$(mktemp -d /private/tmp/quizmaker-1084-postman-XXXXXX)
+python3 -B postman/fixtures/learning_history.py run "$run_dir"
+```
+
+The helper checks the mounted JAR, enables history and graded practice in an owned
+disposable catalog, and reads live discovery and grouped OpenAPI. The folder rejects a start
+with a duplicate selector or trailing JSON and answers an unseen question without enrollment.
+It checks exact replay and changed input, and verifies
+that new selection is empty. It then submits a real incorrect assessment answer, waits
+for its release and starts a mistake practice session. A different author is denied
+when resuming it. The helper checks three valid starts, one stored Learning answer and zero schedule writes,
+replays the answer after restart, restores the original application and verifies catalog
+and grant cleanup. Use `contract` to capture OpenAPI only, or `cleanup` with the same
+directory after an interruption.

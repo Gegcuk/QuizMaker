@@ -42,17 +42,27 @@ public class LearningHistorySelectionServiceImpl implements LearningHistorySelec
     }
 
     @Override public LearningHistorySelection select(Select request) {
+        return select(request, false).selection();
+    }
+
+    @Override public CapturedSelection selectForSession(Select request) {
+        require(request != null && request.after() == null, INVALID_INPUT);
+        return select(request, true);
+    }
+
+    private CapturedSelection select(Select request, boolean capture) {
         require(!TransactionSynchronizationManager.isActualTransactionActive()
                 || Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),
                     TransactionDefinition.ISOLATION_READ_COMMITTED), UNSUPPORTED_TRANSACTION);
         String outcome = "persistence_unavailable";
         try {
             var result = transaction.execute(status -> {
-                try { return selected(request); }
+                try { return selected(request, capture); }
                 catch (RuntimeException failure) { throw sanitized(failure); }
             });
-            outcome = result.availability() == Availability.COMPLETE ? result.outcome().name().toLowerCase(Locale.ROOT)
-                    : result.availability().name().toLowerCase(Locale.ROOT);
+            var selected = result.selection();
+            outcome = selected.availability() == Availability.COMPLETE ? selected.outcome().name().toLowerCase(Locale.ROOT)
+                    : selected.availability().name().toLowerCase(Locale.ROOT);
             return result;
         } catch (RuntimeException failure) {
             var safe = sanitized(failure);
@@ -65,7 +75,7 @@ public class LearningHistorySelectionServiceImpl implements LearningHistorySelec
         }
     }
 
-    private LearningHistorySelection selected(Select request) {
+    private CapturedSelection selected(Select request, boolean capture) {
         require(request != null && request.source() != null && request.mode() != null, INVALID_INPUT);
         require(request.version() == 1, UNSUPPORTED_VERSION);
         Integer maximum = config.getMaxBatchSize();
@@ -81,7 +91,17 @@ public class LearningHistorySelectionServiceImpl implements LearningHistorySelec
         require(access.size() == 1 && access.get(0).allows(learner, request.source()), SOURCE_UNAVAILABLE);
         int position = after == null ? -1 : after.authoredPosition();
         Batch batch;
-        if (request.mode() == Mode.INCORRECT_ONLY) {
+        List<UUID> results = List.of();
+        if (request.mode() == Mode.INCORRECT_ONLY && capture && mistakes.size() == 1) {
+            var snapshot = mistakes.get(0).snapshot(learner, request.source(), request.limit() + 1);
+            require(snapshot != null, CORRUPT);
+            batch = snapshot.batch();
+            results = snapshot.resultIds();
+            var unique = new HashSet<>(results);
+            require(batch != null && unique.size() == results.size()
+                    && batch.items().stream().allMatch(item -> item.evidence() != null
+                        && unique.contains(item.evidence().resultId())), CORRUPT);
+        } else if (request.mode() == Mode.INCORRECT_ONLY) {
             batch = mistakes.size() == 1 ? mistakes.get(0).mistakes(learner, request.source(), position, request.limit() + 1)
                     : new Batch(Availability.SOURCE_UNAVAILABLE, List.of());
         } else {
@@ -99,8 +119,9 @@ public class LearningHistorySelectionServiceImpl implements LearningHistorySelec
         var items = List.copyOf(batch.items().subList(0, Math.min(batch.items().size(), request.limit())));
         var next = more ? new Cursor(1, request.source(), request.mode(), items.get(items.size() - 1).authoredPosition()) : null;
         var outcome = items.isEmpty() ? Outcome.EMPTY : items.size() < request.limit() ? Outcome.PARTIAL : Outcome.READY;
-        return new LearningHistorySelection(1, request.source(), request.mode(), clock.instant().truncatedTo(ChronoUnit.MICROS),
+        var selected = new LearningHistorySelection(1, request.source(), request.mode(), clock.instant().truncatedTo(ChronoUnit.MICROS),
                 request.limit(), batch.availability(), outcome, items, next);
+        return new CapturedSelection(selected, results);
     }
 
     private static RuntimeException sanitized(RuntimeException failure) {
