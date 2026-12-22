@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.learning.application;
 
+import java.util.List;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSet.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
@@ -20,5 +21,6 @@ public interface LearningSetService {
     SetPage list(int limit, UUID after);
     MemberPage members(UUID setId, int limit, String after);
     ItemPage items(Scope scope, Window window, int limit, String after);
+    List<Item> selectDue(UUID setId, int limit);
     void requireItem(UUID setId, Source source, UUID question);
 }

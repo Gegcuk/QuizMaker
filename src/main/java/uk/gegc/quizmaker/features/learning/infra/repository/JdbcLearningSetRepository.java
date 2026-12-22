@@ -75,6 +75,17 @@ public class JdbcLearningSetRepository implements LearningSetRepository {
                 WHERE m.learner_id=UUID_TO_BIN(:learner) AND m.child_set_id=UUID_TO_BIN(:set)
                 """,p);
             jdbc.update("DELETE FROM learning_set_member WHERE learner_id=UUID_TO_BIN(:learner) AND (set_id=UUID_TO_BIN(:set) OR child_set_id=UUID_TO_BIN(:set))",p);
+            // The set mutation holds the same learner budget lock as nested starts and responses.
+            // End only unfinished sessions tied to this exact set and preserve their retained evidence.
+            jdbc.update("""
+                UPDATE learning_session se
+                JOIN learning_session_start st ON st.session_id=se.id
+                JOIN learning_form f ON f.id=st.form_id AND f.session_id=se.id
+                LEFT JOIN learning_cycle_session capture ON capture.session_id=se.id AND capture.released=FALSE
+                SET st.superseded=TRUE, capture.released=TRUE
+                WHERE se.learner_id=UUID_TO_BIN(:learner) AND se.set_id=UUID_TO_BIN(:set)
+                    AND st.reviewed_items<f.item_count AND (st.superseded=FALSE OR capture.session_id IS NOT NULL)
+                """,p);
             return update(learner,set,true,at);
         });
     }
@@ -109,15 +120,17 @@ public class JdbcLearningSetRepository implements LearningSetRepository {
     private static String targets(Scope scope) {
         if(scope.setId()==null) return """
             WITH targets AS (
-                SELECT quiz_id,id AS quiz_revision_id,schema_version AS revision_schema_version,NULL AS question_revision_id
+                SELECT quiz_id,id AS quiz_revision_id,schema_version AS revision_schema_version,
+                    NULL AS question_revision_id,1 AS member_count
                 FROM quiz_revisions WHERE quiz_id=UUID_TO_BIN(:quiz) AND id=UUID_TO_BIN(:revision) AND schema_version=:schema
             )
             """;
         return REACHABLE+"""
             , targets AS (
-                SELECT DISTINCT m.quiz_id,m.quiz_revision_id,m.revision_schema_version,m.question_revision_id
+                SELECT m.quiz_id,m.quiz_revision_id,m.revision_schema_version,m.question_revision_id,COUNT(*) AS member_count
                 FROM reachable r JOIN learning_set_member m ON m.set_id=r.id
                 WHERE m.learner_id=UUID_TO_BIN(:learner) AND m.kind IN ('QUIZ','QUESTION')
+                GROUP BY m.quiz_id,m.quiz_revision_id,m.revision_schema_version,m.question_revision_id
             )
             """;
     }
@@ -183,7 +196,7 @@ public class JdbcLearningSetRepository implements LearningSetRepository {
                         optionalUuid(r,"question_revision_id")));
         });
     }
-    @Override public List<Item> items(UUID learner,Scope scope,Window window,Instant now,int take,Cursor after,boolean custom) {
+    @Override public List<SelectedItem> items(UUID learner,Scope scope,Window window,Instant now,int take,Cursor after,boolean custom) {
         var held=lockSources(learner,scope,true);
         var p=scope(learner,scope).addValue("now",time(now)).addValue("take",take).addValue("manifest",manifest).addValue("custom",custom);
         String authorized=heldSources(held,"t",p);
@@ -198,10 +211,12 @@ public class JdbcLearningSetRepository implements LearningSetRepository {
         // query is loaded. Sorting still examines reachable authorized slots, not just LIMIT rows.
         String query=targets(scope)+"""
             , eligible AS (
-                SELECT DISTINCT s.*,t.revision_schema_version FROM targets t JOIN learning_schedule_slot s
+                SELECT s.*,t.revision_schema_version,SUM(t.member_count)>1 AS overlapping_members
+                FROM targets t JOIN learning_schedule_slot s
                     ON s.quiz_id=t.quiz_id AND s.quiz_revision_id=t.quiz_revision_id
                     AND (t.question_revision_id IS NULL OR t.question_revision_id=s.question_revision_id)
                 WHERE s.learner_id=UUID_TO_BIN(:learner) AND s.active_cycle_id IS NOT NULL AND %s
+                GROUP BY s.learner_id,s.quiz_id,s.quiz_revision_id,s.question_revision_id,t.revision_schema_version
             ), candidates AS (
                 SELECT s.*,c.strategy_id,c.created_at,
                     CASE WHEN c.strategy_id='custom/v1' THEN cs.sequence ELSE f.sequence END AS sequence,
@@ -231,7 +246,7 @@ public class JdbcLearningSetRepository implements LearningSetRepository {
                 AND (strategy_id='fsrs/v1' OR (completed=FALSE AND paused=FALSE)) %s)
             ORDER BY invalid DESC,due_at,quiz_id,quiz_revision_id,question_revision_id LIMIT :take
             """.formatted(authorized,window==Window.DUE?"<=":">",position);
-        return safe(() -> jdbc.query(query,p,(r,n)->item(r,learner,custom)));
+        return safe(() -> jdbc.query(query,p,(r,n)->new SelectedItem(item(r,learner,custom),r.getBoolean("overlapping_members"))));
     }
     @Override public boolean includes(UUID learner, UUID setId, Source source, UUID question) {
         var scope = new Scope(setId, null);

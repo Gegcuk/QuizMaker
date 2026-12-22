@@ -66,7 +66,7 @@ public class LearningSetController {
         return ok(sets.change(setId,new LearningSetService.Change(r.commandId(),r.expectedVersion(),r.member(),r.present())));
     }
     @PostMapping(value="/sets/{setId}/deletion",consumes=MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary="Delete a private set and detach its links",description="Owner only, with the current expectedVersion. Atomically remove incoming/outgoing links and mark this set deleted; child sets, all question schedules, sessions and history remain. Affected parents advance version. GET then returns 404; an exact deletion replay retains the original acknowledgement. No age cleanup or schedule reset.")
+    @Operation(summary="Delete a private set and detach its links",description="Owner only, with the current expectedVersion. Atomically mark the set deleted, detach its links and end its unfinished sessions, including practice, releasing their captured cycles. Child sets, question schedules, forms, responses and history remain. Affected parents advance version. The deleted set and its sessions return 404. Exact deletion replay retains the original acknowledgement.")
     @ApiResponse(responseCode="200",description="Original acknowledgement with deleted=true.")
     public ResponseEntity<Acknowledgement> deleteLearningSet(@PathVariable UUID setId,@RequestBody
             @io.swagger.v3.oas.annotations.parameters.RequestBody(content=@Content(schema=@Schema(implementation=DeleteRequest.class),examples=@ExampleObject(name="Request",value="{\"commandId\":\"11111111-1111-4111-8111-111111111111\",\"expectedVersion\":1}"))) DeleteRequest r) {

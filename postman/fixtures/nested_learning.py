@@ -128,12 +128,17 @@ def verify_restart(root, catalog, account, command):
                (SELECT COUNT(*) FROM learning_session_response),
                (SELECT COUNT(*) FROM learning_review_event),
                (SELECT COUNT(*) FROM learning_fsrs_state WHERE sequence=0),
+               (SELECT COUNT(*) FROM learning_session_start st
+                JOIN learning_session se ON se.id=st.session_id
+                JOIN learning_set s ON s.id=se.set_id AND s.learner_id=se.learner_id
+                JOIN learning_cycle_session capture ON capture.session_id=st.session_id
+                WHERE s.deleted=TRUE AND st.review_mode='PRACTICE' AND st.superseded=TRUE AND capture.released=TRUE),
                (SELECT COUNT(*) FROM attempts),
                (SELECT COUNT(*) FROM attempt_automatic_result);
         """
-    expected = ['1\t1\t1\t1\t0\t0']
+    expected = ['2\t1\t1\t2\t1\t0\t0']
     local.require(database(counters, catalog) == expected,
-                  'Expected one nested session, response and review with the other cycle unchanged.')
+                  'Expected one review, one released practice capture, the initial replacement cycle and an independent copy.')
     row, = database(f"""
         SELECT BIN_TO_UUID(r.session_id),BIN_TO_UUID(i.session_item_id),
                DATE_FORMAT(r.next_due_at,'%Y-%m-%dT%H:%i:%s.%fZ')
@@ -166,7 +171,7 @@ def verify_restart(root, catalog, account, command):
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     local.require(database(counters, catalog) == expected, 'Restart replay changed the durable outcome.')
-    print('Observed one committed review, the original receipt after restart, and an independent copy.')
+    print('Observed one review, a released practice capture, and the original review receipt after restart.')
 
 
 def cleanup(root):

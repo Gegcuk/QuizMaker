@@ -100,7 +100,7 @@ computer's localhost.
 | `56 Completion-only activity` | Issue #1063 publishes and previews a reflection, rejects an unissued notice, and completes one required question without retaining the response |
 | `57 Assigned completion activity` | Issue #1072 publishes the rostered assignment, verifies scoped preview and start, and reopens one completed reflection |
 | `61 Versioned question difficulty` | Issue #1067 checks exact grades, legacy author edits, publication replay and protected revision history |
-| `62 Nested Learning review` | Issue #1083 starts from a private child set, replays one review and checks the shared due time in both sets and the original quiz |
+| `62 Nested Learning review` | Issue #1083 checks shared progress and verifies that deleting a set releases its unfinished practice |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -1977,10 +1977,14 @@ Biology, denies the other author, and starts from Anatomy. It resumes the saved
 form, answers once, compares the exact acknowledgement on replay, and rejects
 a changed response under the same command. Biology, Anatomy and the original
 quiz then show the same next review instant. The copy remains due.
+The folder starts an extra practice from Biology and checks that it blocks a
+confirmed cycle restart. Deleting Biology denies resume and response for that
+session. Submitting the same restart command then creates a new FSRS cycle.
 
 The fixture restarts the same app, checks the completed form and repeats the
 original HTTP response with the same command and saved item. A database check
-requires one committed review and an unchanged copy. The original app image is
+requires one committed review, the released practice capture and an initial
+replacement cycle alongside the unchanged copy. The original app image is
 restored and the owned catalog, grant and private files are removed. Use
 `contract` to read the contracts alone, or `cleanup` with the original directory
 after an interruption.

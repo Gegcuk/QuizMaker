@@ -8337,11 +8337,15 @@ its publication in the session view and exposes a session-specific `sourceItemId
 This keeps even identical occurrence IDs from different publications distinct. The fixed form,
 response contract, captured cycle and order survive membership edits. Current set ownership and
 access to every captured publication are checked on resume, response and exact replay. Deletion or
-loss of source authority denies access while preserving existing evidence. A scheduled response
+loss of source authority returns 404 while preserving existing evidence. A temporary storage failure
+returns 503, so clients can retry the same command or read. Deleting a set atomically supersedes
+its unfinished sessions (including practice) and releases the cycles they hold. Their forms,
+answers, schedules and history are retained. V207 repairs captures left behind by V206 deletions.
+A scheduled response
 advances the quiz-local cycle and supersedes other scheduled sessions still waiting on that step in
 the same transaction. Both custom opt-ins are required to select and review custom cycles.
 
-The nested-start switch defaults to off. Apply V206 before enabling it. Turning it off pauses new
+The nested-start switch defaults to off. Apply V206 and V207 before enabling it. Turning it off pauses new
 nested sessions while keeping authorized resume, response and replay available on the same backend.
 Keep the reader and strategy switches for already committed sessions during recovery. The single-quiz
 request, response shape and v1 form fingerprint remain supported without backfill. Author grants for
@@ -8351,6 +8355,13 @@ other learners and public Learning activation belong to #1081 and #1082.
 records the transaction's actual completion; an uncertain commit is `unknown`, preserving the
 distinction from rollback. Private names, identifiers, questions and command bodies are absent
 from metric labels and operation diagnostics.
+`quizmaker.learning.form` classifies resolved forms as `quiz_revision` or `nested_set`, with
+`unknown` when form resolution fails. `quizmaker.learning.set.selection` records the result of a
+committed nested due start as `unique`, `deduplicated` (a selected question was reachable through
+overlapping membership entries), or `empty`. Exact retries do not record another selection.
+The MySQL conformance suite measures both the batched content read and full HTTP start, resume
+and final answer paths across 1, 2 and 10 questions. The latter include per-cycle work and repeated
+shared reads, so their statement counts grow with the number of questions.
 Set commands, acknowledgements, selection items/pages and cursors have closed diagnostic
 representations; MVC DEBUG/TRACE body diagnostics do not render their private values. Their
 JSON fields and opaque continuation tokens remain available to authorized clients.

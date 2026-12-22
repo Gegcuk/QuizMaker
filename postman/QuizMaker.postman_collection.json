@@ -58585,6 +58585,363 @@
           "response": []
         },
         {
+          "name": "Start an unfinished practice in Biology",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const form = pm.response.json();",
+                  "pm.test(\"The practice captures the primary question from Biology\", () =>",
+                  "    pm.expect(form.status === \"ACTIVE\" && form.mode === \"PRACTICE\" && form.reviewedItems === 0 &&",
+                  "        form.source.setId === pm.variables.get(\"q1083Biology\") && form.items.length === 1 &&",
+                  "        form.items[0].questionRevisionId === pm.environment.get(\"q1083PrimaryQuestion\") &&",
+                  "        form.items[0].publication.quizRevisionId === pm.environment.get(\"q1083PrimaryRevision\")).to.be.true);",
+                  "pm.variables.set(\"q1083PracticeSession\", form.sessionId);",
+                  "pm.variables.set(\"q1083PracticeVersion\", form.sessionVersion);",
+                  "pm.variables.set(\"q1083PracticeItem\", form.nextItemId);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1083AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions",
+            "description": "Learning OpenAPI operation start with one previously enrolled question and its exact publication.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"commandId\": \"{{$guid}}\",\n  \"source\": {\n    \"kind\": \"NESTED_SET\",\n    \"setId\": \"{{q1083Biology}}\",\n    \"version\": 1\n  },\n  \"configuration\": {\n    \"strategy\": \"fsrs/v1\",\n    \"version\": 1\n  },\n  \"limit\": 1,\n  \"selection\": {\n    \"mode\": \"PRACTICE\",\n    \"questionRevisionId\": \"{{q1083PrimaryQuestion}}\",\n    \"publication\": {\n      \"kind\": \"QUIZ_REVISION\",\n      \"quizId\": \"{{q1083PrimaryQuiz}}\",\n      \"quizRevisionId\": \"{{q1083PrimaryRevision}}\",\n      \"revisionSchemaVersion\": 1\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read the primary cycle before restarting",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const cycle = pm.response.json();",
+                  "pm.test(\"The original review is still on the active FSRS cycle\", () =>",
+                  "    pm.expect(cycle.strategy === \"FSRS\" && cycle.sequence === 1 &&",
+                  "        cycle.questionRevisionId === pm.environment.get(\"q1083PrimaryQuestion\")).to.be.true);",
+                  "pm.variables.set(\"q1083Restart\", JSON.stringify({",
+                  "    commandId: pm.variables.replaceIn(\"{{$guid}}\"),",
+                  "    source: {",
+                  "        kind: \"QUIZ_REVISION\",",
+                  "        quizId: pm.environment.get(\"q1083PrimaryQuiz\"),",
+                  "        quizRevisionId: pm.environment.get(\"q1083PrimaryRevision\"),",
+                  "        revisionSchemaVersion: 1",
+                  "    },",
+                  "    questionRevisionId: cycle.questionRevisionId,",
+                  "    action: \"RESTART\",",
+                  "    strategy: \"FSRS\",",
+                  "    expected: {cycleId: cycle.cycleId, cycleVersion: cycle.cycleVersion, sequence: cycle.sequence},",
+                  "    confirmed: true",
+                  "}));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1083AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/learning/plan-cycles/{{q1083PrimaryQuestion}}?quizId={{q1083PrimaryQuiz}}&quizRevisionId={{q1083PrimaryRevision}}&revisionSchemaVersion=1",
+            "description": "Learning OpenAPI operation cycle supplies the exact cycle, version and sequence for restart."
+          },
+          "response": []
+        },
+        {
+          "name": "Reject restart while practice is open",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 409\", () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1083AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/plan-cycles",
+            "description": "Learning OpenAPI operation change returns a conflict while an active session captures the cycle.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1083Restart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Delete Biology with an unfinished practice",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const saved = pm.response.json().set;",
+                  "pm.test(\"The acknowledgement identifies the deleted Biology set\", () =>",
+                  "    pm.expect(saved.deleted === true && saved.setId === pm.variables.get(\"q1083Biology\") &&",
+                  "        saved.version === Number(pm.variables.get(\"q1083BiologyVersion\")) + 1).to.be.true);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1083AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sets/{{q1083Biology}}/deletion",
+            "description": "Learning OpenAPI operation deleteLearningSet releases the captured cycles of the deleted set.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"commandId\": \"{{$guid}}\",\n  \"expectedVersion\": {{q1083BiologyVersion}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Deny resume of the deleted set practice",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 404\", () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1083AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/learning/sessions/{{q1083PracticeSession}}",
+            "description": "Learning OpenAPI operation resume requires the private set to remain available."
+          },
+          "response": []
+        },
+        {
+          "name": "Deny an answer to the deleted set practice",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 404\", () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1083AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions/{{q1083PracticeSession}}/responses",
+            "description": "Learning OpenAPI operation respond denies a session from a deleted set.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"commandId\": \"{{$guid}}\",\n  \"expectedSessionVersion\": {{q1083PracticeVersion}},\n  \"sourceItemId\": \"{{q1083PracticeItem}}\",\n  \"rating\": \"GOOD\",\n  \"response\": {\"type\": \"TRUE_FALSE\", \"answer\": true}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Restart the cycle with the original command",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const sent = JSON.parse(pm.variables.get(\"q1083Restart\"));",
+                  "const acknowledgement = pm.response.json();",
+                  "const cycle = acknowledgement.cycle;",
+                  "pm.test(\"The exact command creates the replacement FSRS cycle\", () =>",
+                  "    pm.expect(acknowledgement.commandId === sent.commandId && cycle.cycleId !== sent.expected.cycleId &&",
+                  "        cycle.cycleVersion === sent.expected.cycleVersion + 1 && cycle.questionRevisionId === sent.questionRevisionId &&",
+                  "        cycle.strategy === \"FSRS\" && cycle.sequence === 0).to.be.true);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{q1083AuthorToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/plan-cycles",
+            "description": "Learning OpenAPI operation change opens a new confirmed FSRS cycle after release.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1083Restart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
           "name": "Sign out the owner",
           "event": [
             {
@@ -58593,7 +58950,8 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test(\"Returns HTTP 204\", () => pm.response.to.have.status(204));",
-                  "pm.variables.unset(\"q1083AuthorToken\");"
+                  "pm.variables.unset(\"q1083AuthorToken\");",
+                  "[\"q1083PracticeSession\", \"q1083PracticeVersion\", \"q1083PracticeItem\", \"q1083Restart\"].forEach(key => pm.variables.unset(key));"
                 ]
               }
             }
@@ -58660,7 +59018,7 @@
           "response": []
         }
       ],
-      "description": "Issue #1083. Run with the disposable nested Learning fixture and its verified localhost JAR. Set membership creates no schedule. One review advances the same cycle in the parent, child and quiz. The fixture checks restart and removes its catalog."
+      "description": "Issue #1083. Run with the disposable nested Learning fixture and its verified localhost JAR. Set membership creates no schedule. One review advances the same cycle in the parent, child and quiz. Deleting Biology releases the unfinished practice so the original restart command can succeed. The fixture checks the completed review after an app restart and removes its catalog."
     }
   ]
 }

@@ -76,6 +76,7 @@ public class LearningFormServiceImpl implements LearningFormService {
             shown = source.read(session, form.items());
         }
         catch (LearningFormException failure) { throw new LearningFormException(failure.reason()); }
+        catch (LearningSessionException failure) { throw new LearningSessionException(failure.reason()); }
         catch (DataAccessException | TransactionException failure) { throw safe(failure); }
         catch (RuntimeException failure) {
             throw DatabaseConflictException.from(failure).<RuntimeException>map(value -> value)
@@ -98,6 +99,7 @@ public class LearningFormServiceImpl implements LearningFormService {
                 && Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),
                     TransactionDefinition.ISOLATION_READ_COMMITTED), UNSUPPORTED_TRANSACTION);
         String outcome = "persistence_unavailable";
+        String source = "unknown";
         try {
             T result = transaction.execute(status -> {
                 try { return work.get(); }
@@ -105,7 +107,13 @@ public class LearningFormServiceImpl implements LearningFormService {
                 catch (LearningSessionException failure) { throw new LearningSessionException(failure.reason()); }
                 catch (RuntimeException failure) { throw safe(failure); }
             });
-            outcome = result instanceof Result r ? (r.replayed() ? "replayed" : r.view().form().outcome().name().toLowerCase(Locale.ROOT)) : "read";
+            if (result instanceof Result r) {
+                source = source(r.view());
+                outcome = r.replayed() ? "replayed" : r.view().form().outcome().name().toLowerCase(Locale.ROOT);
+            } else if (result instanceof View view) {
+                source = source(view);
+                outcome = "read";
+            }
             return result;
         } catch (LearningFormException failure) {
             outcome = failure.reason().name().toLowerCase(Locale.ROOT); throw failure;
@@ -116,10 +124,13 @@ public class LearningFormServiceImpl implements LearningFormService {
             if (safe instanceof DatabaseConflictException conflict) outcome = conflict.outcome();
             throw safe;
         } finally {
-            try { metrics.counter("quizmaker.learning.form", "version", "1", "source", "quiz_revision",
+            try { metrics.counter("quizmaker.learning.form", "version", "1", "source", source,
                     "operation", operation, "outcome", outcome).increment(); }
             catch (RuntimeException ignored) { /* Telemetry cannot change a committed result. */ }
         }
+    }
+    private static String source(View view) {
+        return view.form().setId() == null ? "quiz_revision" : "nested_set";
     }
     private static RuntimeException safe(RuntimeException failure) {
         return DatabaseConflictException.from(failure).<RuntimeException>map(value -> value)

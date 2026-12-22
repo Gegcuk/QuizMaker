@@ -18,8 +18,16 @@ that same step is superseded, and the separate quiz copy remains due. The test c
 upcoming instant in the child and quiz views, existing practice and early-review semantics,
 source revocation on all replay/read paths, an explicit empty outcome and the nested start pause.
 The custom test uses a published quiz, a real calendar plan and the actual response endpoint.
+The deletion tests exercise both outcomes of a learner-lock race with a practice response, and
+verify that deleting a set releases its captures and allows the same cycle restart command to
+succeed. They inspect deletion writes before rolling back and apply V207 to a V206-style
+tombstone while retaining completed forms, answers and schedules. The storage-outage test
+checks 503 on start, resume, exact start replay and response, then recovers the original form
+and commits a single review.
 
 The material adapter measures selected rows and statements across one and two publications.
+The HTTP suite records MySQL statement counts for start, resume and final answer with one, two
+and ten questions. The measured operations include per-item cycle work and repeated reads.
 The form suite also applies V206 over a retained V205 single-publication session, receipt, form
 and options and reads the exact records through the current repositories. The named source union
 and examples are checked in the Learning OpenAPI group.

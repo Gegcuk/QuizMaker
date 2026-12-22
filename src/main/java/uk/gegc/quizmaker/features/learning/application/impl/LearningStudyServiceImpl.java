@@ -154,8 +154,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
 
     private List<Selected> selectNested(Start command) {
         if (command.mode() == Mode.DUE) {
-            var scope = new LearningSet.Scope(command.setId(), null);
-            return sets.items(scope, LearningSet.Window.DUE, command.limit(), null).items().stream()
+            return sets.selectDue(command.setId(), command.limit()).stream()
                     .map(item -> new Selected(item.source(), item.questionRevisionId(), item.expected())).toList();
         }
         Source source = command.selectedPublication();

@@ -12,8 +12,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.MockMvcPrint;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
@@ -31,6 +33,7 @@ import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.security.test.context.TestSecurityContextHolder;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.AttemptDeliveryService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptReadFactsService;
@@ -372,18 +375,32 @@ class LearningConformanceMySqlIntegrationTest {
         parent = changeSet(anna, parent, json.createObjectNode().put("kind", "QUIZ").set("source", memberSource(copy)), true);
         var root = nestedStart(parent, 10);
         assertProblem(perform(learningPost(outsider, "/sessions", root)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+        double deduplicated = selectionMetric("deduplicated");
         var rootStarted = request(anna, "/sessions", root);
         var rootSession = sessionId(rootStarted);
+        assertThat(selectionMetric("deduplicated")).isEqualTo(deduplicated + 1);
+        assertSame(request(anna, "/sessions", root), rootStarted, "the exact replay retains the form");
+        assertThat(selectionMetric("deduplicated")).isEqualTo(deduplicated + 1);
         assertSame(textValues(rootStarted.path("items"), "questionRevisionId"),
                 textValues(due(anna, parent).path("items"), "questionRevisionId"), "nested start uses the deduplicated due order");
         assertThat(rootStarted.path("items").size()).isEqualTo(2);
 
         // The committed form survives a permitted removal, and reconnect still exposes the original form.
         changeSet(anna, parent, entry, false);
+        var nestedReads = metrics.counter("quizmaker.learning.form", "version", "1", "source", "nested_set",
+                "operation", "read", "outcome", "read");
+        var quizReads = metrics.counter("quizmaker.learning.form", "version", "1", "source", "quiz_revision",
+                "operation", "read", "outcome", "read");
+        double nestedBefore = nestedReads.count();
+        double quizBefore = quizReads.count();
         var reopened = json.readTree(body(perform(resume(anna, rootSession)).andReturn(), 200));
         assertSame(rootStarted.path("items"), reopened.path("items"), "captured items survive a membership edit");
+        assertThat(nestedReads.count()).isEqualTo(nestedBefore + 1);
+        assertThat(quizReads.count()).isEqualTo(quizBefore);
         var childStart = nestedStart(child, 10);
+        double unique = selectionMetric("unique");
         var started = request(anna, "/sessions", childStart);
+        assertThat(selectionMetric("unique")).isEqualTo(unique + 1);
         var session = sessionId(started);
         var question = biology.questions().get(0).toString();
         var copyQuestion = copy.questions().get(0).toString();
@@ -464,6 +481,162 @@ class LearningConformanceMySqlIntegrationTest {
         assertProblem(perform(respond(anna, session, key, 1, item, "GOOD", true)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
         assertThat(credit(anna)).isEqualTo(retained);
         assertThat(sequence(anna, biology, question)).isEqualTo(2);
+    }
+
+    @Test
+    void deletingSetReleasesPracticeCaptureAtomicallyAndAllowsTheOriginalRestart() throws Exception {
+        var anna = persona("delete-practice", "QUIZ_UPDATE");
+        var biology = publishedQuiz(anna, "Mitochondria have DNA");
+        var copy = publishedQuiz(anna, "Mitochondria have DNA");
+        var target = setWithQuiz(anna, biology, "Anatomy");
+        var unaffected = setWithQuiz(anna, copy, "Botany");
+        var view = request(anna, "/sessions", practiceStart(target, biology));
+        var deletedSession = sessionId(view);
+        var otherSession = sessionId(request(anna, "/sessions", practiceStart(unaffected, copy)));
+        String question = biology.questions().get(0).toString();
+        var originalCycle = cycle(anna, biology, question);
+        var restart = command(UUID.randomUUID(), biology).put("action", "RESTART").put("strategy", "FSRS")
+                .put("questionRevisionId", question).put("confirmed", true);
+        restart.remove("configuration");
+        restart.putObject("expected").put("cycleId", originalCycle.path("cycleId").asText())
+                .put("cycleVersion", originalCycle.path("cycleVersion").asLong())
+                .put("sequence", originalCycle.path("sequence").asLong());
+        assertProblem(perform(learningPost(anna, "/plan-cycles", restart)).andReturn(), 409, ErrorTypes.IDEMPOTENCY_CONFLICT);
+
+        var deletion = deletion(target);
+        var path = deletionPath(target);
+        var before = learningChecksums();
+        var caller = new TransactionTemplate(transactions);
+        caller.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        caller.executeWithoutResult(status -> {
+            try {
+                assertThat(request(anna, path, deletion).at("/set/deleted").asBoolean()).isTrue();
+                assertThat(sessionCapture(deletedSession)).isEqualTo(new Capture(true, 0));
+                status.setRollbackOnly();
+            } catch (Exception failure) { throw new AssertionError("Deletion must reach its writes", failure); }
+        });
+        assertThat(learningChecksums()).isEqualTo(before);
+        assertThat(sessionCapture(deletedSession)).isEqualTo(new Capture(false, 1));
+        assertProblem(perform(learningPost(anna, "/plan-cycles", restart)).andReturn(), 409, ErrorTypes.IDEMPOTENCY_CONFLICT);
+
+        var deleted = request(anna, path, deletion);
+        assertSame(request(anna, path, deletion), deleted, "deletion replay retains the acknowledged tombstone");
+        assertThat(changed(before, learningChecksums())).containsOnly("learning_set", "learning_set_graph", "learning_set_member",
+                "learning_set_command", "learning_command_budget", "learning_session_start", "learning_cycle_session");
+        assertThat(sessionCapture(deletedSession)).isEqualTo(new Capture(true, 0));
+        assertThat(sessionCapture(otherSession)).isEqualTo(new Capture(false, 1));
+        assertSame(cycle(anna, biology, question), originalCycle, "deletion leaves the schedule unchanged");
+        assertProblem(perform(resume(anna, deletedSession)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+        assertProblem(perform(respond(anna, deletedSession, UUID.randomUUID(), 1, view.path("nextItemId").asText(),
+                "GOOD", true)).andReturn(), 404, ErrorTypes.RESOURCE_NOT_FOUND);
+        body(perform(resume(anna, otherSession)).andReturn(), 200);
+        var replacement = request(anna, "/plan-cycles", restart).path("cycle");
+        assertThat(replacement.path("cycleId").asText()).isNotEmpty().isNotEqualTo(originalCycle.path("cycleId").asText());
+        assertThat(replacement.path("cycleVersion").asLong()).isEqualTo(originalCycle.path("cycleVersion").asLong() + 1);
+        assertThat(replacement.path("sequence").asLong()).isZero();
+    }
+
+    @Test
+    void deletionWinningTheLearnerLockDeniesAnInFlightAnswer() throws Exception {
+        raceDeletionAgainstAnswer(true);
+    }
+
+    @Test
+    void answerWinningTheLearnerLockRemainsCompletedAfterDeletion() throws Exception {
+        raceDeletionAgainstAnswer(false);
+    }
+
+    @Test
+    void v207RepairsOnlyUnfinishedSessionsFromAlreadyDeletedSets() throws Exception {
+        var anna = persona("repair-capture", "QUIZ_UPDATE");
+        var biology = publishedQuiz(anna, "Mitochondria have DNA");
+        var target = setWithQuiz(anna, biology, "Deleted in V206");
+        var unaffected = setWithQuiz(anna, biology, "Active set");
+        var completed = request(anna, "/sessions", practiceStart(target, biology));
+        body(perform(respond(anna, sessionId(completed), UUID.randomUUID(), 1, completed.path("nextItemId").asText(),
+                "GOOD", true)).andReturn(), 200);
+        var stranded = sessionId(request(anna, "/sessions", practiceStart(target, biology)));
+        var retained = sessionId(request(anna, "/sessions", practiceStart(unaffected, biology)));
+        sql.update("DELETE FROM learning_set_member WHERE set_id=UUID_TO_BIN(?)", target.path("setId").asText());
+        sql.update("UPDATE learning_set SET deleted=TRUE,version=version+1 WHERE id=UUID_TO_BIN(?)", target.path("setId").asText());
+        assertThat(sessionCapture(stranded)).isEqualTo(new Capture(false, 1));
+        var before = learningChecksums();
+        var repair = new ClassPathResource("db/migration/V207__release_deleted_learning_set_sessions.sql");
+        try (var connection = catalogConnection()) {
+            ScriptUtils.executeSqlScript(connection, repair);
+            assertThat(changed(before, learningChecksums())).containsExactlyInAnyOrder("learning_session_start", "learning_cycle_session");
+            assertThat(sessionCapture(stranded)).isEqualTo(new Capture(true, 0));
+            assertThat(sessionCapture(retained)).isEqualTo(new Capture(false, 1));
+            assertThat(sessionCapture(sessionId(completed))).isEqualTo(new Capture(false, 0));
+            var repaired = learningChecksums();
+            ScriptUtils.executeSqlScript(connection, repair);
+            assertThat(learningChecksums()).isEqualTo(repaired);
+        }
+    }
+
+    @Test
+    void nestedSetStorageOutageReturns503UntilTheOriginalCommandsCanProceed() throws Exception {
+        var anna = persona("nested-storage", "QUIZ_UPDATE");
+        var biology = publishedQuiz(anna, "Mitochondria have DNA");
+        var set = setWithQuiz(anna, biology, "Anatomy");
+        var original = nestedStart(set, 1);
+        var view = request(anna, "/sessions", original);
+        var session = sessionId(view);
+        var item = view.path("nextItemId").asText();
+        UUID key = UUID.randomUUID();
+        var before = learningChecksums();
+        sql.execute("RENAME TABLE learning_set_graph TO learning_set_graph_unavailable");
+        try {
+            for (var entry : List.of(resume(anna, session), learningPost(anna, "/sessions", original),
+                    learningPost(anna, "/sessions", nestedStart(set, 1)), respond(anna, session, key, 1, item, "GOOD", true))) {
+                assertProblem(perform(entry).andReturn(), 503, ErrorTypes.PROCESSING_FAILED);
+            }
+        } finally {
+            sql.execute("RENAME TABLE learning_set_graph_unavailable TO learning_set_graph");
+        }
+        assertThat(learningChecksums()).isEqualTo(before);
+        assertSame(json.readTree(body(perform(resume(anna, session)).andReturn(), 200)).path("items"),
+                view.path("items"), "recovered session retains the original form");
+        assertSame(request(anna, "/sessions", original).path("items"), view.path("items"), "start replay retains the form");
+        var response = body(perform(respond(anna, session, key, 1, item, "GOOD", true)).andReturn(), 200);
+        assertSame(body(perform(respond(anna, session, key, 1, item, "GOOD", true)).andReturn(), 200), response,
+                "the recovered answer is acknowledged exactly once");
+        assertThat(count("learning_session_response")).isOne();
+        assertThat(count("learning_review_event")).isOne();
+    }
+
+    @Test
+    void measuresSqlAcrossWholeNestedSessionRequests() throws Exception {
+        for (int size : List.of(1, 2, 10)) {
+            var anna = persona("nested-sql", "QUIZ_UPDATE");
+            var labels = java.util.stream.IntStream.range(0, size).mapToObj(i -> "Biology question " + i).toArray(String[]::new);
+            var biology = publishedQuiz(anna, labels);
+            var set = setWithQuiz(anna, biology, "Biology");
+            long before = statementCount();
+            var view = request(anna, "/sessions", nestedStart(set, size));
+            long started = statementCount() - before;
+            assertThat(view.path("items").size()).isEqualTo(size);
+            var id = sessionId(view);
+            var next = view.path("nextItemId").asText();
+            long version = view.path("sessionVersion").asLong();
+            for (int i = 1; i < size; i++) {
+                var response = json.readTree(body(perform(respond(anna, id, UUID.randomUUID(), version, next,
+                        "GOOD", true)).andReturn(), 200));
+                version = response.path("sessionVersion").asLong();
+                next = response.path("nextItemId").asText();
+            }
+            before = statementCount();
+            var resumed = json.readTree(body(perform(resume(anna, id)).andReturn(), 200));
+            long read = statementCount() - before;
+            assertThat(resumed.path("reviewedItems").asInt()).isEqualTo(size - 1);
+            before = statementCount();
+            var last = json.readTree(body(perform(respond(anna, id, UUID.randomUUID(), version, next,
+                    "GOOD", true)).andReturn(), 200));
+            long answered = statementCount() - before;
+            assertThat(last.path("completed").asBoolean()).isTrue();
+            assertThat(List.of(started, read, answered)).allMatch(statements -> statements > size);
+            System.out.printf("nested-http-sql items=%d start=%d resume=%d final-answer=%d%n", size, started, read, answered);
+        }
     }
 
     @Test
@@ -1919,6 +2092,90 @@ class LearningConformanceMySqlIntegrationTest {
                 .put("expectedVersion", set.path("version").asLong()).put("present", present);
         input.set("member", member);
         return request(owner, "/sets/" + set.path("setId").asText() + "/members", input).path("set");
+    }
+
+    private JsonNode setWithQuiz(Persona owner, Source source, String name) throws Exception {
+        body(perform(enroll(owner, source, UUID.randomUUID(), source.questions())).andReturn(), 200);
+        var member = json.createObjectNode().put("kind", "QUIZ").set("source", memberSource(source));
+        return changeSet(owner, createSet(owner, name), member, true);
+    }
+
+    private ObjectNode practiceStart(JsonNode set, Source source) {
+        var start = nestedStart(set, 1);
+        start.putObject("selection").put("mode", "PRACTICE").put("questionRevisionId", source.questions().get(0).toString())
+                .set("publication", sourceRef(source));
+        return start;
+    }
+
+    private static String deletionPath(JsonNode set) {
+        return "/sets/" + set.path("setId").asText() + "/deletion";
+    }
+
+    private ObjectNode deletion(JsonNode set) {
+        return json.createObjectNode().put("commandId", UUID.randomUUID().toString())
+                .put("expectedVersion", set.path("version").asLong());
+    }
+
+    private JsonNode cycle(Persona learner, Source source, String question) throws Exception {
+        return json.readTree(body(perform(authorized(get(ROOT + "/plan-cycles/" + question), learner)
+                .param("quizId", source.quizId().toString()).param("quizRevisionId", source.revisionId().toString())
+                .param("revisionSchemaVersion", String.valueOf(source.schemaVersion()))).andReturn(), 200));
+    }
+
+    private record Capture(boolean superseded, int activeCount) { }
+
+    private Capture sessionCapture(UUID session) {
+        return sql.queryForObject("""
+                SELECT st.superseded, (SELECT COUNT(*) FROM learning_cycle_session c
+                    WHERE c.session_id=st.session_id AND c.released=FALSE) AS active_count
+                FROM learning_session_start st WHERE st.session_id=UUID_TO_BIN(?)
+                """, (row, position) -> new Capture(row.getBoolean("superseded"), row.getInt("active_count")), session.toString());
+    }
+
+    private void raceDeletionAgainstAnswer(boolean deletionFirst) throws Exception {
+        var anna = persona("delete-answer", "QUIZ_UPDATE");
+        var biology = publishedQuiz(anna, "Mitochondria have DNA");
+        var set = setWithQuiz(anna, biology, "Anatomy");
+        var view = request(anna, "/sessions", practiceStart(set, biology));
+        var session = sessionId(view);
+        var delete = learningPost(anna, deletionPath(set), deletion(set));
+        var answer = respond(anna, session, UUID.randomUUID(), 1, view.path("nextItemId").asText(), "GOOD", true);
+        var pool = Executors.newSingleThreadExecutor();
+        var caller = new TransactionTemplate(transactions);
+        caller.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        try {
+            var loser = caller.execute(status -> {
+                try {
+                    body(perform(deletionFirst ? delete : answer).andReturn(), 200);
+                    var pending = pool.submit(() -> perform(deletionFirst ? answer : delete).andReturn());
+                    awaitLockWaits(1, List.of(pending));
+                    return pending;
+                } catch (Exception failure) { throw new AssertionError("The second command must wait for the first commit", failure); }
+            });
+            var result = Objects.requireNonNull(loser).get(30, TimeUnit.SECONDS);
+            if (deletionFirst) assertProblem(result, 404, ErrorTypes.RESOURCE_NOT_FOUND);
+            else body(result, 200);
+            assertThat(sessionCapture(session)).isEqualTo(new Capture(deletionFirst, 0));
+            assertThat(count("learning_session_response")).isEqualTo(deletionFirst ? 0 : 1);
+            assertThat(count("learning_review_event")).isZero();
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private double selectionMetric(String deduplication) {
+        return metrics.counter("quizmaker.learning.set.selection", "deduplication", deduplication).count();
+    }
+
+    private static long statementCount() {
+        // Live catalog connections retain their counters even when the server's digest table fills up.
+        return admin().queryForObject("""
+                SELECT COALESCE(SUM(e.COUNT_STAR),0)
+                FROM performance_schema.events_statements_summary_by_thread_by_event_name e
+                JOIN performance_schema.threads t ON t.THREAD_ID=e.THREAD_ID
+                WHERE t.PROCESSLIST_DB=? AND e.EVENT_NAME REGEXP '^statement/sql/(select|insert|update|delete)(_|$)'
+                """, Long.class, CATALOG);
     }
 
     private JsonNode due(Persona owner, JsonNode set) throws Exception {

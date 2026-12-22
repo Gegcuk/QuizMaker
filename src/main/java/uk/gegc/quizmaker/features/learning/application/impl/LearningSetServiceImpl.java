@@ -102,10 +102,30 @@ public class LearningSetServiceImpl implements LearningSetService {
             else authorize(learner,new Member(Kind.QUIZ,null,scope.source(),null));
             checkGraph(cursor,graph);
             Instant now=now(); var found=repository.items(learner,scope,window,now,limit+1,cursor,custom);
-            var page=page(found,limit); Item last=page.isEmpty()?null:page.get(page.size()-1);
+            var page=page(found,limit).stream().map(LearningSetRepository.SelectedItem::item).toList();
+            Item last=page.isEmpty()?null:page.get(page.size()-1);
             String next=found.size()>limit?token(new Cursor(1,scope,window,graph,last.dueAt(),last.source().quizId(),
                     last.source().quizRevisionId(),last.questionRevisionId(),null)):null;
             return new ItemPage(window,now,page,next);
+        });
+    }
+    @Override public List<Item> selectDue(UUID setId, int limit) {
+        require(setId != null, INVALID_INPUT);
+        bound(limit);
+        return run("select_due", false, () -> {
+            UUID learner = LearningActor.lock(users);
+            repository.lockGraph(learner, false);
+            owned(learner, setId, false);
+            var selected = repository.items(learner, new Scope(setId, null), Window.DUE, now(), limit, null, custom);
+            String outcome = selected.isEmpty() ? "empty"
+                    : selected.stream().anyMatch(LearningSetRepository.SelectedItem::overlappingMembers) ? "deduplicated" : "unique";
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    try { metrics.counter("quizmaker.learning.set.selection", "deduplication", outcome).increment(); }
+                    catch (RuntimeException ignored) { /* Optional telemetry cannot affect a committed start. */ }
+                }
+            });
+            return selected.stream().map(LearningSetRepository.SelectedItem::item).toList();
         });
     }
     @Override public void requireItem(UUID setId, Source source, UUID question) {
