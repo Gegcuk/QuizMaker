@@ -17,8 +17,19 @@ acknowledgement supplies the revision IDs used for enrollment and session start.
 During the session, publication B changes the question while resume keeps the
 original form from A. A second author cannot enroll or resume A, and can enroll
 and resume their own publication without inheriting progress. With one and three
-questions, the measured SQL for resume may grow by at most eight statements,
-allowing for the existing bounded per-item schedule reads.
+questions, the measured SQL statement count for initial resume must be equal.
+The HTTP requests join a supported `READ_COMMITTED` transaction. A separate
+MySQL connection observes only the statements on the request's connection.
+`QuizPublicationMySqlIntegrationTest#finalItemResumeChecksEachCapturedScheduleOnceLikeTheFinalRelease`
+separately checks the bounded schedule reads when the next answer is the last.
+
+`authorEnrollmentRollsBackAfterPartOfTheBatchAndReplaysTheOriginalCommand`
+fails the second enrollment item insert. The trigger sees the first item, both
+cycles, the prepared publication and the debited budget inside the transaction.
+The real HTTP request returns `503` and marks the caller rollback-only. A fresh
+read verifies that the enrollment, question contract bindings and command debit
+rolled back. Two requests using the original ID and body return the same
+acknowledgement for two active cycles in the requested order, with one debit.
 
 A MySQL trigger records that one review event and one unit of session progress
 were written before failing response receipt persistence. A fresh read verifies
@@ -60,9 +71,9 @@ checks 503 on start, resume, exact start replay and response, then recovers the 
 and commits a single review.
 
 The material adapter measures selected rows and statements across one and two publications.
-The HTTP suite caps MySQL statement counts for start, resume and final answer with one, two
-and ten questions. Each cap allows five statements above its measured baseline. These counts
-include per-item cycle work and repeated reads.
+The HTTP suite caps MySQL statement counts on the request's connection for start, resume and
+final answer with one, two and ten questions. Each cap allows five statements above its
+measured baseline. These counts include per-item cycle work and repeated reads.
 The form suite also applies V206 over a retained V205 single-publication session, receipt, form
 and options and reads the exact records through the current repositories. The named source union
 and examples are checked in the Learning OpenAPI group.

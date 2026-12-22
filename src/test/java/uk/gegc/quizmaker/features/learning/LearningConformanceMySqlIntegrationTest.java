@@ -359,8 +359,7 @@ class LearningConformanceMySqlIntegrationTest {
     }
 
     @Test
-    void authorPublishesAnOrdinaryDraftAndCommitsTheFirstReviewThroughHttp(org.junit.jupiter.api.TestReporter reporter)
-            throws Exception {
+    void authorPublishesAnOrdinaryDraftAndCommitsTheFirstReviewThroughHttp() throws Exception {
         var anna = persona("biology-author", "QUIZ_UPDATE");
         var boris = persona("biology-peer", "QUIZ_UPDATE");
         var draft = draft(anna, "Mitochondria have DNA");
@@ -391,9 +390,9 @@ class LearningConformanceMySqlIntegrationTest {
         var revisionB = publishOverHttp(anna, draft, 1);
         assertThat(revisionB.revisionId()).isNotEqualTo(revisionA.revisionId());
         assertThat(revisionB.questions()).doesNotContainAnyElementsOf(revisionA.questions());
-        long beforeResume = statementCount();
         assertSame(body(perform(resume(anna, session)).andReturn(), 200), started, "resume after publication B keeps form A");
-        long singleItemResume = statementCount() - beforeResume;
+        var singleItemResume = measureRequest(resume(anna, session));
+        assertSame(singleItemResume.body(), started, "measured resume retains form A");
         var beforeDenials = learningChecksums();
         assertProblem(perform(enroll(boris, revisionA, UUID.randomUUID(), revisionA.questions())).andReturn(), 404, null);
         assertProblem(perform(resume(boris, session)).andReturn(), 404, null);
@@ -426,17 +425,91 @@ class LearningConformanceMySqlIntegrationTest {
         var peerSource = publishOverHttp(boris, draft(boris, "Cells have a membrane", "Ribosomes build proteins",
                 "Plant cells have a cell wall"), 0);
         body(perform(enroll(boris, peerSource, UUID.randomUUID(), peerSource.questions())).andReturn(), 200);
-        var peerForm = json.readTree(body(perform(start(boris, peerSource, UUID.randomUUID(), 3, null, null)).andReturn(), 200));
+        String peerStarted = body(perform(start(boris, peerSource, UUID.randomUUID(), 3, null, null)).andReturn(), 200);
+        var peerForm = json.readTree(peerStarted);
         assertThat(peerForm.path("items").size()).isEqualTo(3);
-        beforeResume = statementCount();
-        assertSame(json.readTree(body(perform(resume(boris, sessionId(peerForm))).andReturn(), 200)), peerForm,
-                "another author resumes their own three-item form");
-        long threeItemResume = statementCount() - beforeResume;
-        assertThat(singleItemResume).isPositive();
-        assertThat(threeItemResume).isBetween(singleItemResume, singleItemResume + 8);
-        reporter.publishEntry("author-resume-sql", "one item=" + singleItemResume + ", three items=" + threeItemResume);
+        var threeItemResume = measureRequest(resume(boris, sessionId(peerForm)));
+        assertSame(threeItemResume.body(), peerStarted, "another author resumes their own three-item form");
+        assertThat(singleItemResume.statements()).isPositive();
+        assertThat(threeItemResume.statements()).as("SQL statements to resume one versus three items")
+                .isEqualTo(singleItemResume.statements());
+        System.out.printf("author-resume-sql one-item=%d three-items=%d%n", singleItemResume.statements(), threeItemResume.statements());
         for (UUID question : peerSource.questions()) assertThat(sequence(boris, peerSource, question.toString())).isZero();
         assertThat(count("learning_review_event")).isOne();
+    }
+
+    @Test
+    void authorEnrollmentRollsBackAfterPartOfTheBatchAndReplaysTheOriginalCommand() throws Exception {
+        var anna = persona("enrollment-rollback", "QUIZ_UPDATE");
+        var source = publishOverHttp(anna, draft(anna, "Mitochondria have DNA", "Cells have a membrane"), 0);
+        UUID command = UUID.randomUUID();
+        Supplier<MockHttpServletRequestBuilder> original = () -> enroll(anna, source, command, source.questions());
+        var before = learningChecksums();
+        assertThat(bindings(source)).isZero();
+        assertThat(budgetRows(anna)).isZero();
+
+        sql.execute("""
+                CREATE TRIGGER second_enrollment_item_test_failure BEFORE INSERT ON learning_enrollment_item
+                FOR EACH ROW
+                BEGIN
+                    IF NEW.position = 1 THEN
+                        SET @late_enrollment_test_state = JSON_OBJECT(
+                            'items', (SELECT COUNT(*) FROM learning_enrollment_item
+                                WHERE learner_id=NEW.learner_id AND command_id=NEW.command_id AND position=0),
+                            'cycleCount', (SELECT COUNT(*) FROM learning_schedule_cycle c
+                                JOIN learning_enrollment e ON e.learner_id=c.learner_id AND e.quiz_revision_id=c.quiz_revision_id
+                                WHERE e.learner_id=NEW.learner_id AND e.command_id=NEW.command_id),
+                            'prepared', (SELECT COUNT(*) FROM learning_prepared_publication p
+                                JOIN learning_enrollment e ON e.quiz_revision_id=p.revision_id
+                                WHERE e.learner_id=NEW.learner_id AND e.command_id=NEW.command_id),
+                            'credit', (SELECT credit_units FROM learning_command_budget WHERE learner_id=NEW.learner_id)
+                        );
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test second enrollment item failure';
+                    END IF;
+                END
+                """);
+        try {
+            var owner = new TransactionTemplate(transactions);
+            owner.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+            owner.executeWithoutResult(status -> {
+                sql.execute("SET @late_enrollment_test_state=NULL");
+                try {
+                    assertProblem(perform(original.get()).andReturn(), 503, null);
+                    String observed = sql.queryForObject("SELECT CAST(@late_enrollment_test_state AS CHAR)", String.class);
+                    assertThat(observed).as("second enrollment item write was reached").isNotNull();
+                    var checkpoint = json.readTree(observed);
+                    assertThat(checkpoint.path("items").asInt()).isOne();
+                    assertThat(checkpoint.path("cycleCount").asInt()).isEqualTo(2);
+                    assertThat(checkpoint.path("prepared").asInt()).isOne();
+                    assertThat(checkpoint.path("credit").asLong()).isEqualTo(19 * TOKEN);
+                    assertThat(status.isRollbackOnly()).isTrue();
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                } finally {
+                    sql.execute("SET @late_enrollment_test_state=NULL");
+                    status.setRollbackOnly();
+                }
+            });
+        } finally {
+            sql.execute("DROP TRIGGER second_enrollment_item_test_failure");
+        }
+
+        assertThat(learningChecksums()).isEqualTo(before);
+        assertThat(bindings(source)).isZero();
+        assertThat(budgetRows(anna)).isZero();
+
+        String enrolled = body(perform(original.get()).andReturn(), 200);
+        assertSame(body(perform(original.get()).andReturn(), 200), enrolled, "replay after rollback returns the committed enrollment");
+        var items = json.readTree(enrolled).path("items");
+        assertSame(textValues(items, "questionRevisionId"), strings(source.questions()), "enrolled question revision order");
+        assertSame(textValues(items, "cycleId"), source.questions().stream()
+                .map(question -> activeCycle(anna, source, question.toString())).toList(), "enrollment returns the durable active cycles");
+        assertThat(count("learning_enrollment")).isOne();
+        assertThat(count("learning_enrollment_item")).isEqualTo(2);
+        assertThat(count("learning_schedule_cycle")).isEqualTo(2);
+        assertThat(count("learning_prepared_publication")).isOne();
+        assertThat(bindings(source)).isEqualTo(2);
+        assertThat(credit(anna)).isEqualTo(19 * TOKEN);
     }
 
     private void assertFirstReviewRollsBackAfterWrites(MockHttpServletRequestBuilder response) {
@@ -725,18 +798,17 @@ class LearningConformanceMySqlIntegrationTest {
     @Test
     void wholeNestedSessionRequestsStayWithinSqlBudgets() throws Exception {
         record SqlBudget(int questions, long start, long resume, long finalAnswer) { }
-        // Repeated MySQL baselines were 62/35/77, 80/43/94 and 224/107/230.
+        // MySQL statements on the request connection were 61/34/76, 79/42/93 and 223/106/229.
         // Five statements of headroom still catch one extra query per item in the ten-item case.
-        for (var budget : List.of(new SqlBudget(1, 67, 40, 82), new SqlBudget(2, 85, 48, 99),
-                new SqlBudget(10, 229, 112, 235))) {
+        for (var budget : List.of(new SqlBudget(1, 66, 39, 81), new SqlBudget(2, 84, 47, 98),
+                new SqlBudget(10, 228, 111, 234))) {
             int size = budget.questions();
             var anna = persona("nested-sql", "QUIZ_UPDATE");
             var labels = java.util.stream.IntStream.range(0, size).mapToObj(i -> "Biology question " + i).toArray(String[]::new);
             var biology = publishedQuiz(anna, labels);
             var set = setWithQuiz(anna, biology, "Biology");
-            long before = statementCount();
-            var view = request(anna, "/sessions", nestedStart(set, size));
-            long started = statementCount() - before;
+            var start = measureRequest(learningPost(anna, "/sessions", nestedStart(set, size)));
+            var view = json.readTree(start.body());
             assertThat(view.path("items").size()).isEqualTo(size);
             var id = sessionId(view);
             var next = view.path("nextItemId").asText();
@@ -747,19 +819,17 @@ class LearningConformanceMySqlIntegrationTest {
                 version = response.path("sessionVersion").asLong();
                 next = response.path("nextItemId").asText();
             }
-            before = statementCount();
-            var resumed = json.readTree(body(perform(resume(anna, id)).andReturn(), 200));
-            long read = statementCount() - before;
+            var resume = measureRequest(resume(anna, id));
+            var resumed = json.readTree(resume.body());
             assertThat(resumed.path("reviewedItems").asInt()).isEqualTo(size - 1);
-            before = statementCount();
-            var last = json.readTree(body(perform(respond(anna, id, UUID.randomUUID(), version, next,
-                    "GOOD", true)).andReturn(), 200));
-            long answered = statementCount() - before;
+            var answer = measureRequest(respond(anna, id, UUID.randomUUID(), version, next, "GOOD", true));
+            var last = json.readTree(answer.body());
             assertThat(last.path("completed").asBoolean()).isTrue();
-            System.out.printf("nested-http-sql items=%d start=%d resume=%d final-answer=%d%n", size, started, read, answered);
-            assertThat(started).as("start SQL statements for %d questions", size).isBetween(size + 1L, budget.start());
-            assertThat(read).as("resume SQL statements for %d questions", size).isBetween(size + 1L, budget.resume());
-            assertThat(answered).as("final answer SQL statements for %d questions", size).isBetween(size + 1L, budget.finalAnswer());
+            System.out.printf("nested-http-sql items=%d start=%d resume=%d final-answer=%d%n",
+                    size, start.statements(), resume.statements(), answer.statements());
+            assertThat(start.statements()).as("start SQL statements for %d questions", size).isBetween(size + 1L, budget.start());
+            assertThat(resume.statements()).as("resume SQL statements for %d questions", size).isBetween(size + 1L, budget.resume());
+            assertThat(answer.statements()).as("final answer SQL statements for %d questions", size).isBetween(size + 1L, budget.finalAnswer());
         }
     }
 
@@ -1357,12 +1427,8 @@ class LearningConformanceMySqlIntegrationTest {
         assertThat(larger.path("items").size()).isEqualTo(5);
         assertThat(sql.queryForObject("SELECT COUNT(DISTINCT result_id) FROM learning_history_result", Integer.class))
                 .isEqualTo(2);
-        long before = statementCount();
-        body(perform(resume(anna, UUID.fromString(compact.path("sessionId").asText()))).andReturn(), 200);
-        long compactStatements = statementCount() - before;
-        before = statementCount();
-        body(perform(resume(anna, UUID.fromString(larger.path("sessionId").asText()))).andReturn(), 200);
-        long largerStatements = statementCount() - before;
+        long compactStatements = measureRequest(resume(anna, sessionId(compact))).statements();
+        long largerStatements = measureRequest(resume(anna, sessionId(larger))).statements();
         assertThat(compactStatements).isPositive();
         assertThat(largerStatements).isEqualTo(compactStatements);
     }
@@ -2700,14 +2766,32 @@ class LearningConformanceMySqlIntegrationTest {
         return metrics.counter("quizmaker.learning.set.selection", "deduplication", deduplication).count();
     }
 
-    private static long statementCount() {
-        // Live catalog connections retain their counters even when the server's digest table fills up.
-        return admin().queryForObject("""
+    private record MeasuredRequest(String body, long statements) { }
+
+    private MeasuredRequest measureRequest(MockHttpServletRequestBuilder request) {
+        var owner = new TransactionTemplate(transactions);
+        owner.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        return owner.execute(status -> {
+            // The HTTP request joins this connection. Count from a separate observer to exclude other connections' SQL.
+            long connection = sql.queryForObject("SELECT CONNECTION_ID()", Long.class);
+            var observer = admin();
+            long before = statementCount(observer, connection);
+            try {
+                String response = body(perform(request).andReturn(), 200);
+                return new MeasuredRequest(response, statementCount(observer, connection) - before);
+            } catch (Exception failure) {
+                throw new AssertionError("Could not measure the Learning HTTP request", failure);
+            }
+        });
+    }
+
+    private static long statementCount(JdbcTemplate observer, long connection) {
+        return observer.queryForObject("""
                 SELECT COALESCE(SUM(e.COUNT_STAR),0)
                 FROM performance_schema.events_statements_summary_by_thread_by_event_name e
                 JOIN performance_schema.threads t ON t.THREAD_ID=e.THREAD_ID
-                WHERE t.PROCESSLIST_DB=? AND e.EVENT_NAME REGEXP '^statement/sql/(select|insert|update|delete)(_|$)'
-                """, Long.class, CATALOG);
+                WHERE t.PROCESSLIST_ID=? AND e.EVENT_NAME REGEXP '^statement/sql/(select|insert|update|delete)(_|$)'
+                """, Long.class, connection);
     }
 
     private JsonNode due(Persona owner, JsonNode set) throws Exception {
