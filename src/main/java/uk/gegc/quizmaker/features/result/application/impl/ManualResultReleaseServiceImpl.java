@@ -119,6 +119,12 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
 
         var at = CommandReceipt.time(clock.instant());
         require(!at.isBefore(source.createdAt()) && captured.auditRetainedUntil().isAfter(at), UNAVAILABLE);
+        var formal = releases.formalConfiguration(source);
+        formal.ifPresent(binding -> {
+            require(binding.id().equals(configuration.id())
+                    && binding.version() == configuration.publicationVersion(), CORRUPT);
+            require(!at.isBefore(binding.releaseFloor()), NOT_READY);
+        });
         var release = new ResultRelease(UUID.randomUUID(), 1, source.resultId(), at, true);
         var binding = source.binding();
         // The execution trace references the release. The protected receipt and audit record the actual caller.

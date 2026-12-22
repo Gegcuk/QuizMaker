@@ -72,8 +72,11 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         }
         require(releases.find(expectedResult).isEmpty(),UNSUPPORTED);
         var now=now(); require(!now.isBefore(source.createdAt()),CORRUPT);
+        var due = rule.rule().schedule().instant();
+        var next = capture.filter(binding -> binding.releaseFloor().isAfter(due))
+                .map(ResultReleaseRepository.FormalConfiguration::releaseFloor).orElse(due);
         var saved=new ScheduledRelease(submission,expectedResult,configuration,rule.hash(),UUID.randomUUID(),
-                rule.rule().schedule().instant(),now,ScheduledRelease.State.PENDING,0,0,rule.rule().schedule().instant(),null);
+                due,now,ScheduledRelease.State.PENDING,0,0,next,null);
         work.insert(saved);
         return saved;
     }
@@ -103,7 +106,8 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         // Another worker may have advanced the hint. Charge a reached retry to its actual locked version.
         attempted.set(saved);
         require(saved.resultId().equals(source.resultId()),CORRUPT);
-        var publication=rule(source,saved.configurationId(),releases.formalConfiguration(source));
+        var formal = releases.formalConfiguration(source);
+        var publication=rule(source,saved.configurationId(),formal);
         require(saved.configurationHash().equals(publication.hash())
                 && saved.dueAt().equals(publication.rule().schedule().instant()),CORRUPT);
         var existing=releases.find(saved.resultId());
@@ -111,6 +115,11 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         require(existing.isEmpty(),CORRUPT);
         if(saved.state()==ScheduledRelease.State.REVIEW) return new Result(Outcome.REVIEW,null,saved.lastFailure());
         var at=now();
+        if (formal.isPresent() && at.isBefore(formal.get().releaseFloor())) {
+            var deferred = saved.deferUntil(formal.get().releaseFloor());
+            if (deferred != saved) work.update(saved, deferred);
+            return new Result(Outcome.NOT_DUE,null,null);
+        }
         // A registering host may be ahead. Never persist a release that exact replay would reject.
         if(at.isBefore(saved.dueAt()) || at.isBefore(saved.nextAt()) || at.isBefore(saved.registeredAt()))
             return new Result(Outcome.NOT_DUE,null,null);

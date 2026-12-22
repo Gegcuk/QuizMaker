@@ -23,6 +23,7 @@ PREFIX = 'quizmaker-668-postman-'
 LABEL = 'quizmaker.formal-exam-conformance-fixture'
 CATALOG = re.compile(r'quizmaker_668_[a-f0-9]{12}')
 FOLDER = '60 Formal exam D38'
+DEADLINE_FOLDER = '65 Formal exam deadline extensions'
 START = '/api/v2/attempts/assignments/{assignmentId}/formal'
 PARTICIPANT = '/api/v2/attempts/{attemptId}'
 QUIZ_PUBLICATION = '/api/v1/quizzes/{quizId}/publications'
@@ -39,7 +40,7 @@ def database(statement, catalog=None):
     return local.docker(*args, stdin=statement).splitlines()
 
 
-def prepare(root):
+def prepare(root, deadlines=False):
     local.check_target()
     local.require(label('com.docker.compose.project.config_files') == str(CONFIG) and not label(LABEL),
                   'Another fixture owns the localhost application.')
@@ -72,6 +73,7 @@ def prepare(root):
             **dict.fromkeys((f'QUIZMAKER_ATTEMPTS_{flag}_ENABLED' for flag in flags), 'true'),
             'QUIZMAKER_ASSIGNMENTS_DRAFTS_ENABLED': 'true',
             'QUIZMAKER_ASSIGNMENTS_PUBLICATION_ENABLED': 'true',
+            'QUIZMAKER_ASSIGNMENTS_DEADLINE_EXTENSIONS_ENABLED': str(deadlines).lower(),
             'QUIZMAKER_RESULTS_RELEASE_CONFIGURATION_ENABLED': 'true',
             'QUIZMAKER_ATTEMPTS_FORMAL_EXAM_RESULT_BATCH_SIZE': '20',
             'QUIZMAKER_ATTEMPTS_FORMAL_EXAM_RESULT_POLL_DELAY': 'PT0.5S',
@@ -196,7 +198,7 @@ def prepare_active_restart(root, catalog, paths, learner, assignment, launch, st
             'd38MoveKey': move_key, 'd38MoveBody': json.dumps(next_item), 'd38MoveAck': json.dumps(moved)}
 
 
-def seed(root, catalog, specs):
+def seed(root, catalog, specs, deadlines=False):
     local.sql = lambda statement: database(statement, catalog)
     local.STATE_PATH = root / 'users.private.json'
     personas, groups = local.load_definitions()
@@ -205,9 +207,13 @@ def seed(root, catalog, specs):
         if persona['key'] in ('author_a', 'author_b', 'reader'):
             local.seed_user(persona, state)
     teacher, learner, outsider = (state['users'][name] for name in ('author_a', 'reader', 'author_b'))
-    for name, accounts, permissions in (
+    roles = [
             ('d38-teacher', (teacher,), ('QUIZ_UPDATE', 'ASSIGNMENT_CREATE', 'ASSIGNMENT_PUBLISH')),
-            ('d38-participant', (learner, outsider), ('ATTEMPT_CREATE', 'ATTEMPT_READ'))):
+            ('d38-participant', (learner, outsider), ('ATTEMPT_CREATE', 'ATTEMPT_READ'))]
+    if deadlines:
+        roles += [('deadline-teacher', (teacher,), ('ASSIGNMENT_EXTEND_DEADLINE', 'ATTEMPT_EXTEND_TIME')),
+                  ('deadline-foreign', (outsider,), ('ASSIGNMENT_EXTEND_DEADLINE',))]
+    for name, accounts, permissions in roles:
         permissions_sql = ','.join(map(local.text_literal, permissions))
         assignments_sql = ','.join(f'({local.identifier(account["id"])}, @role)' for account in accounts)
         database(f"""
@@ -245,7 +251,7 @@ def seed(root, catalog, specs):
             INSERT INTO fixture_scenario_scope VALUES ({keys});
             """, catalog)
         now = datetime.now(timezone.utc).replace(microsecond=0)
-        close = now + timedelta(seconds=120)
+        close = now + timedelta(seconds=300 if deadlines else 120)
         closes_at = close.isoformat().replace('+00:00', 'Z')
         scheduled = example(quiz_paths[RELEASE_CONFIGURATION + '/preview']['post'])
         scheduled['schedule'].update(localTime=close.replace(tzinfo=None).isoformat(), zoneId='UTC', offset='Z')
@@ -271,12 +277,47 @@ def seed(root, catalog, specs):
     launch.update(publicationId=published['publicationId'], publicationNumber=published['publicationNumber'])
     values = {'baseUrl': local.BASE_URL, 'd38Assignment': assignment, 'd38Revision': revision,
               'd38StartKey': start_key, 'd38StartBody': json.dumps(launch), 'd38Deadline': closes_at}
-    values.update(prepare_active_restart(root, catalog, attempt_paths, learner, assignment, launch, start_key, closes_at))
-    for prefix, account in [('d38Learner', learner), ('d38Outsider', outsider)]:
+    if deadlines:
+        values.update(deadline_values(specs, published['version'], close))
+    else:
+        values.update(prepare_active_restart(root, catalog, attempt_paths, learner, assignment, launch, start_key, closes_at))
+    for prefix, account in [('d38Learner', learner), ('d38Outsider', outsider), ('d38Teacher', teacher)]:
+        if not deadlines and account == teacher:
+            continue
         values.update({prefix + field.capitalize(): account[field] for field in ('username', 'password')})
     local.save_private(root / 'runner.private.json', {'name': 'Disposable D38 fixture', '_postman_variable_scope': 'environment',
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()]})
     return assignment, learner, launch, start_key, release_id
+
+
+def deadline_values(specs, version, close):
+    paths = specs['assignments']['paths']
+    overall = paths['/api/v1/assignments/{assignmentId}/deadline-extensions']['post']
+    personal = paths['/api/v1/assignments/{assignmentId}/attempts/{attemptId}/time-extensions']['post']
+    local.require(overall['operationId'] == 'extendFormalExamDeadline'
+                  and personal['operationId'] == 'extendFormalExamAttemptTime'
+                  and any(group['group'] == 'assignments' for group in specs['discovery']['groups']),
+                  'The formal extension operations are unavailable in the local contract.')
+    exam_body = example(overall)
+    new_close = (close + timedelta(minutes=5)).isoformat().replace('+00:00', 'Z')
+    exam_body.update(expectedVersion=version, newClosesAt=new_close, includeActiveAttempts=True)
+    personal_body = example(personal)
+    personal_body.update(expectedVersion=version + 1,
+                         newPersonalDeadline=(close + timedelta(hours=1)).isoformat().replace('+00:00', 'Z'))
+    return {'q1068ExamBody': json.dumps(exam_body), 'q1068ExamKey': str(uuid.uuid4()),
+            'q1068PersonalBody': json.dumps(personal_body), 'q1068PersonalKey': str(uuid.uuid4()),
+            'q1068NewClose': new_close}
+
+
+def verify_deadlines(catalog, assignment):
+    identity = local.identifier(assignment)
+    local.require(database(f"""
+        SELECT (SELECT COUNT(*) FROM formal_exam_deadline_commands WHERE assignment_id={identity}),
+               (SELECT COUNT(*) FROM formal_exam_attempt_deadlines d JOIN formal_exam_deadline_commands c
+                   ON c.id=d.decision_id WHERE c.assignment_id={identity}),
+               (SELECT COUNT(*) FROM execution_audit_fact WHERE operation IN ('EXTEND_ASSIGNMENT_DEADLINE','EXTEND_ATTEMPT_TIME')),
+               (SELECT COUNT(*) FROM result_release_configurations);
+        """, catalog) == ['2\t2\t2\t1'], 'Expected two decisions and adjustments, two audits and one original release rule.')
 
 
 def check(catalog, assignment, release_id):
@@ -353,8 +394,8 @@ def cleanup(root):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ('contract', 'run', 'cleanup'):
-        raise SystemExit('Usage: formal_exam.py contract|run|cleanup /private/tmp/quizmaker-668-postman-...')
+    if len(sys.argv) != 3 or sys.argv[1] not in ('contract', 'run', 'deadlines', 'cleanup'):
+        raise SystemExit('Usage: formal_exam.py contract|run|deadlines|cleanup /private/tmp/quizmaker-668-postman-...')
     root = Path(sys.argv[2]).resolve()
     local.require(root.parent == Path('/private/tmp') and root.name.startswith(PREFIX)
                   and root.is_dir() and not root.stat().st_mode & 0o077, 'Use a private #668 scratch directory.')
@@ -365,15 +406,19 @@ def main():
             return
         local.require(not (root / 'runtime.json').exists(), 'Clean up the prior fixture first.')
         try:
-            catalog = prepare(root)
+            deadlines = sys.argv[1] == 'deadlines'
+            catalog = prepare(root, deadlines)
             specs = contract(root)
-            if sys.argv[1] == 'run':
-                args = seed(root, catalog, specs)
+            if sys.argv[1] in ('run', 'deadlines'):
+                args = seed(root, catalog, specs, deadlines)
                 execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
-                         str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
+                         str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', DEADLINE_FOLDER if deadlines else FOLDER,
                          '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
                          '--disable-unicode', '--reporter-cli-no-console'], root / 'postman.log')
-                verify_restart(root, catalog, *args)
+                if deadlines:
+                    verify_deadlines(catalog, args[0])
+                else:
+                    verify_restart(root, catalog, *args)
         finally:
             cleanup(root)
 

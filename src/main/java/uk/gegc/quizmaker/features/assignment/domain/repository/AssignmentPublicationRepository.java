@@ -12,6 +12,8 @@ public interface AssignmentPublicationRepository {
     void create(UUID id, UUID ownerId, Scope scope, Instant now);
     Optional<Head> head(UUID id, boolean lock);
     Optional<Head> headForStart(UUID id);
+    /** Effective close for the exact formal publication while holding the assignment head. */
+    Instant formalClose(UUID assignment, UUID publication, Instant original);
     boolean matchesCapturedOwner(Head head, UUID capturedOwner);
     Participation publishedParticipation(Head head);
     Optional<Receipt> receipt(UUID assignmentId, UUID actorId, UUID commandId);

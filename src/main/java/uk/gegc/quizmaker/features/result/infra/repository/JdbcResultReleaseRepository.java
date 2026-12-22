@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.result.infra.repository;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.*;
@@ -88,6 +89,7 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
         try {
             return jdbc.getJdbcTemplate().query("""
                     SELECT BIN_TO_UUID(c.id) configuration_id,c.publication_version,v.closes_at,
+                        BIN_TO_UUID(b.assignment_id) assignment_id,
                         v.schema_version=1 AND BINARY v.status='PUBLISHED' AND v.policy_schema_version=1
                         AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
                         AND b.formal_participant_id=UUID_TO_BIN(?) AND v.quiz_revision_id=UUID_TO_BIN(?)
@@ -95,11 +97,13 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                         AND v.formal_exam->'$.release.rule'=CAST(c.canonical_configuration AS JSON) AS consistent
                     FROM attempt_assignment_start_binding b
                     JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
+                    JOIN assignments a ON a.id=b.assignment_id
                     LEFT JOIN result_release_configurations c
                         ON c.id=UUID_TO_BIN(v.formal_exam->>'$.release.configurationId')
                         AND c.publication_version=CAST(v.formal_exam->>'$.release.publicationVersion' AS UNSIGNED)
                     WHERE b.attempt_id=UUID_TO_BIN(?)
                         AND (b.formal_participant_id IS NOT NULL OR BINARY v.preset_id='FORMAL_EXAM')
+                    FOR SHARE OF a
                     """, ps -> {
                 ps.setString(1, source.subjectId().toString());
                 ps.setString(2, source.binding().quizRevisionId().toString());
@@ -109,12 +113,28 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                 require(row.getBoolean("consistent"), CORRUPT);
                 var close = row.getObject("closes_at", LocalDateTime.class);
                 require(close != null, CORRUPT);
-                return new FormalConfiguration(uuid(row, "configuration_id"), row.getLong("publication_version"),
-                        close.toInstant(ZoneOffset.UTC));
-            }).stream().findFirst();
+                return new FormalReleaseBinding(uuid(row, "configuration_id"), row.getLong("publication_version"),
+                        uuid(row, "assignment_id"), close);
+            }).stream().findFirst().map(binding -> {
+                var close = binding.close().toInstant(ZoneOffset.UTC);
+                return new FormalConfiguration(binding.configuration(), binding.version(), close,
+                        releaseFloor(binding.assignment(), close));
+            });
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
+    }
+
+    private record FormalReleaseBinding(UUID configuration, long version, UUID assignment, LocalDateTime close) { }
+
+    private Instant releaseFloor(UUID assignment, Instant original) {
+        return jdbc.getJdbcTemplate().query("""
+                SELECT exam_close FROM formal_exam_deadline_commands
+                WHERE assignment_id=UUID_TO_BIN(?) AND attempt_id IS NULL
+                ORDER BY exam_close DESC LIMIT 1
+                """, ps -> ps.setString(1, assignment.toString()),
+                (row, index) -> row.getObject("exam_close", LocalDateTime.class).toInstant(ZoneOffset.UTC))
+                .stream().findFirst().filter(close -> close.isAfter(original)).orElse(original);
     }
 
     @Override public Optional<UUID> submission(UUID attemptId) {

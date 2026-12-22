@@ -41,6 +41,32 @@ public class JdbcAttemptTimingRepository implements AttemptTimingRepository {
         return jdbc.query("SELECT * FROM attempt_timing WHERE attempt_id=:id FOR SHARE",
                 new MapSqlParameterSource("id", bytes(attemptId)), (row, index) -> decode(row)).stream().findFirst();
     }
+    @Override public Optional<AttemptTiming> adjusted(AttemptTiming checkpoint) {
+        transaction();
+        var key = new MapSqlParameterSource("id", bytes(checkpoint.attemptId()));
+        // Hold the deadline guard shared until commit. An extension never locks a lifecycle row.
+        if (jdbc.query("""
+                SELECT 1 FROM attempt_assignment_start_binding b
+                JOIN assignments a ON a.id=b.assignment_id
+                WHERE b.attempt_id=:id AND b.formal_participant_id IS NOT NULL FOR SHARE OF a
+                """, key, (row, index) -> true).isEmpty()) return Optional.empty();
+        return jdbc.query("""
+                SELECT personal_deadline,assignment_deadline,effective_deadline
+                FROM formal_exam_attempt_deadlines WHERE attempt_id=:id ORDER BY revision DESC LIMIT 1 FOR SHARE
+                """, key, (row, index) -> {
+            var personal = time(row, "personal_deadline");
+            var assignment = time(row, "assignment_deadline");
+            var effective = time(row, "effective_deadline");
+            require(personal != null && assignment != null && effective != null && checkpoint.durationDeadline() != null
+                    && checkpoint.policy().overallDeadline() != null && !personal.isBefore(checkpoint.durationDeadline())
+                    && !assignment.isBefore(checkpoint.policy().overallDeadline())
+                    && !effective.isBefore(checkpoint.effectiveDeadline()), CORRUPT);
+            var policy = new TimingPolicy(TimingMode.TOTAL_ATTEMPT, Duration.between(checkpoint.startedAt(), personal),
+                    assignment);
+            return new AttemptTiming(checkpoint.version(), checkpoint.attemptId(), checkpoint.policySnapshotId(),
+                    policy, checkpoint.startedAt(), personal, effective, Duration.ZERO);
+        }).stream().findFirst();
+    }
     private static AttemptTiming decode(ResultSet row) throws SQLException {
         int version = row.getInt("schema_version"); require(version == 1, UNSUPPORTED);
         try {

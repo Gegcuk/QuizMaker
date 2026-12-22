@@ -405,7 +405,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         boolean formal = FormalExamPolicy.REFERENCE.equals(preset);
         require(definition.policy().schemaVersion() == 1 && (formal || BuiltInPracticePreset.REFERENCE.equals(preset)),
                 UNSUPPORTED_PRESET);
-        var closesAt = definition.availability().closesAt();
+        var closesAt = input.context.closesAt();
         AttemptLimitPolicy formalTerms = null;
         if (formal) {
             var exam = definition.policy().formalExam();

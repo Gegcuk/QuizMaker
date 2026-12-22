@@ -81,7 +81,11 @@ public class AssignmentStartContextServiceImpl implements AssignmentStartContext
         require(access != null, UNAVAILABLE);
         var facts = new Facts(AssignmentEligibility.VERSION, binding, publication,
                 access.resourceAccess(), access.visibility(), access.organizationMembership());
-        var context = new Context(AssignmentEligibility.VERSION, snapshot, subject, facts);
+        var close = snapshot.definition().availability().closesAt();
+        if (snapshot.definition().policy().formalExam() != null) {
+            close = publications.formalClose(snapshot.assignmentId(), snapshot.id(), close);
+        }
+        var context = new Context(AssignmentEligibility.VERSION, snapshot, subject, facts, close);
         require(AssignmentEligibility.mayAccessPublication(context), UNAVAILABLE);
         return context;
     }

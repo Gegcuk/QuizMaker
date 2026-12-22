@@ -16,6 +16,8 @@ public enum PermissionName {
     ASSIGNMENT_DELEGATE("assignment", "delegate", "Delegate eligible assignment management rights"),
     ASSIGNMENT_TRANSFER("assignment", "transfer", "Transfer assignment management"),
     ASSIGNMENT_REVOKE("assignment", "revoke", "Stop new starts for an assignment"),
+    ASSIGNMENT_EXTEND_DEADLINE("assignment", "extend_deadline", "Extend the closing time of a formal exam"),
+    ATTEMPT_EXTEND_TIME("attempt", "extend_time", "Extend the personal time of a formal exam attempt"),
 
     // Question Permissions
     QUESTION_READ("question", "read", "View questions"),

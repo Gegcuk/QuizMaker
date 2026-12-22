@@ -24,6 +24,8 @@ import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.sql.*;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.function.Supplier;
 import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.*;
@@ -55,6 +57,16 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
 
     @Override public Optional<Head> headForStart(UUID id) {
         return readHead(id, " FOR SHARE");
+    }
+
+    @Override public Instant formalClose(UUID assignment, UUID publication, Instant original) {
+        return safe(() -> sql.query("""
+                SELECT exam_close FROM formal_exam_deadline_commands
+                WHERE assignment_id=UUID_TO_BIN(:id) AND publication_id=UUID_TO_BIN(:publication)
+                    AND attempt_id IS NULL ORDER BY expected_version DESC LIMIT 1
+                """, ids(assignment).addValue("publication", publication.toString()),
+                (row, index) -> row.getObject("exam_close", LocalDateTime.class).toInstant(ZoneOffset.UTC))
+                .stream().findFirst().orElse(original));
     }
 
     private Optional<Head> readHead(UUID id, String lock) {

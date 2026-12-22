@@ -61,9 +61,11 @@ public class JdbcAttemptExpiryRepository implements AttemptExpiryRepository {
         return jdbc.query("""
                 SELECT e.*, BIN_TO_UUID(e.command_id) cid, BIN_TO_UUID(e.submission_id) sid,
                     s.completion_cause, s.state_version submission_version, s.submitted_at, BIN_TO_UUID(s.command_id) submission_command,
-                    t.effective_deadline captured_deadline, t.schema_version timing_version
+                    COALESCE(d.effective_deadline,t.effective_deadline) captured_deadline, t.schema_version timing_version
                 FROM attempt_expiry_receipt e JOIN attempt_submission s ON s.id=e.submission_id AND s.attempt_id=e.attempt_id
                 JOIN attempt_timing t ON t.attempt_id=e.attempt_id
+                LEFT JOIN formal_exam_attempt_deadlines d ON d.attempt_id=e.attempt_id AND d.revision=(
+                    SELECT MAX(prior.revision) FROM formal_exam_attempt_deadlines prior WHERE prior.attempt_id=e.attempt_id)
                 WHERE e.attempt_id=UUID_TO_BIN(:id)
                 """, Map.of("id", PrivateSqlText.of(attemptId.toString())), (r,n) -> {
             var deadline = r.getObject("effective_deadline", LocalDateTime.class).toInstant(ZoneOffset.UTC);

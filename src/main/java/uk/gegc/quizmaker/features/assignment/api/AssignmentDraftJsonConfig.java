@@ -68,7 +68,9 @@ public class AssignmentDraftJsonConfig implements WebMvcConfigurer {
 
         private boolean isAssignmentCommand(Type type) {
             return type == CreateRequest.class || type == ReplaceRequest.class || type == AssignmentPublishDto.Request.class
-                    || type == AssignmentStopController.RevokeRequest.class || type == AssignmentStopController.CancellationRequest.class;
+                    || type == AssignmentStopController.RevokeRequest.class || type == AssignmentStopController.CancellationRequest.class
+                    || type == AssignmentDeadlineController.ExamExtensionRequest.class
+                    || type == AssignmentDeadlineController.AttemptExtensionRequest.class;
         }
 
         @Override public boolean canRead(Class<?> type, MediaType media) {

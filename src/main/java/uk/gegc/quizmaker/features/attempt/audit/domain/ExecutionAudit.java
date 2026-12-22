@@ -15,7 +15,8 @@ public final class ExecutionAudit {
         CHANGE_PRESET(true), REPAIR_EXECUTION(true), ENFORCE_RETENTION(true),
         RESTRICT_MATERIAL(true), REVOKE_ASSIGNMENT(true), CANCEL_ASSIGNMENT(true),
         RESUME_ASSIGNMENT_CANCELLATION(true), CANCEL_ATTEMPT(true),
-        CHANGE_ASSIGNMENT_ACCESS(true), TRANSFER_ASSIGNMENT(true);
+        CHANGE_ASSIGNMENT_ACCESS(true), TRANSFER_ASSIGNMENT(true),
+        EXTEND_ASSIGNMENT_DEADLINE(true), EXTEND_ATTEMPT_TIME(true);
 
         private final boolean required;
 

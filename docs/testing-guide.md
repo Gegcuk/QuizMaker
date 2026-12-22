@@ -5317,6 +5317,28 @@ and different counts of committed starts. The publication suite covers the
 separately written adjustment marker. Run the complete four-worker clean
 verification on the final source inputs.
 
+### Formal exam deadline extensions (#1068)
+
+Use JDK 17, the offline environment and disposable MySQL.
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#formalDeadlineExtension*+formalPersonalDeadlineExtension*+formalD38ThroughHttp*'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1068-verify-RUN
+```
+
+The HTTP/MySQL scenario checks that two active attempts keep their original
+timing snapshots and use the new effective deadline only after explicit
+inclusion. It retries an audit failure with the same command key and body.
+The scheduled result already has committed work before the extension. The
+old schedule produces a deferral and the worker releases at the new boundary.
+The personal extension checks the independent exam cap and the dedicated
+permission, with another learner on the same published version as a control.
+The lock test observes the old expiry waiting on the deadline decision and
+verifies a committed entrant on a separate assignment of the same revision.
+The internal organizational scenario uses real publication, binding, start,
+expiry and grading before testing denied early and successful manual release.
+
 ### Authenticated D38 reference exam (#668)
 
 Use JDK 17, the offline test environment and disposable MySQL. Start with the
