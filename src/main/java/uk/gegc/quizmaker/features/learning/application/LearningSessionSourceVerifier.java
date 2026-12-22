@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning.application;
 
 import java.util.UUID;
+import java.util.Collection;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 
 /**
@@ -14,4 +15,8 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
  */
 public interface LearningSessionSourceVerifier {
     boolean allows(UUID trustedLearnerId, Source source);
+
+    default boolean allowsAll(UUID trustedLearnerId, Collection<Source> sources) {
+        return sources.stream().allMatch(source -> allows(trustedLearnerId, source));
+    }
 }

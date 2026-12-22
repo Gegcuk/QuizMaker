@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.learning.application.impl;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import lombok.RequiredArgsConstructor;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessException;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -22,6 +23,7 @@ import uk.gegc.quizmaker.features.learning.application.*;
 import uk.gegc.quizmaker.features.learning.config.LearningDueSelectionConfig;
 import uk.gegc.quizmaker.features.learning.domain.model.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningReview.Mode;
+import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.repository.*;
 import uk.gegc.quizmaker.features.question.application.PublishedQuestionContractService;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
@@ -53,6 +55,8 @@ public class LearningStudyServiceImpl implements LearningStudyService {
     private final LearningSessionService sessions;
     private final LearningFormService forms;
     private final LearningFormRepository formRepository;
+    private final LearningSetService sets;
+    private final Environment environment;
     private final Clock clock;
     private final MeterRegistry metrics;
 
@@ -96,36 +100,67 @@ public class LearningStudyServiceImpl implements LearningStudyService {
 
     @Override public LearningFormService.View start(Start command) {
         return execute("start", () -> {
-            require(command != null && command.source() != null && command.commandId() != null
+            require(command != null && (command.source() == null) != (command.setId() == null) && command.commandId() != null
                     && command.limit() > 0 && command.mode() != null, INVALID_INPUT);
-            require(command.mode() == Mode.DUE ? command.questionRevisionId() == null
-                    : command.limit() == 1 && command.questionRevisionId() != null, INVALID_INPUT);
+            boolean nested = command.setId() != null;
+            require(command.mode() == Mode.DUE ? command.questionRevisionId() == null && command.selectedPublication() == null
+                    : command.limit() == 1 && command.questionRevisionId() != null
+                      && nested == (command.selectedPublication() != null), INVALID_INPUT);
+            if (nested) budget.lockForMutation(LearningActor.lock(users));
+            boolean newStartsAllowed = !nested || environment.getProperty("quizmaker.learning.nested-sessions-enabled", Boolean.class, false)
+                    && environment.getProperty("quizmaker.learning.sets-enabled", Boolean.class, false);
             // Session creation already owns D33 admission. Capture and materialization belong to that same command.
             var creation = sessions.create(new LearningSessionService.Create(1, command.commandId(), command.source(),
-                    FsrsManifest.approved()));
+                    FsrsManifest.approved(), command.setId(), newStartsAllowed));
             var session = creation.session();
             if (creation.replayed()) {
                 var saved = repository.start(session.id()).orElseThrow(() -> new LearningSessionException(CONFLICT));
                 require(saved.limit() == command.limit() && saved.mode() == command.mode()
                         && Objects.equals(saved.selectedQuestion(), command.questionRevisionId()), CONFLICT);
-                return new Observed<>(withProgress(readForm(session.id(), saved), saved.mode(), 0, false), "replayed");
+                var view = readForm(session.id(), saved);
+                if (nested && command.mode() != Mode.DUE) {
+                    require(view.form().items().size() == 1, CORRUPT);
+                    require(command.selectedPublication().equals(view.form().items().get(0).publication()), CONFLICT);
+                }
+                return new Observed<>(withProgress(view, saved.mode(), 0, false), "replayed");
             }
-            var reviewItems = select(session.source(), command);
-            var questions = reviewItems.stream().map(LearningDueSelection.Item::questionRevisionId).toList();
-            var selected = material.describe(session.learnerId(), session.source(), questions);
-            boolean shuffled = command.mode() == Mode.DUE && repository.shuffleQuestions(session.source().quizId());
+            List<Selected> reviewItems;
+            List<LearningForm.Item> selected;
+            if (nested) {
+                reviewItems = selectNested(command);
+                selected = material.describeNested(session.learnerId(), reviewItems.stream().map(item ->
+                        new LearningPublicationItems.Reference(item.source(), item.question())).toList());
+            } else {
+                reviewItems = select(session.source(), command).stream().map(item ->
+                        new Selected(session.source(), item.questionRevisionId(), item.expected())).toList();
+                selected = material.describe(session.learnerId(), session.source(), reviewItems.stream().map(Selected::question).toList());
+            }
+            boolean shuffled = !nested && command.mode() == Mode.DUE && repository.shuffleQuestions(session.source().quizId());
             var items = LearningForm.presentationOrder(selected, shuffled, java.util.concurrent.ThreadLocalRandom.current());
             var view = forms.materialize(new LearningFormService.Materialize(1, session.id(), items)).view();
             // The real schedule writer revalidates the selected identity/version and requires the committed-in-scope form.
             for (var item : reviewItems) {
-                if (mixedCycles.size()==1) mixedCycles.get(0).capture(session.source(),item.questionRevisionId(),item.expected(),session.id(),command.mode()==Mode.PRACTICE);
-                else schedules.execute(new LearningScheduleService.Capture(1, UUID.randomUUID(), session.source(),
-                        item.questionRevisionId(), item.expected(), session.id()));
+                if (mixedCycles.size()==1) mixedCycles.get(0).capture(item.source(),item.question(),item.expected(),session.id(),command.mode()==Mode.PRACTICE);
+                else schedules.execute(new LearningScheduleService.Capture(1, UUID.randomUUID(), item.source(),
+                        item.question(), item.expected(), session.id()));
             }
             repository.recordStart(session.id(), view.form().id(), command.limit(), shuffled,
                     command.mode(), command.questionRevisionId());
             return new Observed<>(withProgress(view, command.mode(), 0, false), items.isEmpty() ? "empty" : "started");
         });
+    }
+
+    private record Selected(Source source, UUID question, LearningSchedule.Expected expected) { }
+
+    private List<Selected> selectNested(Start command) {
+        if (command.mode() == Mode.DUE) {
+            return sets.selectDue(command.setId(), command.limit()).stream()
+                    .map(item -> new Selected(item.source(), item.questionRevisionId(), item.expected())).toList();
+        }
+        Source source = command.selectedPublication();
+        sets.requireItem(command.setId(), source, command.questionRevisionId());
+        return select(source, command).stream().map(item ->
+                new Selected(source, item.questionRevisionId(), item.expected())).toList();
     }
 
     private List<LearningDueSelection.Item> select(LearningSession.Source source, Start command) {
@@ -182,8 +217,9 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             require(capture.position() >= 0 && capture.position() < form.items().size()
                     && capture.questionRevisionId().equals(form.items().get(capture.position()).questionRevisionId()), CORRUPT);
             verifyActive(capture);
-            if (mixedCycles.size()==1) mixedCycles.get(0).read(session.source(),capture.questionRevisionId());
-            else schedules.read(session.source(), capture.questionRevisionId());
+            var source = form.items().get(capture.position()).publicationOr(session.source());
+            if (mixedCycles.size()==1) mixedCycles.get(0).read(source,capture.questionRevisionId());
+            else schedules.read(source, capture.questionRevisionId());
         }
         return true;
     }
@@ -195,6 +231,12 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                     && command.response() != null && command.response().isObject(), INVALID_INPUT);
             var session = sessions.read(command.sessionId());
             UUID learner = session.learnerId();
+            LearningForm nestedForm = null;
+            if (session.setId() != null) {
+                budget.lockForMutation(learner);
+                nestedForm = formRepository.find(session).orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
+                material.authorizeNested(session, nestedForm.items());
+            }
             String fingerprint = fingerprint(command);
             budget.chargeIfNew(learner, () -> {
                 if (repository.response(learner, command.commandId()).isPresent()) return true;
@@ -212,7 +254,8 @@ public class LearningStudyServiceImpl implements LearningStudyService {
 
             var start = repository.lockStart(session.id()).orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
             require(!start.superseded(), REVIEW_SUPERSEDED);
-            var form = formRepository.find(session).orElseThrow(() -> new LearningSessionException(CORRUPT));
+            var form = nestedForm == null
+                    ? formRepository.find(session).orElseThrow(() -> new LearningSessionException(CORRUPT)) : nestedForm;
             require(start.formId().equals(form.id()), CORRUPT);
             int position = start.reviewedItems();
             var current = progress(form, position, false);
@@ -227,29 +270,29 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             verifyActive(capture);
             Instant nextDue = null;
             if (start.mode() != Mode.PRACTICE) {
-                nextDue = rate(session, capture, command, start.mode());
+                nextDue = rate(item.publicationOr(session.source()), capture, command, start.mode());
                 repository.supersedeOverlaps(session.id(), capture.captured());
             }
             var next = progress(form, position + 1, false);
-            var result = new LearningReview.Acknowledgement(session.id(), command.commandId(), item.sourceItemId(), next, nextDue);
+            var result = new LearningReview.Acknowledgement(session.id(), command.commandId(), item.reference(), next, nextDue);
             repository.recordResponse(learner, form.id(), command.rating(), fingerprint, response, result);
             if (next.completed()) release(session, form);
             return new Observed<>(result, next.completed() ? "completed" : "accepted");
         });
     }
 
-    private Instant rate(LearningSession session, LearningStudyRepository.Capture capture,
+    private Instant rate(Source source, LearningStudyRepository.Capture capture,
                          LearningReview.Command command, Mode mode) {
         require(capture.activeSequence() == capture.captured().sequence(), STALE_REVIEW);
         try {
-            if (mixedCycles.size()==1) return mixedCycles.get(0).rate(session.source(),capture.questionRevisionId(),
+            if (mixedCycles.size()==1) return mixedCycles.get(0).rate(source,capture.questionRevisionId(),
                     capture.captured(),command.rating(),command.commandId(),mode==Mode.DUE);
             if (mode == Mode.DUE) {
-                var snapshot = schedules.read(session.source(), capture.questionRevisionId());
+                var snapshot = schedules.read(source, capture.questionRevisionId());
                 require(capture.captured().equals(snapshot.expected())
                         && !snapshot.state().dueAt().isAfter(clock.instant().truncatedTo(ChronoUnit.MICROS)), STALE_REVIEW);
             }
-            return schedules.execute(new LearningScheduleService.Rate(1, command.commandId(), session.source(),
+            return schedules.execute(new LearningScheduleService.Rate(1, command.commandId(), source,
                     capture.questionRevisionId(), capture.captured(), command.rating())).snapshot().state().dueAt();
         } catch (LearningScheduleException failure) {
             if (failure.reason() == LearningScheduleException.Reason.STALE_STATE) throw new LearningSessionException(STALE_REVIEW);
@@ -267,8 +310,9 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             verifyActive(capture);
             var expected = new LearningSchedule.Expected(capture.captured().cycleId(), capture.captured().cycleVersion(),
                     capture.activeSequence());
-            if (mixedCycles.size()==1) mixedCycles.get(0).release(session.source(),capture.questionRevisionId(),expected,session.id());
-            else schedules.execute(new LearningScheduleService.Release(1, UUID.randomUUID(), session.source(),
+            var source = form.items().get(position).publicationOr(session.source());
+            if (mixedCycles.size()==1) mixedCycles.get(0).release(source,capture.questionRevisionId(),expected,session.id());
+            else schedules.execute(new LearningScheduleService.Release(1, UUID.randomUUID(), source,
                     capture.questionRevisionId(), expected, session.id()));
         }
     }
@@ -292,7 +336,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             require(reviewed < form.items().size(), CORRUPT);
             return new LearningReview.Progress(reviewed, null, LearningReview.Status.SUPERSEDED);
         }
-        UUID next = reviewed == form.items().size() ? null : form.items().get(reviewed).sourceItemId();
+        UUID next = reviewed == form.items().size() ? null : form.items().get(reviewed).reference();
         return new LearningReview.Progress(reviewed, next);
     }
 

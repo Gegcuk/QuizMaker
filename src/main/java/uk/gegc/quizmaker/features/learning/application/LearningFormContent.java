@@ -18,6 +18,10 @@ public interface LearningFormContent {
     }
     List<PresentedItem> read(LearningSession session, List<LearningForm.Item> savedItems);
 
+    default void authorizeNested(LearningSession session, List<LearningForm.Item> items) {
+        throw new LearningFormException(LearningFormException.Reason.SOURCE_UNAVAILABLE);
+    }
+
     static List<UUID> optionIds(ParticipantContent value) {
         if (value instanceof ParticipantContent.Choices c) return c.options().stream().map(ParticipantContent.Option::id).toList();
         if (value instanceof ParticipantContent.Ordering c) return c.items().stream().map(ParticipantContent.Option::id).toList();

@@ -51,19 +51,24 @@ public class LearningSessionController {
     }
 
     @PostMapping("/sessions")
-    @Operation(summary = "Start a fixed Learning session", description = "Active quiz author with current publication access. By default select currently due items and optionally shuffle once. With custom-plans-enabled and the separate custom-reviews-enabled opt-in, selection also includes enrolled custom/v1 cycles, preserving each captured immutable plan. Paused/completed custom cycles are excluded from due selection. With limit 1 and explicit selection, use one already enrolled question for EARLY review or PRACTICE. Exact retry returns the original start snapshot even if due items, progress or the quiz setting change.")
+    @Operation(summary = "Start a fixed Learning session", description = "Active quiz author with current publication access. QUIZ_REVISION may shuffle once. NESTED_SET needs the separate nested-sessions-enabled opt-in, uses the owner's private set, retains each exact publication and selects due enrolled items in due order, once per quiz-local cycle. With both custom opt-ins, selection includes active custom/v1 cycles and retains the captured plan. EARLY and PRACTICE take one already enrolled question and require its publication with a set source. Exact replay uses the original form and rechecks access. Neither selection nor start enrolls new questions.")
     @ApiResponse(responseCode = "200", description = "Saved form or explicit EMPTY_COMPLETE.")
     @ApiResponse(responseCode = "429", description = "Shared Learning command limit reached.", headers = @Header(name = "Retry-After", description = "Whole seconds"), content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
     public ResponseEntity<View> start(@Valid @RequestBody
             @io.swagger.v3.oas.annotations.parameters.RequestBody(content = @Content(schema = @Schema(implementation = StartRequest.class),
                     examples = {@ExampleObject(name = "Due", value = COMMAND + ",\"limit\":3}"),
-                            @ExampleObject(name = "Early", value = COMMAND + ",\"limit\":1,\"selection\":{\"mode\":\"EARLY\",\"questionRevisionId\":\"44444444-4444-4444-8444-444444444444\"}}")})) StartRequest request) {
+                            @ExampleObject(name = "Early", value = COMMAND + ",\"limit\":1,\"selection\":{\"mode\":\"EARLY\",\"questionRevisionId\":\"44444444-4444-4444-8444-444444444444\"}}"),
+                            @ExampleObject(name = "NestedSet", value = """
+                                    {"commandId":"33333333-3333-4333-8333-333333333333",
+                                     "source":{"kind":"NESTED_SET","setId":"11111111-1111-4111-8111-111111111111","version":1},
+                                     "configuration":{"strategy":"fsrs/v1","version":1},"limit":3}
+                                    """)})) StartRequest request) {
         request.configuration().verify();
         return ok(View.from(study.start(request.domain())));
     }
 
     @GetMapping("/sessions/{sessionId}")
-    @Operation(summary = "Resume a fixed Learning session", description = "Session owner with current access to the captured publication. Reads consume no Learning command credit. The saved content and order survive later quiz publication. An active session is returned only while its next response can pass the schedule checks: its own item, and before the final answer every captured item. An unsupported or damaged retained schedule returns 422 instead of offering RESPOND. Completed and superseded sessions remain readable.")
+    @Operation(summary = "Resume a fixed Learning session", description = "Session owner with current access to the captured publications and, for a nested session, the private set. Reads consume no Learning command credit. The saved content and order survive republication and permitted set membership edits. An active session offers RESPOND only when the applicable captured schedules can be read. Completed and superseded sessions remain readable to the authorized owner.")
     @ApiResponse(responseCode = "200", description = "Persisted order, progress and currently available actions. A SUPERSEDED session has no next item or response action and retains its accepted progress.")
     public ResponseEntity<View> resume(@PathVariable UUID sessionId) {
         return ok(View.from(study.resume(sessionId)));

@@ -55,17 +55,20 @@ public class LearningSessionServiceImpl implements LearningSessionService {
         return run("create", () -> {
             require(command != null, INVALID_INPUT);
             require(command.version() == 1, UNSUPPORTED_VERSION);
-            require(command.commandId() != null && command.source() != null && command.configuration() != null,
+            require(command.commandId() != null && (command.source() == null) != (command.setId() == null)
+                    && command.configuration() != null,
                     INVALID_INPUT);
             UUID learner = LearningActor.lock(users);
-            verify(learner, command.source());
+            verify(learner, command.source(), command.setId());
+            require(command.newStartsAllowed() || repository.creationExists(learner, command.commandId()), UNSUPPORTED_VERSION);
             budget.chargeIfNew(learner, () -> repository.creationExists(learner, command.commandId()));
             var now = clock.instant().truncatedTo(ChronoUnit.MICROS);
             var candidate = new LearningSession(UUID.randomUUID(), 1, learner, command.commandId(),
-                    command.source(), command.configuration(), LearningSession.Status.CREATED, 1, now, now);
+                    command.source(), command.configuration(), LearningSession.Status.CREATED, 1, now, now, command.setId());
             var saved = repository.insertOrRead(candidate);
             require(saved.learnerId().equals(learner) && saved.createCommandId().equals(command.commandId()), CORRUPT);
-            require(saved.source().equals(command.source()) && saved.configuration().equals(command.configuration()), CONFLICT);
+            require(Objects.equals(saved.source(), command.source()) && Objects.equals(saved.setId(), command.setId())
+                    && saved.configuration().equals(command.configuration()), CONFLICT);
             boolean replay = !saved.id().equals(candidate.id());
             if (replay) {
                 require(repository.hasCreationReceipt(saved), CORRUPT);
@@ -83,13 +86,18 @@ public class LearningSessionServiceImpl implements LearningSessionService {
             var session = repository.find(learner, sessionId)
                     .orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
             require(session.learnerId().equals(learner) && session.id().equals(sessionId), CORRUPT);
-            verify(learner, session.source());
+            verify(learner, session.source(), session.setId());
             require(repository.hasCreationReceipt(session), CORRUPT);
             return session;
         });
     }
 
-    private void verify(UUID learner, LearningSession.Source source) {
+    private void verify(UUID learner, LearningSession.Source source, UUID setId) {
+        if (setId != null) {
+            // The study boundary holds the graph and exact publication grants before exposing or changing a form.
+            require(repository.setAvailable(learner, setId), UNAVAILABLE);
+            return;
+        }
         require(sources.size() == 1 && sources.get(0).allows(learner, source), SOURCE_UNAVAILABLE);
         require(repository.sourceExists(source), SOURCE_UNAVAILABLE);
     }

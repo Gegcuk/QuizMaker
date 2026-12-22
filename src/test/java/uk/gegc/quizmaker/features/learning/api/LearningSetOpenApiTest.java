@@ -117,7 +117,8 @@ class LearningSetOpenApiTest {
         }
         for(String name:List.of("LearningSetPage","LearningSetMemberPage","LearningSelectionPage"))
             assertThat(schemas.at("/"+name+"/properties/next/anyOf").toString()).contains("null");
-        assertThat(paths.get(ROOT+"/sets/{setId}/items").get("get").path("description").asText()).contains("#667");
+        assertThat(paths.get(ROOT+"/sets/{setId}/items").get("get").path("description").asText())
+                .contains("selection provenance only", "independently enabled NESTED_SET");
         for(String path:List.of("/sets","/sets/{setId}/members","/sets/{setId}/items","/quiz-items")) {
             var parameters=paths.get(ROOT+path).get("get").path("parameters");
             var after=new ArrayList<JsonNode>(); parameters.forEach(p->{if(p.path("name").asText().equals("after")) after.add(p);});

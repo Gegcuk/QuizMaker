@@ -10,6 +10,7 @@ import uk.gegc.quizmaker.features.learning.application.*;
 import uk.gegc.quizmaker.features.learning.config.LearningDueSelectionConfig;
 import uk.gegc.quizmaker.features.learning.domain.model.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSet.*;
+import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.repository.*;
 import uk.gegc.quizmaker.features.learning.infra.scheduling.LearningPlanFormat;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
@@ -101,12 +102,44 @@ public class LearningSetServiceImpl implements LearningSetService {
             else authorize(learner,new Member(Kind.QUIZ,null,scope.source(),null));
             checkGraph(cursor,graph);
             Instant now=now(); var found=repository.items(learner,scope,window,now,limit+1,cursor,custom);
-            var page=page(found,limit); Item last=page.isEmpty()?null:page.get(page.size()-1);
+            var page=page(found,limit).stream().map(LearningSetRepository.SelectedItem::item).toList();
+            Item last=page.isEmpty()?null:page.get(page.size()-1);
             String next=found.size()>limit?token(new Cursor(1,scope,window,graph,last.dueAt(),last.source().quizId(),
                     last.source().quizRevisionId(),last.questionRevisionId(),null)):null;
             return new ItemPage(window,now,page,next);
         });
     }
+    @Override public List<Item> selectDue(UUID setId, int limit) {
+        require(setId != null, INVALID_INPUT);
+        bound(limit);
+        return run("select_due", false, () -> {
+            UUID learner = LearningActor.lock(users);
+            repository.lockGraph(learner, false);
+            owned(learner, setId, false);
+            var selected = repository.items(learner, new Scope(setId, null), Window.DUE, now(), limit, null, custom);
+            String outcome = selected.isEmpty() ? "empty"
+                    : selected.stream().anyMatch(LearningSetRepository.SelectedItem::overlappingMembers) ? "deduplicated" : "unique";
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    try { metrics.counter("quizmaker.learning.set.selection", "deduplication", outcome).increment(); }
+                    catch (RuntimeException ignored) { /* Optional telemetry cannot affect a committed start. */ }
+                }
+            });
+            return selected.stream().map(LearningSetRepository.SelectedItem::item).toList();
+        });
+    }
+    @Override public void requireItem(UUID setId, Source source, UUID question) {
+        require(setId != null && source != null && question != null, INVALID_INPUT);
+        run("select_one", false, () -> {
+            UUID learner = LearningActor.lock(users);
+            repository.lockGraph(learner, false);
+            owned(learner, setId, false);
+            authorize(learner, new Member(Kind.QUESTION, null, source, question));
+            require(repository.includes(learner, setId, source, question), SOURCE_UNAVAILABLE);
+            return null;
+        });
+    }
+
     private Acknowledgement mutate(String op,UUID setId,UUID command,Object input,Member added,Function<UUID,View> work) {
         require(command!=null && (op.equals("create") || setId!=null),INVALID_INPUT);
         String canonical=format.encode(Arrays.asList(op,setId,input));

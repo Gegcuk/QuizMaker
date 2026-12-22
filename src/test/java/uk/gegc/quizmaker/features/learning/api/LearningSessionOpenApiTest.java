@@ -154,6 +154,15 @@ class LearningSessionOpenApiTest {
         var paths = spec.path("paths");
         assertThat(paths.size()).isEqualTo(4);
         var schemas = spec.at("/components/schemas");
+        assertThat(schemas.path("LearningSessionSource").path("oneOf").findValuesAsText("$ref"))
+                .anyMatch(ref -> ref.endsWith("/LearningQuizSource")).anyMatch(ref -> ref.endsWith("/LearningNestedSetSource"));
+        var nestedSource = schemas.path("LearningNestedSetSource");
+        assertThat(nestedSource.findValuesAsText("$ref")).noneMatch(ref -> ref.endsWith("/LearningSessionSource"));
+        assertThat(nestedSource.at("/properties/version/minimum").intValue()).isEqualTo(1);
+        assertThat(nestedSource.at("/properties/version/maximum").intValue()).isEqualTo(1);
+        var nestedExample = paths.path(ROOT + "/sessions").at("/post/requestBody/content/application~1json/examples/NestedSet/value");
+        assertThat(json.treeToValue(nestedExample, LearningSessionApi.StartRequest.class).source())
+                .isInstanceOf(LearningSessionApi.SetSourceRef.class);
         assertThat(json.convertValue(schemas.at("/LearningSessionView/properties/status/enum"), String[].class))
                 .containsExactly("ACTIVE", "COMPLETED", "SUPERSEDED");
         assertThat(json.convertValue(schemas.at("/LearningExplicitSelection/properties/mode/enum"), String[].class))

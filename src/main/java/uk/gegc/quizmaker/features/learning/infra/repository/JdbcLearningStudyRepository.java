@@ -115,7 +115,7 @@ public class JdbcLearningStudyRepository implements LearningStudyRepository, Lea
 
     @Override public Optional<ResponseReceipt> response(UUID learner, UUID command) {
         return safe(() -> jdbc.query("""
-                SELECT HEX(r.input_fingerprint), BIN_TO_UUID(r.session_id), BIN_TO_UUID(i.source_item_id),
+                SELECT HEX(r.input_fingerprint), BIN_TO_UUID(r.session_id), BIN_TO_UUID(COALESCE(i.session_item_id,i.source_item_id)),
                        r.item_position, BIN_TO_UUID(r.next_item_id), r.next_due_at
                 FROM learning_session_response r
                 JOIN learning_form_item i ON i.form_id=r.form_id AND i.position=r.item_position
@@ -142,9 +142,9 @@ public class JdbcLearningStudyRepository implements LearningStudyRepository, Lea
                         JOIN learning_cycle_session capture ON capture.session_id=se.id
                         JOIN learning_schedule_cycle cycle ON cycle.id=capture.cycle_id
                             AND cycle.question_revision_id=i.question_revision_id AND cycle.learner_id=se.learner_id
-                            AND cycle.quiz_id=se.quiz_id AND cycle.quiz_revision_id=se.quiz_revision_id
+                            AND cycle.quiz_revision_id=i.quiz_revision_id
                         WHERE se.id=UUID_TO_BIN(?) AND se.learner_id=h.learner_id
-                            AND i.source_item_id=UUID_TO_BIN(?) AND s.review_mode IN ('DUE','EARLY')
+                            AND COALESCE(i.session_item_id,i.source_item_id)=UUID_TO_BIN(?) AND s.review_mode IN ('DUE','EARLY')
                             AND cycle.strategy_id='custom/v1'))
                 """,Boolean.class,learner.toString(),command.toString(),session.toString(),sourceItem.toString())));
     }
@@ -156,7 +156,7 @@ public class JdbcLearningStudyRepository implements LearningStudyRepository, Lea
             JOIN learning_session se ON se.id=UUID_TO_BIN(?)
             JOIN learning_cycle_session b ON b.session_id=se.id AND b.released=0
             JOIN learning_schedule_cycle c ON c.id=b.cycle_id AND c.question_revision_id=i.question_revision_id
-              AND c.learner_id=se.learner_id AND c.quiz_id=se.quiz_id AND c.quiz_revision_id=se.quiz_revision_id
+              AND c.learner_id=se.learner_id AND c.quiz_revision_id=i.quiz_revision_id
             LEFT JOIN learning_schedule_slot slot ON slot.active_cycle_id=c.id
             LEFT JOIN learning_fsrs_state state ON state.cycle_id=slot.active_cycle_id
             LEFT JOIN learning_custom_state custom_state ON custom_state.cycle_id=slot.active_cycle_id
@@ -184,10 +184,10 @@ public class JdbcLearningStudyRepository implements LearningStudyRepository, Lea
                 UPDATE learning_cycle_session step_capture
                 JOIN learning_schedule_cycle cycle_row ON cycle_row.id=step_capture.cycle_id
                 JOIN learning_session session_row ON session_row.id=step_capture.session_id
-                    AND session_row.learner_id=cycle_row.learner_id AND session_row.quiz_id=cycle_row.quiz_id
-                    AND session_row.quiz_revision_id=cycle_row.quiz_revision_id
+                    AND session_row.learner_id=cycle_row.learner_id
                 JOIN learning_session_start session_start ON session_start.session_id=session_row.id
                 JOIN learning_form_item item ON item.form_id=session_start.form_id
+                    AND item.quiz_revision_id=cycle_row.quiz_revision_id
                     AND item.question_revision_id=cycle_row.question_revision_id AND item.position>=session_start.reviewed_items
                 JOIN learning_cycle_session member_capture ON member_capture.session_id=session_start.session_id
                     AND member_capture.released=0

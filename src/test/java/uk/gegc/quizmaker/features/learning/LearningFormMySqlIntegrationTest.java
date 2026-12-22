@@ -17,6 +17,7 @@ import uk.gegc.quizmaker.features.learning.application.*;
 import uk.gegc.quizmaker.features.learning.application.impl.*;
 import uk.gegc.quizmaker.features.learning.domain.model.*;
 import uk.gegc.quizmaker.features.learning.infra.repository.*;
+import uk.gegc.quizmaker.features.learning.infra.scheduling.FsrsStateFormat;
 import uk.gegc.quizmaker.features.question.domain.model.*;
 import uk.gegc.quizmaker.features.question.domain.model.contract.*;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.*;
@@ -74,7 +75,57 @@ class LearningFormMySqlIntegrationTest {
             """, entry.getKey().toString(), entry.getValue(), entry.getValue() + "@example.invalid");
         revision = revision(UUID.randomUUID(), 3);
         legacyFixture(); retained = retained();
+        Flyway.configure().dataSource(source).target("205").load().migrate();
+        var prior = insertSinglePublicationForm();
         Flyway.configure().dataSource(source).load().migrate();
+        var named = new NamedParameterJdbcTemplate(sql);
+        tx(TransactionDefinition.ISOLATION_READ_COMMITTED).executeWithoutResult(status -> {
+            var sessions = new JdbcLearningSessionRepository(named);
+            var session = sessions.find(ANNA, prior.sessionId()).orElseThrow();
+            assertThat(session.source()).isEqualTo(prior.source());
+            assertThat(sessions.hasCreationReceipt(session)).isTrue();
+            assertThat(new JdbcLearningFormRepository(named).find(session)).contains(prior);
+        });
+        sql.update("DELETE FROM learning_form_option"); sql.update("DELETE FROM learning_form_item"); sql.update("DELETE FROM learning_form");
+        sql.update("DELETE FROM learning_session_create_receipt"); sql.update("DELETE FROM learning_session");
+    }
+
+    private static LearningForm insertSinglePublicationForm() {
+        var source = new LearningSession.Source(1, revision.quizId(), revision.id(), revision.schemaVersion());
+        var session = new LearningSession(UUID.randomUUID(), 1, ANNA, UUID.randomUUID(), source,
+                FsrsManifest.approved(), LearningSession.Status.CREATED, 1, TIME, TIME);
+        var occurrence = revision.items().get(0);
+        var savedItem = new LearningForm.Item(occurrence.id(), occurrence.question().id(), 1,
+                new ContractVersion("question.mcq-single.response", 1),
+                occurrence.question().options().stream().map(QuestionRevision.Option::id).toList());
+        var form = LearningForm.create(UUID.randomUUID(), session, List.of(savedItem), TIME);
+        var at = Timestamp.from(TIME);
+        sql.update("""
+                INSERT INTO learning_session(id,schema_version,learner_id,create_command_id,source_kind,source_version,
+                    quiz_id,quiz_revision_id,source_schema_version,strategy_id,configuration,status,version,created_at,updated_at)
+                VALUES(UUID_TO_BIN(?),1,UUID_TO_BIN(?),UUID_TO_BIN(?),'QUIZ_REVISION',1,UUID_TO_BIN(?),UUID_TO_BIN(?),
+                    ?,'fsrs/v1',?,'CREATED',1,?,?)
+                """, session.id().toString(), ANNA.toString(), session.createCommandId().toString(), source.quizId().toString(),
+                source.quizRevisionId().toString(), source.revisionSchemaVersion(), new FsrsStateFormat().encodeManifest(session.configuration()), at, at);
+        sql.update("""
+                INSERT INTO learning_session_create_receipt(session_id,schema_version,learner_id,command_id,recorded_at)
+                VALUES(UUID_TO_BIN(?),1,UUID_TO_BIN(?),UUID_TO_BIN(?),?)
+                """, session.id().toString(), ANNA.toString(), session.createCommandId().toString(), at);
+        sql.update("""
+                INSERT INTO learning_form(id,session_id,quiz_revision_id,schema_version,outcome,item_count,
+                    fingerprint_version,fingerprint,created_at)
+                VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,'READY',1,1,UNHEX(?),?)
+                """, form.id().toString(), session.id().toString(), source.quizRevisionId().toString(), form.fingerprint(), at);
+        sql.update("""
+                INSERT INTO learning_form_item(form_id,position,quiz_revision_id,source_item_id,question_revision_id,
+                    question_schema_version,response_contract_id,response_contract_version,option_count)
+                VALUES(UUID_TO_BIN(?),0,UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),1,'question.mcq-single.response',1,?)
+                """, form.id().toString(), source.quizRevisionId().toString(), occurrence.id().toString(),
+                occurrence.question().id().toString(), savedItem.optionIds().size());
+        for (int i = 0; i < savedItem.optionIds().size(); i++)
+            sql.update("INSERT INTO learning_form_option VALUES(UUID_TO_BIN(?),0,?,UUID_TO_BIN(?))",
+                    form.id().toString(), i, savedItem.optionIds().get(i).toString());
+        return form;
     }
     @AfterAll static void drop() { if (created) admin.execute("DROP DATABASE " + SCHEMA); }
     @BeforeEach void setup() {

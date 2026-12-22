@@ -29,7 +29,7 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionEx
 public class JdbcLearningSessionRepository implements LearningSessionRepository {
     private static final String SELECT = """
             SELECT s.*,r.quiz_id AS retained_quiz_id,r.schema_version AS retained_schema_version
-            FROM learning_session s JOIN quiz_revisions r ON r.id=s.quiz_revision_id
+            FROM learning_session s LEFT JOIN quiz_revisions r ON r.id=s.quiz_revision_id
             """;
     private final NamedParameterJdbcTemplate jdbc;
     private final FsrsStateFormat format = new FsrsStateFormat();
@@ -51,19 +51,34 @@ public class JdbcLearningSessionRepository implements LearningSessionRepository 
                 (row, index) -> row.getInt(1)).isEmpty());
     }
 
+    @Override public boolean setAvailable(UUID learner, UUID setId) {
+        return safe(() -> !jdbc.query("""
+                SELECT id FROM learning_set WHERE learner_id=:learner AND id=:set AND deleted=FALSE
+                """, new MapSqlParameterSource("learner", bytes(learner)).addValue("set", bytes(setId)),
+                (row, index) -> row.getBytes(1)).isEmpty());
+    }
+
     @Override public LearningSession insertOrRead(LearningSession candidate) {
         return safe(() -> {
             var parameters = parameters(candidate);
             // The unique learner/command key waits for a competing first creator. No missing-row gap
             // lock, overwrite, catch-and-continue transaction recovery or insert-then-delete loser.
-            jdbc.update("""
+            String insert = candidate.setId() == null ? """
                 INSERT INTO learning_session
                     (id,schema_version,learner_id,create_command_id,source_kind,source_version,quiz_id,
                      quiz_revision_id,source_schema_version,strategy_id,configuration,status,version,created_at,updated_at)
-                VALUES (:id,1,:learner,:command,'QUIZ_REVISION',:sourceVersion,:quiz,:revision,:sourceSchema,
+                VALUES (:id,1,:learner,:command,'QUIZ_REVISION',1,:quiz,:revision,:sourceSchema,
                         'fsrs/v1',:configuration,'CREATED',1,:created,:created)
                 ON DUPLICATE KEY UPDATE id=learning_session.id
-                """, parameters);
+                """ : """
+                INSERT INTO learning_session
+                    (id,schema_version,learner_id,create_command_id,source_kind,source_version,quiz_id,
+                     quiz_revision_id,source_schema_version,set_id,strategy_id,configuration,status,version,created_at,updated_at)
+                VALUES (:id,1,:learner,:command,'NESTED_SET',1,NULL,NULL,NULL,:set,
+                        'fsrs/v1',:configuration,'CREATED',1,:created,:created)
+                ON DUPLICATE KEY UPDATE id=learning_session.id
+                """;
+            jdbc.update(insert, parameters);
             var rows = jdbc.query(SELECT + " WHERE s.learner_id=:learner AND s.create_command_id=:command"
                         + " FOR UPDATE OF s FOR SHARE OF r",
                 parameters, (row, index) -> session(row));
@@ -109,28 +124,38 @@ public class JdbcLearningSessionRepository implements LearningSessionRepository 
     }
 
     private MapSqlParameterSource parameters(LearningSession session) {
+        var source = session.source();
         return new MapSqlParameterSource("id", bytes(session.id())).addValue("learner", bytes(session.learnerId()))
-                .addValue("command", bytes(session.createCommandId())).addValue("sourceVersion", session.source().version())
-                .addValue("quiz", bytes(session.source().quizId())).addValue("revision", bytes(session.source().quizRevisionId()))
-                .addValue("sourceSchema", session.source().revisionSchemaVersion())
+                .addValue("command", bytes(session.createCommandId()))
+                .addValue("set", session.setId() == null ? null : bytes(session.setId()))
+                .addValue("quiz", source == null ? null : bytes(source.quizId()))
+                .addValue("revision", source == null ? null : bytes(source.quizRevisionId()))
+                .addValue("sourceSchema", source == null ? null : source.revisionSchemaVersion())
                 .addValue("configuration", format.encodeManifest(session.configuration()))
                 .addValue("created", LocalDateTime.ofInstant(session.createdAt(), ZoneOffset.UTC));
     }
 
     private LearningSession session(ResultSet row) throws SQLException {
         require(row.getInt("schema_version") == 1, UNSUPPORTED_VERSION);
-        require("QUIZ_REVISION".equals(row.getString("source_kind"))
-                && "fsrs/v1".equals(row.getString("strategy_id"))
+        require(row.getInt("source_version") == 1 && "fsrs/v1".equals(row.getString("strategy_id"))
                 && "CREATED".equals(row.getString("status")), UNSUPPORTED_VERSION);
-        var source = new LearningSession.Source(row.getInt("source_version"), uuid(row, "quiz_id"),
-                uuid(row, "quiz_revision_id"), row.getInt("source_schema_version"));
-        require(source.quizId().equals(uuid(row, "retained_quiz_id"))
-                && source.revisionSchemaVersion() == row.getInt("retained_schema_version"), CORRUPT);
+        UUID setId = null;
+        LearningSession.Source source = null;
+        switch (row.getString("source_kind")) {
+            case "QUIZ_REVISION" -> {
+                source = new LearningSession.Source(1, uuid(row, "quiz_id"), uuid(row, "quiz_revision_id"),
+                        row.getInt("source_schema_version"));
+                require(source.quizId().equals(uuid(row, "retained_quiz_id"))
+                        && source.revisionSchemaVersion() == row.getInt("retained_schema_version"), CORRUPT);
+            }
+            case "NESTED_SET" -> setId = uuid(row, "set_id");
+            default -> throw new LearningSessionException(UNSUPPORTED_VERSION);
+        }
         try {
             return new LearningSession(uuid(row, "id"), 1, uuid(row, "learner_id"), uuid(row, "create_command_id"),
                     source, format.decodeManifest(row.getString("configuration")), LearningSession.Status.CREATED,
                     row.getLong("version"), row.getObject("created_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
-                    row.getObject("updated_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
+                    row.getObject("updated_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), setId);
         } catch (uk.gegc.quizmaker.features.learning.domain.model.LearningScheduleException failure) {
             throw new LearningSessionException(CORRUPT);
         }
