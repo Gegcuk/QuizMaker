@@ -1,5 +1,39 @@
 # QuizMaker Testing Guide
 
+## Author publication to first Learning review (#1082, stage 1)
+
+Use JDK 17, the offline test environment and disposable MySQL. Run the scoped
+tests before the full verification launcher:
+
+```sh
+./mvnw -o test '-Dtest=LearningConformanceMySqlIntegrationTest,LearningSessionOpenApiTest,QuizPublicationHttpMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1082-verify-RUN
+```
+
+`authorPublishesAnOrdinaryDraftAndCommitsTheFirstReviewThroughHttp` starts with
+an ordinary unpublished biology draft and empty Learning storage. The #935 HTTP
+acknowledgement supplies the revision IDs used for enrollment and session start.
+During the session, publication B changes the question while resume keeps the
+original form from A. A second author cannot enroll or resume A, and can enroll
+and resume their own publication without inheriting progress. With one and three
+questions, the measured SQL for resume may grow by at most eight statements,
+allowing for the existing bounded per-item schedule reads.
+
+A MySQL trigger records that one review event and one unit of session progress
+were written before failing response receipt persistence. A fresh read verifies
+that the rollback removed the writes and restored the command budget. Two
+requests wait at the learner lock with the original command and body. Once the
+lock is released they return the same acknowledgement, one review and one
+schedule advancement. A changed rating conflicts. The OpenAPI test checks that
+both the grouped and full contracts document `application/problem+json`, matching
+the runtime error responses.
+
+The [local Postman scenario](../postman/README.md#author-publication-to-first-learning-review-1082)
+uses the verified JAR to check the live contract and rehearses disabling and
+re-enabling against the same disposable catalog. The public audience and release
+checks remain in stage 2 and require #1081.
+
 ## Sessions from private nested Learning sets (#1083)
 
 Use JDK 17, the offline environment and disposable MySQL. Run scoped tests before the full gate:

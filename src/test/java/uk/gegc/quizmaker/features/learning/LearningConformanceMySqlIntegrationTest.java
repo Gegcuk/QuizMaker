@@ -113,8 +113,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
  *
  * <p>The production application context runs with the Learning routes enabled, real JWT security and
  * error handling, the Flyway schema and MySQL. Every Learning row is created by real HTTP commands from
- * empty storage. The source publication is prepared by the #700 writer. The public activation
- * scenario must exercise the #935 author route and the Learning routes together.</p>
+ * empty storage. The original #667 scenarios prepare their publications using the #700 writer.
+ * The author-only verification for #1082 composes the #935 and Learning HTTP routes.</p>
  */
 @Tag("db-serial")
 @SpringBootTest
@@ -356,6 +356,121 @@ class LearningConformanceMySqlIntegrationTest {
         assertThat(rowsAfter.get("question_revision_contract_bindings") - outsideRows.get("question_revision_contract_bindings")).isEqualTo(3);
         assertThat(changed(outside, checksumsOutsideLearning())).containsExactly("question_revision_contract_bindings");
         assertBoundedLearningSignals();
+    }
+
+    @Test
+    void authorPublishesAnOrdinaryDraftAndCommitsTheFirstReviewThroughHttp(org.junit.jupiter.api.TestReporter reporter)
+            throws Exception {
+        var anna = persona("biology-author", "QUIZ_UPDATE");
+        var boris = persona("biology-peer", "QUIZ_UPDATE");
+        var draft = draft(anna, "Mitochondria have DNA");
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM quiz_publications WHERE quiz_id=UUID_TO_BIN(?)",
+                Integer.class, draft.quizId().toString())).isZero();
+        for (String table : LEARNING_TABLES) assertThat(count(table)).as(table).isZero();
+        for (String table : List.of("spaced_repetition_entry", "repetition_review_log")) assertThat(count(table)).as(table).isZero();
+
+        var revisionA = publishOverHttp(anna, draft, 0);
+        UUID enrollmentId = UUID.randomUUID();
+        var enrolled = body(perform(enroll(anna, revisionA, enrollmentId, revisionA.questions())).andReturn(), 200);
+        assertSame(textValues(json.readTree(enrolled).path("items"), "questionRevisionId"), strings(revisionA.questions()),
+                "enrollment uses the question revision returned by publication");
+        assertSame(body(perform(enroll(anna, revisionA, enrollmentId, revisionA.questions())).andReturn(), 200), enrolled,
+                "enrollment replay returns the same cycle");
+        assertThat(count("learning_enrollment")).isOne();
+
+        var started = body(perform(start(anna, revisionA, UUID.randomUUID(), 3, null, null)).andReturn(), 200);
+        var form = json.readTree(started);
+        var session = sessionId(form);
+        var item = form.path("items").get(0);
+        assertThat(form.path("items").size()).isOne();
+        assertSame(item.path("questionRevisionId").asText(), revisionA.questions().get(0).toString(),
+                "session uses the enrolled revision");
+        assertSame(item.path("questionText").asText(), "Mitochondria have DNA", "form contains publication A text");
+
+        edit(anna, draft.authored().get(0), "Mitochondria contain their own DNA");
+        var revisionB = publishOverHttp(anna, draft, 1);
+        assertThat(revisionB.revisionId()).isNotEqualTo(revisionA.revisionId());
+        assertThat(revisionB.questions()).doesNotContainAnyElementsOf(revisionA.questions());
+        long beforeResume = statementCount();
+        assertSame(body(perform(resume(anna, session)).andReturn(), 200), started, "resume after publication B keeps form A");
+        long singleItemResume = statementCount() - beforeResume;
+        var beforeDenials = learningChecksums();
+        assertProblem(perform(enroll(boris, revisionA, UUID.randomUUID(), revisionA.questions())).andReturn(), 404, null);
+        assertProblem(perform(resume(boris, session)).andReturn(), 404, null);
+        assertThat(learningChecksums()).isEqualTo(beforeDenials);
+
+        UUID responseId = UUID.randomUUID();
+        String sourceItem = item.path("sourceItemId").asText();
+        assertFirstReviewRollsBackAfterWrites(respond(anna, session, responseId, 1, sourceItem, "GOOD", true));
+        Supplier<MockHttpServletRequestBuilder> original = () -> respond(anna, session, responseId, 1, sourceItem, "GOOD", true);
+        var responses = whileLearnerIsLocked(anna, original, original);
+        var acknowledgement = body(responses.get(0), 200);
+        assertSame(body(responses.get(1), 200), acknowledgement, "concurrent exact retry returns the committed acknowledgement");
+        var receipt = json.readTree(acknowledgement);
+        assertThat(receipt.path("completed").asBoolean()).isTrue();
+        assertThat(Instant.parse(receipt.path("nextDueAt").asText())).isEqualTo(now.plusSeconds(600));
+        assertSame(body(perform(original.get()).andReturn(), 200), acknowledgement, "lost response replays after completion");
+        assertProblem(perform(respond(anna, session, responseId, 1, sourceItem, "AGAIN", true)).andReturn(), 409, null);
+        assertProblem(perform(respond(boris, session, responseId, 1, sourceItem, "GOOD", true)).andReturn(), 404, null);
+        assertThat(count("learning_review_event")).isOne();
+        assertThat(count("learning_session_response")).isOne();
+        assertThat(sequence(anna, revisionA, revisionA.questions().get(0).toString())).isOne();
+        assertThat(credit(anna)).isEqualTo(17 * TOKEN);
+
+        var enrolledB = json.readTree(body(perform(enroll(anna, revisionB, UUID.randomUUID(), revisionB.questions()))
+                .andReturn(), 200));
+        assertSame(textValues(enrolledB.path("items"), "questionRevisionId"), strings(revisionB.questions()),
+                "publication B enrolls its own question revision");
+        assertThat(sequence(anna, revisionB, revisionB.questions().get(0).toString())).isZero();
+
+        var peerSource = publishOverHttp(boris, draft(boris, "Cells have a membrane", "Ribosomes build proteins",
+                "Plant cells have a cell wall"), 0);
+        body(perform(enroll(boris, peerSource, UUID.randomUUID(), peerSource.questions())).andReturn(), 200);
+        var peerForm = json.readTree(body(perform(start(boris, peerSource, UUID.randomUUID(), 3, null, null)).andReturn(), 200));
+        assertThat(peerForm.path("items").size()).isEqualTo(3);
+        beforeResume = statementCount();
+        assertSame(json.readTree(body(perform(resume(boris, sessionId(peerForm))).andReturn(), 200)), peerForm,
+                "another author resumes their own three-item form");
+        long threeItemResume = statementCount() - beforeResume;
+        assertThat(singleItemResume).isPositive();
+        assertThat(threeItemResume).isBetween(singleItemResume, singleItemResume + 8);
+        reporter.publishEntry("author-resume-sql", "one item=" + singleItemResume + ", three items=" + threeItemResume);
+        for (UUID question : peerSource.questions()) assertThat(sequence(boris, peerSource, question.toString())).isZero();
+        assertThat(count("learning_review_event")).isOne();
+    }
+
+    private void assertFirstReviewRollsBackAfterWrites(MockHttpServletRequestBuilder response) {
+        var before = learningChecksums();
+        sql.execute("""
+                CREATE TRIGGER first_review_test_failure BEFORE INSERT ON learning_session_response
+                FOR EACH ROW
+                BEGIN
+                    SET @first_review_test_events=(SELECT COUNT(*) FROM learning_review_event);
+                    SET @first_review_test_progress=(SELECT reviewed_items FROM learning_session_start WHERE session_id=NEW.session_id);
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test first review receipt failure';
+                END
+                """);
+        try {
+            var owner = new TransactionTemplate(transactions);
+            owner.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+            owner.executeWithoutResult(status -> {
+                sql.execute("SET @first_review_test_events=NULL, @first_review_test_progress=NULL");
+                try {
+                    assertProblem(perform(response).andReturn(), 503, null);
+                    assertThat(sql.queryForObject("SELECT @first_review_test_events", Integer.class)).isOne();
+                    assertThat(sql.queryForObject("SELECT @first_review_test_progress", Integer.class)).isOne();
+                    assertThat(status.isRollbackOnly()).isTrue();
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                } finally {
+                    sql.execute("SET @first_review_test_events=NULL, @first_review_test_progress=NULL");
+                    status.setRollbackOnly();
+                }
+            });
+        } finally {
+            sql.execute("DROP TRIGGER first_review_test_failure");
+        }
+        assertThat(learningChecksums()).isEqualTo(before);
     }
 
     @Test
@@ -2344,6 +2459,8 @@ class LearningConformanceMySqlIntegrationTest {
 
     private record Persona(UUID id, String name, String token) { }
 
+    private record Draft(UUID quizId, List<UUID> authored) { }
+
     private record Source(UUID quizId, UUID revisionId, int schemaVersion, List<UUID> questions, List<UUID> authored) { }
 
     private Persona persona(String prefix, String... permissions) {
@@ -2378,6 +2495,11 @@ class LearningConformanceMySqlIntegrationTest {
     }
 
     private Source publishedQuiz(Persona author, String... texts) {
+        var draft = draft(author, texts);
+        return publish(author, draft.quizId(), 0, draft.authored());
+    }
+
+    private Draft draft(Persona author, String... texts) {
         UUID quizId = tx.execute(status -> {
             Category category = new Category();
             category.setName("conformance-" + UUID.randomUUID());
@@ -2406,7 +2528,24 @@ class LearningConformanceMySqlIntegrationTest {
             request.setQuizIds(List.of(quizId));
             authored.add(as(author, () -> authoring.createQuestion(author.name(), request)));
         }
-        return publish(author, quizId, 0, authored);
+        return new Draft(quizId, List.copyOf(authored));
+    }
+
+    private Source publishOverHttp(Persona author, Draft draft, long expectedVersion) throws Exception {
+        var input = json.createObjectNode().put("commandId", UUID.randomUUID().toString())
+                .put("expectedPublicationVersion", expectedVersion);
+        var order = input.putArray("questionOrder");
+        draft.authored().forEach(id -> order.add(id.toString()));
+        var request = authorized(post("/api/v1/quizzes/{quizId}/publications", draft.quizId()), author)
+                .contentType("application/json").content(input.toString());
+        var published = json.readTree(body(perform(request).andReturn(), 200));
+        assertThat(published.path("publicationVersion").asLong()).isEqualTo(expectedVersion + 1);
+        assertThat(published.path("quizId").asText()).isEqualTo(draft.quizId().toString());
+        var questions = new ArrayList<UUID>();
+        published.path("questionRevisionIds").forEach(id -> questions.add(UUID.fromString(id.asText())));
+        assertThat(questions).hasSameSizeAs(draft.authored()).doesNotContainAnyElementsOf(draft.authored());
+        return new Source(draft.quizId(), UUID.fromString(published.path("quizRevisionId").asText()),
+                published.path("revisionSchemaVersion").asInt(), List.copyOf(questions), draft.authored());
     }
 
     /** Prepares the published source for the Learning commands through the #700 writer. */

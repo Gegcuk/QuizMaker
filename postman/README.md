@@ -101,6 +101,8 @@ computer's localhost.
 | `57 Assigned completion activity` | Issue #1072 publishes the rostered assignment, verifies scoped preview and start, and reopens one completed reflection |
 | `61 Versioned question difficulty` | Issue #1067 checks exact grades, legacy author edits, publication replay and protected revision history |
 | `62 Nested Learning review` | Issue #1083 checks shared progress and verifies that deleting a set releases its unfinished practice |
+| `63 Learning history practice` | Issue #1084 verifies the two history selectors and exact practice replay |
+| `64 Author publication to first Learning review` | Issue #1082 verifies the author-only publication, enrollment and first durable review |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -2027,3 +2029,30 @@ when resuming it. The helper checks three valid starts, one stored Learning answ
 replays the answer after restart, restores the original application and verifies catalog
 and grant cleanup. Use `contract` to capture OpenAPI only, or `cleanup` with the same
 directory after an interruption.
+
+## Author publication to first Learning review (#1082)
+
+Run **64 Author publication to first Learning review** against the verified JDK 17
+JAR, Newman 6.2.1 and the idle dedicated localhost stack. Use a fresh private
+directory for each of two complete runs:
+
+```sh
+run_dir=$(mktemp -d /private/tmp/quizmaker-1082-postman-XXXXXX)
+python3 -B postman/fixtures/author_learning.py run "$run_dir"
+```
+
+The fixture checks the mounted JAR and reads live discovery and grouped OpenAPI.
+It prepares one unpublished biology draft and a synthetic author in an empty
+Learning catalog. The folder publishes the draft, enrolls the returned revision,
+starts and resumes the form, commits the first review and replays the exact
+response. A changed rating under the same command must return the documented
+`409 application/problem+json`.
+
+The fixture reads committed rows, disables Learning and completes ordinary
+training on the same quiz. Enrollment fails with `503` when Learning is enabled
+with an invalid batch bound. With the positive bound restored, the original
+completed form and acknowledgement return and the review sequence remains one.
+The fixture restores the original app and verifies removal of its catalog, grant
+and private settings. After an interruption, run `cleanup` with the original run
+directory. This verifies the author-only stage. Shared audience access and public
+activation require the separate stage 2 evidence.

@@ -8193,11 +8193,14 @@ This is the first single-quiz FSRS gate only. NESTED-REVIEW-INTEGRATION is owned
 real #841 and, in the enabled custom profile, #839/#840. History-based selection from #648 has
 its own scenarios and activation gate in #1084.
 
-**Activation boundary (owner decision, 21 November 2026).** The setting stays `false` by default.
-The [#935](https://github.com/Gegcuk/QuizMaker/issues/935) author command provides the revision
-and question identifiers for enrollment. Before public activation, #667 must prove the full
-HTTP flow from an ordinary author draft through publication, enrollment, session start and the
-first durable review. Production capacity and operational activation evidence are separate.
+**Activation boundary (owner decisions, 21 November and 16 December 2026).** The setting stays
+`false` by default. [#1082](https://github.com/Gegcuk/QuizMaker/issues/1082) stage 1 verifies the
+author-only HTTP flow on a disposable installation. The [#935](https://github.com/Gegcuk/QuizMaker/issues/935)
+publication acknowledgement supplies the exact quiz and question revision IDs for enrollment.
+The author resumes the saved form, commits a first review and repeats the same command after losing
+its acknowledgement. Stage 2 requires the real revision-and-audience grant from #1081, including
+exam-only denial and grant withdrawal before resume and replay. Public enablement needs both stages,
+target-installation capacity and an explicit release decision.
 
 When an environment is later approved for activation, the operator:
 
@@ -8208,9 +8211,12 @@ When an environment is later approved for activation, the operator:
    `quizmaker.learning.due.max-batch-size`. `quizmaker.learning.command-rate.*` may only lower D33.
 3. Restarts the application and checks that `/api/v1/api-summary` lists the `learning` group.
 
-Rollback is the same setting set to `false` followed by a restart. The routes are no longer
-registered, so retained Learning rows are not served. They are not deleted, and no schema rollback
-is involved. Re-enabling them after a rollback is not covered by this gate.
+Rollback sets the same flag to `false` and restarts the application. Learning discovery and session
+routes become unavailable. The stage 1 local rehearsal checks that ordinary training still
+completes, re-enabling with an invalid batch bound rejects enrollment, and re-enabling with the
+valid bound returns the retained form and review acknowledgement without advancing the schedule
+again. This rehearsal uses the same disposable catalog throughout. An installation-specific
+rollback rehearsal, including any in-flight commands, remains part of the public release gate.
 
 Bounded signals exist for the gate: `quizmaker.learning.study` uses only `operation`, `outcome`,
 `strategy` and `version` tags, and `http.server.requests` records route templates without IDs.
