@@ -1,13 +1,19 @@
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.time.Clock;
 import java.time.temporal.ChronoUnit;
 
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.QuizMakerApplication;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentManagementAuthority;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentParticipantAuthority;
@@ -18,6 +24,15 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit.Purpose;
+import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
+import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.quiz.application.QuizScenarioRevisionService;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuestionRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
+import uk.gegc.quizmaker.features.quiz.domain.model.revision.ScenarioGraph;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizScenarioAuthoringRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPracticeSourceRepository;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 
@@ -31,6 +46,53 @@ public class AssignedScenarioLocal {
             throw new IllegalStateException("A disposable QuizMaker #1075 catalog is required.");
         }
         new SpringApplicationBuilder(QuizMakerApplication.class, AssignedScenarioLocal.class).run(args);
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "quizmaker.fixture.retained-scenario.enabled", havingValue = "true")
+    ApplicationRunner retainedScenario(JdbcTemplate sql, Environment environment, Clock clock,
+            QuizScenarioRevisionService publications, QuestionRevisionContractService contracts,
+            QuizScenarioAuthoringRepository authorReceipts, PlatformTransactionManager transactions) {
+        // A historical graph can contain a later item that today's authoring API rejects.
+        return args -> new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            var source = UUID.fromString(environment.getRequiredProperty("quizmaker.fixture.retained-scenario.source"));
+            var revision = UUID.fromString(environment.getRequiredProperty("quizmaker.fixture.retained-scenario.revision"));
+            var access = sql.queryForMap("""
+                    SELECT BIN_TO_UUID(r.quiz_id) AS quiz, BIN_TO_UUID(r.owner_id) AS owner
+                    FROM quiz_revisions r JOIN fixture_scenario_scope s ON s.revision_id=r.id AND s.author_id=r.owner_id
+                    WHERE r.id=UUID_TO_BIN(?)
+                    """, source.toString());
+            var quiz = UUID.fromString((String) access.get("quiz"));
+            var owner = UUID.fromString((String) access.get("owner"));
+            var opening = retainedItem(0, "The retained scenario can open", null, clock);
+            var unsupported = retainedItem(1, "A historical item has an attachment",
+                    "https://example.invalid/fixture.png", clock);
+            var entry = UUID.randomUUID();
+            var next = UUID.randomUUID();
+            var terminal = UUID.randomUUID();
+            var items = List.of(opening, unsupported);
+            var graph = new ScenarioGraph(1, entry, List.of(
+                    new ScenarioGraph.Node(entry, 0, ScenarioGraph.NodeType.ITEM, opening.id()),
+                    new ScenarioGraph.Node(next, 1, ScenarioGraph.NodeType.ITEM, unsupported.id()),
+                    new ScenarioGraph.Node(terminal, 2, ScenarioGraph.NodeType.TERMINAL, null)), List.of(
+                    new ScenarioGraph.Edge(UUID.randomUUID(), entry, next, 1, ScenarioGraph.EdgeType.CONDITIONAL, 1,
+                            "{\"operator\":\"SCORE_IS\",\"value\":\"FULL_CREDIT\"}"),
+                    new ScenarioGraph.Edge(UUID.randomUUID(), entry, terminal, 0, ScenarioGraph.EdgeType.DEFAULT, null, null),
+                    new ScenarioGraph.Edge(UUID.randomUUID(), next, terminal, 0, ScenarioGraph.EdgeType.DEFAULT, null, null)));
+            var retained = new QuizRevision(revision, quiz, owner, 4, "Retained media fixture", null, clock.instant(),
+                    items, List.of(), List.of(), graph);
+            publications.publish(owner, retained);
+            contracts.bindPublication(owner, revision,
+                    items.stream().map(item -> SupportedQuestionContracts.binding(item.question())).toList());
+            // This synthetic author receipt is used only for admission, never for author-command replay.
+            authorReceipts.record(quiz, owner, UUID.randomUUID(), new QuizScenarioAuthoringRepository.Receipt(revision, new byte[32]));
+        });
+    }
+
+    private static QuizRevision.Item retainedItem(int position, String prompt, String attachment, Clock clock) {
+        var question = new QuestionRevision(UUID.randomUUID(), UUID.randomUUID(), 1, QuestionType.TRUE_FALSE,
+                Difficulty.EASY, prompt, "{\"answer\":true}", null, null, attachment, null, clock.instant(), List.of());
+        return new QuizRevision.Item(UUID.randomUUID(), position, question);
     }
 
     @Bean

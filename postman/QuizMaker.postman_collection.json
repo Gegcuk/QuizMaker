@@ -50122,6 +50122,57 @@
           "response": []
         },
         {
+          "name": "03a Preview the DNS route on the saved revision",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075TeacherToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/quizzes/{{q1075Quiz}}/publications/scenarios/{{q1075Revision}}/preview",
+            "description": "quizzes / previewQuizScenario. Compare this preview with the learner’s recorded transition on the same revision.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"steps\": [{ \"nodeId\": \"{{q1075EntryNode}}\", \"response\": { \"type\": \"TRUE_FALSE\", \"answer\": true } }]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The saved preview delivers the expected DNS question', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const preview = pm.response.json();",
+                  "    pm.expect(preview.revisionId).to.eql(pm.environment.get('q1075Revision'));",
+                  "    pm.expect(preview.path).to.eql([pm.environment.get('q1075EntryNode'), pm.environment.get('q1075DnsNode')]);",
+                  "    pm.expect(preview.currentItem.nodeId).to.eql(pm.environment.get('q1075DnsNode'));",
+                  "    pm.variables.set('q670PreviewNode', preview.currentItem.nodeId);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
           "name": "04 Sign in as the learner",
           "request": {
             "auth": {
@@ -50625,7 +50676,7 @@
               },
               {
                 "key": "Idempotency-Key",
-                "value": "{{$guid}}",
+                "value": "{{q670AdvanceKey}}",
                 "type": "text"
               },
               {
@@ -50637,7 +50688,77 @@
             "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-progress/next",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"expectedStateVersion\": {{q1075StateVersion}},\n  \"expectedFormVersion\": {{q1075FormVersion}}\n}",
+              "raw": "{{q670AdvanceBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('q670AdvanceKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "pm.variables.set('q670AdvanceBody', JSON.stringify({",
+                  "    expectedStateVersion: Number(pm.variables.get('q1075StateVersion')),",
+                  "    expectedFormVersion: Number(pm.variables.get('q1075FormVersion'))",
+                  "}));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The accepted answer delivers one next item', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const next = pm.response.json();",
+                  "    pm.expect(next.outcome).to.eql('APPENDED');",
+                  "    pm.expect(next.formVersion).to.eql(2);",
+                  "    pm.variables.set('q1075Item', next.formItemId);",
+                  "    pm.variables.set('q1075FormVersion', next.formVersion);",
+                  "    pm.variables.set('q670AdvanceReceipt', JSON.stringify(next));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "14a Replay the exact DNS advancement",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q670AdvanceKey}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/branch-progress/next",
+            "description": "attempts-v2 / advanceBranchProgress. Recover the original transition without appending a second item.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q670AdvanceBody}}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -50651,13 +50772,9 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('The accepted answer delivers one next item', () => {",
+                  "pm.test('Replaying the original key and body returns the same item and form version', () => {",
                   "    pm.response.to.have.status(200);",
-                  "    const next = pm.response.json();",
-                  "    pm.expect(next.outcome).to.eql('APPENDED');",
-                  "    pm.expect(next.formVersion).to.eql(2);",
-                  "    pm.variables.set('q1075Item', next.formItemId);",
-                  "    pm.variables.set('q1075FormVersion', next.formVersion);",
+                  "    pm.expect(pm.response.json()).to.eql(JSON.parse(pm.variables.get('q670AdvanceReceipt')));",
                   "});"
                 ]
               }
@@ -50691,6 +50808,7 @@
                   "    pm.response.to.have.status(200);",
                   "    const view = pm.response.json();",
                   "    pm.expect(view.branchProgress.currentFormItemId).to.eql(pm.variables.get('q1075Item'));",
+                  "    pm.expect(view.branchProgress.formVersion).to.eql(Number(pm.variables.get('q1075FormVersion')));",
                   "    pm.expect(view.items.map(item => item.questionText)).to.eql(['DNS resolves names', 'Check the DNS cache']);",
                   "    pm.expect(pm.response.text()).not.to.include('Check the router settings');",
                   "});"
@@ -50881,6 +50999,7 @@
                   "    pm.expect(history.progress).to.eql('TERMINAL_READY');",
                   "    pm.expect(history.decisions.map(item => item.formVersionBefore)).to.eql([0, 1]);",
                   "    const decision = history.decisions[1];",
+                  "    pm.expect(decision.toNodeId).to.eql(pm.variables.get('q670PreviewNode'));",
                   "    pm.expect(decision.toNodeId).to.eql(pm.environment.get('q1075DnsNode'));",
                   "    pm.expect(decision.transitions[0].edgeId).to.eql(pm.variables.get('q1077DnsEdge'));",
                   "    pm.expect(decision.evidence).to.have.lengthOf(1);",
@@ -51096,6 +51215,224 @@
           "response": []
         },
         {
+          "name": "18b Withhold review before a committed release",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1075Attempt}}/review",
+            "description": "attempts-v2 / readParticipantAttemptReview. Submission alone does not make review available."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The review is pending and contains no route or result evidence', () => {",
+                  "    pm.response.to.have.status(409);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    const problem = pm.response.json();",
+                  "    pm.expect(problem).not.to.have.property('result');",
+                  "    pm.expect(problem).not.to.have.property('items');",
+                  "    pm.expect(pm.response.text()).not.to.include(pm.environment.get('q1075RouterNode'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "18c Read the retained scenario before advancement",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q670RetainedAttempt}}",
+            "description": "attempts-v2 / readParticipantAttempt. Capture the retained form before requesting an unsupported item."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The retained scenario opens with exactly one delivered item', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const view = pm.response.json();",
+                  "    pm.expect(view.branchProgress.formVersion).to.eql(1);",
+                  "    pm.expect(view.items).to.have.lengthOf(1);",
+                  "    pm.variables.set('q670RetainedBefore', JSON.stringify(view));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "18d Reject the selected historical media item",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q670RetainedKey}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q670RetainedAttempt}}/branch-progress/next",
+            "description": "attempts-v2 / advanceBranchProgress. An unavailable participant representation is rejected before append.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q670RetainedAdvance}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The selected historical media returns BRANCH_UNSUPPORTED', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().code).to.eql('BRANCH_UNSUPPORTED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "18e Retry the original unsupported advancement",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{q670RetainedKey}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q670RetainedAttempt}}/branch-progress/next",
+            "description": "attempts-v2 / advanceBranchProgress. Repeat the original key and body.",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q670RetainedAdvance}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The selected historical media returns BRANCH_UNSUPPORTED', () => {",
+                  "    pm.response.to.have.status(422);",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(pm.response.json().code).to.eql('BRANCH_UNSUPPORTED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "18f Resume the unchanged retained scenario",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1075LearnerToken}}",
+                "type": "text"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q670RetainedAttempt}}",
+            "description": "attempts-v2 / readParticipantAttempt. Confirm the rejected transition leaves the original view intact."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The rejected transition preserves the current delivery and version', () => {",
+                  "    pm.response.to.have.status(200);",
+                  "    const before = JSON.parse(pm.variables.get('q670RetainedBefore'));",
+                  "    const after = pm.response.json();",
+                  "    pm.expect(Date.parse(after.timingDetails.serverTime)).to.be.at.least(Date.parse(before.timingDetails.serverTime));",
+                  "    delete before.timingDetails.serverTime;",
+                  "    delete after.timingDetails.serverTime;",
+                  "    pm.expect(after).to.eql(before);",
+                  "});",
+                  "pm.variables.unset('q670RetainedBefore');"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
           "name": "19 Sign out the teacher",
           "request": {
             "auth": {
@@ -51187,6 +51524,9 @@
                   "pm.variables.unset('q1075OutsiderToken');",
                   "for (const field of ['DraftVersion', 'Publication', 'PublicationNumber', 'Attempt', 'Form', 'StateVersion', 'FormVersion', 'Item']) {",
                   "    pm.variables.unset('q1075' + field);",
+                  "}",
+                  "for (const name of ['q670PreviewNode', 'q670AdvanceKey', 'q670AdvanceBody', 'q670AdvanceReceipt']) {",
+                  "    pm.variables.unset(name);",
                   "}"
                 ]
               }

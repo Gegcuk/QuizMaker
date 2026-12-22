@@ -2067,6 +2067,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(grade.score().possible()).isEqualTo(3);
         assertThat(grade.items()).extracting(item -> item.formItemId().toString()).containsExactlyElementsOf(scoredItems);
         assertThat(finalizer.finalizeSubmission(submission)).isEqualTo(grade);
+        assertThat(body(request(anna, get(attemptPath), null), 200).has("result")).isFalse();
+        var pendingReview = body(request(anna, get(attemptPath + "/review"), null), 409);
+        assertThat(pendingReview.toString()).doesNotContain(nodeIds.get(3), nodeIds.get(6), "selectedOptionIds");
         sql.update("""
                 DELETE e FROM attempt_branch_edge e JOIN attempt_branch_decision d USING(form_id,decision_id)
                 JOIN attempt_branch_path p ON p.form_id=d.form_id
@@ -2403,20 +2406,130 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private void assertAssignedScenarioPath(Persona teacher, UUID revision, Persona learner, List<String> expected, JsonNode steps)
             throws Exception {
         var assignment = assignScenario(teacher, revision, UUID.fromString(expected.get(0)), null, learner);
+        assertAssignedScenarioPath(assignment, learner, expected, steps, null);
+    }
+
+    @Test void scenarioConformanceMatchesPreviewAcrossCombinedRuleAndPriorityBoundaries() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var draft = draft(teacher, List.of(QuestionType.MCQ_MULTI, QuestionType.TRUE_FALSE,
+                QuestionType.TRUE_FALSE, QuestionType.TRUE_FALSE));
+        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var question = flat.at("/questionRevisionIds/0").asText();
+        var options = fresh(() -> sql.queryForList("""
+                SELECT LOWER(BIN_TO_UUID(id)) FROM question_option_revisions
+                WHERE question_revision_id=UUID_TO_BIN(?) ORDER BY authored_position
+                """, String.class, question));
+        assertThat(options).hasSize(3);
+
+        var ids = java.util.stream.IntStream.range(0, 9).mapToObj(i -> UUID.randomUUID().toString()).toList();
+        String programming = UUID.randomUUID().toString();
+        String design = UUID.randomUUID().toString();
+        var graph = scenarioCommandHeader(flat, ids.get(0));
+        var nodes = graph.putArray("nodes");
+        for (int index = 0; index < 5; index++) {
+            var node = nodes.addObject().put("id", ids.get(index)).put("type", "ITEM");
+            if (index == 1) {
+                var choices = node.putObject("routingChoice").put("prompt", "Choose a study track").putArray("options");
+                choices.addObject().put("id", design).put("text", "Design");
+                choices.addObject().put("id", programming).put("text", "Programming");
+            } else {
+                node.put("questionRevisionId", question);
+            }
+        }
+        for (int index = 5; index < 8; index++) {
+            nodes.addObject().put("id", ids.get(index)).put("type", "ITEM")
+                    .set("questionRevisionId", flat.path("questionRevisionIds").get(index - 4));
+        }
+        nodes.addObject().put("id", ids.get(8)).put("type", "TERMINAL");
+        var edges = graph.putArray("edges");
+        scenarioEdge(edges, ids, 0, 1);
+        scenarioCondition(scenarioEdge(edges, ids, 1, 2), 1, scenarioSelection(ids.get(1), "IS", programming));
+        scenarioEdge(edges, ids, 1, 3);
+        scenarioEdge(edges, ids, 2, 3);
+        scenarioEdge(edges, ids, 3, 4);
+        var advanced = json.createObjectNode().put("type", "GROUP").put("operator", "ALL");
+        advanced.putArray("predicates")
+                .add(scenarioSelection(ids.get(1), "IS", programming))
+                .add(scenarioSelection(ids.get(4), "ALL", options.get(0), options.get(1)))
+                .add(scenarioPoints("GTE", 3));
+        scenarioCondition(scenarioEdge(edges, ids, 4, 5), 1, advanced);
+        var guided = json.createObjectNode().put("type", "GROUP").put("operator", "ANY");
+        guided.putArray("predicates").add(scenarioPoints("GTE", 3)).add(scenarioSelection(ids.get(1), "IS", design));
+        scenarioCondition(scenarioEdge(edges, ids, 4, 6), 2, guided);
+        scenarioEdge(edges, ids, 4, 7);
+        for (int index = 5; index < 8; index++) scenarioEdge(edges, ids, index, 8);
+        var revision = uuid(body(request(teacher, post(SCENARIOS, draft.id()), graph), 200), "revisionId");
+
+        var correct = json.createObjectNode().put("type", "MCQ_MULTI");
+        correct.putArray("selectedOptionIds").add(options.get(0)).add(options.get(1));
+        var reordered = correct.deepCopy();
+        reordered.putArray("selectedOptionIds").add(options.get(1)).add(options.get(0));
+        var incomplete = correct.deepCopy();
+        incomplete.putArray("selectedOptionIds").add(options.get(0));
+        record Route(String label, String choice, JsonNode practice, JsonNode preparation, JsonNode fork, int nextItem) {}
+        var routes = List.of(
+                new Route("Three points and both selections win the overlapping rule", programming, correct, incomplete, correct, 5),
+                new Route("Reversed selection order keeps the same route", programming, correct, incomplete, reordered, 5),
+                new Route("Two points take the default despite matching selections", programming, incomplete, incomplete, correct, 7),
+                new Route("A missing selection takes the alternative at three points", programming, correct, correct, incomplete, 6),
+                new Route("An equal-credit choice takes another route at three points", design, correct, correct, correct, 6),
+                new Route("The design choice alone satisfies the any group", design, correct, incomplete, correct, 6));
+        record StudyRun(Persona learner, JsonNode steps, List<String> path, String previewedQuestion) {}
+        var runs = new ArrayList<StudyRun>();
+        for (var route : routes) {
+            var preview = json.createObjectNode();
+            var steps = preview.putArray("steps");
+            steps.addObject().put("nodeId", ids.get(0)).set("response", correct);
+            steps.addObject().put("nodeId", ids.get(1)).set("response", singleAnswer(route.choice()));
+            if (route.choice().equals(programming)) {
+                steps.addObject().put("nodeId", ids.get(2)).set("response", route.practice());
+            }
+            steps.addObject().put("nodeId", ids.get(3)).set("response", route.preparation());
+            steps.addObject().put("nodeId", ids.get(4)).set("response", route.fork());
+            var current = scenarioPreview(teacher, draft.id(), revision, preview).path("currentItem");
+            assertThat(current.path("nodeId").asText()).as(route.label()).isEqualTo(ids.get(route.nextItem()));
+            assertThat(current.path("questionText").asText()).isNotBlank();
+            addTrueAnswer(steps, ids.get(route.nextItem()));
+            var expected = new ArrayList<String>();
+            steps.forEach(step -> expected.add(step.path("nodeId").asText()));
+            expected.add(ids.get(8));
+            runs.add(new StudyRun(persona("ATTEMPT_CREATE", "ATTEMPT_READ"), steps, expected,
+                    current.path("questionText").asText()));
+        }
+        assertThat(fresh(() -> sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_branch_path WHERE quiz_revision_id=UUID_TO_BIN(?)
+                """, Long.class, revision.toString()))).isZero();
+        var roster = runs.stream().map(StudyRun::learner).toArray(Persona[]::new);
+        var assignment = assignScenario(teacher, revision, UUID.fromString(ids.get(0)), null, roster);
+        for (var run : runs) {
+            assertAssignedScenarioPath(assignment, run.learner(), run.path(), run.steps(), run.previewedQuestion());
+        }
+    }
+
+    private void assertAssignedScenarioPath(AssignedScenarioFixture assignment, Persona learner, List<String> expected,
+            JsonNode steps, String previewedQuestion) throws Exception {
         var started = body(command(learner, assignment.path(), UUID.randomUUID(), assignment.startBody()), 200);
+        assertThat(uuid(started, "quizRevisionId")).isEqualTo(assignment.revision());
         var attempt = uuid(started, "attemptId");
         var path = "/api/v2/attempts/" + attempt;
         long stateVersion = started.path("stateVersion").asLong();
         for (int i = 0; i < steps.size(); i++) {
             var view = body(request(learner, get(path), null), 200);
+            assertThat(view.path("items")).hasSize(i + 1);
+            if (previewedQuestion != null && i + 1 == steps.size()) {
+                assertThat(view.path("items").get(i).path("questionText").asText()).isEqualTo(previewedQuestion);
+            }
             var response = json.createObjectNode().put("formItemId", view.at("/branchProgress/currentFormItemId").asText())
                     .put("expectedStateVersion", stateVersion);
             response.set("response", steps.get(i).path("response"));
             stateVersion = body(command(learner, path + "/responses", UUID.randomUUID(), response), 200)
                     .path("stateVersion").asLong();
             var next = json.createObjectNode().put("expectedFormVersion", i + 1).put("expectedStateVersion", stateVersion);
-            assertThat(body(command(learner, path + "/branch-progress/next", UUID.randomUUID(), next), 200)
-                    .path("outcome").asText()).isEqualTo(i + 1 == steps.size() ? "TERMINAL_READY" : "APPENDED");
+            var advancePath = path + "/branch-progress/next";
+            var key = UUID.randomUUID();
+            var advanced = body(command(learner, advancePath, key, next), 200);
+            assertThat(advanced.path("outcome").asText()).isEqualTo(i + 1 == steps.size() ? "TERMINAL_READY" : "APPENDED");
+            if (previewedQuestion != null) assertThat(body(command(learner, advancePath, key, next), 200)).isEqualTo(advanced);
         }
         var targets = fresh(() -> sql.queryForList("""
                 SELECT LOWER(BIN_TO_UUID(d.target_node_id)) FROM attempt_branch_decision d

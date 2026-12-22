@@ -1815,7 +1815,7 @@ directory for the second iteration.
 Use `contract` instead of `run` to capture discovery and grouped OpenAPI.
 Use `cleanup` with the original run directory after an interruption.
 
-## Assigned scenario start and protected inspection (#1075, #1077)
+## Assigned scenario start, protected inspection and conformance (#1075, #1077, #670)
 
 Run **55 Assigned scenario start** against the verified JDK 17 JAR and the idle
 dedicated localhost stack.
@@ -1827,20 +1827,31 @@ python3 -B postman/fixtures/assigned_scenario.py run "$run_dir"
 
 The runner verifies the mounted JAR, reads live discovery and OpenAPI, and
 prepares a synthetic teacher, learner, outsider and published branching
-revision in an isolated catalog. The folder publishes the assignment, denies
-the outsider, checks the captured deadline and exact start replay, advances
-the learner along the DNS path and resumes the saved path. Before explicit
+revision in an isolated catalog. The folder previews the DNS route, publishes
+the assignment, denies the outsider and checks the captured deadline and exact
+start replay. The learner advances on the same revision and repeats the advance
+with the original key and body. Resume shows the same form version and the two
+delivered items in order. Before explicit
 submission, the teacher reads the original graph and both pages of recorded
 decisions, sees the winning DNS rule and terminal readiness, and confirms that
 the learner cannot read the protected history. The grouped contracts declare
 numeric paging controls and the scenario rejects a fractional limit (D-026).
-After submission the teacher sees the saved terminal outcome. A fresh database
-read checks the single attempt, path, submission and start receipt. The runner
-restarts the application with branch progress disabled and verifies that the
+After submission the teacher sees the saved terminal outcome and the learner's
+review is pending. A fresh database read checks the single attempt, path,
+submission and start receipt, two delivered items, and three decisions.
+
+The runner also admits a separate synthetic retained graph whose second item
+requires unsupported media. The learner answers its opening question. The
+collection repeats that advance and checks `422 BRANCH_UNSUPPORTED` both times.
+Resume preserves the participant view while the reported server time advances.
+Fresh database reads confirm the
+original version, item, decision and accepted answer.
+
+The runner restarts the application with branch progress disabled and verifies that the
 protected route and its submitted status are reproduced exactly.
 The original start command recovers the same attempt and deadline. A new key
 receives the documented HTTP 503 pause with `Retry-After: 900`. The database
-counts remain one each. Every successful inspection has a durable audit fact
+counts remain stable. Every successful inspection has a durable audit fact
 and delivery record. The runner restores the previous application and removes
 its test catalog, grant and private fixtures.
 
