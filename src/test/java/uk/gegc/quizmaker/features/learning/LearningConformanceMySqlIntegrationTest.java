@@ -1277,6 +1277,7 @@ class LearningConformanceMySqlIntegrationTest {
                 try {
                     assertProblem(perform(response).andReturn(), 503, null);
                     assertThat(sql.queryForObject("SELECT @history_response_test_progress", Integer.class)).isOne();
+                    assertThat(status.isRollbackOnly()).isTrue();
                 } catch (Exception failure) {
                     throw new AssertionError(failure);
                 } finally {
@@ -1316,6 +1317,7 @@ class LearningConformanceMySqlIntegrationTest {
                 try {
                     assertProblem(perform(learningPost(anna, "/sessions", original)).andReturn(), 503, null);
                     assertThat(sql.queryForObject("SELECT @history_start_test_written", Integer.class)).isOne();
+                    assertThat(status.isRollbackOnly()).isTrue();
                 } catch (Exception failure) {
                     throw new AssertionError(failure);
                 } finally {
