@@ -8100,7 +8100,8 @@ See the [owner decision](decision-register.md#learning-session-presentation) and
 Use `POST /api/v1/learning/sessions` with `source.kind=QUIZ_REVISION` and
 `historySelection.mode=INCORRECT_ONLY` or `UNSEEN_ONLY`. The positive `limit`
 uses the existing server batch bound. Omit the single-question `selection` when sending
-`historySelection`. These starts work online only and require
+`historySelection`. Omit both selectors for a due review. An explicit null history
+selector, duplicate JSON keys, or trailing input returns HTTP 400. These starts work online only and require
 `quizmaker.learning.history-sessions-enabled=true` in addition to the session opt-in.
 An authorized empty batch returns `EMPTY_COMPLETE`. Unavailable disclosure or history
 returns a sanitized problem instead of a form or a count of hidden questions.
@@ -8113,14 +8114,17 @@ The returned mode is `PRACTICE`. An answer records Learning progress and returns
 Unenrolled questions need no cycle. Due reviews, explicit early reviews and single-item
 practice retain their existing behavior.
 
-V208 adds selection kind and schema version to the session start, and records the exact
-assessment references needed to reauthorize a captured mistake. The existing form owns
-the selected items and their order. No assessment answer or correctness value is copied.
-Read, answer, and replay check current publication access and applicable result disclosure
-before returning evidence. New history affects new selections. An exact retry of the
+V208 adds selection kind and schema version to the session start. V209 records the
+distinct exact results that supplied the latest answers in the original mistake selection.
+This includes correct answers that excluded a question and results outside the requested
+page. A zero count certifies a completed selection with no applicable result. The form
+owns the selected items and order. Assessment answers and scores remain in their original stores.
+Read, answer and replay check current publication access, shared #648 result integrity
+and disclosure for the captured results. Mistake sessions written before V209 lack the
+complete proof and return HTTP 404. New history affects new selections. An exact retry of the
 same command and body uses the saved form or acknowledgement. Disabling new history
 starts preserves authorized access to existing sessions and accepted retries.
-After sessions have been created, pause new starts with the flag and keep a V208-capable
+After sessions have been created, pause new starts with the flag and keep a V209-capable
 reader available for the retained forms and receipts.
 
 ### Sequential Learning responses (#650)

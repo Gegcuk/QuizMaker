@@ -2829,6 +2829,11 @@ start or progress write before injecting a failure. Fresh transactions check tha
 failed command left no form, answer, progress change or debit. Resume compares SQL
 statement counts for one and five items across multiple attempts. The migration suite
 reads a V207 practice start after V208 and proves the previous writer still works.
+The V209 regressions revoke release of an excluded correct answer, including an all-correct
+empty form, and damage the creation trace of an already captured result. They cover start
+replay, GET, fresh response and response replay with restoration of the same evidence.
+Malformed start JSON is rejected with a valid due item present, and fresh database checks
+prove that the budget, sessions and schedule are unchanged.
 Run the standard four-worker clean verification after the focused tests.
 
 ## Private nested Learning sets and selections (#841)

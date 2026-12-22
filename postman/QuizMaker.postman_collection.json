@@ -59527,6 +59527,136 @@
           "response": []
         },
         {
+          "name": "Reject an overwritten history selector",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const input = JSON.parse(pm.variables.get(\"q1084MistakesExample\"));",
+                  "input.commandId = pm.variables.replaceIn(\"{{$guid}}\");",
+                  "input.source.quizId = pm.environment.get(\"q1084PrimaryQuiz\");",
+                  "input.source.quizRevisionId = pm.environment.get(\"q1084PrimaryRevision\");",
+                  "input.limit = 1;",
+                  "const body = JSON.stringify(input);",
+                  "pm.variables.set(\"q1084MalformedStart\", body.slice(0, -1) + ',\"historySelection\":null}');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 400 ProblemDetail before creating a session\", () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.eql(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084MalformedStart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject content after a complete start command",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const input = JSON.parse(pm.variables.get(\"q1084MistakesExample\"));",
+                  "input.commandId = pm.variables.replaceIn(\"{{$guid}}\");",
+                  "input.source.quizId = pm.environment.get(\"q1084PrimaryQuiz\");",
+                  "input.source.quizRevisionId = pm.environment.get(\"q1084PrimaryRevision\");",
+                  "input.limit = 1;",
+                  "const body = JSON.stringify(input);",
+                  "pm.variables.set(\"q1084MalformedStart\", body + \" {}\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 400 ProblemDetail before creating a session\", () => {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "    pm.expect(pm.response.json().status).to.eql(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084MalformedStart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
           "name": "Start unanswered practice without enrollment",
           "event": [
             {

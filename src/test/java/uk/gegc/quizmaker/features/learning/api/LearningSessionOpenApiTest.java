@@ -125,6 +125,13 @@ class LearningSessionOpenApiTest {
         verifyNoInteractions(study);
     }
 
+    @Test void serializingAnOlderStartRequestOmitsTheNewSelector() throws Exception {
+        var existing = json.readValue(START, LearningSessionApi.StartRequest.class);
+        var olderStart = new LearningSessionApi.StartRequest(existing.commandId(), existing.source(),
+                existing.configuration(), existing.limit(), existing.selection());
+        assertThat(json.readTree(json.writeValueAsBytes(olderStart)).has("historySelection")).isFalse();
+    }
+
     @Test @WithMockUser void responseRateDenialReturnsRetryAfter() throws Exception {
         when(study.respond(any())).thenThrow(new RateLimitExceededException("Learning command rate exceeded", 2));
         mvc.perform(post(ROOT + "/sessions/" + UUID.randomUUID() + "/responses")

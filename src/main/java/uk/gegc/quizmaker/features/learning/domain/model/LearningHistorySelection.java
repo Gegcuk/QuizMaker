@@ -39,6 +39,11 @@ public record LearningHistorySelection(int version, LearningSession.Source sourc
         }
         @Override public String toString() { return "LearningHistoryBatch[availability=" + availability + "]"; }
     }
+    /** Result references from the same snapshot as the selection, including excluded correct answers. */
+    public record Snapshot(Batch batch, List<UUID> resultIds) {
+        public Snapshot { resultIds = List.copyOf(resultIds); }
+        @Override public String toString() { return "LearningHistorySnapshot[redacted]"; }
+    }
     public LearningHistorySelection { items = List.copyOf(items); }
     @Override public String toString() {
         return "LearningHistorySelection[version=" + version + ",mode=" + mode + ",availability=" + availability + ",outcome=" + outcome + "]";

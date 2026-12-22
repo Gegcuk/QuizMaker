@@ -28,16 +28,17 @@ PRACTICE_ENVIRONMENT = {
 def verify_restart(root, catalog, account, command):
     counters = """
         SELECT (SELECT COUNT(*) FROM learning_session_response),
+               (SELECT COUNT(*) FROM learning_session_start),
                (SELECT COUNT(*) FROM learning_schedule_cycle),
                (SELECT COUNT(*) FROM learning_cycle_session),
                (SELECT COUNT(*) FROM learning_enrollment),
                (SELECT COUNT(*) FROM learning_review_event),
-               (SELECT COUNT(*) FROM learning_history_mistake),
+               (SELECT COUNT(*) FROM learning_history_result),
                (SELECT COUNT(*) FROM attempt_result_release);
         """
-    expected = ['1\t0\t0\t0\t0\t1\t1']
+    expected = ['1\t3\t0\t0\t0\t0\t1\t1']
     fixture.local.require(fixture.database(counters, catalog) == expected,
-                          'Expected one Learning answer, one released mistake and no schedule changes.')
+                          'Expected three valid starts, one Learning answer, one released mistake and no schedule changes.')
     row, = fixture.database(f"""
         SELECT BIN_TO_UUID(r.session_id), BIN_TO_UUID(item.source_item_id)
         FROM learning_session_response r

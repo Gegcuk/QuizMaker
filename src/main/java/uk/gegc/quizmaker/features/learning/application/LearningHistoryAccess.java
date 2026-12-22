@@ -7,5 +7,5 @@ import java.util.UUID;
 
 /** Recheck the disclosure authority for a saved selection without selecting from current history again. */
 public interface LearningHistoryAccess {
-    void requireAccess(LearningSession session, UUID formId, Mode mode);
+    void requireAccess(LearningSession session, UUID formId, Mode mode, Integer resultCount);
 }

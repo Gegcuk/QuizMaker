@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.learning.api;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.MapperFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.cfg.CoercionAction;
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.databind.type.LogicalType;
@@ -35,25 +36,32 @@ public class LearningResponseJsonConfig implements WebMvcConfigurer {
             for (var shape : List.of(CoercionInputShape.Integer, CoercionInputShape.Float, CoercionInputShape.Boolean)) {
                 strict.coercionConfigFor(LogicalType.Textual).setCoercion(shape, CoercionAction.Fail);
             }
-            converters.add(0, new MappingJackson2HttpMessageConverter(strict) {
-                @Override public boolean canRead(Class<?> type, MediaType media) {
-                    return type == LearningSessionApi.RespondRequest.class && super.canRead(type, media);
-                }
-                @Override public boolean canRead(Type type, Class<?> context, MediaType media) {
-                    return type == LearningSessionApi.RespondRequest.class && super.canRead(type, context, media);
-                }
-                @Override public boolean canWrite(Class<?> type, MediaType media) { return false; }
-                @Override public Object read(Type type, Class<?> context, HttpInputMessage input) throws IOException {
-                    try { return super.read(type, context, input); }
-                    catch (HttpMessageNotReadableException failure) { throw invalid(); }
-                }
-                @Override protected Object readInternal(Class<?> type, HttpInputMessage input) throws IOException {
-                    try { return super.readInternal(type, input); }
-                    catch (HttpMessageNotReadableException failure) { throw invalid(); }
-                }
-            });
+            var start = json.getObjectMapper().copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+            converters.add(0, requestConverter(strict, LearningSessionApi.RespondRequest.class));
+            converters.add(0, requestConverter(start, LearningSessionApi.StartRequest.class));
             return;
         }
+    }
+
+    private static MappingJackson2HttpMessageConverter requestConverter(ObjectMapper mapper, Class<?> requestType) {
+        return new MappingJackson2HttpMessageConverter(mapper) {
+            @Override public boolean canRead(Class<?> type, MediaType media) {
+                return type == requestType && super.canRead(type, media);
+            }
+            @Override public boolean canRead(Type type, Class<?> context, MediaType media) {
+                return type == requestType && super.canRead(type, context, media);
+            }
+            @Override public boolean canWrite(Class<?> type, MediaType media) { return false; }
+            @Override public Object read(Type type, Class<?> context, HttpInputMessage input) throws IOException {
+                try { return super.read(type, context, input); }
+                catch (HttpMessageNotReadableException failure) { throw invalid(); }
+            }
+            @Override protected Object readInternal(Class<?> type, HttpInputMessage input) throws IOException {
+                try { return super.readInternal(type, input); }
+                catch (HttpMessageNotReadableException failure) { throw invalid(); }
+            }
+        };
     }
 
     private static LearningSessionException invalid() {

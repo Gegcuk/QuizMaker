@@ -36,39 +36,52 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
     }
 
     @Override public Batch mistakes(UUID learner, Source source, int afterPosition, int take) {
-        return read(learner, source, afterPosition, take, true);
-    }
-    @Override public Batch unseen(UUID learner, Source source, int afterPosition, int take) {
-        return read(learner, source, afterPosition, take, false);
+        return read(learner, source, afterPosition, take, true, false).batch();
     }
 
-    private Batch read(UUID learner, Source source, int afterPosition, int take, boolean mistakes) {
+    @Override public Snapshot snapshot(UUID learner, Source source, int take) {
+        return read(learner, source, -1, take, true, true);
+    }
+
+    @Override public Batch unseen(UUID learner, Source source, int afterPosition, int take) {
+        return read(learner, source, afterPosition, take, false, false).batch();
+    }
+
+    private Snapshot read(UUID learner, Source source, int afterPosition, int take, boolean mistakes, boolean capture) {
         var p = new MapSqlParameterSource("learner", learner.toString()).addValue("quiz", source.quizId().toString())
                 .addValue("revision", source.quizRevisionId().toString()).addValue("after", afterPosition)
                 .addValue("take", take).addValue("mistakes", mistakes);
         try {
             p.addValue("resultAccess", hasResultAccess(p));
-            // Compatibility, latest answers, absence checks and selection share ONE RC statement snapshot.
-            // Window scans/sorts can grow with this source's history; LIMIT bounds returned metadata only.
-            var rows = jdbc.query(QUERY, p, (row,n) -> {
-                String classification = row.getString("availability");
-                require(!"CORRUPT".equals(classification), CORRUPT);
-                var availability = Availability.valueOf(classification);
-                if (row.getString("source_item") == null) return new Batch(availability, List.of());
-                require(availability == Availability.COMPLETE, CORRUPT);
-                Evidence evidence = null;
-                if (mistakes) {
-                    require(allowsCorrectness(learner, source, row), CORRUPT);
-                    evidence = new Evidence(id(row,"attempt"), id(row,"result"), id(row,"response"),
-                            row.getObject("accepted_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
+            // The page and its proof are read from the same READ_COMMITTED statement snapshot.
+            return jdbc.query(capture ? SNAPSHOT_QUERY : QUERY, p, rows -> {
+                Availability availability = null;
+                var items = new ArrayList<Item>();
+                var results = new ArrayList<UUID>();
+                while (rows.next()) {
+                    String classification = rows.getString("availability");
+                    require(!"CORRUPT".equals(classification), CORRUPT);
+                    var current = Availability.valueOf(classification);
+                    require(availability == null || availability == current, CORRUPT);
+                    availability = current;
+                    if (capture && rows.getString("proof_result") != null) {
+                        require(availability == Availability.COMPLETE, CORRUPT);
+                        results.add(id(rows, "proof_result"));
+                    } else if (rows.getString("source_item") != null) {
+                        require(availability == Availability.COMPLETE, CORRUPT);
+                        Evidence evidence = null;
+                        if (mistakes) {
+                            require(allowsCorrectness(learner, source, rows), CORRUPT);
+                            evidence = new Evidence(id(rows,"attempt"), id(rows,"result"), id(rows,"response"),
+                                    rows.getObject("accepted_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
+                        }
+                        items.add(new Item(id(rows,"source_item"), id(rows,"question"),
+                                rows.getInt("authored_position"), evidence));
+                    }
                 }
-                return new Batch(availability, List.of(new Item(id(row,"source_item"), id(row,"question"),
-                        row.getInt("authored_position"), evidence)));
+                require(availability != null, CORRUPT);
+                return new Snapshot(new Batch(availability, items), results);
             });
-            require(!rows.isEmpty(), CORRUPT);
-            var availability = rows.get(0).availability();
-            require(rows.stream().allMatch(r -> r.availability() == availability), CORRUPT);
-            return new Batch(availability, rows.stream().flatMap(r -> r.items().stream()).toList());
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         } catch (uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException failure) {
@@ -76,26 +89,29 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
         }
     }
 
-    @Override public void requireAccess(LearningSession session, UUID formId, Mode mode) {
+    @Override public void requireAccess(LearningSession session, UUID formId, Mode mode, Integer resultCount) {
         var source = session.source();
         var parameters = new MapSqlParameterSource("learner", session.learnerId().toString())
                 .addValue("session", session.id().toString()).addValue("form", formId.toString())
                 .addValue("revision", source.quizRevisionId().toString());
         try {
-            var itemCount = jdbc.query("""
-                    SELECT item_count FROM learning_form
+            require(!jdbc.query("""
+                    SELECT 1 FROM learning_form
                     WHERE id=UUID_TO_BIN(:form) AND session_id=UUID_TO_BIN(:session) AND quiz_revision_id=UUID_TO_BIN(:revision)
-                    """, parameters, (row, n) -> row.getInt(1));
-            require(itemCount.size() == 1, CORRUPT);
-            boolean hasMistakes = mode == Mode.INCORRECT_ONLY && itemCount.get(0) > 0;
+                    """, parameters, (row, n) -> true).isEmpty(), CORRUPT);
+            boolean mistakes = mode == Mode.INCORRECT_ONLY;
+            // V208 retained only the included mistakes. A later read cannot recover the original exclusions.
+            require(!mistakes || resultCount != null, SOURCE_UNAVAILABLE);
+            boolean capturedResults = mistakes && resultCount > 0;
             if (!hasResultAccess(parameters)) {
-                require(!hasMistakes && !hasAssessmentHistory(parameters), SOURCE_UNAVAILABLE);
+                require(!capturedResults && !hasAssessmentHistory(parameters), SOURCE_UNAVAILABLE);
             }
-            if (!hasMistakes) return;
-            var visible = jdbc.query(CAPTURED_MISTAKES, parameters,
-                    (row, n) -> allowsCorrectness(session.learnerId(), source, row));
-            require(visible.size() == itemCount.get(0) && visible.stream().allMatch(Boolean::booleanValue),
-                    SOURCE_UNAVAILABLE);
+            if (!mistakes) return;
+            var checks = jdbc.query(CAPTURED_RESULTS, parameters, (row, n) -> {
+                require(row.getBoolean("intact"), CORRUPT);
+                return row.getBoolean("visible") && allowsCorrectness(session.learnerId(), source, row);
+            });
+            require(checks.size() == resultCount && checks.stream().allMatch(Boolean::booleanValue), SOURCE_UNAVAILABLE);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         } catch (uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException failure) {
@@ -149,47 +165,14 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
             published.id IS NOT NULL AND published.schema_version=1 AND published.released_at>=%2$s
               AND (release_trace.event_type='RESULT_RELEASED' AND release_trace.actor_type='SYSTEM'
                 AND release_trace.reason_code='RELEASED' AND release_trace.command_id=%1$s
-                AND release_trace.attempt_id=h.attempt_id AND release_trace.form_id=h.form_id
+                AND release_trace.attempt_id=%3$s.attempt_id AND release_trace.form_id=%3$s.form_id
                 AND release_trace.item_id IS NULL AND release_trace.from_execution IS NULL
                 AND release_trace.to_execution IS NULL) IS TRUE
               AND NOT EXISTS(SELECT 1 FROM attempt_scheduled_release scheduled WHERE scheduled.result_id=%1$s)
             """;
 
-    private static final String CAPTURED_MISTAKES = """
-            SELECT BIN_TO_UUID(h.attempt_id) attempt, BIN_TO_UUID(h.form_id) form,
-                BIN_TO_UUID(h.policy_snapshot_id) policy, BIN_TO_UUID(h.id) result,
-                h.policy_hash, p.canonical_json
-            FROM learning_history_mistake captured
-            JOIN learning_form_item item ON item.form_id=captured.form_id AND item.position=captured.position
-            JOIN attempt_automatic_result h ON h.id=captured.result_id AND h.attempt_id=captured.attempt_id
-            JOIN attempt_participant_subject s ON s.attempt_id=h.attempt_id
-            JOIN attempt_trace_stream t ON t.attempt_id=h.attempt_id
-                AND t.form_id=h.form_id AND t.policy_snapshot_id=h.policy_snapshot_id
-            JOIN attempt_form f ON f.id=h.form_id AND f.quiz_revision_id=h.quiz_revision_id
-            JOIN attempt_lifecycle_state l ON l.attempt_id=h.attempt_id
-            JOIN attempt_policy_snapshot p ON p.id=h.policy_snapshot_id AND p.quiz_revision_id=h.quiz_revision_id
-                AND CAST(p.policy_hash AS BINARY)=CAST(h.policy_hash AS BINARY)
-            JOIN attempt_accepted_response a ON a.id=captured.response_id AND a.attempt_id=h.attempt_id
-                AND a.form_id=h.form_id AND a.question_revision_id=item.question_revision_id
-            JOIN attempt_automatic_grade g ON g.result_id=h.id AND g.response_id=a.id
-                AND g.form_id=a.form_id AND g.form_item_id=a.form_item_id AND g.question_revision_id=a.question_revision_id
-            JOIN attempt_result_release published ON published.result_id=h.id
-            JOIN attempt_trace_event release_trace ON release_trace.event_id=published.id
-            WHERE captured.form_id=UUID_TO_BIN(:form) AND item.quiz_revision_id=UUID_TO_BIN(:revision)
-                AND h.quiz_revision_id=item.quiz_revision_id AND s.user_id=UUID_TO_BIN(:learner)
-                AND s.schema_version=1 AND CAST(s.subject_type AS BINARY)='AUTHENTICATED_USER'
-                AND f.schema_version=1 AND t.schema_version=1 AND a.schema_version=1 AND h.schema_version=1
-                AND l.lifecycle_version=1 AND CAST(l.activity_kind AS BINARY)='GRADED'
-                AND l.execution_state='SUBMITTED' AND l.answer_collection_state='COMPLETE'
-                AND CAST(h.scoring_contract AS BINARY)='binary-result/v1' AND g.earned_points=0
-                AND p.schema_version=1 AND p.resolver_version=1 AND p.canonical_version=1
-                AND CAST(p.hash_algorithm AS BINARY)='SHA-256'
-                AND (%s)
-            FOR SHARE OF s,l,published,release_trace
-            """.formatted(RELEASE_VISIBLE.formatted("h.id", "h.created_at"));
-
-    private static final String QUERY = """
-            WITH own_attempts AS (
+    private static final String ATTEMPTS = """
+            own_attempts AS (
                 SELECT s.attempt_id, s.schema_version subject_version, s.subject_type,
                     f.id form_id, f.schema_version form_version, f.item_count form_item_count, t.policy_snapshot_id,
                     t.schema_version trace_version, l.lifecycle_version, l.activity_kind, l.execution_state,
@@ -218,25 +201,32 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
                     (JSON_CONTAINS(p.canonical_json,'"CORRECTNESS"','$.policy.review.content')
                       AND (JSON_CONTAINS(p.canonical_json,'{"category":"CORRECTNESS","when":"AFTER_ACCEPTANCE"}','$.policy.disclosure.rules')
                         OR JSON_CONTAINS(p.canonical_json,'{"category":"CORRECTNESS","when":"AFTER_COMPLETION"}','$.policy.disclosure.rules'))) correctness_permitted
-                FROM attempt_participant_subject s
+                FROM %s
                 JOIN attempt_trace_stream t ON t.attempt_id=s.attempt_id
                 JOIN attempt_form f ON f.id=t.form_id
                 LEFT JOIN attempt_lifecycle_state l ON l.attempt_id=s.attempt_id
                 LEFT JOIN attempt_submission submission ON submission.attempt_id=s.attempt_id
                 LEFT JOIN attempt_policy_snapshot p ON p.id=t.policy_snapshot_id
-                LEFT JOIN attempt_automatic_result r ON r.attempt_id=s.attempt_id
+                %s
                 -- Keep missing or unsupported lifecycle evidence for compatibility validation.
                 WHERE s.user_id=UUID_TO_BIN(:learner) AND f.quiz_revision_id=UUID_TO_BIN(:revision)
                     AND (CAST(l.activity_kind AS BINARY)='UNGRADED') IS NOT TRUE
-            ), history AS (
-                SELECT a.question_revision_id, a.id response_id, a.accepted_at, g.earned_points,
-                    g.response_id graded_response_id, o.*,
-                    ROW_NUMBER() OVER (PARTITION BY a.question_revision_id ORDER BY a.accepted_at DESC,a.id DESC) rn
-                FROM own_attempts o JOIN attempt_accepted_response a ON a.attempt_id=o.attempt_id AND a.form_id=o.form_id
-                LEFT JOIN attempt_automatic_grade g ON g.result_id=o.result_id AND g.response_id=a.id
-                    AND g.question_revision_id=a.question_revision_id AND g.form_id=a.form_id AND g.form_item_id=a.form_item_id
-                WHERE o.execution_state='SUBMITTED'
-            ), latest AS (SELECT * FROM history WHERE rn=1), result_integrity AS (
+            )
+            """;
+
+    private static final String SUPPORTED_ATTEMPT = """
+            o.subject_version=1 AND CAST(o.subject_type AS BINARY)='AUTHENTICATED_USER' AND o.form_version=1 AND o.trace_version=1
+                      AND o.lifecycle_version=1 AND CAST(o.activity_kind AS BINARY)='GRADED'
+                      AND o.policy_version=1 AND o.resolver_version=1 AND o.canonical_version=1
+                      AND CAST(o.hash_algorithm AS BINARY)='SHA-256' AND o.policy_revision=UUID_TO_BIN(:revision)
+                      AND o.policy_integrity=TRUE
+                      AND (o.result_id IS NULL OR (o.result_version=1 AND CAST(o.scoring_contract AS BINARY)='binary-result/v1'
+                        AND o.result_revision=UUID_TO_BIN(:revision) AND o.result_form=o.form_id
+                        AND o.result_policy=o.policy_snapshot_id AND CAST(o.result_hash AS BINARY)=CAST(o.policy_hash AS BINARY)))
+            """;
+
+    private static final String RESULT_INTEGRITY = """
+            , result_integrity AS (
                 -- Validate whole referenced results before correctness, cursor or limit can hide corruption.
                 -- Exact form membership/order and response identity match #603's replay metadata checks.
                 SELECT roots.result_id, (COUNT(g.form_item_id)=roots.result_possible
@@ -261,8 +251,7 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
                           AND t.event_type='AUTOMATIC_GRADE_PRODUCED' AND t.actor_type='SYSTEM' AND t.reason_code='GRADED'
                           AND t.attempt_id=roots.attempt_id AND t.form_id=roots.form_id)) valid
                 FROM (SELECT DISTINCT result_id,result_earned,result_possible,result_at,attempt_id,form_id,
-                        result_submission,policy_snapshot_id,form_item_count,result_threshold_valid FROM latest
-                    WHERE :mistakes AND :resultAccess AND result_id IS NOT NULL) roots
+                        result_submission,policy_snapshot_id,form_item_count,result_threshold_valid FROM %s) roots
                 LEFT JOIN attempt_automatic_grade g ON g.result_id=roots.result_id
                 LEFT JOIN attempt_form_item fi ON fi.form_id=g.form_id AND fi.id=g.form_item_id
                 LEFT JOIN attempt_accepted_response accepted ON accepted.attempt_id=roots.attempt_id
@@ -270,7 +259,23 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
                 LEFT JOIN question_revision_contract_bindings b ON b.question_revision_id=g.question_revision_id
                 GROUP BY roots.result_id,roots.result_earned,roots.result_possible,roots.result_at,roots.attempt_id,roots.form_id,
                     roots.result_submission,roots.policy_snapshot_id,roots.form_item_count,roots.result_threshold_valid
-            ), availability AS (
+            )
+            """;
+
+    private static final String HISTORY = """
+            , history AS (
+                SELECT a.question_revision_id, a.id response_id, a.accepted_at, g.earned_points,
+                    g.response_id graded_response_id, o.*,
+                    ROW_NUMBER() OVER (PARTITION BY a.question_revision_id ORDER BY a.accepted_at DESC,a.id DESC) rn
+                FROM own_attempts o JOIN attempt_accepted_response a ON a.attempt_id=o.attempt_id AND a.form_id=o.form_id
+                LEFT JOIN attempt_automatic_grade g ON g.result_id=o.result_id AND g.response_id=a.id
+                    AND g.question_revision_id=a.question_revision_id AND g.form_id=a.form_id AND g.form_item_id=a.form_item_id
+                WHERE o.execution_state='SUBMITTED'
+            ), latest AS (SELECT * FROM history WHERE rn=1)
+            """;
+
+    private static final String SELECTION = """
+            , availability AS (
                 SELECT CASE
                   WHEN EXISTS(SELECT 1 FROM attempts a JOIN answers answer_row ON answer_row.attempt_id=a.id
                       WHERE a.user_id=UUID_TO_BIN(:learner) AND a.quiz_id=UUID_TO_BIN(:quiz))
@@ -280,14 +285,7 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
                     OR EXISTS(SELECT 1 FROM quizzes q WHERE q.quiz_id=UUID_TO_BIN(:quiz) AND q.is_repetition_enabled=TRUE)
                     THEN 'LEGACY_UNKNOWN'
                   WHEN EXISTS(SELECT 1 FROM own_attempts o WHERE NOT (
-                      o.subject_version=1 AND CAST(o.subject_type AS BINARY)='AUTHENTICATED_USER' AND o.form_version=1 AND o.trace_version=1
-                      AND o.lifecycle_version=1 AND CAST(o.activity_kind AS BINARY)='GRADED'
-                      AND o.policy_version=1 AND o.resolver_version=1 AND o.canonical_version=1
-                      AND CAST(o.hash_algorithm AS BINARY)='SHA-256' AND o.policy_revision=UUID_TO_BIN(:revision)
-                      AND o.policy_integrity=TRUE
-                      AND (o.result_id IS NULL OR (o.result_version=1 AND CAST(o.scoring_contract AS BINARY)='binary-result/v1'
-                        AND o.result_revision=UUID_TO_BIN(:revision) AND o.result_form=o.form_id
-                        AND o.result_policy=o.policy_snapshot_id AND CAST(o.result_hash AS BINARY)=CAST(o.policy_hash AS BINARY)))) IS TRUE)
+                      %s) IS TRUE)
                     THEN 'UNSUPPORTED'
                   WHEN :resultAccess AND EXISTS(SELECT 1 FROM own_attempts o
                       WHERE o.execution_state='SUBMITTED' AND o.accepted_count_integrity IS NOT TRUE)
@@ -327,14 +325,58 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
                         AND (se.set_id IS NOT NULL OR (se.quiz_id=UUID_TO_BIN(:quiz) AND se.quiz_revision_id=fi.quiz_revision_id)))))
                 ORDER BY i.authored_position LIMIT :take
             )
+            """;
+
+    private static final String SELECTION_ROWS = """
             SELECT availability.availability, BIN_TO_UUID(selected.id) source_item,
                 BIN_TO_UUID(selected.question_revision_id) question, selected.authored_position,
                 BIN_TO_UUID(selected.attempt_id) attempt,BIN_TO_UUID(selected.form_id) form,
                 BIN_TO_UUID(selected.policy_snapshot_id) policy,selected.policy_hash,
                 CASE WHEN :mistakes THEN selected_policy.canonical_json END canonical_json,
-                BIN_TO_UUID(selected.result_id) result,BIN_TO_UUID(selected.response_id) response,selected.accepted_at
+                BIN_TO_UUID(selected.result_id) result,BIN_TO_UUID(selected.response_id) response,selected.accepted_at%s
             FROM availability LEFT JOIN selected ON availability.availability='COMPLETE'
             LEFT JOIN attempt_policy_snapshot selected_policy ON :mistakes AND selected_policy.id=selected.policy_snapshot_id
-            ORDER BY selected.authored_position
-            """.formatted(RELEASE_VISIBLE.formatted("h.result_id", "h.result_at"));
+            """;
+
+    private static final String SELECTION_QUERY = "WITH " + ATTEMPTS.formatted("attempt_participant_subject s",
+            "LEFT JOIN attempt_automatic_result r ON r.attempt_id=s.attempt_id")
+            + HISTORY + RESULT_INTEGRITY.formatted("latest WHERE :mistakes AND :resultAccess AND result_id IS NOT NULL")
+            + SELECTION.formatted(SUPPORTED_ATTEMPT, RELEASE_VISIBLE.formatted("h.result_id", "h.result_at", "h"));
+
+    private static final String QUERY = SELECTION_QUERY + SELECTION_ROWS.formatted("")
+            + "ORDER BY authored_position";
+
+    // One proof reference per distinct result, independent of the page size and the error predicate.
+    // These rows include correct answers that removed questions from the result, even if the form is empty.
+    private static final String SNAPSHOT_QUERY = SELECTION_QUERY + SELECTION_ROWS.formatted(", NULL proof_result") + """
+            UNION ALL
+            SELECT availability.availability,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,BIN_TO_UUID(proof.result_id)
+            FROM availability JOIN (SELECT DISTINCT result_id FROM latest) proof ON availability.availability='COMPLETE'
+            ORDER BY authored_position
+            """;
+
+    // Drive replay from the exact saved result keys. Later attempts do not participate.
+    private static final String CAPTURED_RESULTS = "WITH " + ATTEMPTS.formatted("""
+            learning_history_result captured
+            JOIN attempt_automatic_result r ON r.id=captured.result_id AND captured.form_id=UUID_TO_BIN(:form)
+            JOIN attempt_participant_subject s ON s.attempt_id=r.attempt_id
+            """, "") + RESULT_INTEGRITY.formatted("own_attempts") + """
+            SELECT BIN_TO_UUID(o.attempt_id) attempt, BIN_TO_UUID(o.form_id) form,
+                BIN_TO_UUID(o.policy_snapshot_id) policy, BIN_TO_UUID(o.result_id) result,
+                o.policy_hash, p.canonical_json,
+                ((%s) AND lifecycle.execution_state='SUBMITTED' AND lifecycle.answer_collection_state='COMPLETE'
+                  AND o.accepted_count_integrity AND o.submission_integrity AND validation.valid
+                  AND NOT EXISTS(SELECT 1 FROM attempt_accepted_response accepted
+                      WHERE accepted.attempt_id=o.attempt_id
+                        AND (o.accepted_until IS NULL OR accepted.accepted_at>o.accepted_until))) IS TRUE intact,
+                ((%s) AND o.correctness_permitted) IS TRUE visible
+            FROM own_attempts o
+            JOIN attempt_lifecycle_state lifecycle ON lifecycle.attempt_id=o.attempt_id
+            JOIN attempt_participant_subject subject ON subject.attempt_id=o.attempt_id
+            JOIN attempt_policy_snapshot p ON p.id=o.policy_snapshot_id
+            JOIN result_integrity validation ON validation.result_id=o.result_id
+            LEFT JOIN attempt_result_release published ON published.result_id=o.result_id
+            LEFT JOIN attempt_trace_event release_trace ON release_trace.event_id=published.id
+            FOR SHARE OF lifecycle,subject,published,release_trace
+            """.formatted(SUPPORTED_ATTEMPT, RELEASE_VISIBLE.formatted("o.result_id", "o.result_at", "o"));
 }

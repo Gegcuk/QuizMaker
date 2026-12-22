@@ -162,14 +162,15 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                         item.question(), item.expected(), session.id()));
             }
             repository.recordStart(session.id(), view.form().id(), command.limit(), shuffled,
-                    command.mode(), command.questionRevisionId(), null);
+                    command.mode(), command.questionRevisionId(), null, null);
             return new Observed<>(withProgress(view, command.mode(), 0, false), items.isEmpty() ? "empty" : "started");
         });
     }
 
     private Observed<LearningFormService.View> startFromHistory(LearningSession session, Start command) {
-        var selected = history.select(new LearningHistorySelectionService.Select(1, session.source(),
+        var snapshot = history.selectForSession(new LearningHistorySelectionService.Select(1, session.source(),
                 command.historySelection(), command.limit(), null));
+        var selected = snapshot.selection();
         switch (selected.availability()) {
             case SOURCE_UNAVAILABLE -> throw new LearningSessionException(SOURCE_UNAVAILABLE);
             case LEGACY_UNKNOWN, UNSUPPORTED -> throw new LearningSessionException(UNSUPPORTED_VERSION);
@@ -181,12 +182,11 @@ public class LearningStudyServiceImpl implements LearningStudyService {
         require(items.stream().map(LearningForm.Item::sourceItemId).toList()
                 .equals(selected.items().stream().map(LearningHistorySelection.Item::sourceItemId).toList()), CORRUPT);
         var view = forms.materialize(new LearningFormService.Materialize(1, session.id(), items)).view();
+        Integer resultCount = selected.mode() == LearningHistorySelection.Mode.INCORRECT_ONLY ? snapshot.resultIds().size() : null;
         repository.recordStart(session.id(), view.form().id(), command.limit(), false, Mode.PRACTICE, null,
-                selected.mode());
-        if (selected.mode() == LearningHistorySelection.Mode.INCORRECT_ONLY) {
-            repository.recordMistakes(view.form().id(), selected.items());
-        }
-        historyAccess.requireAccess(session, view.form().id(), selected.mode());
+                selected.mode(), resultCount);
+        repository.recordHistoryResults(view.form().id(), snapshot.resultIds());
+        historyAccess.requireAccess(session, view.form().id(), selected.mode(), resultCount);
         return new Observed<>(withProgress(view, Mode.PRACTICE, 0, false), items.isEmpty() ? "empty" : "started");
     }
 
@@ -200,7 +200,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
         if (start.historySelection() == null) return;
         require(session.setId() == null, CORRUPT);
         require(Integer.valueOf(1).equals(start.historySelectionVersion()), UNSUPPORTED_VERSION);
-        historyAccess.requireAccess(session, start.formId(), start.historySelection());
+        historyAccess.requireAccess(session, start.formId(), start.historySelection(), start.historyResultCount());
     }
 
     private record Selected(Source source, UUID question, LearningSchedule.Expected expected) { }

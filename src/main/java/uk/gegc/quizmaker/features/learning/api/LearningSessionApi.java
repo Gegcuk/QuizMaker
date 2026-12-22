@@ -35,7 +35,7 @@ public final class LearningSessionApi {
 
     static final class SessionSourceDeserializer extends JsonDeserializer<SessionSource> {
         @Override public SessionSource deserialize(JsonParser input, DeserializationContext context) throws IOException {
-            JsonNode source = input.getCodec().readTree(input);
+            JsonNode source = context.readTree(input);
             return switch (source.path("kind").asText()) {
                 case "QUIZ_REVISION" -> input.getCodec().treeToValue(source, SourceRef.class);
                 case "NESTED_SET" -> {
@@ -92,7 +92,8 @@ public final class LearningSessionApi {
                                @NotNull @Valid Configuration configuration,
                                @Positive @Schema(description = "Maximum due or history items within the configured bound. Use 1 with selection.") int limit,
                                @Valid @Schema(description = "Single enrolled question. Mutually exclusive with historySelection.") Selection selection,
-                               @Valid @Schema(description = "Optional selection from personal history for QUIZ_REVISION only. Omit both selections for due items.")
+                               @Valid @JsonInclude(JsonInclude.Include.NON_NULL)
+                               @Schema(description = "Optional selection from personal history for QUIZ_REVISION only. Omit both selections for due items.")
                                HistorySelection historySelection) {
         public StartRequest(UUID commandId, SessionSource source, Configuration configuration, int limit, Selection selection) {
             this(commandId, source, configuration, limit, selection, null);
@@ -143,6 +144,12 @@ public final class LearningSessionApi {
     public enum HistorySelectionMode { INCORRECT_ONLY, UNSEEN_ONLY }
 
     static final class HistorySelectionDeserializer extends JsonDeserializer<HistorySelection> {
+        @Override public HistorySelection getNullValue(DeserializationContext context) {
+            throw new LearningSessionException(LearningSessionException.Reason.INVALID_INPUT);
+        }
+
+        @Override public HistorySelection getAbsentValue(DeserializationContext context) { return null; }
+
         @Override public HistorySelection deserialize(JsonParser input, DeserializationContext context) throws IOException {
             LearningSessionException.require(input.isExpectedStartObjectToken() && input.nextToken() == JsonToken.FIELD_NAME
                             && "mode".equals(input.currentName()) && input.nextToken() == JsonToken.VALUE_STRING,
