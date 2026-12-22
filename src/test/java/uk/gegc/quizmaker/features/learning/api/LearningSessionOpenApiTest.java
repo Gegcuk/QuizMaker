@@ -1,7 +1,9 @@
 package uk.gegc.quizmaker.features.learning.api;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -14,10 +16,13 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.converter.HttpMessageConverter;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import uk.gegc.quizmaker.features.learning.application.LearningStudyService;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSessionException;
 import uk.gegc.quizmaker.shared.exception.RateLimitExceededException;
@@ -95,6 +100,46 @@ class LearningSessionOpenApiTest {
                     .andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
         }
         verifyNoInteractions(study);
+    }
+
+    @Test void startRejectsAnUnknownSelectorWithOnlyLearningJsonConfiguration() throws Exception {
+        when(study.start(any())).thenThrow(new RateLimitExceededException("Command reached the service", 2));
+        var misspelled = START.replace("\"limit\":3",
+                "\"limit\":3,\"historySeletion\":{\"mode\":\"INCORRECT_ONLY\"}");
+        var learningMvc = learningMvcWithPermissiveBaseline();
+
+        learningMvc.perform(post(ROOT + "/sessions")
+                        .contentType("application/json").content(misspelled))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value(ErrorTypes.INVALID_ARGUMENT.toString()));
+        verifyNoInteractions(study);
+        learningMvc.perform(post(ROOT + "/sessions").contentType("application/json").content(START))
+                .andExpect(status().isTooManyRequests());
+    }
+
+    @Test void responseRejectsTrailingContentWithOnlyLearningJsonConfiguration() throws Exception {
+        when(study.respond(any())).thenThrow(new RateLimitExceededException("Command reached the service", 2));
+        var learningMvc = learningMvcWithPermissiveBaseline();
+        var path = ROOT + "/sessions/" + UUID.randomUUID() + "/responses";
+        for (String trailing : List.of(" {", " {}")) {
+            learningMvc.perform(post(path).contentType("application/json").content(RESPOND + trailing))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.type").value(ErrorTypes.INVALID_ARGUMENT.toString()));
+        }
+        verifyNoInteractions(study);
+        learningMvc.perform(post(path).contentType("application/json").content(RESPOND))
+                .andExpect(status().isTooManyRequests());
+    }
+
+    private MockMvc learningMvcWithPermissiveBaseline() {
+        var baseline = json.copy().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        var converters = new ArrayList<HttpMessageConverter<?>>();
+        converters.add(new MappingJackson2HttpMessageConverter(baseline));
+        new LearningResponseJsonConfig(json).extendMessageConverters(converters);
+        return MockMvcBuilders.standaloneSetup(new LearningSessionController(study, baseline))
+                .setControllerAdvice(new LearningSessionErrorHandler())
+                .setMessageConverters(converters.toArray(HttpMessageConverter<?>[]::new)).build();
     }
 
     @Test @WithMockUser void startRejectsNumericModeBeforeService() throws Exception {

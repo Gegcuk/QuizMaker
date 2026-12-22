@@ -24,24 +24,25 @@ import java.util.List;
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = "quizmaker.learning.sessions-enabled", havingValue = "true")
 public class LearningResponseJsonConfig implements WebMvcConfigurer {
+    private final ObjectMapper applicationMapper;
+
+    public LearningResponseJsonConfig(ObjectMapper applicationMapper) {
+        this.applicationMapper = applicationMapper;
+    }
+
     @Override
     public void extendMessageConverters(List<HttpMessageConverter<?>> converters) {
-        for (var converter : List.copyOf(converters)) {
-            if (!(converter instanceof MappingJackson2HttpMessageConverter json)) continue;
-            var strict = json.getObjectMapper().copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                    .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                    .enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
-                    .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
-                    .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS);
-            for (var shape : List.of(CoercionInputShape.Integer, CoercionInputShape.Float, CoercionInputShape.Boolean)) {
-                strict.coercionConfigFor(LogicalType.Textual).setCoercion(shape, CoercionAction.Fail);
-            }
-            var start = json.getObjectMapper().copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-            converters.add(0, requestConverter(strict, LearningSessionApi.RespondRequest.class));
-            converters.add(0, requestConverter(start, LearningSessionApi.StartRequest.class));
-            return;
+        var strict = applicationMapper.copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                        DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
+                .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+                .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS);
+        for (var shape : List.of(CoercionInputShape.Integer, CoercionInputShape.Float, CoercionInputShape.Boolean)) {
+            strict.coercionConfigFor(LogicalType.Textual).setCoercion(shape, CoercionAction.Fail);
         }
+        converters.add(0, requestConverter(strict, LearningSessionApi.RespondRequest.class));
+        converters.add(0, requestConverter(strict, LearningSessionApi.StartRequest.class));
     }
 
     private static MappingJackson2HttpMessageConverter requestConverter(ObjectMapper mapper, Class<?> requestType) {
