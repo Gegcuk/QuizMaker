@@ -14,7 +14,7 @@ from formal_assignment import COMPOSE, CONFIG, example, execute, local, switch_a
 
 
 PREFIX = 'quizmaker-1083-postman-'
-CATALOG = re.compile(r'quizmaker_(1083|1084)_[a-f0-9]{12}')
+CATALOG = re.compile(r'quizmaker_(1082|1083|1084)_[a-f0-9]{12}')
 LABEL = 'quizmaker.nested-learning-fixture'
 FOLDER = '62 Nested Learning review'
 
@@ -50,7 +50,8 @@ def prepare(root, *, issue='1083', extra_environment=None):
     jars = list((local.ROOT / 'target').glob('QuizMaker-*.jar'))
     local.require(len(jars) == 1, 'Expected one verified backend JAR.')
     jar = jars[0]
-    opt_in = {'1083': 'QUIZMAKER_LEARNING_NESTED_SESSIONS_ENABLED',
+    opt_in = {'1082': 'QUIZMAKER_LEARNING_SESSIONS_ENABLED',
+              '1083': 'QUIZMAKER_LEARNING_NESTED_SESSIONS_ENABLED',
               '1084': 'QUIZMAKER_LEARNING_HISTORY_SESSIONS_ENABLED'}[issue]
     catalog = f'quizmaker_{issue}_' + uuid.uuid4().hex[:12]
     local.save_private(root / 'runtime.json', {'catalog': catalog, 'previousImage': previous})

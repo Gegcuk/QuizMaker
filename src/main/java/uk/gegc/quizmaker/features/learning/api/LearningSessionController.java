@@ -21,13 +21,13 @@ import static uk.gegc.quizmaker.features.learning.api.LearningSessionApi.*;
 @ConditionalOnProperty(name = "quizmaker.learning.sessions-enabled", havingValue = "true")
 @RequestMapping(value = "/api/v1/learning", produces = MediaType.APPLICATION_JSON_VALUE)
 @SecurityRequirement(name = "bearerAuth")
-@ApiResponse(responseCode = "400", description = "Invalid request, duplicate question or invalid size.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-@ApiResponse(responseCode = "401", description = "Authentication required.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-@ApiResponse(responseCode = "404", description = "Unknown or inaccessible session, source or member.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-@ApiResponse(responseCode = "409", description = "Conflicting command identity, stale capture, or lock timeout. A lock timeout uses data-conflict and permits retrying the original request.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-@ApiResponse(responseCode = "422", description = "Unsupported configuration or content contract.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-@ApiResponse(responseCode = "503", description = "Storage or batch configuration unavailable; retryable database conflict.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-@ApiResponse(responseCode = "500", description = "Inconsistent retained evidence or incompatible transaction.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "400", description = "Invalid request, duplicate question or invalid size.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "401", description = "Authentication required.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "404", description = "Unknown or inaccessible session, source or member.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "409", description = "Conflicting command identity, stale capture, or lock timeout. A lock timeout uses data-conflict and permits retrying the original request.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "422", description = "Unsupported configuration or content contract.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "503", description = "Storage or batch configuration unavailable; retryable database conflict.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "500", description = "Inconsistent retained evidence or incompatible transaction.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
 public class LearningSessionController {
     private final LearningStudyService study;
     private final ObjectMapper json;
@@ -42,7 +42,7 @@ public class LearningSessionController {
     @PostMapping("/enrollments")
     @Operation(summary = "Enroll questions for Learning", description = "Online, active author only, with current publication-history access. Prepare the whole publication once. The ordered batch commits together. Use the same commandId and input after losing a response.")
     @ApiResponse(responseCode = "200", description = "Original enrolled cycle identities, including exact replay.")
-    @ApiResponse(responseCode = "429", description = "Shared Learning command limit reached.", headers = @Header(name = "Retry-After", description = "Whole seconds"), content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "429", description = "Shared Learning command limit reached.", headers = @Header(name = "Retry-After", description = "Whole seconds"), content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     public ResponseEntity<Enrolled> enroll(@Valid @RequestBody
             @io.swagger.v3.oas.annotations.parameters.RequestBody(content = @Content(schema = @Schema(implementation = EnrollRequest.class),
                     examples = @ExampleObject(value = COMMAND + ",\"questionRevisionIds\":[\"44444444-4444-4444-8444-444444444444\"]}"))) EnrollRequest request) {
@@ -54,8 +54,8 @@ public class LearningSessionController {
     @Operation(summary = "Start a fixed Learning session", description = "Active quiz author with current publication access. Due QUIZ_REVISION selection may shuffle once. NESTED_SET needs the separate nested-sessions-enabled opt-in, retains each exact publication and selects due enrolled items from the owner's private set in due order, once per quiz-local cycle. With both custom opt-ins, selection includes active custom/v1 cycles and retains the captured plan. EARLY and PRACTICE take one already enrolled question and require its publication with a set source. With the history-sessions-enabled opt-in, historySelection selects released assessment mistakes or unanswered questions from one QUIZ_REVISION in publication order, independently of enrollment and due time. It returns PRACTICE with no schedule effects. Unavailable history returns a problem, never EMPTY_COMPLETE. Exact replay returns the original form after current authorization and applicable disclosure checks.")
     @ApiResponse(responseCode = "200", description = "Saved form or explicit EMPTY_COMPLETE.")
     @ApiResponse(responseCode = "400", description = "Invalid request, including duplicate JSON fields, trailing content or an explicit null historySelection.",
-            content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-    @ApiResponse(responseCode = "429", description = "Shared Learning command limit reached.", headers = @Header(name = "Retry-After", description = "Whole seconds"), content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+            content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "429", description = "Shared Learning command limit reached.", headers = @Header(name = "Retry-After", description = "Whole seconds"), content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     public ResponseEntity<View> start(@Valid @RequestBody
             @io.swagger.v3.oas.annotations.parameters.RequestBody(content = @Content(schema = @Schema(implementation = StartRequest.class),
                     examples = {@ExampleObject(name = "Due", value = COMMAND + ",\"limit\":3}"),
@@ -81,8 +81,8 @@ public class LearningSessionController {
     @PostMapping("/sessions/{sessionId}/responses")
     @Operation(summary = "Answer and rate the next Learning item", description = "Online, session owner with current publication access and applicable history disclosure. Submit the next unanswered item in saved order and its expected session version. A due or early review advances the captured FSRS/custom strategy once. Extra practice and history sessions record progress without changing a schedule or ending other sessions. The last answer completes the session. Repeat the same command and body after a lost response. Learning responses do not create assessment results.")
     @ApiResponse(responseCode = "200", description = "Original acknowledgement with the next session item and, if advanced, the next scheduled review.")
-    @ApiResponse(responseCode = "409", description = "Changed command, stale item or state, or a completed or superseded session. An exact accepted replay still returns its original acknowledgement.", content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
-    @ApiResponse(responseCode = "429", description = "Shared Learning command limit reached.", headers = @Header(name = "Retry-After", description = "Whole seconds"), content = @Content(schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "409", description = "Changed command, stale item or state, or a completed or superseded session. An exact accepted replay still returns its original acknowledgement.", content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
+    @ApiResponse(responseCode = "429", description = "Shared Learning command limit reached.", headers = @Header(name = "Retry-After", description = "Whole seconds"), content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
     public ResponseEntity<Acknowledgement> respond(@PathVariable UUID sessionId, @Valid @RequestBody
             @io.swagger.v3.oas.annotations.parameters.RequestBody(content = @Content(schema = @Schema(implementation = RespondRequest.class),
                     examples = @ExampleObject(value = RESPONSE))) RespondRequest request) {

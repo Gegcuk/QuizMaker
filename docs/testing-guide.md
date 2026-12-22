@@ -1,5 +1,50 @@
 # QuizMaker Testing Guide
 
+## Author publication to first Learning review (#1082, stage 1)
+
+Use JDK 17, the offline test environment and disposable MySQL. Run the scoped
+tests before the full verification launcher:
+
+```sh
+./mvnw -o test '-Dtest=LearningConformanceMySqlIntegrationTest,LearningSessionOpenApiTest,QuizPublicationHttpMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1082-verify-RUN
+```
+
+`authorPublishesAnOrdinaryDraftAndCommitsTheFirstReviewThroughHttp` starts with
+an ordinary unpublished biology draft and empty Learning storage. The #935 HTTP
+acknowledgement supplies the revision IDs used for enrollment and session start.
+During the session, publication B changes the question while resume keeps the
+original form from A. A second author cannot enroll or resume A, and can enroll
+and resume their own publication without inheriting progress. With one and three
+questions, the measured SQL statement count for initial resume must be equal.
+The HTTP requests join a supported `READ_COMMITTED` transaction. A separate
+MySQL connection observes only the statements on the request's connection.
+`QuizPublicationMySqlIntegrationTest#finalItemResumeChecksEachCapturedScheduleOnceLikeTheFinalRelease`
+separately checks the bounded schedule reads when the next answer is the last.
+
+`authorEnrollmentRollsBackAfterPartOfTheBatchAndReplaysTheOriginalCommand`
+fails the second enrollment item insert. The trigger sees the first item, both
+cycles, the prepared publication and the debited budget inside the transaction.
+The real HTTP request returns `503` and marks the caller rollback-only. A fresh
+read verifies that the enrollment, question contract bindings and command debit
+rolled back. Two requests using the original ID and body return the same
+acknowledgement for two active cycles in the requested order, with one debit.
+
+A MySQL trigger records that one review event and one unit of session progress
+were written before failing response receipt persistence. A fresh read verifies
+that the rollback removed the writes and restored the command budget. Two
+requests wait at the learner lock with the original command and body. Once the
+lock is released they return the same acknowledgement, one review and one
+schedule advancement. A changed rating conflicts. The OpenAPI test checks that
+both the grouped and full contracts document `application/problem+json`, matching
+the runtime error responses.
+
+The [local Postman scenario](../postman/README.md#author-publication-to-first-learning-review-1082)
+uses the verified JAR to check the live contract and rehearses disabling and
+re-enabling against the same disposable catalog. The public audience and release
+checks remain in stage 2 and require #1081.
+
 ## Sessions from private nested Learning sets (#1083)
 
 Use JDK 17, the offline environment and disposable MySQL. Run scoped tests before the full gate:
@@ -26,9 +71,9 @@ checks 503 on start, resume, exact start replay and response, then recovers the 
 and commits a single review.
 
 The material adapter measures selected rows and statements across one and two publications.
-The HTTP suite caps MySQL statement counts for start, resume and final answer with one, two
-and ten questions. Each cap allows five statements above its measured baseline. These counts
-include per-item cycle work and repeated reads.
+The HTTP suite caps MySQL statement counts on the request's connection for start, resume and
+final answer with one, two and ten questions. Each cap allows five statements above its
+measured baseline. These counts include per-item cycle work and repeated reads.
 The form suite also applies V206 over a retained V205 single-publication session, receipt, form
 and options and reads the exact records through the current repositories. The named source union
 and examples are checked in the Learning OpenAPI group.

@@ -249,13 +249,23 @@ class LearningSessionOpenApiTest {
                 .andReturn().getResponse().getContentAsString());
         var matcher = new org.springframework.util.AntPathMatcher();
         for (String path : List.of(ROOT+"/enrollments",ROOT+"/sessions",ROOT+"/sessions/{sessionId}",ROOT+"/sessions/{sessionId}/responses")) {
-            var operation = paths.path(path).path(path.endsWith("}") ? "get" : "post");
-            assertThat(full.path("paths").path(path).isObject()).isTrue();
+            String method = path.endsWith("}") ? "get" : "post";
+            var operation = paths.path(path).path(method);
+            var fullOperation = full.path("paths").path(path).path(method);
+            assertThat(fullOperation.isObject()).isTrue();
             assertThat(operation.path("security").findValue("bearerAuth")).isNotNull();
             assertThat(groups.stream().filter(g -> g.getPathsToMatch().stream().anyMatch(p -> matcher.match(p,path)))
                     .map(org.springdoc.core.models.GroupedOpenApi::getGroup)).containsExactly("learning");
-            for (String status : List.of("400","401","404","409","422","503")) {
-                assertThat(operation.path("responses").path(status).findValuesAsText("$ref")).anyMatch(s -> s.endsWith("/ProblemDetail"));
+            var errorStatuses = new ArrayList<>(List.of("400", "401", "404", "409", "422", "500", "503"));
+            if (method.equals("post")) errorStatuses.add("429");
+            for (String status : errorStatuses) {
+                String content = "/responses/" + status + "/content";
+                for (JsonNode definition : List.of(operation, fullOperation)) {
+                    assertThat(definition.at(content + "/application~1problem+json/schema/$ref").asText())
+                            .as("%s %s response %s", method, path, status)
+                            .isEqualTo("#/components/schemas/ProblemDetail");
+                    assertThat(definition.at(content).has("application/json")).isFalse();
+                }
             }
             String expected = path.endsWith("enrollments") ? "EnrollLearningItemsResponse"
                     : path.endsWith("responses") ? "LearningResponseAcknowledgement" : "LearningSessionView";
