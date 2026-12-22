@@ -83,13 +83,14 @@ public final class RetakeEligibility {
         @Override public String toString() { return "RetakeStartFact[version=" + version + "]"; }
     }
 
-    /**
-     * An already authorized, audited immutable restoration after documented platform fault.
-     * This value does not authorize/reset anything; the reader verifies the audit/actor/scope.
-     * Duplicate IDs/audit receipts and restoration exceeding consumed starts are inconsistent.
-     */
+    /** Immutable adjustment evidence. Assignment restorations identify one committed start. */
     public record Adjustment(int version, UUID id, Scope scope, UUID actorId, UUID auditId,
-                              long restoredAttempts, Instant recordedAt) {
+                              long restoredAttempts, Instant recordedAt, UUID restoredStartId, long grantedAttempts) {
+        public Adjustment(int version, UUID id, Scope scope, UUID actorId, UUID auditId,
+                          long restoredAttempts, Instant recordedAt) {
+            this(version, id, scope, actorId, auditId, restoredAttempts, recordedAt, null, 0);
+        }
+
         @Override public String toString() { return "RetakeAdjustment[version=" + version + "]"; }
     }
 
@@ -120,89 +121,131 @@ public final class RetakeEligibility {
         }
     }
 
-    /** now comes from the application service's Clock; it is not accepted from HTTP/client data. */
+    public record Assessment(Decision decision, Long remainingAttempts) { }
+
     public static Decision evaluate(Context context, Instant now) {
-        if (context == null) return denied(Reason.INVALID_INPUT);
-        if (context.access() != Access.VERIFIED) return denied(Reason.ACCESS_DENIED);
-        if (context.version() != VERSION) return denied(Reason.UNSUPPORTED_VERSION);
+        return assess(context, now).decision();
+    }
+
+    /** The clock and evidence are server-owned. A known balance does not confer start eligibility. */
+    public static Assessment assess(Context context, Instant now) {
+        if (context == null) return unavailable(Reason.INVALID_INPUT);
+        if (context.access() != Access.VERIFIED) return unavailable(Reason.ACCESS_DENIED);
+        if (context.version() != VERSION) return unavailable(Reason.UNSUPPORTED_VERSION);
         if (context.scope() == null || !context.scope().valid() || context.entry() == null
-                || context.entry() == Entry.UNKNOWN) return denied(Reason.INVALID_INPUT);
-        if (context.entry() == Entry.CLOSED) return denied(Reason.ENTRY_CLOSED);
+                || context.entry() == Entry.UNKNOWN) return unavailable(Reason.INVALID_INPUT);
+        if (context.entry() == Entry.CLOSED) return unavailable(Reason.ENTRY_CLOSED);
         var policy = context.policy();
-        if (policy == null) return denied(Reason.INVALID_POLICY);
-        if (policy.version() != VERSION) return denied(Reason.UNSUPPORTED_VERSION);
+        if (policy == null) return unavailable(Reason.INVALID_POLICY);
+        if (policy.version() != VERSION) return unavailable(Reason.UNSUPPORTED_VERSION);
         if (policy.maximumAttempts() != null && policy.maximumAttempts() < 0
-                || policy.cooldown() == null || policy.cooldown().isNegative()) return denied(Reason.INVALID_POLICY);
+                || policy.cooldown() == null || policy.cooldown().isNegative()) return unavailable(Reason.INVALID_POLICY);
         var facts = context.facts();
         if (facts == null || facts.knowledge() == null || facts.knowledge() == Knowledge.UNAVAILABLE) {
-            return denied(Reason.FACTS_UNAVAILABLE);
+            return unavailable(Reason.FACTS_UNAVAILABLE);
         }
-        if (facts.version() != VERSION) return denied(Reason.UNSUPPORTED_VERSION);
-        if (!context.scope().equals(facts.scope())) return denied(Reason.INCONSISTENT_FACTS);
-        if (facts.knowledge() == Knowledge.LEGACY_UNCLASSIFIED) return denied(Reason.LEGACY_CLASSIFICATION_REQUIRED);
-        if (facts.starts() == null || facts.adjustments() == null) return denied(Reason.FACTS_UNAVAILABLE);
-        if (now == null) return denied(Reason.CLOCK_UNAVAILABLE);
+        if (facts.version() != VERSION) return unavailable(Reason.UNSUPPORTED_VERSION);
+        if (!context.scope().equals(facts.scope())) return unavailable(Reason.INCONSISTENT_FACTS);
+        if (facts.knowledge() == Knowledge.LEGACY_UNCLASSIFIED) return unavailable(Reason.LEGACY_CLASSIFICATION_REQUIRED);
+        if (facts.starts() == null || facts.adjustments() == null) return unavailable(Reason.FACTS_UNAVAILABLE);
+        if (now == null) return unavailable(Reason.CLOCK_UNAVAILABLE);
 
         long consumed = 0;
         int active = 0;
         Instant latestTerminal = null;
         var ids = new HashSet<UUID>();
+        var committedIds = new HashSet<UUID>();
         for (StartFact start : facts.starts()) {
-            if (start == null) return denied(Reason.INCONSISTENT_FACTS);
+            if (start == null) return unavailable(Reason.INCONSISTENT_FACTS);
             if (start.version() != VERSION || start.result() != null && start.result().version() != VERSION) {
-                return denied(Reason.UNSUPPORTED_VERSION);
+                return unavailable(Reason.UNSUPPORTED_VERSION);
             }
             if (start.id() == null || !ids.add(start.id()) || !context.scope().equals(start.scope())
                     || start.commit() == null || start.execution() == null || start.result() == null
-                    || start.result().state() == null) return denied(Reason.INCONSISTENT_FACTS);
-            if (start.commit() == Commit.UNKNOWN) return denied(Reason.UNKNOWN_OUTCOME);
+                    || start.result().state() == null) return unavailable(Reason.INCONSISTENT_FACTS);
+            if (start.commit() == Commit.UNKNOWN) return unavailable(Reason.UNKNOWN_OUTCOME);
             if (start.commit() == Commit.TECHNICAL_FAILURE_BEFORE_COMMIT) {
                 if (start.execution() != Execution.NOT_STARTED || start.startedAt() != null || start.terminalAt() != null
                         || start.result().state() != ResultState.NONE || start.result().attemptId() != null) {
-                    return denied(Reason.INCONSISTENT_FACTS);
+                    return unavailable(Reason.INCONSISTENT_FACTS);
                 }
                 continue;
             }
             if (start.execution() == Execution.NOT_STARTED || start.startedAt() == null || start.startedAt().isAfter(now)
                     || (start.result().state() == ResultState.NONE ? start.result().attemptId() != null
-                    : !start.id().equals(start.result().attemptId()))) return denied(Reason.INCONSISTENT_FACTS);
+                    : !start.id().equals(start.result().attemptId()))) return unavailable(Reason.INCONSISTENT_FACTS);
             consumed++;
+            committedIds.add(start.id());
             if (start.execution() == Execution.ACTIVE) {
                 if (start.terminalAt() != null || start.result().state() != ResultState.NONE) {
-                    return denied(Reason.INCONSISTENT_FACTS);
+                    return unavailable(Reason.INCONSISTENT_FACTS);
                 }
                 active++;
             } else {
                 if (start.terminalAt() == null || start.terminalAt().isBefore(start.startedAt())
-                        || start.terminalAt().isAfter(now)) return denied(Reason.INCONSISTENT_FACTS);
+                        || start.terminalAt().isAfter(now)) return unavailable(Reason.INCONSISTENT_FACTS);
                 if (latestTerminal == null || start.terminalAt().isAfter(latestTerminal)) latestTerminal = start.terminalAt();
             }
         }
         long restored = 0;
+        long granted = 0;
+        // Formal admission uses a stable assignment scope with contract version 1.
+        // Older version-specific facts carry only their original restoration amount.
+        boolean assignment = context.scope().kind() == ContextKind.ASSIGNMENT
+                && context.scope().contextVersion() == VERSION;
         var audits = new HashSet<UUID>();
         var adjustmentIds = new HashSet<UUID>();
+        var restoredStarts = new HashSet<UUID>();
         for (Adjustment adjustment : facts.adjustments()) {
-            if (adjustment == null) return denied(Reason.INCONSISTENT_FACTS);
-            if (adjustment.version() != VERSION) return denied(Reason.UNSUPPORTED_VERSION);
+            if (adjustment == null) return unavailable(Reason.INCONSISTENT_FACTS);
+            if (adjustment.version() != VERSION) return unavailable(Reason.UNSUPPORTED_VERSION);
             if (adjustment.id() == null || !adjustmentIds.add(adjustment.id()) || !context.scope().equals(adjustment.scope())
                     || adjustment.actorId() == null || adjustment.auditId() == null || !audits.add(adjustment.auditId())
-                    || adjustment.restoredAttempts() <= 0 || adjustment.recordedAt() == null
-                    || adjustment.recordedAt().isAfter(now)) return denied(Reason.INCONSISTENT_FACTS);
-            try { restored = Math.addExact(restored, adjustment.restoredAttempts()); }
-            catch (ArithmeticException overflow) { return denied(Reason.INCONSISTENT_FACTS); }
+                    || adjustment.recordedAt() == null || adjustment.recordedAt().isAfter(now)) {
+                return unavailable(Reason.INCONSISTENT_FACTS);
+            }
+
+            if (adjustment.grantedAttempts() > 0) {
+                if (!assignment || adjustment.restoredAttempts() != 0 || adjustment.restoredStartId() != null) {
+                    return unavailable(Reason.INCONSISTENT_FACTS);
+                }
+            } else if (adjustment.grantedAttempts() != 0 || adjustment.restoredAttempts() <= 0
+                    || (assignment && (adjustment.restoredAttempts() != 1
+                        || !committedIds.contains(adjustment.restoredStartId())
+                        || !restoredStarts.add(adjustment.restoredStartId())))
+                    || (!assignment && adjustment.restoredStartId() != null)) {
+                return unavailable(Reason.INCONSISTENT_FACTS);
+            }
+            try {
+                restored = Math.addExact(restored, adjustment.restoredAttempts());
+                granted = Math.addExact(granted, adjustment.grantedAttempts());
+            } catch (ArithmeticException overflow) {
+                return unavailable(Reason.INCONSISTENT_FACTS);
+            }
         }
-        if (restored > consumed || active > 1) return denied(Reason.INCONSISTENT_FACTS);
-        if (active == 1) return denied(Reason.ACTIVE_ATTEMPT);
-        if (policy.maximumAttempts() != null && consumed - restored >= policy.maximumAttempts()) {
-            return denied(Reason.LIMIT_EXHAUSTED);
+        if (restored > consumed || active > 1) return unavailable(Reason.INCONSISTENT_FACTS);
+        Long remaining;
+        try {
+            remaining = policy.maximumAttempts() == null ? null
+                    : Math.max(0, Math.addExact(policy.maximumAttempts(), granted) - (consumed - restored));
+        } catch (ArithmeticException overflow) {
+            return unavailable(Reason.INCONSISTENT_FACTS);
         }
+        if (active == 1) return new Assessment(denied(Reason.ACTIVE_ATTEMPT), remaining);
+        if (remaining != null && remaining == 0) return new Assessment(denied(Reason.LIMIT_EXHAUSTED), remaining);
         if (latestTerminal != null) {
             Instant eligibleAt;
             try { eligibleAt = latestTerminal.plus(policy.cooldown()); }
-            catch (DateTimeException | ArithmeticException overflow) { return denied(Reason.INVALID_POLICY); }
-            if (now.isBefore(eligibleAt)) return new Decision(VERSION, Outcome.DENY, Reason.COOLDOWN, eligibleAt);
+            catch (DateTimeException | ArithmeticException overflow) { return unavailable(Reason.INVALID_POLICY); }
+            if (now.isBefore(eligibleAt)) {
+                return new Assessment(new Decision(1, Outcome.DENY, Reason.COOLDOWN, eligibleAt), remaining);
+            }
         }
-        return new Decision(VERSION, Outcome.ALLOW, Reason.ALLOWED, null);
+        return new Assessment(new Decision(1, Outcome.ALLOW, Reason.ALLOWED, null), remaining);
+    }
+
+    private static Assessment unavailable(Reason reason) {
+        return new Assessment(denied(reason), null);
     }
 
     public static Decision denied(Reason reason) { return new Decision(VERSION, Outcome.DENY, reason, null); }

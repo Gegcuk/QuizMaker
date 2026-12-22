@@ -5317,6 +5317,29 @@ and different counts of committed starts. The publication suite covers the
 separately written adjustment marker. Run the complete four-worker clean
 verification on the final source inputs.
 
+### Formal exam attempt adjustments (#1071)
+
+Use JDK 17, disposable MySQL and the offline test environment.
+
+```sh
+./mvnw -o test '-Dtest=RetakeEligibilityTest,RetakeEligibilityBoundaryTest,RetakeEligibilityServiceTest,QuizPublicationHttpMySqlIntegrationTest#formalAttemptAdjustment*'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1071-verify-RUN
+```
+
+The HTTP scenarios use real assignment publication, committed starts and the
+production allowance reader. A grant of one and a verified restoration each affect
+the selected learner once. The replay compares the original HTTP acknowledgement
+and rejects changed input, an unrelated start, and lost manager authority. An
+injected audit failure sees the adjustment before failing and a separate observer
+checks rollback. A concurrent start waits on the learner guard while an independent
+learner on the same examination commits. A grant before any start fixes the base
+policy, and the resulting credit survives a compatible republication.
+
+The [local Postman scenario](../postman/README.md#formal-exam-attempt-adjustments-1071)
+verifies documented HTTP behavior against the verified JAR, with an isolated
+catalog and a fixture-only scoped authority.
+
 ### Formal exam deadline extensions (#1068)
 
 Use JDK 17, the offline environment and disposable MySQL.

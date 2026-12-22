@@ -24,6 +24,9 @@ LABEL = 'quizmaker.formal-exam-conformance-fixture'
 CATALOG = re.compile(r'quizmaker_668_[a-f0-9]{12}')
 FOLDER = '60 Formal exam D38'
 DEADLINE_FOLDER = '65 Formal exam deadline extensions'
+ADJUSTMENT_FOLDER = '66 Formal exam attempt adjustments'
+GRANT = '/api/v1/assignments/{assignmentId}/extra-attempt-grants'
+RESTORE = '/api/v1/assignments/{assignmentId}/attempt-restorations'
 START = '/api/v2/attempts/assignments/{assignmentId}/formal'
 PARTICIPANT = '/api/v2/attempts/{attemptId}'
 QUIZ_PUBLICATION = '/api/v1/quizzes/{quizId}/publications'
@@ -40,7 +43,7 @@ def database(statement, catalog=None):
     return local.docker(*args, stdin=statement).splitlines()
 
 
-def prepare(root, deadlines=False):
+def prepare(root, deadlines=False, adjustments=False):
     local.check_target()
     local.require(label('com.docker.compose.project.config_files') == str(CONFIG) and not label(LABEL),
                   'Another fixture owns the localhost application.')
@@ -74,6 +77,7 @@ def prepare(root, deadlines=False):
             'QUIZMAKER_ASSIGNMENTS_DRAFTS_ENABLED': 'true',
             'QUIZMAKER_ASSIGNMENTS_PUBLICATION_ENABLED': 'true',
             'QUIZMAKER_ASSIGNMENTS_DEADLINE_EXTENSIONS_ENABLED': str(deadlines).lower(),
+            'QUIZMAKER_ASSIGNMENTS_ATTEMPT_ADJUSTMENTS_ENABLED': str(adjustments).lower(),
             'QUIZMAKER_RESULTS_RELEASE_CONFIGURATION_ENABLED': 'true',
             'QUIZMAKER_ATTEMPTS_FORMAL_EXAM_RESULT_BATCH_SIZE': '20',
             'QUIZMAKER_ATTEMPTS_FORMAL_EXAM_RESULT_POLL_DELAY': 'PT0.5S',
@@ -198,7 +202,7 @@ def prepare_active_restart(root, catalog, paths, learner, assignment, launch, st
             'd38MoveKey': move_key, 'd38MoveBody': json.dumps(next_item), 'd38MoveAck': json.dumps(moved)}
 
 
-def seed(root, catalog, specs, deadlines=False):
+def seed(root, catalog, specs, deadlines=False, adjustments=False):
     local.sql = lambda statement: database(statement, catalog)
     local.STATE_PATH = root / 'users.private.json'
     personas, groups = local.load_definitions()
@@ -213,6 +217,8 @@ def seed(root, catalog, specs, deadlines=False):
     if deadlines:
         roles += [('deadline-teacher', (teacher,), ('ASSIGNMENT_EXTEND_DEADLINE', 'ATTEMPT_EXTEND_TIME')),
                   ('deadline-foreign', (outsider,), ('ASSIGNMENT_EXTEND_DEADLINE',))]
+    if adjustments:
+        roles += [('adjustment-authority', (teacher, outsider), ('ASSIGNMENT_MANAGE_ATTEMPTS',))]
     for name, accounts, permissions in roles:
         permissions_sql = ','.join(map(local.text_literal, permissions))
         assignments_sql = ','.join(f'({local.identifier(account["id"])}, @role)' for account in accounts)
@@ -251,7 +257,7 @@ def seed(root, catalog, specs, deadlines=False):
             INSERT INTO fixture_scenario_scope VALUES ({keys});
             """, catalog)
         now = datetime.now(timezone.utc).replace(microsecond=0)
-        close = now + timedelta(seconds=300 if deadlines else 120)
+        close = now + timedelta(seconds=300 if deadlines or adjustments else 120)
         closes_at = close.isoformat().replace('+00:00', 'Z')
         scheduled = example(quiz_paths[RELEASE_CONFIGURATION + '/preview']['post'])
         scheduled['schedule'].update(localTime=close.replace(tzinfo=None).isoformat(), zoneId='UTC', offset='Z')
@@ -279,15 +285,48 @@ def seed(root, catalog, specs, deadlines=False):
               'd38StartKey': start_key, 'd38StartBody': json.dumps(launch), 'd38Deadline': closes_at}
     if deadlines:
         values.update(deadline_values(specs, published['version'], close))
+    elif adjustments:
+        values.update(adjustment_values(specs, published['version'], learner['id']))
     else:
         values.update(prepare_active_restart(root, catalog, attempt_paths, learner, assignment, launch, start_key, closes_at))
     for prefix, account in [('d38Learner', learner), ('d38Outsider', outsider), ('d38Teacher', teacher)]:
-        if not deadlines and account == teacher:
+        if not (deadlines or adjustments) and account == teacher:
             continue
         values.update({prefix + field.capitalize(): account[field] for field in ('username', 'password')})
     local.save_private(root / 'runner.private.json', {'name': 'Disposable D38 fixture', '_postman_variable_scope': 'environment',
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()]})
     return assignment, learner, launch, start_key, release_id
+
+
+def adjustment_values(specs, version, learner):
+    paths = specs['assignments']['paths']
+    grant, restore = (paths[path]['post'] for path in (GRANT, RESTORE))
+    local.require(grant['operationId'] == 'grantFormalExamAttempts'
+                  and restore['operationId'] == 'restoreFormalExamAttempt',
+                  'Both attempt adjustment operations must be documented.')
+    grant_body = example(grant)
+    restore_body = example(restore)
+    for body in (grant_body, restore_body):
+        body.update(learnerId=learner, expectedVersion=version)
+    local.require(grant_body['amount'] == 1 and grant_body['confirmed'] and restore_body['confirmed'],
+                  'Expected a confirmed single-attempt grant and a confirmed restoration example.')
+    return {'d38GrantKey': str(uuid.uuid4()), 'd38GrantBody': json.dumps(grant_body),
+            'd38RestoreKey': str(uuid.uuid4()), 'd38RestoreBody': json.dumps(restore_body)}
+
+
+def verify_adjustments(catalog, assignment):
+    identity = local.identifier(assignment)
+    observed = database(f"""
+        SELECT (SELECT COUNT(*) FROM formal_attempt_adjustments WHERE assignment_id={identity}),
+               (SELECT COUNT(*) FROM formal_attempt_adjustments WHERE assignment_id={identity}
+                   AND restored_attempt_id IS NULL AND amount=1),
+               (SELECT COUNT(*) FROM execution_audit_fact f JOIN formal_attempt_adjustments a ON a.id=f.fact_id
+                   WHERE a.assignment_id={identity} AND f.operation IN ('GRANT_EXAM_ATTEMPTS','RESTORE_EXAM_ATTEMPT')),
+               (SELECT COUNT(*) FROM attempt_assignment_start_binding WHERE assignment_id={identity}),
+               (SELECT COUNT(*) FROM assignment_attempt_policy_freezes WHERE assignment_id={identity});
+        """, catalog)
+    local.require(observed == ['2\t1\t2\t1\t1'],
+                  'Expected one grant, one restoration, two audit facts, the original start and frozen terms.')
 
 
 def deadline_values(specs, version, close):
@@ -394,8 +433,8 @@ def cleanup(root):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ('contract', 'run', 'deadlines', 'cleanup'):
-        raise SystemExit('Usage: formal_exam.py contract|run|deadlines|cleanup /private/tmp/quizmaker-668-postman-...')
+    if len(sys.argv) != 3 or sys.argv[1] not in ('contract', 'run', 'deadlines', 'adjustment-contract', 'adjustments', 'cleanup'):
+        raise SystemExit('Usage: formal_exam.py contract|run|deadlines|adjustment-contract|adjustments|cleanup /private/tmp/quizmaker-668-postman-...')
     root = Path(sys.argv[2]).resolve()
     local.require(root.parent == Path('/private/tmp') and root.name.startswith(PREFIX)
                   and root.is_dir() and not root.stat().st_mode & 0o077, 'Use a private #668 scratch directory.')
@@ -407,16 +446,20 @@ def main():
         local.require(not (root / 'runtime.json').exists(), 'Clean up the prior fixture first.')
         try:
             deadlines = sys.argv[1] == 'deadlines'
-            catalog = prepare(root, deadlines)
+            adjustments = sys.argv[1] in ('adjustment-contract', 'adjustments')
+            catalog = prepare(root, deadlines, adjustments)
             specs = contract(root)
-            if sys.argv[1] in ('run', 'deadlines'):
-                args = seed(root, catalog, specs, deadlines)
+            if sys.argv[1] in ('run', 'deadlines', 'adjustments'):
+                args = seed(root, catalog, specs, deadlines, adjustments)
+                folder = DEADLINE_FOLDER if deadlines else ADJUSTMENT_FOLDER if adjustments else FOLDER
                 execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
-                         str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', DEADLINE_FOLDER if deadlines else FOLDER,
+                         str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', folder,
                          '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
                          '--disable-unicode', '--reporter-cli-no-console'], root / 'postman.log')
                 if deadlines:
                     verify_deadlines(catalog, args[0])
+                elif adjustments:
+                    verify_adjustments(catalog, args[0])
                 else:
                     verify_restart(root, catalog, *args)
         finally:

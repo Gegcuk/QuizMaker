@@ -2076,3 +2076,23 @@ unchanged or pending-expiry attempts. An individual extension keeps the exam cap
 checks the durable decisions and audit rows, restores the prior app and removes
 its isolated catalog and private settings. Use a fresh directory for each run.
 For interrupted runs, use `formal_exam.py cleanup` with the original directory.
+
+## Formal exam attempt adjustments (#1071)
+
+Run **66 Formal exam attempt adjustments** against the verified JDK 17 JAR
+on the idle localhost stack. Use a new private directory for each iteration.
+
+```sh
+run_dir=$(mktemp -d /private/tmp/quizmaker-668-postman-1071-XXXXXX)
+python3 -B postman/fixtures/formal_exam.py adjustments "$run_dir"
+```
+
+The fixture reads the live `assignments` and `attempts-v2` contracts and publishes
+a disposable exam. The scenario grants one additional attempt before the first
+start, restores the actual committed start against a documented incident and
+replays both original commands. It checks foreign authority, changed input,
+duplicate restoration and the one-active-attempt rule. The fixture verifies
+one grant, one restoration, two audit facts and one start binding. It logs out
+the temporary users, restores the previous application and removes the private
+settings and catalog. After interruption, use `formal_exam.py cleanup` with the
+original scratch directory.

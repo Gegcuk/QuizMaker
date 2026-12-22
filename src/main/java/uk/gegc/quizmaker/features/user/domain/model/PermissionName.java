@@ -19,6 +19,9 @@ public enum PermissionName {
     ASSIGNMENT_EXTEND_DEADLINE("assignment", "extend_deadline", "Extend the closing time of a formal exam"),
     ATTEMPT_EXTEND_TIME("attempt", "extend_time", "Extend the personal time of a formal exam attempt"),
 
+    ASSIGNMENT_MANAGE_ATTEMPTS("assignment", "manage_attempts", "Restore or grant attempts for a formal exam"),
+    ATTEMPT_RESTORE_PLATFORM_FAULT("attempt", "restore_platform_fault", "Restore a formal exam attempt lost to a verified platform fault"),
+
     // Question Permissions
     QUESTION_READ("question", "read", "View questions"),
     QUESTION_CREATE("question", "create", "Create questions"),

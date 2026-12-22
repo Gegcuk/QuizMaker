@@ -232,7 +232,18 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                     ALLOWANCE_CONFLICT);
             return startFact(r, scope);
         });
-        return new Facts(1, scope, Knowledge.COMPLETE, starts, List.of());
+        var adjustments = sql.query("""
+                SELECT id,schema_version,actor_id,amount,restored_attempt_id,recorded_at
+                FROM formal_attempt_adjustments WHERE assignment_id=:assignment AND learner_id=:user
+                """, args, (row, index) -> {
+            var id = uuid(row.getBytes("id"));
+            var restored = row.getBytes("restored_attempt_id");
+            var amount = row.getLong("amount");
+            return new Adjustment(row.getInt("schema_version"), id, scope, uuid(row.getBytes("actor_id")), id,
+                    restored == null ? 0 : amount, time(row, "recorded_at"),
+                    restored == null ? null : uuid(restored), restored == null ? amount : 0);
+        });
+        return new Facts(1, scope, Knowledge.COMPLETE, starts, adjustments);
     }
 
     @Override public Facts readScenarioAssignment(Scope scope, AttemptLimitPolicy policy) {

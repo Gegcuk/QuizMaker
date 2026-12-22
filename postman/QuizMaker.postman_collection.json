@@ -61810,6 +61810,673 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "66 Formal exam attempt adjustments",
+      "description": "#1071 exercises grantFormalExamAttempts and restoreFormalExamAttempt in the assignments group with one synthetic learner. Run using the dedicated formal exam fixture.",
+      "item": [
+        {
+          "name": "Login teacher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Login succeeded', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) pm.variables.set('q1071TeacherToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{d38TeacherUsername}}\", \"password\": \"{{d38TeacherPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Login learner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Login succeeded', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) pm.variables.set('q1071LearnerToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{d38LearnerUsername}}\", \"password\": \"{{d38LearnerPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Login outsider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Login succeeded', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) pm.variables.set('q1071OutsiderToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"{{d38OutsiderUsername}}\", \"password\": \"{{d38OutsiderPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Deny a foreign teacher with the adjustment permission",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Deny a foreign teacher with the adjustment permission returns 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071OutsiderToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38GrantKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/extra-attempt-grants",
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38GrantBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Grant exactly one additional attempt before the first start",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Grant exactly one additional attempt before the first start returns 200', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "  const receipt = pm.response.json();",
+                  "  pm.test('The receipt has an adjustment ID and two remaining attempts', () => {",
+                  "    pm.expect(receipt.adjustmentId).to.match(/^[0-9a-f-]{36}$/);",
+                  "    pm.expect(receipt.remainingAttempts).to.equal(2);",
+                  "  });",
+                  "  pm.variables.set('q1071GrantAck', JSON.stringify(receipt));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38GrantKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/extra-attempt-grants",
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38GrantBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Replay the original grant",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Replay the original grant returns 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The original receipt is returned', () => pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get('q1071GrantAck'))));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38GrantKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/extra-attempt-grants",
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38GrantBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a changed amount under the same command key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const grant = JSON.parse(pm.variables.get('d38GrantBody'));",
+                  "grant.amount = 2;",
+                  "pm.variables.set('q1071ChangedGrant', JSON.stringify(grant));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Reject a changed amount under the same command key returns 409', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38GrantKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/extra-attempt-grants",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1071ChangedGrant}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Start the exact published exam",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Start the exact published exam returns 200', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "  const started = pm.response.json();",
+                  "  pm.test('The start has a new attempt ID', () => {",
+                  "    pm.expect(started.attemptId).to.match(/^[0-9a-f-]{36}$/);",
+                  "    pm.expect(started.replayed).to.equal(false);",
+                  "  });",
+                  "  const restore = JSON.parse(pm.variables.get('d38RestoreBody'));",
+                  "  restore.attemptId = started.attemptId;",
+                  "  pm.variables.set('q1071RestoreInput', JSON.stringify(restore));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071LearnerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38StartKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal",
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Restore the committed start for the verified fault",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Restore the committed start for the verified fault returns 200', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "  const receipt = pm.response.json();",
+                  "  pm.test('The receipt has an adjustment ID and two remaining attempts', () => {",
+                  "    pm.expect(receipt.adjustmentId).to.match(/^[0-9a-f-]{36}$/);",
+                  "    pm.expect(receipt.remainingAttempts).to.equal(2);",
+                  "  });",
+                  "  pm.variables.set('q1071RestoreAck', JSON.stringify(receipt));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38RestoreKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/attempt-restorations",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1071RestoreInput}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Replay the original restoration",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Replay the original restoration returns 200', () => pm.response.to.have.status(200));",
+                  "pm.test('The original receipt is returned', () => pm.expect(pm.response.json()).to.deep.equal(JSON.parse(pm.variables.get('q1071RestoreAck'))));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38RestoreKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/attempt-restorations",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1071RestoreInput}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a second command for the restored start",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Reject a second command for the restored start returns 409', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071TeacherToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/attempt-restorations",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1071RestoreInput}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject another start while the original attempt is active",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Reject another start while the original attempt is active returns 409', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071LearnerToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal",
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Logout teacher",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Session closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1071TeacherToken');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071TeacherToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Logout learner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Session closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1071LearnerToken');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071LearnerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Logout outsider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Session closed', () => pm.response.to.have.status(204));",
+                  "pm.variables.unset('q1071OutsiderToken');",
+                  "for (const name of ['q1071GrantAck', 'q1071ChangedGrant', 'q1071RestoreInput', 'q1071RestoreAck']) pm.variables.unset(name);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1071OutsiderToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

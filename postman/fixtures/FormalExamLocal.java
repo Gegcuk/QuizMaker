@@ -3,7 +3,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.boot.builder.SpringApplicationBuilder;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -27,8 +27,9 @@ public class FormalExamLocal {
     }
 
     @Bean
-    @ConditionalOnProperty(name = "quizmaker.assignments.deadline-extensions-enabled", havingValue = "true")
-    AssignmentAdministrationAuthority deadlineFixtureAuthority(JdbcTemplate sql, QuizPracticeSourceRepository actors, Clock clock) {
+    @ConditionalOnExpression("${quizmaker.assignments.deadline-extensions-enabled:false} || "
+            + "${quizmaker.assignments.attempt-adjustments-enabled:false}")
+    AssignmentAdministrationAuthority administrationFixtureAuthority(JdbcTemplate sql, QuizPracticeSourceRepository actors, Clock clock) {
         UUID installation = UUID.randomUUID();
         return new AssignmentAdministrationAuthority() {
             @Override public boolean allows(Head head, UUID actor, PermissionName permission) {
@@ -36,11 +37,12 @@ public class FormalExamLocal {
             }
 
             @Override public Set<UUID> lockEligibleUsers(Head head, Set<UUID> candidates) {
-                return candidates.contains(head.ownerId()) && !sql.query("""
-                        SELECT 1 FROM fixture_scenario_scope
+                return sql.query("""
+                        SELECT BIN_TO_UUID(author_id),BIN_TO_UUID(member_id) FROM fixture_scenario_scope
                         WHERE assignment_id=UUID_TO_BIN(?) AND author_id=UUID_TO_BIN(?) FOR SHARE
-                        """, (row, index) -> true, head.assignmentId().toString(), head.ownerId().toString()).isEmpty()
-                        ? Set.of(head.ownerId()) : Set.of();
+                        """, (row, index) -> Set.of(UUID.fromString(row.getString(1)), UUID.fromString(row.getString(2))),
+                        head.assignmentId().toString(), head.ownerId().toString()).stream().flatMap(Set::stream)
+                        .filter(candidates::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
             }
 
             @Override public List<AccessEntry> independentGrants(Head head, UUID after, int limit) {
