@@ -108,6 +108,23 @@ class LearningSessionOpenApiTest {
         verifyNoInteractions(study);
     }
 
+    @Test @WithMockUser void historySelectionRejectsAmbiguousInputsBeforeService() throws Exception {
+        for (String malformed : List.of("{\"mode\":0}", "{\"mode\":\"DUE\"}", "{}",
+                "{\"mode\":\"UNSEEN_ONLY\",\"mode\":\"INCORRECT_ONLY\"}",
+                "{\"mode\":\"UNSEEN_ONLY\",\"questionRevisionId\":\"unused\"}")) {
+            var request = START.replace("\"limit\":3", "\"limit\":3,\"historySelection\":" + malformed);
+            mvc.perform(post(ROOT + "/sessions").contentType("application/json").content(request))
+                    .andExpect(status().isBadRequest());
+        }
+        var both = START.replace("\"limit\":3", """
+                "limit":1,"historySelection":{"mode":"UNSEEN_ONLY"},
+                "selection":{"mode":"PRACTICE","questionRevisionId":"00000000-0000-4000-8000-000000000004"}
+                """);
+        mvc.perform(post(ROOT + "/sessions").contentType("application/json").content(both))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(study);
+    }
+
     @Test @WithMockUser void responseRateDenialReturnsRetryAfter() throws Exception {
         when(study.respond(any())).thenThrow(new RateLimitExceededException("Learning command rate exceeded", 2));
         mvc.perform(post(ROOT + "/sessions/" + UUID.randomUUID() + "/responses")
@@ -167,6 +184,15 @@ class LearningSessionOpenApiTest {
                 .containsExactly("ACTIVE", "COMPLETED", "SUPERSEDED");
         assertThat(json.convertValue(schemas.at("/LearningExplicitSelection/properties/mode/enum"), String[].class))
                 .containsExactly("EARLY", "PRACTICE");
+        assertThat(schemas.at("/StartLearningSessionRequest/properties/historySelection/$ref").asText())
+                .endsWith("/LearningHistorySelection");
+        assertThat(json.convertValue(schemas.at("/LearningHistorySelection/properties/mode/enum"), String[].class))
+                .containsExactly("INCORRECT_ONLY", "UNSEEN_ONLY");
+        for (String mode : List.of("Mistakes", "Unanswered")) {
+            var example = paths.path(ROOT + "/sessions").at("/post/requestBody/content/application~1json/examples/" + mode + "/value");
+            var start = json.treeToValue(example, LearningSessionApi.StartRequest.class);
+            assertThat(start.domain().historySelection().name()).isEqualTo(mode.equals("Mistakes") ? "INCORRECT_ONLY" : "UNSEEN_ONLY");
+        }
         var full = json.readTree(mvc.perform(get("/v3/api-docs")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         var matcher = new org.springframework.util.AntPathMatcher();

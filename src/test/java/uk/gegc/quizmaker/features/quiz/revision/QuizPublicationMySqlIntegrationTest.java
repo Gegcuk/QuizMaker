@@ -277,6 +277,8 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         LearningSessionServiceImpl.class, AuthenticatedUserLookupImpl.class, JdbcLearningSessionRepository.class,
         JdbcPublishedLearningSourceVerifier.class, JdbcLearningCommandBudget.class, LearningCommandRateConfig.class,
         LearningDueSelectionServiceImpl.class, JdbcLearningDueSelectionRepository.class, LearningDueSelectionConfig.class,
+        LearningHistorySelectionServiceImpl.class, JdbcLearningHistorySources.class,
+        uk.gegc.quizmaker.features.result.application.impl.ResultDisclosureServiceImpl.class,
         LearningStudyServiceImpl.class, PublishedLearningItemMaterial.class, JdbcLearningStudyRepository.class,
         LearningSetServiceImpl.class, JdbcLearningSetRepository.class,
         LearningFormServiceImpl.class, JdbcLearningFormRepository.class, LearningScheduleServiceImpl.class,
@@ -326,7 +328,7 @@ class QuizPublicationMySqlIntegrationTest {
     static void installCurrentQuestionAndLearningStorage(@Autowired DataSource source) {
         // Apply the current question and form migrations without altering the historical Live migration track.
         org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_question_difficulty_fixture")
-                .baselineOnMigrate(true).baselineVersion("204").target("206").load().migrate();
+                .baselineOnMigrate(true).baselineVersion("204").target("208").load().migrate();
     }
 
     @AfterAll static void dropDatabase() { if (schemaCreated) admin.execute("DROP DATABASE " + SCHEMA); }

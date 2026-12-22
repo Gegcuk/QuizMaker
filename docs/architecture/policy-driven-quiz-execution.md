@@ -8095,6 +8095,34 @@ enrollment or response backfill. #667 records the first full FSRS conformance an
 See the [owner decision](decision-register.md#learning-session-presentation) and
 [verification fixtures](../testing-guide.md#single-quiz-learning-sessions-578).
 
+### Practice sessions from personal history (#1084)
+
+Use `POST /api/v1/learning/sessions` with `source.kind=QUIZ_REVISION` and
+`historySelection.mode=INCORRECT_ONLY` or `UNSEEN_ONLY`. The positive `limit`
+uses the existing server batch bound. Omit the single-question `selection` when sending
+`historySelection`. These starts work online only and require
+`quizmaker.learning.history-sessions-enabled=true` in addition to the session opt-in.
+An authorized empty batch returns `EMPTY_COMPLETE`. Unavailable disclosure or history
+returns a sanitized problem instead of a form or a count of hidden questions.
+
+Both filters preserve immutable publication order, independently of the quiz's shuffle
+setting. A skipped assessment question does not clear an older mistake. An accepted
+assessment answer or a committed Learning response counts for the unanswered filter.
+The returned mode is `PRACTICE`. An answer records Learning progress and returns
+`nextDueAt: null`, even if the learner has an existing cycle for that question.
+Unenrolled questions need no cycle. Due reviews, explicit early reviews and single-item
+practice retain their existing behavior.
+
+V208 adds selection kind and schema version to the session start, and records the exact
+assessment references needed to reauthorize a captured mistake. The existing form owns
+the selected items and their order. No assessment answer or correctness value is copied.
+Read, answer, and replay check current publication access and applicable result disclosure
+before returning evidence. New history affects new selections. An exact retry of the
+same command and body uses the saved form or acknowledgement. Disabling new history
+starts preserves authorized access to existing sessions and accepted retries.
+After sessions have been created, pause new starts with the flag and keep a V208-capable
+reader available for the retained forms and receipts.
+
 ### Sequential Learning responses (#650)
 
 The [approved response order and modes](decision-register.md#learning-response-order-and-mode)

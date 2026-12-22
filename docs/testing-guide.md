@@ -2813,6 +2813,24 @@ The implementation is internal only. It changes no public HTTP operation, so no 
 scenario is required. Existing session OpenAPI/HTTP conformance remains relevant; public
 mistake/unseen session modes require their own integration before activation.
 
+## History session commands (#1084)
+
+With JDK 17, offline providers and disposable MySQL, start with:
+
+```sh
+./mvnw test -Dtest='LearningHistorySelectionTest,LearningSessionOpenApiTest,LearningConformanceMySqlIntegrationTest#history*'
+```
+
+The HTTP fixtures check both selection modes with real assessment history. They cover
+release, a corrected answer and a later omission, active assessment answers, fixed order,
+cross-account access, concurrent exact retries and conflicting commands. They also verify
+that the response advances only session progress. MySQL insert triggers observe the earlier
+start or progress write before injecting a failure. Fresh transactions check that the
+failed command left no form, answer, progress change or debit. Resume compares SQL
+statement counts for one and five items across multiple attempts. The migration suite
+reads a V207 practice start after V208 and proves the previous writer still works.
+Run the standard four-worker clean verification after the focused tests.
+
 ## Private nested Learning sets and selections (#841)
 
 Start with `LearningSetTest`, `LearningSetOpenApiTest` and `LearningSetMySqlIntegrationTest`.

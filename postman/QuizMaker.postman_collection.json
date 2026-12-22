@@ -59359,6 +59359,998 @@
         }
       ],
       "description": "Issue #1083. Run with the disposable nested Learning fixture and its verified localhost JAR. Set membership creates no schedule. One review advances the same cycle in the parent, child and quiz. Deleting Biology releases the unfinished practice so the original restart command can succeed. The fixture checks the completed review after an app restart and removes its catalog."
+    },
+    {
+      "name": "63 Learning history practice",
+      "item": [
+        {
+          "name": "Discover Learning, authentication and attempts v2",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const groups = pm.response.json().groups;",
+                  "pm.test(\"The required public contracts are discoverable\", () => {",
+                  "    for (const name of [\"learning\", \"attempts-v2\", \"auth\"]) {",
+                  "        pm.expect(groups.some(group => group.group === name && group.specUrl === \"/v3/api-docs/\" + name)).to.be.true;",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/api-summary"
+          },
+          "response": []
+        },
+        {
+          "name": "Read the Learning history contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const api = pm.response.json();",
+                  "const start = api.paths[\"/api/v1/learning/sessions\"].post;",
+                  "const responses = api.paths[\"/api/v1/learning/sessions/{sessionId}/responses\"].post.responses;",
+                  "pm.test(\"The two history selectors and typed responses are documented\", () => {",
+                  "    const schemas = api.components.schemas;",
+                  "    pm.expect(schemas.StartLearningSessionRequest.properties.historySelection.$ref).to.match(/LearningHistorySelection$/);",
+                  "    pm.expect(schemas.LearningHistorySelection.properties.mode.enum).to.have.members([\"UNSEEN_ONLY\", \"INCORRECT_ONLY\"]);",
+                  "    pm.expect(Object.values(start.responses[\"200\"].content)[0].schema.$ref).to.match(/LearningSessionView$/);",
+                  "    pm.expect(Object.values(responses[\"200\"].content)[0].schema.$ref).to.match(/LearningResponseAcknowledgement$/);",
+                  "});",
+                  "for (const name of [\"Unanswered\", \"Mistakes\"]) {",
+                  "    const payload = start.requestBody.content[\"application/json\"].examples[name].value;",
+                  "    pm.variables.set(\"q1084\" + name + \"Example\", typeof payload === \"string\" ? payload : JSON.stringify(payload));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/learning"
+          },
+          "response": []
+        },
+        {
+          "name": "Read the graded practice contract",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const api = pm.response.json();",
+                  "pm.test(\"Public practice produces released results through documented commands\", () => {",
+                  "    pm.expect(api.paths[\"/api/v2/attempts/quizzes/{quizId}\"].post.operationId).to.eql(\"startPublicPracticeAttempt\");",
+                  "    pm.expect(api.paths[\"/api/v2/attempts/{attemptId}/responses\"].post.operationId).to.eql(\"acceptAttemptResponse\");",
+                  "    pm.expect(api.paths[\"/api/v2/attempts/{attemptId}/submit\"].post.operationId).to.eql(\"submitAttempt\");",
+                  "    pm.expect(api.components.schemas.ParticipantAttemptView.properties.result.$ref).to.match(/ParticipantResultView$/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v3/api-docs/attempts-v2"
+          },
+          "response": []
+        },
+        {
+          "name": "Sign in the author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test(\"Issues a token\", () => pm.expect(token).to.be.a(\"string\").and.not.empty);",
+                  "pm.variables.set(\"q1084AuthorToken\", token);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q1084AuthorUsername}}\",\n  \"password\": \"{{q1084AuthorPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Start unanswered practice without enrollment",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const template = JSON.parse(pm.variables.get(\"q1084UnansweredExample\"));",
+                  "template.commandId = pm.variables.replaceIn(\"{{$guid}}\");",
+                  "template.source.quizId = pm.environment.get(\"q1084PrimaryQuiz\");",
+                  "template.source.quizRevisionId = pm.environment.get(\"q1084PrimaryRevision\");",
+                  "template.limit = 1;",
+                  "pm.variables.set(\"q1084UnansweredStart\", JSON.stringify(template));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const form = pm.response.json();",
+                  "pm.test(\"Shows the published unanswered question as practice\", () => {",
+                  "    pm.expect(form.source.quizRevisionId).to.eql(pm.environment.get(\"q1084PrimaryRevision\"));",
+                  "    pm.expect(form.mode).to.eql(\"PRACTICE\");",
+                  "    pm.expect(form.outcome).to.eql(\"READY\");",
+                  "    pm.expect(form.items.map(item => item.questionRevisionId)).to.eql([pm.environment.get(\"q1084PrimaryQuestion\")]);",
+                  "});",
+                  "pm.variables.set(\"q1084Session\", form.sessionId);",
+                  "pm.variables.set(\"q1084StartResponse\", JSON.stringify(form));",
+                  "pm.variables.set(\"q1084AnswerBody\", JSON.stringify({",
+                  "    commandId: pm.environment.get(\"q1084AnswerCommand\"), expectedSessionVersion: form.sessionVersion,",
+                  "    sourceItemId: form.nextItemId, rating: \"GOOD\", response: {type: \"TRUE_FALSE\", answer: true}",
+                  "}));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084UnansweredStart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Recover the original history form",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"The exact retry returns the saved form\", () => {",
+                  "    pm.expect(pm.response.json()).to.deep.eql(JSON.parse(pm.variables.get(\"q1084StartResponse\")));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084UnansweredStart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Answer without changing a schedule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const receipt = pm.response.json();",
+                  "pm.test(\"Completes the session with no scheduled review\", () => {",
+                  "    pm.expect(receipt.completed).to.eql(true);",
+                  "    pm.expect(receipt.reviewedItems).to.eql(1);",
+                  "    pm.expect(receipt.nextDueAt).to.eql(null);",
+                  "    pm.expect(receipt.commandId).to.eql(pm.environment.get(\"q1084AnswerCommand\"));",
+                  "});",
+                  "pm.variables.set(\"q1084Receipt\", JSON.stringify(receipt));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions/{{q1084Session}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084AnswerBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Replay the saved Learning answer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"An exact answer replay returns the original receipt\", () => {",
+                  "    pm.expect(pm.response.json()).to.deep.eql(JSON.parse(pm.variables.get(\"q1084Receipt\")));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions/{{q1084Session}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084AnswerBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reject a changed answer under the same command",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = JSON.parse(pm.variables.get(\"q1084AnswerBody\"));",
+                  "body.response.answer = false;",
+                  "pm.variables.set(\"q1084ConflictBody\", JSON.stringify(body));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 409\", () => pm.response.to.have.status(409));",
+                  "",
+                  "pm.test(\"Returns a problem document\", () => pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\"));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions/{{q1084Session}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084ConflictBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Confirm the answered question leaves new selections",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const template = JSON.parse(pm.variables.get(\"q1084UnansweredExample\"));",
+                  "template.commandId = pm.variables.replaceIn(\"{{$guid}}\");",
+                  "template.source.quizId = pm.environment.get(\"q1084PrimaryQuiz\");",
+                  "template.source.quizRevisionId = pm.environment.get(\"q1084PrimaryRevision\");",
+                  "template.limit = 1;",
+                  "pm.variables.set(\"q1084FreshStart\", JSON.stringify(template));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const form = pm.response.json();",
+                  "pm.test(\"New unanswered selection is explicitly empty\", () => {",
+                  "    pm.expect(form.outcome).to.eql(\"EMPTY_COMPLETE\");",
+                  "    pm.expect(form.items).to.eql([]);",
+                  "    pm.expect(form.completed).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084FreshStart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Start a graded attempt on the same publication",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const start = pm.response.json();",
+                  "pm.test(\"Starts the exact published revision\", () => pm.expect(start.quizRevisionId).to.eql(pm.environment.get(\"q1084PrimaryRevision\")));",
+                  "pm.variables.set(\"q1084Attempt\", start.attemptId);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/quizzes/{{q1084PrimaryQuiz}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quizRevisionId\": \"{{q1084PrimaryRevision}}\",\n  \"publicationVersion\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Read the graded question",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const view = pm.response.json();",
+                  "pm.test(\"Shows one true-or-false question\", () => {",
+                  "    pm.expect(view.items).to.have.length(1);",
+                  "    pm.expect(view.items[0].type).to.eql(\"TRUE_FALSE\");",
+                  "});",
+                  "pm.variables.set(\"q1084WrongAnswer\", JSON.stringify({",
+                  "    formItemId: view.items[0].id, expectedStateVersion: view.stateVersion,",
+                  "    response: {type: \"TRUE_FALSE\", answer: false}",
+                  "}));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1084Attempt}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Accept an incorrect assessment answer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const receipt = pm.response.json();",
+                  "pm.test(\"The assessment response committed\", () => pm.expect(receipt.acceptedResponseId).to.be.a(\"string\"));",
+                  "pm.variables.set(\"q1084SubmitBody\", JSON.stringify({expectedStateVersion: receipt.stateVersion, completionConfirmed: true}));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1084Attempt}}/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084WrongAnswer}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Submit the assessment",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test(\"Submission closes answer collection\", () => pm.expect(pm.response.json().execution).to.eql(\"SUBMITTED\"));",
+                  "pm.variables.set(\"q1084Polls\", 0);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1084Attempt}}/submit",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084SubmitBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Wait for the released assessment result",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const view = pm.response.json();",
+                  "const poll = Number(pm.variables.get(\"q1084Polls\"));",
+                  "if (!view.result && poll < 79) {",
+                  "    pm.variables.set(\"q1084Polls\", poll + 1);",
+                  "    pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "    pm.test(\"The single incorrect answer has a released score of zero\", () => {",
+                  "        pm.expect(view.result).to.be.an(\"object\");",
+                  "        pm.expect(view.result.totalScore.earned).to.eql(0);",
+                  "        pm.expect(view.result.totalScore.possible).to.eql(1);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v2/attempts/{{q1084Attempt}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Start practice from the released mistake",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const template = JSON.parse(pm.variables.get(\"q1084MistakesExample\"));",
+                  "template.commandId = pm.variables.replaceIn(\"{{$guid}}\");",
+                  "template.source.quizId = pm.environment.get(\"q1084PrimaryQuiz\");",
+                  "template.source.quizRevisionId = pm.environment.get(\"q1084PrimaryRevision\");",
+                  "template.limit = 1;",
+                  "pm.variables.set(\"q1084MistakeStart\", JSON.stringify(template));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const form = pm.response.json();",
+                  "pm.test(\"Only the released mistake is selected\", () => {",
+                  "    pm.expect(form.mode).to.eql(\"PRACTICE\");",
+                  "    pm.expect(form.source.quizRevisionId).to.eql(pm.environment.get(\"q1084PrimaryRevision\"));",
+                  "    pm.expect(form.items.map(item => item.questionRevisionId)).to.eql([pm.environment.get(\"q1084PrimaryQuestion\")]);",
+                  "    pm.expect(form.items[0]).not.to.have.property(\"correctAnswer\");",
+                  "});",
+                  "pm.variables.set(\"q1084MistakeSession\", form.sessionId);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions",
+            "body": {
+              "mode": "raw",
+              "raw": "{{q1084MistakeStart}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Sign in the peer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 200\", () => pm.response.to.have.status(200));",
+                  "",
+                  "const token = pm.response.json().accessToken;",
+                  "pm.test(\"Issues a token\", () => pm.expect(token).to.be.a(\"string\").and.not.empty);",
+                  "pm.variables.set(\"q1084PeerToken\", token);"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{q1084PeerUsername}}\",\n  \"password\": \"{{q1084PeerPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Deny the other author access to the mistake session",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 404\", () => pm.response.to.have.status(404));",
+                  "",
+                  "pm.test(\"A denied read does not disclose selected items\", () => pm.expect(pm.response.json()).not.to.have.property(\"items\"));"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084PeerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/learning/sessions/{{q1084MistakeSession}}"
+          },
+          "response": []
+        },
+        {
+          "name": "Sign out the peer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 204\", () => pm.response.to.have.status(204));",
+                  "pm.variables.unset(\"q1084PeerToken\");"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084PeerToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        },
+        {
+          "name": "Sign out the author",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Returns HTTP 204\", () => pm.response.to.have.status(204));",
+                  "pm.variables.unset(\"q1084AuthorToken\");"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{q1084AuthorToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          },
+          "response": []
+        }
+      ],
+      "description": "Issue #1084. In the disposable localhost catalog, practice an unanswered published question without enrollment, verify retry and a changed command, then produce a real released assessment mistake and check the second filter and cross-account denial."
     }
   ]
 }
