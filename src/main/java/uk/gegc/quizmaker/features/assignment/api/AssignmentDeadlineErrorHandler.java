@@ -28,6 +28,8 @@ public class AssignmentDeadlineErrorHandler {
             case CONFLICT -> problem(HttpStatus.CONFLICT, ErrorTypes.IDEMPOTENCY_CONFLICT, "Command key already used.", request);
             case INVALID_REFERENCE -> problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.INVALID_ARGUMENT,
                     "The current exam or attempt cannot be extended.", request);
+            case CORRUPT -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
+                    "Required exam evidence is unavailable. Retry the original command after it has been restored.", request);
             default -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
                     "Outcome unavailable. Retry the original Idempotency-Key and body.", request);
         };

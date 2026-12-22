@@ -2071,7 +2071,8 @@ The fixture reads live discovery and the `assignments` and `attempts-v2` groups.
 The scenario starts a published exam, checks the initial deadline, rejects a
 foreign teacher and applies the authorized extension. It replays the original
 command and rejects changed input under the same key. The participant sees the
-adjusted deadline. An individual extension keeps the exam cap. The fixture
+adjusted deadline. The inclusive command reports one extended attempt and zero
+unchanged or pending-expiry attempts. An individual extension keeps the exam cap. The fixture
 checks the durable decisions and audit rows, restores the prior app and removes
 its isolated catalog and private settings. Use a fresh directory for each run.
 For interrupted runs, use `formal_exam.py cleanup` with the original directory.

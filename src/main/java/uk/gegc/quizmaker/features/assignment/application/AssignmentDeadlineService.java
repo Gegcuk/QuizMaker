@@ -12,5 +12,8 @@ public interface AssignmentDeadlineService {
         @Override public String toString() { return "AssignmentDeadlineCommand[redacted]"; }
     }
 
-    record Result(long version, Instant examClosesAt, Instant earliestReleaseAt, Instant attemptDeadline) { }
+    record Result(long version, Instant examClosesAt, Instant earliestReleaseAt, Instant attemptDeadline,
+                  ActiveAttemptOutcomes activeAttemptOutcomes) { }
+
+    record ActiveAttemptOutcomes(long extended, long unchanged, long pendingExpiry) { }
 }

@@ -6243,9 +6243,21 @@ updates and operator audit commit together. An interrupted command is retried
 with the original key and body. Current authorization precedes receipt lookup.
 An authorized exact replay recovers the recorded outcome after closing.
 
+An inclusive decision validates timing evidence for every active bound attempt
+before writing. Missing or inconsistent evidence rejects the entire decision.
+The receipt captures how many effective deadlines increased, how many still-open
+deadlines stayed the same, and how many elapsed attempts were queued for expiry.
+The command restores those attempts' work entries at their existing effective
+deadlines. The existing expiry worker owns terminal transitions in separate
+transactions and can resume from the durable index after restart. Exact replay
+returns the original counts even after the worker completes. Receipts written
+before V211 omit these counts.
+
 Unreleased exam results observe the later of their configured release instant
 and the exam close adjustment. A claimed scheduled job rechecks the limit and
 defers its wake-up time, retaining the captured schedule and work identity.
+A new registration after an extension stores the effective wake-up time
+separately from the original configured schedule.
 A manual result also requires the separately authorized release command after
 the window opens. Read checks use immutable facts and committed adjustments.
 Deploy the additive schema before enabling writes. Turning off new commands

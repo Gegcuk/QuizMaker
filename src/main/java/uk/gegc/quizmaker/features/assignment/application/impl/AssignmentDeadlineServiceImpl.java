@@ -116,10 +116,12 @@ public class AssignmentDeadlineServiceImpl implements AssignmentDeadlineService 
         var floor = deadlines.releaseFloor(head.assignmentId(), close);
         var earliestRelease = release == null ? floor : later(floor, release.instant());
         var attemptDeadline = exam ? null : earlier(command.newLimit(), target.assignment());
-        var result = new Result(Math.addExact(head.version(), 1), close, earliestRelease, attemptDeadline);
+        var outcomes = command.includeActiveAttempts()
+                ? deadlines.assessActiveAttempts(head.assignmentId(), snapshot.id(), now, close) : null;
+        var result = new Result(Math.addExact(head.version(), 1), close, earliestRelease, attemptDeadline, outcomes);
         var saved = new Saved(UUID.randomUUID(), actor, command, result);
         deadlines.record(saved, snapshot.id(), now, previous);
-        if (command.includeActiveAttempts()) deadlines.adjustActiveAttempts(saved, snapshot.id(), now);
+        if (outcomes != null) deadlines.applyActiveAttemptOutcomes(saved, snapshot.id(), now);
         if (!exam) deadlines.adjustAttempt(saved, target, command.newLimit(), target.assignment());
         publications.point(head, new Head(head.assignmentId(), head.ownerId(), head.scope(), result.version(),
                 head.draftId(), head.publicationId(), head.publishedDraftId(), head.revoked()));

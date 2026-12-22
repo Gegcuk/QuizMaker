@@ -52,10 +52,11 @@ public class JdbcScheduledReleaseRepository implements ScheduledReleaseRepositor
                 INSERT INTO attempt_scheduled_release(submission_id,schema_version,result_id,configuration_id,configuration_hash,
                     event_id,due_at,registered_at,work_state,failures,row_version,next_at,last_failure)
                 VALUES(UUID_TO_BIN(:id),1,UUID_TO_BIN(:result),UUID_TO_BIN(:configuration),:hash,UUID_TO_BIN(:event),
-                    :due,:registered,'PENDING',0,0,:due,NULL)
+                    :due,:registered,'PENDING',0,0,:nextAt,NULL)
                 """, id(w.submissionId()).addValue("result",w.resultId().toString()).addValue("configuration",w.configurationId().toString())
                 .addValue("hash",w.configurationHash()).addValue("event",w.eventId().toString())
-                .addValue("due",utc(w.dueAt())).addValue("registered",utc(w.registeredAt()))));
+                .addValue("due",utc(w.dueAt())).addValue("registered",utc(w.registeredAt()))
+                .addValue("nextAt",utc(w.nextAt()))));
     }
     @Override public void update(ScheduledRelease previous, ScheduledRelease next) {
         safe(() -> {

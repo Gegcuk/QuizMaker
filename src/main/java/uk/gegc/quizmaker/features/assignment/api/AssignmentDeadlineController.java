@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.assignment.api;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -22,6 +23,7 @@ import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentDeadlineService;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentDeadlineService.ActiveAttemptOutcomes;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentDeadlineService.Command;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 
@@ -62,6 +64,7 @@ public class AssignmentDeadlineController {
     @Operation(operationId = "extendFormalExamDeadline", summary = "Extend the closing time of an open formal exam",
             description = "Requires current ASSIGNMENT_EXTEND_DEADLINE for the exact assignment and scope. "
                     + "Existing active attempts keep their deadlines unless explicitly included. "
+                    + "For an inclusive command, counts describe the decision at commit, including expired attempts queued for completion. "
                     + "Unreleased results observe the new closing time. Online only. Retry using the same UUID key and body.")
     public ResponseEntity<DeadlineAcknowledgement> extendExam(
             @PathVariable @Parameter(schema = @Schema(type = "string", format = "uuid")) String assignmentId,
@@ -95,7 +98,8 @@ public class AssignmentDeadlineController {
     private ResponseEntity<DeadlineAcknowledgement> extend(Command command) {
         var result = service.extend(command);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new DeadlineAcknowledgement(
-                result.version(), result.examClosesAt(), result.earliestReleaseAt(), result.attemptDeadline()));
+                result.version(), result.examClosesAt(), result.earliestReleaseAt(), result.attemptDeadline(),
+                result.activeAttemptOutcomes()));
     }
 
     private static Instant parse(String value) {
@@ -118,5 +122,10 @@ public class AssignmentDeadlineController {
 
     public record DeadlineAcknowledgement(long version, Instant examClosesAt, Instant earliestReleaseAt,
             @Schema(nullable = true, description = "Effective deadline of an individually adjusted attempt, when applicable.")
-            Instant attemptDeadline) { }
+            Instant attemptDeadline,
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            @Schema(description = "Decision-time counts for an inclusive exam extension. Extended and unchanged describe "
+                    + "effective deadlines of still-open attempts. Pending expiry counts elapsed attempts queued for completion. "
+                    + "Absent on older receipts and operations that did not include active attempts.")
+            ActiveAttemptOutcomes activeAttemptOutcomes) { }
 }

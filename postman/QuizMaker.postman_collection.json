@@ -61484,6 +61484,7 @@
                   "    pm.expect(result.version).to.equal(expected + 1);",
                   "    pm.expect(result.examClosesAt).to.equal(pm.environment.get('q1068NewClose'));",
                   "    pm.expect(result.earliestReleaseAt).to.equal(result.examClosesAt);",
+                  "    pm.expect(result.activeAttemptOutcomes).to.deep.equal({ extended: 1, unchanged: 0, pendingExpiry: 0 });",
                   "});",
                   "if (pm.response.code === 200) pm.variables.set('q1068ExamAck', JSON.stringify(pm.response.json()));"
                 ]
