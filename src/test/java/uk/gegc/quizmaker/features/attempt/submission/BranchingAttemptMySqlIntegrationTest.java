@@ -365,7 +365,7 @@ class BranchingAttemptMySqlIntegrationTest {
         assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
         var form = prepared.start().admission().formId().toString();
         var decision = command.decisionId().toString();
-        assertThat(restarted().advance(command)).isEqualTo(result);
+        assertThat(freshBranchService().advance(command)).isEqualTo(result);
         tx.executeWithoutResult(status -> {
             assertThat(sql.update("""
                     DELETE FROM attempt_branch_decision_answer
@@ -409,7 +409,7 @@ class BranchingAttemptMySqlIntegrationTest {
                 assertThat(future.isDone()).isFalse();
                 return future;
             });
-            assertThat(competing.get(15, TimeUnit.SECONDS)).isEqualTo(restarted().advance(command));
+            assertThat(competing.get(15, TimeUnit.SECONDS)).isEqualTo(freshBranchService().advance(command));
             assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
             assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isOne();
             assertThat(count("attempt_trace_event", "command_id", command.decisionId())).isOne();
@@ -435,7 +435,7 @@ class BranchingAttemptMySqlIntegrationTest {
         assertThat(reached).isTrue();
         assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isEqualTo(committed ? 1 : 0);
         assertThat(count("attempt_trace_event", "command_id", command.decisionId())).isEqualTo(committed ? 1 : 0);
-        var receipt = restarted().advance(command);
+        var receipt = freshBranchService().advance(command);
         assertThat(branches.advance(command)).isEqualTo(receipt);
         assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
         assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isOne();
@@ -461,7 +461,7 @@ class BranchingAttemptMySqlIntegrationTest {
             assertThat(decisionTarget(command)).isEqualTo(fixture.advanced());
             assertThat(count("attempt_branch_decision_answer", "decision_id", command.decisionId())).isEqualTo(prefixSize);
             observer().reset();
-            assertThat(restarted().advance(command)).isEqualTo(receipt);
+            assertThat(freshBranchService().advance(command)).isEqualTo(receipt);
             assertThat(observer().selects).noneMatch(query -> query.contains("normalized_response") || query.contains("condition_payload"));
             replayReads.add(observer().selects.size());
         }
@@ -917,7 +917,7 @@ class BranchingAttemptMySqlIntegrationTest {
         observer().reset();
         var path = branches.resume(start.attempt());
         assertThat(path.deliveredFormItems()).hasSize(2);
-        var replay = restarted().advance(command);
+        var replay = freshBranchService().advance(command);
         assertThat(replay.outcome()).isEqualTo(APPENDED);
         assertThat(replay.formItemId()).isEqualTo(path.deliveredFormItems().get(1));
         assertThat(replay.formVersion()).isEqualTo(path.formVersion());
@@ -968,12 +968,12 @@ class BranchingAttemptMySqlIntegrationTest {
         assertThat(count("attempt_automatic_result", "submission_id", submission)).isOne();
     }
 
-    private BranchingAttemptService restarted() {
+    private BranchingAttemptService freshBranchService() {
         return context.getAutowireCapableBeanFactory().createBean(BranchingAttemptServiceImpl.class);
     }
 
     @ParameterizedTest @ValueSource(booleans = {true, false})
-    void concurrentCommandsSerializeAndExactReplaySurvivesRestart(boolean identical) throws Exception {
+    void concurrentCommandsSerializeAndExactReplayUsesSavedDecision(boolean identical) throws Exception {
         var revision = graph();
         var start = launch(revision, false);
         branchResponses.acceptBranch(answer(start, start.first(), 1, true));
@@ -993,7 +993,7 @@ class BranchingAttemptMySqlIntegrationTest {
             else assertThat(List.of(x, y)).filteredOn(o -> o == BranchingException.Reason.STALE).hasSize(1);
             var won = x instanceof BranchingAttemptService.Result ? first : other;
             var result = (BranchingAttemptService.Result)(x instanceof BranchingAttemptService.Result ? x : y);
-            var fresh = restarted();
+            var fresh = freshBranchService();
             observer().reset();
             assertThat(fresh.advance(won)).isEqualTo(result);
             assertThat(fresh.resume(start.attempt()).deliveredFormItems()).containsExactly(start.first(), result.formItemId());
@@ -1045,7 +1045,7 @@ class BranchingAttemptMySqlIntegrationTest {
             assertThatThrownBy(() -> branches.advance(command)).isInstanceOf(BranchingException.class).hasMessageContaining("UNKNOWN_OUTCOME");
             assertThat(branches.resume(start.attempt()).formVersion()).isOne();
         }
-        var winner = restarted().advance(command);
+        var winner = freshBranchService().advance(command);
         assertThat(branches.advance(command)).isEqualTo(winner);
         assertThat(count("attempt_trace_event","command_id", command.decisionId())).isOne();
     }
@@ -1140,7 +1140,7 @@ class BranchingAttemptMySqlIntegrationTest {
             }
         });
         assertThatThrownBy(() -> branches.resume(start.attempt())).isInstanceOf(BranchingException.class).hasMessageContaining("CORRUPT");
-        assertThatThrownBy(() -> restarted().advance(command)).isInstanceOf(BranchingException.class).hasMessageContaining("CORRUPT");
+        assertThatThrownBy(() -> freshBranchService().advance(command)).isInstanceOf(BranchingException.class).hasMessageContaining("CORRUPT");
         assertThat(sql.queryForObject("""
                 SELECT COUNT(*) FROM attempt_trace_event WHERE command_id=UUID_TO_BIN(?) AND event_type='BRANCH_DECIDED'
                 """, Integer.class, decision)).isOne();

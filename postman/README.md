@@ -1848,13 +1848,20 @@ Resume preserves the participant view while the reported server time advances.
 Fresh database reads confirm the
 original version, item, decision and accepted answer.
 
-The runner restarts the application with branch progress disabled and verifies that the
+The runner separately recreates the application after a live attempt returns
+`APPENDED`. With the same key and body, the new container returns the original
+acknowledgement. A fresh GET keeps the delivered order and form version, and the
+learner answers and submits the same attempt. MySQL confirms the resumed attempt
+has two delivered items, three decisions and one submission.
+
+The runner then restarts the application with branch progress disabled and verifies that the
 protected route and its submitted status are reproduced exactly.
 The original start command recovers the same attempt and deadline. A new key
 receives the documented HTTP 503 pause with `Retry-After: 900`. The database
 counts remain stable. Every successful inspection has a durable audit fact
 and delivery record. The runner restores the previous application and removes
-its test catalog, grant and private fixtures.
+its test catalog, grant and private fixtures. The saved Newman report retains
+request and assertion results with UUIDs redacted.
 
 Use a fresh private directory for each run. Use `contract` to capture live
 OpenAPI without running the scenario, or `cleanup` with the original directory
