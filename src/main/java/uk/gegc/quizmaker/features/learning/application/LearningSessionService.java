@@ -11,7 +11,12 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSession;
  * return is provisional until its caller commits. Reconcile uncertain creation with the same key.
  */
 public interface LearningSessionService {
-    record Create(int version, UUID commandId, LearningSession.Source source, FsrsManifest configuration) {
+    record Create(int version, UUID commandId, LearningSession.Source source, FsrsManifest configuration,
+                  UUID setId, boolean newStartsAllowed) {
+        public Create(int version, UUID commandId, LearningSession.Source source, FsrsManifest configuration) {
+            this(version, commandId, source, configuration, null, true);
+        }
+
         @Override public String toString() { return "LearningSessionCreate[version=" + version + "]"; }
     }
     record Result(LearningSession session, boolean replayed) {

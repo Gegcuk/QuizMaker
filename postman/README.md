@@ -100,6 +100,7 @@ computer's localhost.
 | `56 Completion-only activity` | Issue #1063 publishes and previews a reflection, rejects an unissued notice, and completes one required question without retaining the response |
 | `57 Assigned completion activity` | Issue #1072 publishes the rostered assignment, verifies scoped preview and start, and reopens one completed reflection |
 | `61 Versioned question difficulty` | Issue #1067 checks exact grades, legacy author edits, publication replay and protected revision history |
+| `62 Nested Learning review` | Issue #1083 checks shared progress and verifies that deleting a set releases its unfinished practice |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -117,7 +118,7 @@ rejection, foreign-owner and unauthenticated denial, and unchanged schedules
 after repeated reads. Deleting Biology retains Anatomy and its question cycle.
 Only run-created sets and the guarded run quiz are removed; original prepared
 questions are checked unchanged, both sessions are logged out and transient
-values are cleared. Nested session activation is still gated by #667.
+values are cleared. The separate nested session scenario belongs to #1083.
 
 The unrelated draft-create discrepancy **D-001** in
 [tracker #938](https://github.com/Gegcuk/QuizMaker/issues/938) remains a visible
@@ -1967,3 +1968,34 @@ localhost application and removes the disposable catalog, grant, import files
 and private settings. Use a fresh
 directory for each run. Use `contract` to capture OpenAPI only, or `cleanup`
 with the original directory after an interruption.
+
+## Nested Learning review (#1083)
+
+Run **62 Nested Learning review** against the verified JDK 17 JAR and the idle
+dedicated localhost stack. Use Newman 6.2.1 from the executable path or the offline
+npm cache. Repeat with a fresh directory for each run.
+
+```sh
+run_dir=$(mktemp -d /private/tmp/quizmaker-1083-postman-XXXXXX)
+python3 -B postman/fixtures/nested_learning.py run "$run_dir"
+```
+
+The fixture verifies the mounted JAR, enables the nested start only in its
+disposable catalog, and reads live discovery and Learning OpenAPI. It prepares
+two synthetic authors and two publications with independent copies of the same
+question. The folder enrolls both publications, adds overlapping paths under
+Biology, denies the other author, and starts from Anatomy. It resumes the saved
+form, answers once, compares the exact acknowledgement on replay, and rejects
+a changed response under the same command. Biology, Anatomy and the original
+quiz then show the same next review instant. The copy remains due.
+The folder starts an extra practice from Biology and checks that it blocks a
+confirmed cycle restart. Deleting Biology denies resume and response for that
+session. Submitting the same restart command then creates a new FSRS cycle.
+
+The fixture restarts the same app, checks the completed form and repeats the
+original HTTP response with the same command and saved item. A database check
+requires one committed review, the released practice capture and an initial
+replacement cycle alongside the unchanged copy. The original app image is
+restored and the owned catalog, grant and private files are removed. Use
+`contract` to read the contracts alone, or `cleanup` with the original directory
+after an interruption.

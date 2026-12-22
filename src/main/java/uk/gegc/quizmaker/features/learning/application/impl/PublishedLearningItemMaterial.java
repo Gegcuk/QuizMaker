@@ -26,10 +26,15 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningFormExcep
 public class PublishedLearningItemMaterial implements LearningItemMaterial, LearningFormContent {
     private final LearningPublicationItems publications;
     private final QuestionContractRegistry contracts;
+    private final LearningSetService sets;
+    private final List<LearningSessionSourceVerifier> authorities;
 
-    public PublishedLearningItemMaterial(LearningPublicationItems publications, QuestionContractRegistry contracts) {
+    public PublishedLearningItemMaterial(LearningPublicationItems publications, QuestionContractRegistry contracts,
+            LearningSetService sets, List<LearningSessionSourceVerifier> authorities) {
         this.publications = publications;
         this.contracts = contracts;
+        this.sets = sets;
+        this.authorities = List.copyOf(authorities);
     }
 
     @Override public List<LearningForm.Item> describe(UUID learner, LearningSession.Source source, List<UUID> questions) {
@@ -43,22 +48,47 @@ public class PublishedLearningItemMaterial implements LearningItemMaterial, Lear
         }).toList();
     }
 
-    @Override public List<PresentedItem> read(LearningSession session, List<LearningForm.Item> items) {
-        var selected = publications.savedOccurrences(session.learnerId(), session.source(),
-                items.stream().map(LearningForm.Item::sourceItemId).toList());
-        return items.stream().map(item -> {
-            var row = selected.get(item.sourceItemId());
-            require(row != null, CORRUPT);
-            var safe = content(row);
-            require(row.question().id().equals(item.questionRevisionId()) && item.response().equals(row.binding().response())
-                    && item.questionSchemaVersion() == row.question().schemaVersion(), CORRUPT);
-            return new PresentedItem(item, row.question().questionText(),
-                    ParticipantFormProjector.orderedContent(row.question().type(), safe, item.optionIds()));
+    @Override public List<LearningForm.Item> describeNested(UUID learner, List<LearningPublicationItems.Reference> questions) {
+        var selected = publications.occurrences(learner, questions, true);
+        return questions.stream().map(reference -> {
+            var row = selected.get(reference);
+            require(row != null, SOURCE_UNAVAILABLE);
+            return new LearningForm.Item(row.sourceItemId(), reference.id(), row.question().schemaVersion(),
+                    row.binding().response(), LearningFormContent.optionIds(content(row)), reference.publication(), UUID.randomUUID());
         }).toList();
     }
 
+    @Override public void authorizeNested(LearningSession session, List<LearningForm.Item> items) {
+        sets.read(session.setId());
+        var sources = items.stream().map(LearningForm.Item::publication).distinct().toList();
+        require(authorities.size() == 1 && authorities.get(0).allowsAll(session.learnerId(), sources), SOURCE_UNAVAILABLE);
+    }
+
+    @Override public List<PresentedItem> read(LearningSession session, List<LearningForm.Item> items) {
+        if (session.setId() != null) {
+            var selected = publications.occurrences(session.learnerId(), items.stream().map(this::reference).toList(), false);
+            return items.stream().map(item -> presented(item, selected.get(reference(item)))).toList();
+        }
+        var selected = publications.savedOccurrences(session.learnerId(), session.source(),
+                items.stream().map(LearningForm.Item::sourceItemId).toList());
+        return items.stream().map(item -> presented(item, selected.get(item.sourceItemId()))).toList();
+    }
+
+    private LearningPublicationItems.Reference reference(LearningForm.Item item) {
+        return new LearningPublicationItems.Reference(item.publication(), item.sourceItemId());
+    }
+
+    private PresentedItem presented(LearningForm.Item item, LearningPublicationItems.Item row) {
+        require(row != null, CORRUPT);
+        var safe = content(row);
+        require(row.question().id().equals(item.questionRevisionId()) && item.response().equals(row.binding().response())
+                && item.questionSchemaVersion() == row.question().schemaVersion(), CORRUPT);
+        return new PresentedItem(item, row.question().questionText(),
+                ParticipantFormProjector.orderedContent(row.question().type(), safe, item.optionIds()));
+    }
+
     @Override public String validateResponse(LearningSession session, LearningForm.Item item, JsonNode response) {
-        var row = publications.savedOccurrences(session.learnerId(), session.source(), List.of(item.sourceItemId()))
+        var row = publications.savedOccurrences(session.learnerId(), item.publicationOr(session.source()), List.of(item.sourceItemId()))
                 .get(item.sourceItemId());
         require(row != null && row.question() != null && row.question().id().equals(item.questionRevisionId())
                 && row.question().schemaVersion() == item.questionSchemaVersion()

@@ -9,5 +9,7 @@ import java.util.UUID;
 
 public interface LearningItemMaterial {
     List<LearningForm.Item> describe(UUID learner, Source source, List<UUID> questions);
+    List<LearningForm.Item> describeNested(UUID learner, List<LearningPublicationItems.Reference> questions);
+    void authorizeNested(LearningSession session, List<LearningForm.Item> items);
     String validateResponse(LearningSession session, LearningForm.Item item, JsonNode response);
 }

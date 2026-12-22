@@ -14,10 +14,16 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionEx
  */
 public record LearningSession(UUID id, int schemaVersion, UUID learnerId, UUID createCommandId,
                               Source source, FsrsManifest configuration, Status status, long version,
-                              Instant createdAt, Instant updatedAt) {
+                              Instant createdAt, Instant updatedAt, UUID setId) {
     private static final Instant MIN_TIME = Instant.parse("1000-01-01T00:00:00Z");
     private static final Instant MAX_TIME = Instant.parse("+10000-01-01T00:00:00Z");
     public enum Status { CREATED }
+
+    public LearningSession(UUID id, int schemaVersion, UUID learnerId, UUID createCommandId,
+                           Source source, FsrsManifest configuration, Status status, long version,
+                           Instant createdAt, Instant updatedAt) {
+        this(id, schemaVersion, learnerId, createCommandId, source, configuration, status, version, createdAt, updatedAt, null);
+    }
 
     /** Immutable source metadata only; never a mutable quiz, question text or access grant. */
     @io.swagger.v3.oas.annotations.media.Schema(name="LearningPublicationSource")
@@ -36,7 +42,7 @@ public record LearningSession(UUID id, int schemaVersion, UUID learnerId, UUID c
 
     public LearningSession {
         require(schemaVersion == 1, UNSUPPORTED_VERSION);
-        require(id != null && learnerId != null && createCommandId != null && source != null
+        require(id != null && learnerId != null && createCommandId != null && (source == null) != (setId == null)
                 && configuration != null && status == Status.CREATED && version == 1, CORRUPT);
         require(createdAt != null && updatedAt != null && createdAt.equals(updatedAt)
                 && createdAt.equals(createdAt.truncatedTo(ChronoUnit.MICROS))

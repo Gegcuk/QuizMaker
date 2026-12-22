@@ -85,15 +85,7 @@ public class JdbcLearningCommandBudget implements LearningCommandBudget {
     private void chargeUnderLock(String learner, BooleanSupplier recorded) {
         int refill = config.getPerMinute();
         long capacity = TOKEN * config.getBurst();
-        // A competing first command waits on the same unique learner row as all later commands.
-        jdbc.update("""
-                INSERT INTO learning_command_budget(learner_id,credit_units,accounted_us)
-                VALUES(UUID_TO_BIN(?),?,?) ON DUPLICATE KEY UPDATE learner_id=learner_id
-                """, learner, capacity, nowMicros());
-        Balance saved = jdbc.queryForObject("""
-                SELECT credit_units,accounted_us FROM learning_command_budget
-                WHERE learner_id=UUID_TO_BIN(?) FOR UPDATE
-                """, (row, index) -> new Balance(row.getLong(1), row.getLong(2)), learner);
+        Balance saved = lockBalance(learner, capacity);
         // A peer may have committed this key while we waited. The domain writer still validates
         // the full saved input and receipt, even if this learner has no available credit.
         if (recorded.getAsBoolean()) return;
@@ -116,6 +108,25 @@ public class JdbcLearningCommandBudget implements LearningCommandBudget {
         if (!expired.isEmpty()) {
             jdbc.update("DELETE FROM learning_command_budget WHERE learner_id=?", expired.get(0));
         }
+    }
+
+    @Override public void lockForMutation(UUID learner) {
+        require(learner != null, INVALID_INPUT);
+        requireTransaction();
+        try { lockBalance(learner.toString(), TOKEN * config.getBurst()); }
+        catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+    }
+
+    private Balance lockBalance(String learner, long capacity) {
+        // A competing first command waits on the same unique learner row as all later commands.
+        jdbc.update("""
+                INSERT INTO learning_command_budget(learner_id,credit_units,accounted_us)
+                VALUES(UUID_TO_BIN(?),?,?) ON DUPLICATE KEY UPDATE learner_id=learner_id
+                """, learner, capacity, nowMicros());
+        return jdbc.queryForObject("""
+                SELECT credit_units,accounted_us FROM learning_command_budget
+                WHERE learner_id=UUID_TO_BIN(?) FOR UPDATE
+                """, (row, index) -> new Balance(row.getLong(1), row.getLong(2)), learner);
     }
 
     private long nowMicros() {
